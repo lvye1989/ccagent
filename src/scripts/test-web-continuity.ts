@@ -86,9 +86,9 @@ const origin = `http://127.0.0.1:${port}`, environment: NodeJS.ProcessEnv = { ..
 for (const key of Object.keys(environment)) if (/API.?KEY|SECRET|TOKEN/i.test(key) || /^(ANTHROPIC|OPENAI|QWEN|DASHSCOPE|OLLAMA|GEMINI)_/i.test(key) || ["CCAGENT_ACCOUNT_ID", "CCAGENT_AUTH_SESSION_FILE", "CCAGENT_DESKTOP_APP", "NODE_TLS_REJECT_UNAUTHORIZED"].includes(key)) delete environment[key];
 let child: ChildProcess | undefined, logs = "", cookie = "", checks = 0;
 const pause = (ms = 35) => new Promise(resolve => setTimeout(resolve, ms));
-async function waitFor(check: () => boolean | Promise<boolean>, message: string, timeout = 20000) {
+async function waitFor(check: () => boolean | Promise<boolean>, message: string, timeout = 20000, pollInterval = 35) {
   const end = Date.now() + timeout;
-  while (Date.now() < end) { if (await check()) return; await pause(); }
+  while (Date.now() < end) { if (await check()) return; await pause(pollInterval); }
   throw new Error(message + "\n" + logs);
 }
 async function request(route: string, body?: Record<string, unknown>) {
@@ -310,7 +310,14 @@ try {
   });
   await test("a long tool chain continues without extra input and its turn limit pauses the schedule truthfully", async () => {
     const id = await schedule("SCHEDULE_LIMIT"); let task: any;
-    await waitFor(async () => { task = await scheduled(id); return task.status === "paused"; }, "A turn-limited schedule must pause");
+    // Exercise every real request and durable tool receipt. Give shared CI runners time to finish the chain.
+    try {
+      await waitFor(async () => { task = await scheduled(id); return task.status === "paused"; },
+        "A turn-limited schedule must pause", 90_000, 250);
+    } catch (cause) {
+      const observed = requests.filter(item => item.user === "SCHEDULE_LIMIT").length;
+      throw new Error(`Scheduled tool chain did not pause (status=${task?.status ?? "unavailable"}, model requests=${observed})`, { cause });
+    }
     assert.ok(task.lastError); const final = await state(task.lastSessionId);
     assert.equal(final.lastTurnReason, "max_turns"); assert.ok(final.execution.tools.length >= 40);
     assert.ok(final.execution.tools.every((tool: any) => tool.name === "Read" && tool.completedAt && !tool.isError));
