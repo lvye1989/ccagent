@@ -38,7 +38,7 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
     const off = el("option", "", "不启用团队"); off.value = "off"; select.append(off); wrap.append(select); parent.append(wrap);
   }
   const initialSetting = new URLSearchParams(location.search).get("setting");
-  let selectedSettings = ["general", "official", "models", "local", "execution", "import"].includes(initialSetting) ? initialSetting : "general", modalRequest = 0, modalBusy = false, teamsData = { teams: [], enabled: true };
+  let selectedSettings = ["general", "official", "models", "local", "execution", "import", "admin"].includes(initialSetting) ? initialSetting : "general", modalRequest = 0, modalBusy = false, teamsData = { teams: [], enabled: true };
   const pendingReads = new Map();
   const request = (resource, body) => {
     if (body !== undefined) {
@@ -123,12 +123,16 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
     powerStatus.textContent = "";
     for (const { toggle } of powerControls) toggle.disabled = true;
   });
-  const adminEntry = $("settings-admin-entry");
+  const adminEntry = $("settings-admin-entry"), localAdminEntry = $("settings-local-admin-entry");
   let adminAccess = null, adminAccessRevision = 0;
-  function clearAdminAccess() { adminAccessRevision++; adminAccess = null; adminEntry.hidden = true; }
+  function canEditAccountConnection(access) {
+    return ["admin.read", "roles.write", "settings.write"].every(permission => access?.permissions.includes(permission));
+  }
+  function clearAdminAccess() { adminAccessRevision++; adminAccess = null; adminEntry.hidden = true; localAdminEntry.hidden = true; }
   function applyAdminAccess(access, revision) {
     if (revision !== adminAccessRevision || !access?.user?.id || typeof access.origin !== 'string' || !Array.isArray(access.permissions) || !access.permissions.includes('admin.read')) return;
     adminAccess = access; adminEntry.hidden = false;
+    localAdminEntry.hidden = !canEditAccountConnection(access);
   }
   async function refreshAdminAccess() {
     clearAdminAccess();
@@ -136,6 +140,7 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
     try {
       const access = await api('/api/account/access');
       applyAdminAccess(access, revision);
+      if (revision === adminAccessRevision) return adminAccess;
     } catch { /* An unavailable or unauthenticated permission lookup never enables this entry. */ }
   }
   window.addEventListener('ccagent:account-changing', clearAdminAccess);
@@ -144,6 +149,47 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
     if (!adminAccess) { toast('当前账户没有管理员权限。'); return; }
     void openAccountCenter({ origin: adminAccess.origin, target: '/admin' }).catch(error => toast(error.message));
   });
+  function renderAccountConnection(root, access) {
+    if (!canEditAccountConnection(access)) {
+      root.append(el("p", "editor-hint", "当前无法核验本机管理员设置权限。"));
+      return;
+    }
+    const form = el("form", "settings-form");
+    form.append(el("h2", "", "账户服务连接"), el("p", "editor-hint", "更改地址会停止本机正在运行的任务，并要求重新登录。"));
+    const origin = field(form, "账户服务地址", "admin-account-origin", access.origin, { type: "url", required: true });
+    origin.autocomplete = "url";
+    const save = el("button", "settings-primary", "保存连接设置");
+    save.type = "submit";
+    const status = el("p", "editor-hint");
+    status.setAttribute("role", "status");
+    form.append(save, status);
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (save.disabled || adminAccess !== access) return;
+      if (getBusy()) { status.textContent = "请先等待当前任务结束。"; return; }
+      origin.disabled = save.disabled = true;
+      status.textContent = "正在保存连接设置…";
+      try {
+        const result = await api("/api/account/setup", {
+          method: "POST",
+          body: JSON.stringify({ origin: origin.value.trim(), expectedOrigin: access.origin, expectedUserId: access.user.id }),
+        });
+        if (result.changed) {
+          window.dispatchEvent(new window.Event("ccagent:account-changing"));
+          window.location.replace("/login");
+          return;
+        }
+        origin.value = result.origin;
+        status.textContent = "账户服务地址无需更改。";
+      } catch (error) {
+        status.textContent = error.message;
+        if (error.status === 403 && adminAccess === access) clearAdminAccess();
+      } finally {
+        if (adminAccess === access) origin.disabled = save.disabled = false;
+      }
+    });
+    root.append(form);
+  }
   function close() {
     if (!modalBusy) {
       modalRequest++;
@@ -311,7 +357,7 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
   let settingsRevision = 0;
   window.addEventListener('ccagent:account-changing', () => {
     settingsRevision++;
-    if (selectedSettings === "local") $("settings-content").replaceChildren();
+    if (selectedSettings === "admin" || selectedSettings === "local") $("settings-content").replaceChildren();
     if (selectedSettings === "local") {
       modalBusy = false; close(); $("editor-body").replaceChildren();
     }
@@ -549,19 +595,21 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
     try {
       clearAdminAccess();
       const accessRevision = adminAccessRevision;
-      if (selectedSettings !== "official") void refreshAdminAccess();
-      const [data, service, models, isolation, localServices] = await Promise.all([
+      if (selectedSettings !== "official" && selectedSettings !== "admin") void refreshAdminAccess();
+      const [data, service, models, isolation, access, localServices] = await Promise.all([
         ["general", "execution", "models"].includes(selectedSettings) ? request("settings") : undefined,
         selectedSettings === "official" ? request("official-services") : undefined,
         selectedSettings === "models" ? request("models") : undefined,
         selectedSettings === "execution" ? request("shell-isolation").catch(() => null) : undefined,
+        selectedSettings === "admin" ? refreshAdminAccess() : undefined,
         selectedSettings === "local" ? request("local-services") : undefined,
       ]);
       if (revision !== settingsRevision) return;
       root.replaceChildren();
-      const head = el("header", "settings-head"); head.append(el("div", "page-eyebrow", "PREFERENCES"), el("h1", "", selectedSettings === "import" ? "导入原有数据" : selectedSettings === "official" ? "CCAGENT 官方服务" : selectedSettings === "local" ? "本机 .env 模型配置" : selectedSettings === "models" ? "模型接入" : selectedSettings === "execution" ? "权限与执行" : "通用设置"));
+      const head = el("header", "settings-head"); head.append(el("div", "page-eyebrow", "PREFERENCES"), el("h1", "", selectedSettings === "admin" ? "本机管理员设置" : selectedSettings === "import" ? "导入原有数据" : selectedSettings === "official" ? "CCAGENT 官方服务" : selectedSettings === "local" ? "本机 .env 模型配置" : selectedSettings === "models" ? "模型接入" : selectedSettings === "execution" ? "权限与执行" : "通用设置"));
       root.append(head);
       $("settings-nav").querySelectorAll("[data-setting]").forEach((b) => b.classList.toggle("selected", b.dataset.setting === selectedSettings));
+      if (selectedSettings === "admin") { renderAccountConnection(root, access); return; }
       if (selectedSettings === "local") { renderLocalServices(root, localServices, revision); return; }
       if (selectedSettings === "import") { await renderLegacyImport(root, () => revision === settingsRevision); return; }
       if (selectedSettings === "official") {

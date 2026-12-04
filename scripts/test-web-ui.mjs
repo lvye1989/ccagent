@@ -179,6 +179,10 @@ globalThis.fetch = async (route, options = {}) => {
     if (pendingAccess) return pendingAccess;
     data = { origin: 'https://ccagent.example.invalid', user: { id: 'offline-ui-user' }, permissions: [...adminPermissions] };
   }
+  else if (route === '/api/account/setup') {
+    if (!adminPermissions.includes('settings.write')) return { status: 403, ok: false, json: async () => ({ error: '没有修改权限' }) };
+    data = { origin: payload.origin, changed: false };
+  }
   else if (route === '/api/account/bridge') data = { ticket: 'T'.repeat(43), expiresAt: new Date(Date.now() + 30000).toISOString(), userId: 'offline-ui-user', origin: 'https://ccagent.example.invalid' };
   else if (route === "/api/agents") data = { agents: [agent] };
   else if (route === "/api/skills") data = { globallyEnabled: true, skills: [skill] };
@@ -831,13 +835,19 @@ try {
   console.log('Official service DOM: main-model change immediately swaps prices; Qwen tiers/thinking allowance, off-peak rates, exchange rate/source and disabled consent/default preservation passed.');
 
   const adminEntry = $('settings-admin-entry');
+  const localAdminEntry = $('settings-local-admin-entry');
   assert.equal(adminEntry.previousElementSibling.dataset.setting, 'import');
   assert.equal(adminEntry.hidden, true, 'Ordinary users have no administrator entry');
+  assert.equal(localAdminEntry.hidden, true);
+  await click(localAdminEntry);
+  assert.equal($('admin-account-origin'), null, 'Opening the local admin view still requires permissions');
+  await click('[data-setting="official"]');
   const beforeDenied = accountPopups.length;
   await click(adminEntry);
   assert.equal(accountPopups.length, beforeDenied, 'A forged click cannot open the admin bridge without permissions');
   adminPermissions = ['admin.read']; await click('[data-setting="official"]');
   assert.equal(adminEntry.hidden, false, 'Business admin permission enables the entry without requiring a platform Key');
+  assert.equal(localAdminEntry.hidden, true, 'Dashboard readers cannot edit the local service');
   accountGesture = true; adminEntry.click(); accountGesture = false; await settle();
   const adminPopup = accountPopups.at(-1), adminChannel = new URL(adminPopup.url).searchParams.get('channel');
   assert.equal(adminPopup.inGesture, true, 'Admin popup opens synchronously in the user gesture');
@@ -857,8 +867,23 @@ try {
   window.dispatchEvent(new window.Event('ccagent:account-changing'));
   resolveAccess({ ok: true, json: async () => ({ origin: 'https://ccagent.example.invalid', user: { id: 'offline-ui-user' }, permissions: ['admin.read'] }) }); await settle(); pendingAccess = null;
   assert.equal(adminEntry.hidden, true, 'An in-flight result cannot re-enable admin access after logout/account switching');
+  adminPermissions = ['admin.read', 'roles.write', 'settings.write']; await click('[data-setting="general"]');
+  assert.equal(localAdminEntry.hidden, false);
+  await click(localAdminEntry);
+  const connectionInput = $('admin-account-origin'), connectionForm = connectionInput.form;
+  assert.equal(connectionInput.value, 'https://ccagent.example.invalid');
+  assert.equal(connectionInput.type, 'url');
+  connectionForm.dispatchEvent(new window.Event('submit', { cancelable: true })); await settle();
+  assert.deepEqual(calls.filter(call => call.route === '/api/account/setup').at(-1).payload, {
+    origin: 'https://ccagent.example.invalid', expectedOrigin: 'https://ccagent.example.invalid', expectedUserId: 'offline-ui-user',
+  });
+  assert.match(connectionForm.querySelector('[role="status"]').textContent, /无需更改/);
   adminPermissions = [];
-  console.log('Admin entry DOM: ordering, ordinary-user denial, authenticated bridge, refreshed revocation, lookup failure and account-switch race passed.');
+  connectionForm.dispatchEvent(new window.Event('submit', { cancelable: true })); await settle();
+  assert.equal(localAdminEntry.hidden, true);
+  assert.equal(connectionInput.disabled, true);
+  assert.match(connectionForm.querySelector('[role="status"]').textContent, /没有修改权限/);
+  console.log('Admin settings DOM: cloud access, local connection settings, ordinary-user denial, permission revocation and account-switch race passed.');
 
   const beforeOfficialReads = calls.length;
   await click('[data-setting="official"]');

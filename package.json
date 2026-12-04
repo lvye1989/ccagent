@@ -138,7 +138,7 @@
     "test:mcp-controls": "tsx src/scripts/test-mcp-controls.ts",
     "test:web-apps": "tsx src/scripts/test-web-apps.ts && npm run test:design-plugins && node --import tsx scripts/test-app-catalog-ui.mjs",
     "test:design-plugins": "tsx src/scripts/test-design-app-connections.ts && tsx src/scripts/test-autocad-config.ts && tsx src/scripts/test-browser-mcp-oauth.ts",
-    "test:web-integrations": "npm run test:web-apps && tsx src/scripts/test-comfyui-config.ts && tsx src/scripts/test-web-comfyui.ts && tsx src/scripts/test-sketchup-config.ts && tsx src/scripts/test-web-sketchup.ts && tsx src/scripts/test-web-photoshop.ts && tsx src/scripts/test-mcp-connect-timeout.ts",
+    "test:web-integrations": "npm run test:web-apps && tsx src/scripts/test-web-ssh-node.ts && tsx src/scripts/test-comfyui-config.ts && tsx src/scripts/test-web-comfyui.ts && tsx src/scripts/test-sketchup-config.ts && tsx src/scripts/test-web-sketchup.ts && tsx src/scripts/test-web-photoshop.ts && tsx src/scripts/test-mcp-connect-timeout.ts",
     "test:web-comfyui": "tsx src/scripts/test-comfyui-config.ts && tsx src/scripts/test-web-comfyui.ts && node --import tsx scripts/test-app-catalog-ui.mjs",
     "test:web-sketchup": "tsx src/scripts/test-sketchup-config.ts && tsx src/scripts/test-web-sketchup.ts && node --import tsx scripts/test-app-catalog-ui.mjs",
     "test:web-photoshop": "tsx src/scripts/test-web-photoshop.ts && tsx src/scripts/test-mcp-connect-timeout.ts && node --import tsx scripts/test-app-catalog-ui.mjs",

@@ -94,6 +94,7 @@ import { changeWebApp, webAppsView } from "./webApps.js";
 import { runPhotoshopWebTest } from "./webPhotoshop.js";
 import { runComfyuiWebTest } from "./webComfyui.js";
 import { runSketchupWebTest } from "./webSketchup.js";
+import { runSshNodeWebTest } from "./webSshNode.js";
 import { handleWhiteboard, WhiteboardError } from "./webWhiteboards.js";
 import { serveWhiteboardAsset, WHITEBOARD_EDITOR_CSP } from "./webWhiteboardAssets.js";
 import { createWhiteboardAIManager, WhiteboardAIError } from "./webWhiteboardAI.js";
@@ -1122,6 +1123,17 @@ export async function runWebWorker(args: string[]): Promise<void> {
         });
       }
       if (req.method === "GET" && route === "/api/apps") return json(res, 200, await webAppsView(workspace));
+      if (req.method === "POST" && route === "/api/apps/ssh-node/test") {
+        if (activeTurn || scheduleDispatching || pluginMutationBusy || getActiveTeam() || getRunningAsyncAgents().length) return json(res, 409, { error: "请先等待当前任务、后台 Agent 或团队结束，再测试 SSH Node。" });
+        pluginMutationBusy = true;
+        try {
+          if (Object.keys(await readJson(req)).length) throw new Error("SSH Node 状态查询无需参数。");
+          const app = (await webAppsView(workspace)).apps.find(item => item.id === "ssh-node");
+          const entry = app?.state === "connected" && app.serverName ? getMcpRegistryEntry(app.serverName) : undefined;
+          if (entry?.connection.type !== "connected") throw new Error("请先安装并连接 SSH Node MCP。");
+          return json(res, 200, await runSshNodeWebTest(workspace, entry.tools));
+        } finally { pluginMutationBusy = false; }
+      }
       if (req.method === "POST" && route === "/api/apps/sketchup/test") {
         if (activeTurn || scheduleDispatching || pluginMutationBusy || getActiveTeam() || getRunningAsyncAgents().length) return json(res, 409, { error: "请先等待当前任务、后台 Agent 或团队结束，再测试 SketchUp。" });
         pluginMutationBusy = true;

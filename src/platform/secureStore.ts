@@ -69,7 +69,7 @@ export class SecureCredentialStore<T> {
     }
   }
 
-  async write(value: T): Promise<void> {
+  async write(value: T, assertCurrent?: () => Promise<void>): Promise<void> {
     this.cached = undefined;
     await regularFile(this.file);
     const plain = JSON.stringify(value);
@@ -82,6 +82,7 @@ export class SecureCredentialStore<T> {
       const temporary = this.file + "." + randomUUID() + ".tmp";
       try {
         await writeFile(temporary, JSON.stringify({ version: 1, protection: windows ? "windows-dpapi" : "private-file", payload }), { mode: 0o600, flag: "wx" });
+        if (assertCurrent) await assertCurrent();
         await rename(temporary, this.file);
         if (!windows) await chmod(this.file, 0o600);
       } finally {

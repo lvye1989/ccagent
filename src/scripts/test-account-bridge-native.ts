@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import { spawn } from "node:child_process";
 import { startAccountFixture } from "./helpers/accountFixture.js";
 import { AccountError } from "../platform/accountClient.js";
+import { SecureCredentialStore } from "../platform/secureStore.js";
 
 const root = path.resolve(import.meta.dirname, "../.."), temporary = await mkdtemp(path.join(os.tmpdir(), "ccagent-bridge-"));
 const workspace = path.join(temporary, "workspace"), home = path.join(temporary, "home");
@@ -15,6 +16,7 @@ let reply: unknown, gate: Promise<void> | undefined, entered: (() => void) | und
 let exchanges = 0;
 let accessRequests = 0, accessReply: unknown, accessGate: Promise<void> | undefined, accessEntered: (() => void) | undefined, accessRelease: (() => void) | undefined;
 const permissions = new Map<string, string[]>([["fixture-account-a", ["admin.read"]], ["fixture-account-b", []]]);
+const maintenancePermissions = ["admin.read", "roles.write", "settings.write"];
 const fixture = await startAccountFixture(home, { handleService: async (request, response, user) => {
   if (request.url === "/api/account/me") {
     assert.equal(request.method, "GET"); assert.equal(request.headers.origin, fixture.origin);
@@ -49,6 +51,10 @@ function post(route: string, body: unknown, headers: Record<string, string> = {}
   return fetch(origin + route, { method: "POST", headers: { origin, "x-ccagent-web": "1", "content-type": "application/json", cookie, ...headers }, body: JSON.stringify(body) });
 }
 function access(headers: Record<string, string> = {}) { return fetch(origin + "/api/account/access", { headers: { cookie, ...headers } }); }
+function setup(newOrigin: string, body = {}, headers: Record<string, string> = {}) {
+  return post("/api/account/setup", { origin: newOrigin, expectedOrigin: fixture.origin, expectedUserId: fixture.users[0]!.id, ...body }, headers);
+}
+const savedConfiguration = new SecureCredentialStore<{ origin: string }>(path.join(home, "platform", "configuration.json"));
 function holdAccess() {
   const reached = new Promise<void>(resolve => { accessEntered = resolve; });
   accessGate = new Promise<void>(resolve => { accessRelease = resolve; });
@@ -86,6 +92,51 @@ try {
     permissions.set(fixture.users[0]!.id, []);
     assert.deepEqual((await (await access()).json() as { permissions: string[] }).permissions, []);
     permissions.set(fixture.users[0]!.id, ["admin.read"]);
+  });
+  await test("account connection saves require a live maintenance administrator and local request origin", async () => {
+    const user = fixture.users[0]!, newOrigin = "http://127.0.0.1:1";
+    assert.equal((await setup(newOrigin, {}, { cookie: "" })).status, 401);
+    await loginUser(1);
+    try { assert.equal((await setup(newOrigin)).status, 403); } finally { await loginUser(); }
+    assert.equal((await setup(newOrigin)).status, 403, "Dashboard read access cannot change connection settings");
+    permissions.set(user.id, maintenancePermissions);
+    try {
+      const invalidHeaders: Record<string, string>[] = [{ origin: "https://attacker.example" }, { "x-ccagent-web": "" }];
+      for (const headers of invalidHeaders) {
+        assert.equal((await setup(newOrigin, {}, headers)).status, 403);
+      }
+      assert.equal((await setup(newOrigin, { expectedUserId: fixture.users[1]!.id })).status, 409);
+      assert.equal((await setup(newOrigin, { expectedOrigin: newOrigin })).status, 409);
+      for (const alias of [origin, `http://localhost:${port}`, `http://[::1]:${port}`]) {
+        const rejected = await setup(alias);
+        assert.equal(rejected.status, 400);
+        assert.match((await rejected.json() as { error: string }).error, /本机应用地址/);
+      }
+      const unchanged = await setup(fixture.origin);
+      assert.equal(unchanged.status, 200);
+      assert.deepEqual(await unchanged.json(), { origin: fixture.origin, changed: false });
+      assert.equal(unchanged.headers.getSetCookie().length, 0);
+      assert.equal((await access()).status, 200);
+      permissions.set(user.id, ["admin.read", "settings.write"]);
+      assert.equal((await setup(newOrigin)).status, 403, "Saving must recheck previously valid permissions");
+      assert.equal((await savedConfiguration.read())?.origin, fixture.origin);
+    } finally { permissions.set(user.id, ["admin.read"]); }
+  });
+  await test("a maintenance administrator can save a new origin and must sign in again", async () => {
+    const user = fixture.users[0]!, newOrigin = "http://127.0.0.1:1";
+    permissions.set(user.id, maintenancePermissions);
+    try {
+      const result = await setup(newOrigin);
+      assert.equal(result.status, 200);
+      assert.deepEqual(await result.json(), { origin: newOrigin, changed: true });
+      assert.match(result.headers.getSetCookie().join(" "), /Max-Age=0/);
+      assert.equal((await savedConfiguration.read())?.origin, newOrigin);
+      assert.equal((await access()).status, 401, "Old browser credentials cannot be used at the new origin");
+      assert.equal((await setup(fixture.origin)).status, 401);
+    } finally {
+      await savedConfiguration.write({ origin: fixture.origin });
+      permissions.set(user.id, ["admin.read"]); cookie = ""; await loginUser();
+    }
   });
   await test("another user's identity or malformed permission response never reaches the browser", async () => {
     try {
@@ -151,11 +202,11 @@ try {
   await test("service-address changes reject in-flight permission results", async () => {
     const reached = holdAccess(), pending = access();
     try {
-      await reached; assert.equal((await post("/api/account/setup", { origin: "http://127.0.0.1:1" })).status, 200); releaseAccess();
+      await reached; await savedConfiguration.write({ origin: "http://127.0.0.1:1" }); releaseAccess();
       const result = await pending; assert.equal(result.status, 401); assert(!(await result.text()).includes("admin.read"));
     } finally {
       releaseAccess(); await pending;
-      assert.equal((await post("/api/account/setup", { origin: fixture.origin })).status, 200); await loginUser();
+      await savedConfiguration.write({ origin: fixture.origin }); await loginUser();
     }
   });
   await test("logout rejects in-flight account permissions and subsequent reads", async () => {
@@ -165,6 +216,19 @@ try {
       const result = await pending; assert.equal(result.status, 401); assert(!(await result.text()).includes("admin.read"));
       assert.equal((await access()).status, 401);
     } finally { releaseAccess(); await pending; await loginUser(); }
+  });
+  await test("an in-flight connection save cannot outlive logout", async () => {
+    const user = fixture.users[0]!;
+    permissions.set(user.id, maintenancePermissions);
+    const reached = holdAccess(), pending = setup("http://127.0.0.1:1");
+    try {
+      await reached; assert.equal((await post("/api/account/logout", {})).status, 200); releaseAccess();
+      assert.equal((await pending).status, 401);
+      assert.equal((await savedConfiguration.read())?.origin, fixture.origin);
+    } finally {
+      releaseAccess(); await pending;
+      permissions.set(user.id, ["admin.read"]); await loginUser();
+    }
   });
   await test("logout during exchange discards the in-flight ticket", async () => {
     const reached = new Promise<void>(resolve => { entered = resolve; });
