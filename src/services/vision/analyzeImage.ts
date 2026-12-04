@@ -10,6 +10,7 @@ import {
   type ModelProtocol,
 } from "../api/providers/profile.js";
 import { readImageAsBlock } from "../../tools/imageUtils.js";
+import { localModelRuntime } from "../localModelServices.js";
 
 function envVisionProfile(): ModelProfile | null {
   const model = process.env.QWEN_MODEL?.trim();
@@ -35,7 +36,9 @@ function envVisionProfile(): ModelProfile | null {
 }
 
 export async function resolveVisionProfile(cwd: string, officialOnly = false): Promise<ModelProfile | null> {
-  const official = await officialRole("image");
+  const local = localModelRuntime();
+  if (local && !officialOnly) return local.vision ?? null;
+  const official = await officialRole("image", officialOnly);
   if (official) {
     if (official.limits.maxImages < 1) throw new Error("所选官方读图路由未开放图片输入，请在官方服务中重新选择。");
     return (await loadProfiles(cwd)).profiles["ccagent:" + official.id] ?? null;

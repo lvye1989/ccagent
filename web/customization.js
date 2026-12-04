@@ -38,7 +38,7 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
     const off = el("option", "", "不启用团队"); off.value = "off"; select.append(off); wrap.append(select); parent.append(wrap);
   }
   const initialSetting = new URLSearchParams(location.search).get("setting");
-  let selectedSettings = ["general", "official", "models", "execution", "import"].includes(initialSetting) ? initialSetting : "general", modalRequest = 0, modalBusy = false, teamsData = { teams: [], enabled: true };
+  let selectedSettings = ["general", "official", "models", "local", "execution", "import"].includes(initialSetting) ? initialSetting : "general", modalRequest = 0, modalBusy = false, teamsData = { teams: [], enabled: true };
   const pendingReads = new Map();
   const request = (resource, body) => {
     if (body !== undefined) {
@@ -144,7 +144,13 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
     if (!adminAccess) { toast('当前账户没有管理员权限。'); return; }
     void openAccountCenter({ origin: adminAccess.origin, target: '/admin' }).catch(error => toast(error.message));
   });
-  function close() { if (!modalBusy) { modalRequest++; $("editor-overlay").classList.add("hidden"); } }
+  function close() {
+    if (!modalBusy) {
+      modalRequest++;
+      $("editor-body").querySelectorAll('input[type="password"]').forEach(input => { input.value = ""; });
+      $("editor-overlay").classList.add("hidden");
+    }
+  }
   function openDialog(title, subtitle) {
     modalRequest++; modalBusy = false;
     $("editor-title").textContent = title; $("editor-subtitle").textContent = subtitle;
@@ -303,7 +309,237 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
   }
 
   let settingsRevision = 0;
-  window.addEventListener('ccagent:account-changing', () => { settingsRevision++; });
+  window.addEventListener('ccagent:account-changing', () => {
+    settingsRevision++;
+    if (selectedSettings === "local") $("settings-content").replaceChildren();
+    if (selectedSettings === "local") {
+      modalBusy = false; close(); $("editor-body").replaceChildren();
+    }
+  });
+  function openLocalServices() {
+    selectedSettings = "local";
+    return renderSettings();
+  }
+  function renderLocalServices(root, config, revision) {
+    const workspace = getWorkspace();
+    const form = el("form", "settings-form");
+    const source = field(form, "新对话的默认模型来源", "local-services-source", config.enabled ? "env" : "previous", {
+      choices: [["previous", "使用原有模型设置"], ["env", "从本机 .env 读取"]],
+    });
+    const files = config.envFiles;
+    const selectedFile = field(form, "运行 CCAGENT 的电脑上的配置文件", "local-services-file", files.includes(config.envFile) ? config.envFile : files[0], {
+      choices: files.length ? files.map(file => [file, file]) : [["", "尚未找到可用的 .env 文件"]],
+    });
+    if (!files.length) {
+      form.append(el("p", "editor-hint", config.envFile ? `请在 ${config.envFile} 创建配置文件，然后重新读取。` : "请在当前账户的 CCAGENT 配置目录创建 .env 文件，然后重新读取。"));
+    }
+    form.append(el("p", "editor-hint", "启用后，新对话使用文件中的主模型。已有对话可在输入框旁切换模型。各项辅助功能的连接方式见下方列表。"));
+    const save = el("button", "settings-primary", "应用模型设置");
+    save.type = "submit";
+    const reload = button("重新读取", () => void preview(), "settings-secondary");
+    const refreshCatalog = button("同步账户模型目录", () => void preview(true), "settings-secondary");
+    const status = el("p", "editor-hint");
+    status.setAttribute("role", "status");
+    form.append(save, reload, refreshCatalog, status);
+    const services = el("section", "local-service-list");
+    let saving = false, previewVersion = 0, loadedFile = config.envFile;
+    function sync() {
+      source.disabled = reload.disabled = refreshCatalog.disabled = saving;
+      selectedFile.disabled = saving || !files.length;
+      save.disabled = saving || (source.value === "env" && (!loadedFile || loadedFile !== selectedFile.value));
+    }
+    function current() { return revision === settingsRevision && getWorkspace() === workspace; }
+    function showDetails(snapshot) {
+      renderLocalServiceDetails(services, snapshot, item => {
+        const active = () => current() && loadedFile === snapshot.envFile;
+        if (!active()) return;
+        localServiceEditor(item, snapshot, active, async updated => {
+          if (!active()) return;
+          showDetails(updated);
+          if (updated.enabled) await changed("models");
+        });
+      });
+    }
+    async function preview(refreshModels = false) {
+      if (!current() || saving) return;
+      if (!selectedFile.value) { await renderSettings(); return; }
+      const version = ++previewVersion;
+      const envFile = selectedFile.value;
+      if (!refreshModels) {
+        loadedFile = ""; sync();
+        services.replaceChildren();
+      }
+      status.textContent = refreshModels ? "正在同步账户模型目录…" : "正在读取所选文件…";
+      try {
+        const result = await request("local-services", { op: refreshModels ? "refresh-catalog" : "preview", envFile });
+        if (!current() || version !== previewVersion) return;
+        loadedFile = result.envFile;
+        showDetails(result);
+        status.textContent = "";
+      } catch (error) {
+        if (current() && version === previewVersion) status.textContent = error.message;
+      } finally { if (current() && version === previewVersion) sync(); }
+    }
+    source.addEventListener("change", sync);
+    selectedFile.addEventListener("change", () => void preview());
+    sync();
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (save.disabled || revision !== settingsRevision || getWorkspace() !== workspace) return;
+      const enabled = source.value === "env";
+      saving = true; previewVersion++; sync();
+      status.textContent = "正在应用模型设置…";
+      try {
+        await request("local-services", enabled ? { enabled, envFile: selectedFile.value } : { enabled });
+        if (revision !== settingsRevision || getWorkspace() !== workspace) return;
+        await changed("models");
+        if (revision !== settingsRevision) return;
+        await renderSettings();
+        toast(enabled ? "已启用本机 .env" : "已恢复原有模型设置");
+      } catch (error) {
+        if (revision === settingsRevision) status.textContent = error.message;
+      } finally { saving = false; sync(); }
+    });
+    root.append(form, services);
+    showDetails(config);
+  }
+  function renderLocalServiceDetails(services, config, edit) {
+    services.replaceChildren();
+    services.append(el("h2", "", "按功能填写 .env"));
+    if (config.envFile) services.append(el("p", "editor-hint", `当前来源：${config.envFile}`));
+    if (config.usesAccountOverrides) services.append(el("p", "editor-hint", "在这里填写的字段仅补充到当前账户，原文件由本机维护。"));
+    for (const item of config.services) {
+      const section = el("section", "local-service");
+      const title = el("h3", "", item.label);
+      const state = item.source === "official" ? (item.ready ? "官方服务已配置" : "官方服务") : item.ready ? "已配置" : "待配置";
+      title.append(el("small", "", state));
+      section.append(title, el("p", "", [item.protocol, item.model].filter(Boolean).join(" · ")), el("p", "editor-hint", item.detail));
+      if (item.variables.length) {
+        const variables = el("div", "local-service-variables");
+        for (const name of item.variables) variables.append(el("code", "", name));
+        section.append(variables);
+      }
+      const canChooseOfficial = item.source === "official" && config.modelOptions?.[item.id]?.length;
+      if (canChooseOfficial || (config.writable && config.fields[item.id]?.length)) section.append(button(`配置${item.label}`, () => edit(item), "settings-secondary"));
+      if (item.source === "official") section.append(button("在官方服务中管理", () => { selectedSettings = "official"; void renderSettings(); }, "settings-secondary"));
+      services.append(section);
+    }
+  }
+  function localModelChoice(parent, options, official, selectedId) {
+    if (!options.length) return null;
+    const providers = [...new Set(options.map(item => item.provider).filter(Boolean))];
+    const supplier = field(parent, "供应商", "local-model-supplier", "", { choices: [["", "全部供应商"], ...providers.map(name => [name, name])] });
+    const select = field(parent, official ? "官方图像路由" : "上游模型或服务", "local-model-option", "", { choices: [] });
+    function fill() {
+      select.replaceChildren();
+      const manual = el("option", "", official ? "选择已开放的路由" : "手动填写模型或服务");
+      manual.value = ""; select.append(manual);
+      for (const [source, label] of [["catalog", "当前账户已开放"], ["preset", "内置预设"]]) {
+        const group = el("optgroup"); group.label = label;
+        for (const [index, item] of options.entries()) {
+          if (item.source !== source || (supplier.value && item.provider !== supplier.value)) continue;
+          const unavailable = Boolean(item.disabled) || (official && source !== "catalog");
+          const detail = [...new Set([item.name, item.model, item.protocol].filter(Boolean))].join(" · ");
+          const option = el("option", "", detail + (unavailable ? "（未开放）" : ""));
+          option.value = String(index); option.disabled = unavailable; group.append(option);
+        }
+        if (group.children.length) select.append(group);
+      }
+      if (official) {
+        const selected = options.findIndex(item => item.source === "catalog" && !item.disabled && item.id === selectedId && (!supplier.value || supplier.value === item.provider));
+        select.value = selected >= 0 ? String(selected) : "";
+      }
+    }
+    fill();
+    supplier.addEventListener("change", () => { fill(); select.dispatchEvent(new Event("change")); });
+    return { select, selected() { return select.value === "" ? null : options[Number(select.value)]; } };
+  }
+  function localServiceEditor(service, snapshot, current, saved) {
+    const official = service.source === "official";
+    const body = openDialog(service.label, official ? "选择当前账户已开放的图像路由。" : "从当前账户目录或预设带入模型，也可手动填写。已有密钥留空保留。");
+    if (service.model) body.append(el("p", "editor-hint", `当前模型或服务：${service.model}`));
+    const choice = localModelChoice(body, snapshot.modelOptions?.[service.id] || [], official, service.routeId);
+    if (official) {
+      actions("保存图像路由", async () => {
+        const selected = choice?.selected();
+        if (!current()) throw new Error("配置来源已切换，请重新打开。");
+        if (!selected || selected.source !== "catalog" || selected.disabled) throw new Error("请选择当前账户已开放的图像路由。");
+        await saved(await request("local-services", { op: "select-image-route", id: selected.id, envFile: snapshot.envFile }));
+      });
+      const save = $("editor-actions").lastElementChild;
+      const valid = () => { const item = choice?.selected(); save.disabled = !item || item.source !== "catalog" || Boolean(item.disabled); };
+      choice?.select.addEventListener("change", valid);
+      valid();
+      return;
+    }
+    const generation = modalRequest, entries = [];
+    const legacyGroups = new Map();
+    const providerNames = { DEEPSEEK: "DeepSeek", OPENAI: "OpenAI", ANTHROPIC: "Anthropic", GEMINI: "Gemini" };
+    const optionLabels = { "openai-chat": "OpenAI 兼容 Chat Completions", "openai-responses": "OpenAI 兼容 Responses", anthropic: "Anthropic Messages", gemini: "Gemini", ollama: "Ollama 本地模型", tavily: "Tavily", bocha: "博查", bing: "Bing 网页搜索", api: "Anthropic 原生搜索" };
+    if (service.id === "main") body.append(el("p", "editor-hint", "通用主模型配置优先。已有供应商配置可在下方展开修改。两项 token 上限对所选主模型生效。"));
+    for (const spec of snapshot.fields[service.id]) {
+      let container = body;
+      const provider = spec.name.split("_")[0];
+      if (service.id === "main" && providerNames[provider]) {
+        if (!legacyGroups.has(provider)) {
+          const group = el("details", "editor-advanced");
+          group.append(el("summary", "", `沿用 ${providerNames[provider]} 环境变量`));
+          legacyGroups.set(provider, group);
+          body.append(group);
+        }
+        container = legacyGroups.get(provider);
+      }
+      const configured = snapshot.configuredVariables.includes(spec.name);
+      const choices = spec.options && [["", configured ? "保留所选配置" : "使用默认值"], ...spec.options.map(value => [value, optionLabels[value] || value])];
+      const input = field(container, spec.label, `local-field-${spec.name}`, "", { type: spec.type, choices, placeholder: configured ? "已配置，留空保留" : spec.placeholder || spec.name });
+      if (spec.type === "number") { input.min = "1"; input.step = "1"; }
+      const record = { input, name: spec.name, cleared: false };
+      if (configured) {
+        const clear = button("清除此项", () => {
+          record.cleared = !record.cleared;
+          input.disabled = record.cleared;
+          clear.textContent = record.cleared ? "撤销清除" : "清除此项";
+          clear.setAttribute("aria-pressed", String(record.cleared));
+        }, "local-service-clear");
+        clear.setAttribute("aria-label", `清除${spec.label}`); clear.setAttribute("aria-pressed", "false");
+        container.append(clear);
+        record.resetClear = () => { record.cleared = false; input.disabled = false; clear.textContent = "清除此项"; clear.setAttribute("aria-pressed", "false"); };
+      }
+      entries.push(record);
+    }
+    const endpointField = { main: "CCAGENT_MAIN_BASE_URL", image: "QWEN_BASE_URL", decision: "JEV_BASE_URL", voice: "DASHSCOPE_TTS_URL" }[service.id];
+    const choiceHint = el("p", "editor-hint");
+    if (choice) {
+      body.append(choiceHint);
+      choice.select.addEventListener("change", () => {
+        const selected = choice.selected();
+        for (const entry of entries) {
+          entry.resetClear?.();
+          entry.input.value = entry.input.type === "password" ? "" : selected?.values?.[entry.name] ?? "";
+          if (entry.input.value) { const group = entry.input.closest("details"); if (group) group.open = true; }
+        }
+        const hints = [];
+        if (selected?.requiresEndpoint) hints.push("请填写该供应商提供的 API 地址和对应的 Key。");
+        if (selected && service.id === "main" && ["CCAGENT_MAIN_MAX_TOKENS", "CCAGENT_MAIN_CONTEXT_WINDOW"].some(name => snapshot.configuredVariables.includes(name) && !selected.values?.[name])) {
+          hints.push("如果要使用新模型的默认额度，请清除之前保存的 token 上限。");
+        }
+        choiceHint.textContent = hints.join(" ");
+      });
+    }
+    actions("保存功能配置", async () => {
+      if (!current() || generation !== modalRequest) throw new Error("配置来源已切换，请重新打开。");
+      const values = {};
+      for (const { input, name, cleared } of entries) {
+        if (cleared) values[name] = null;
+        else if (input.value.trim()) values[name] = input.value.trim();
+      }
+      if (choice?.selected()?.requiresEndpoint && endpointField && !values[endpointField]) throw new Error("请填写所选供应商的 API 地址。");
+      if (!Object.keys(values).length) throw new Error("请先填写需要修改的字段。");
+      const updated = await request("local-services", { op: "configure", envFile: snapshot.envFile, values });
+      entries.forEach(({ input }) => { if (input.type === "password") input.value = ""; });
+      await saved(updated);
+    });
+  }
   function renderSettings() {
     return renderSettingsContent(++settingsRevision, selectedSettings);
   }
@@ -314,17 +550,19 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
       clearAdminAccess();
       const accessRevision = adminAccessRevision;
       if (selectedSettings !== "official") void refreshAdminAccess();
-      const [data, service, models, isolation] = await Promise.all([
+      const [data, service, models, isolation, localServices] = await Promise.all([
         ["general", "execution", "models"].includes(selectedSettings) ? request("settings") : undefined,
         selectedSettings === "official" ? request("official-services") : undefined,
         selectedSettings === "models" ? request("models") : undefined,
         selectedSettings === "execution" ? request("shell-isolation").catch(() => null) : undefined,
+        selectedSettings === "local" ? request("local-services") : undefined,
       ]);
       if (revision !== settingsRevision) return;
       root.replaceChildren();
-      const head = el("header", "settings-head"); head.append(el("div", "page-eyebrow", "PREFERENCES"), el("h1", "", selectedSettings === "import" ? "导入原有数据" : selectedSettings === "official" ? "CCAGENT 官方服务" : selectedSettings === "models" ? "模型接入" : selectedSettings === "execution" ? "权限与执行" : "通用设置"));
+      const head = el("header", "settings-head"); head.append(el("div", "page-eyebrow", "PREFERENCES"), el("h1", "", selectedSettings === "import" ? "导入原有数据" : selectedSettings === "official" ? "CCAGENT 官方服务" : selectedSettings === "local" ? "本机 .env 模型配置" : selectedSettings === "models" ? "模型接入" : selectedSettings === "execution" ? "权限与执行" : "通用设置"));
       root.append(head);
       $("settings-nav").querySelectorAll("[data-setting]").forEach((b) => b.classList.toggle("selected", b.dataset.setting === selectedSettings));
+      if (selectedSettings === "local") { renderLocalServices(root, localServices, revision); return; }
       if (selectedSettings === "import") { await renderLegacyImport(root, () => revision === settingsRevision); return; }
       if (selectedSettings === "official") {
         applyAdminAccess(service, accessRevision);
@@ -394,7 +632,7 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
         return;
       }
       if (selectedSettings === "models") {
-        head.append(el("p", "editor-hint", "所有已配置模型与 CLI 共享。"), button("＋ 接入大模型", () => modelEditor(), "settings-primary"), button("接入 Ollama", () => modelEditor(undefined, "ollama"), "settings-secondary"));
+        head.append(el("p", "editor-hint", "所有已配置模型与 CLI 共享。"), button("＋ 接入大模型", () => modelEditor(), "settings-primary"), button("接入 Ollama", () => modelEditor(undefined, "ollama"), "settings-secondary"), button("使用本机 .env", openLocalServices, "settings-secondary"));
         if (!models.models.length) root.append(el("p", "settings-empty", "还没有模型，点击接入大模型开始。"));
         for (const item of models.models) {
           const row = el("article", "settings-row");
@@ -402,8 +640,8 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
           const copy = el("div"); copy.append(el("strong", "", item.id + (item.id === data.defaultModel ? " · 默认" : "")), el("p", "", `${item.model} · ${local ? "Ollama 本地模型" : item.protocol}`), el("small", "", `${item.baseURL || "协议默认地址"} · ${local ? "本地服务，无需密钥" : item.hasKey ? "密钥已配置" : "未配置密钥"}`));
           const controls = el("div", "settings-row-actions");
           if (item.setupRequired) copy.append(el("p", "editor-hint", "从旧数据导入，需补全地址或凭据后保存启用。"));
-          controls.append(item.managedByPlatform ? button("官方服务设置", () => { selectedSettings = "official"; void renderSettings(); }) : button("编辑", () => modelEditor(item)));
-          if (!item.setupRequired) controls.append(button("测试连接", async (event) => {
+          controls.append(item.managedByEnvironment ? button("本机 .env 设置", openLocalServices) : item.managedByPlatform ? button("官方服务设置", () => { selectedSettings = "official"; void renderSettings(); }) : button("编辑", () => modelEditor(item)));
+          if (!item.setupRequired && item.mainModelSelectable !== false) controls.append(button("测试连接", async (event) => {
             const b = event.currentTarget; b.disabled = true; b.textContent = "测试中…";
             try { const result = await request("model-test", { id: item.id }); toast(`连接成功：${result.reply}`); }
             catch (error) { toast(error.message); }

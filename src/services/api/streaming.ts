@@ -1,3 +1,4 @@
+import { assembleStreamResult } from "./streamResult.js";
 import { measureStage } from "../../core/turnTimings.js";
 /**
  * Streaming — AsyncGenerator wrapper over the Anthropic streaming API.
@@ -14,7 +15,7 @@ import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
 import {
   getAnthropicClientForProfile,
   DEFAULT_MODEL,
-  DEFAULT_MAX_TOKENS,
+  requestOutputTokens,
 } from "./client.js";
 import { resolveProfile } from "./providers/profile.js";
 import { streamViaProvider, collectViaProvider } from "./providers/providerStream.js";
@@ -99,6 +100,7 @@ export interface StreamResult {
   assistantMessage: AssistantMessage;
   usage: Usage;
   stopReason: string;
+  discardedToolCalls?: true;
 }
 
 // ─── Core Streaming Function ───────────────────────────────────────
@@ -123,7 +125,7 @@ async function* streamOnce(
 
   const client = getAnthropicClientForProfile(profile);
   const model = profile.model;
-  const maxTokens = profile.maxTokens ?? params.maxTokens ?? DEFAULT_MAX_TOKENS;
+  const maxTokens = requestOutputTokens(profile, params.maxTokens);
 
   // ─── Stage 34: thinking + interleaved beta + effort ───────────────
   const thinkingCfg: ThinkingConfig =
@@ -423,14 +425,7 @@ async function* streamOnce(
   });
 
   // Return the fully assembled assistant message
-  return {
-    assistantMessage: {
-      role: "assistant",
-      content: contentBlocks.filter((block): block is ContentBlock => Boolean(block)),
-    },
-    usage,
-    stopReason,
-  };
+  return assembleStreamResult(contentBlocks.filter((block): block is ContentBlock => Boolean(block)), usage, stopReason);
 }
 
 // ─── Public Streaming Function (with retry) ────────────────────────
@@ -574,7 +569,7 @@ export async function createMessage(
 
   const client = getAnthropicClientForProfile(profile);
   const model = profile.model;
-  const maxTokens = profile.maxTokens ?? params.maxTokens ?? DEFAULT_MAX_TOKENS;
+  const maxTokens = requestOutputTokens(profile, params.maxTokens);
 
   // Single-shot calls (compaction summaries, etc.) get the same transient-
   // failure resilience as streaming, via the shared backoff policy. These are

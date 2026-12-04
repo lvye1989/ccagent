@@ -24,6 +24,7 @@ import { connectOfficialServices, forgetOfficialKey, officialServicesView, saveO
 import { importLegacyData, previewLegacyData } from "../platform/legacyData.js";
 import { getPlatformHome } from "../platform/account.js";
 import { discoverOllamaModels, normalizeOllamaBaseURL } from "../services/ollama.js";
+import { envMain, envVision, localServicesView, saveLocalServices } from "../services/localModelServices.js";
 
 export interface TeamRole { name: string; prompt: string; agentType: string }
 export interface TeamPreset { id: string; name: string; description: string; enabled: boolean; roles: TeamRole[] }
@@ -198,7 +199,7 @@ function publicUrl(value: string | undefined): string {
 async function modelsView(context: CustomizationContext) {
   const { profiles } = await loadProfiles(context.workspace);
   const own = map((await userSettings()).models);
-  return { defaultModel: context.defaultModel, models: [...Object.values(profiles).map((p) => ({ id: p.id, protocol: p.protocol, provider: p.provider, localModel: p.provider === "ollama", model: p.model, baseURL: publicUrl(p.baseURL), hasKey: Boolean(p.apiKey || p.platformService), managedByPlatform: Boolean(p.platformService), maxTokens: p.maxTokens, contextWindow: p.contextWindow, editable: !p.platformService && Object.hasOwn(own, p.id) })),
+  return { defaultModel: context.defaultModel, models: [...Object.values(profiles).map((p) => ({ id: p.id, protocol: p.protocol, provider: p.provider, localModel: p.provider === "ollama", model: p.model, baseURL: publicUrl(p.baseURL), hasKey: Boolean(p.apiKey || p.platformService), managedByPlatform: Boolean(p.platformService), managedByEnvironment: p.id === envMain || p.id === envVision, mainModelSelectable: p.id !== envVision, maxTokens: p.maxTokens, contextWindow: p.contextWindow, editable: !p.platformService && Object.hasOwn(own, p.id) })),
     ...Object.entries(own).filter(([id, value]) => !id.startsWith("ccagent:") && !profiles[id] && value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).disabled === true).map(([id, value]) => {
       const raw = object(value); return { id, protocol: raw.protocol, provider: raw.provider === "ollama" ? "ollama" : undefined, localModel: raw.provider === "ollama", model: raw.model, baseURL: publicUrl(typeof raw.baseURL === "string" ? raw.baseURL : ""), hasKey: raw.provider !== "ollama" && Boolean(resolveWebSecret(raw.apiKey)), managedByPlatform: false, editable: true, setupRequired: true };
     })] };
@@ -236,6 +237,7 @@ export async function handleCustomization(resource: string, method: string, body
   if (method === "GET") {
     if (resource === "legacy-source") return { source: getPlatformHome() };
     if (resource === "official-services") return officialServicesView();
+    if (resource === "local-services") return localServicesView(context.workspace);
     if (resource === "models") return modelsView(context);
     if (resource === "shell-isolation") return getShellSandboxStatus(context.workspace);
     if (resource === "power-settings") return { mailPowers: await loadMailPowerSettings() };
@@ -253,6 +255,7 @@ export async function handleCustomization(resource: string, method: string, body
     throw new Error("Unknown customization resource.");
   }
   if (method !== "POST") throw new Error("Method not supported.");
+  if (resource === "local-services") return saveLocalServices(context.workspace, body);
   if (resource === "legacy-preview") return previewLegacyData(body.source);
   if (resource === "power-settings") {
     const { account, power, enabled } = body;

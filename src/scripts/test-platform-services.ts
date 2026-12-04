@@ -100,6 +100,7 @@ fixture = await startAccountFixture(base, { handleService: async (req, res, user
   assert.match(requestId, /^[a-f0-9-]{36}$/); assert(taskId && taskId !== "undefined");
   modelRequests++; sent.push({ body, requestId, taskId, path: url.pathname, pins: Object.fromEntries(['x-ccagent-price-version','x-ccagent-price-fingerprint','x-ccagent-fallback-route','x-ccagent-fallback-price-version','x-ccagent-fallback-price-fingerprint'].map(name => [name, req.headers[name]])) });
   if (JSON.stringify(body).includes("INSUFFICIENT_CASE")) return reply(402, { code: "INSUFFICIENT_BALANCE", message: keys.get(user.id) });
+  if (body.input === "KEY_LIMIT_CASE") return reply(402, { code: "KEY_LIMIT_EXCEEDED", message: keys.get(user.id) });
   if (body.input === "UPSTREAM_BALANCE_CASE") return reply(502, { code: "UPSTREAM_INSUFFICIENT_BALANCE", message: keys.get(user.id) });
   if (typeof body.input === "string" && body.input.startsWith("GATEWAY_ERROR_CASE:")) return reply(400, { code: body.input.slice("GATEWAY_ERROR_CASE:".length), message: `SUPPLIER_TEXT_MUST_NOT_REACH_UI:${keys.get(user.id)}`, fields: ["SUPPLIER_FIELD_MUST_NOT_REACH_UI"] });
   let call = calls.get(requestId);
@@ -226,6 +227,22 @@ try {
     }
     assert.equal(suppliers, before, "Rejected validation requests never reach the synthetic supplier");
   });
+  await test("wallet and Key preauthorization rejections identify the correct remedy and do not reach the supplier", async () => {
+    const before = suppliers;
+    for (const [input, code, remedy] of [
+      ["INSUFFICIENT_CASE", "INSUFFICIENT_BALANCE", /钱包可用余额.*本次请求未扣费.*冻结金额/],
+      ["KEY_LIMIT_CASE", "KEY_LIMIT_EXCEEDED", /Key 的剩余额度.*本次请求未扣费.*限额/],
+    ] as const) {
+      const requestId = randomUUID(), beforeRequests = modelRequests;
+      await assert.rejects(client.call("responses", baseInput(input), { requestId }), (error: unknown) => {
+        assert(error instanceof PlatformServiceError);
+        assert.equal(error.code, code); assert.equal(error.status, 402); assert.equal(error.requestId, requestId);
+        assert.match(error.message, remedy); assert(!error.message.includes(key)); return true;
+      });
+      assert.equal(modelRequests - beforeRequests, 1);
+    }
+    assert.equal(suppliers, before);
+  });
   await test("upstream balance failure is actionable, uncharged and terminal without exposing secrets", async () => {
     const requestId = randomUUID(), before = modelRequests;
     await assert.rejects(client.call("responses", baseInput("UPSTREAM_BALANCE_CASE"), {requestId}), (error: unknown) => {
@@ -327,6 +344,13 @@ try {
     assert.equal(request.requestId, sent.at(-1)!.requestId, "Durable request ID must be the real gateway idempotency key");
     assert.equal((await client.callStatus(request.requestId!))?.status, "settled", "The same ID queries the authoritative billing ledger");
     assert.equal(events.find(event => event.phase === "request_end")?.billingStatus, "unverified", "Local usage alone cannot certify ledger settlement");
+    for await (const _event of engine.submitMessage("INSUFFICIENT_CASE")) { /* Same engine retains its earlier successful usage. */ }
+    const updated = await readSessionExecutionEvents(workspace, "real-engine-task");
+    const failed = updated.filter(event => event.phase === "request_end").at(-1)!;
+    assert.equal(failed.status, "error");
+    assert.deepEqual(failed.requestError, { source: "gateway", code: "INSUFFICIENT_BALANCE", httpStatus: 402 });
+    assert.equal(failed.usage, undefined, "A rejected request must not inherit the previous successful request's usage");
+    assert.equal(updated.at(-1)!.status, "model_error");
   });
   await test("a real QueryEngine persists authoritative server evidence separately from local usage", async () => {
     const sessionId = 'authoritative-receipt-engine', timestamp = new Date().toISOString();

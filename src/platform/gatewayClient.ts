@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { localModelRuntime } from "../services/localModelServices.js";
+import { kieImageModels } from "./kieImageModels.js";
 import { lstat, readFile, rm } from "node:fs/promises";
 import { requirePlatformScope, getPlatformAccountClient, getPlatformSessionFile } from "./account.js";
 import { AccountError, type PlatformAccountClient } from "./accountClient.js";
@@ -59,6 +61,8 @@ async function checked(response: Response): Promise<Response> {
     410: "调用结果或临时文件已过期，请查看调用记录。", 413: "请求超过官方服务允许的大小。", 429: "官方服务请求过于频繁，请稍后重试。",
   };
   const specific: Record<string, string> = { PRICE_CHANGED: "官方服务价格、限制或汇率已更新，请刷新服务目录并核对后再调用。", ACCOUNT_DISABLED: "账户已被禁用，请联系管理员。",
+    INSUFFICIENT_BALANCE: "钱包可用余额不足以预授权这次请求，本次请求未扣费。可在用户中心查看可用余额和冻结金额，补足余额后继续。",
+    KEY_LIMIT_EXCEEDED: "当前平台 Key 的剩余额度不足以预授权这次请求，本次请求未扣费。可在用户中心调整该 Key 的限额后继续。",
     UPSTREAM_INSUFFICIENT_BALANCE: "官方模型供应商余额或额度不足，请联系管理员补充上游额度，无需充值 CCAGENT 用户钱包。本次调用未扣费。",
     TOO_MANY_IMAGES: "本次图片数量超出所选官方路由的限制，请减少图片，或使用已配置的读图工具处理。",
     PROTOCOL_MISMATCH: "所选官方模型与本次请求协议不匹配，请刷新服务目录并重新选择模型。",
@@ -79,7 +83,7 @@ function catalogConsent(routes: OfficialServiceRoute[]) {
     pricing: route.pricing, fallbackRouteId: route.limits.fallbackRouteId, fallbackEnabled: route.limits.fallbackEnabled })))));
 }
 type ServiceSaveGuard = { assertCurrent(): Promise<void>; expectedRevision: string | null };
-export async function saveOfficialServices(input: { apiKey?: unknown; roles?: unknown; auxiliaryEnabled?: unknown; automaticAuxiliary?: unknown; fallbackEnabled?: unknown; catalogRevision?: unknown }, guard?: ServiceSaveGuard): Promise<void> {
+export async function saveOfficialServices(input: { apiKey?: unknown; roles?: unknown; auxiliaryEnabled?: unknown; automaticAuxiliary?: unknown; fallbackEnabled?: unknown; catalogRevision?: unknown; selectImageRoute?: unknown }, guard?: ServiceSaveGuard): Promise<void> {
   const session = await requirePlatformScope(0), account = await getPlatformAccountClient();
   const old = await readServiceBinding().catch(error => { if (typeof input.apiKey === "string" && input.apiKey.trim()) return null; throw error; });
   const apiKey = typeof input.apiKey === "string" && input.apiKey.trim() ? input.apiKey.trim() : old?.credential.apiKey;
@@ -115,6 +119,10 @@ export async function saveOfficialServices(input: { apiKey?: unknown; roles?: un
     // In automatic mode only the current catalog decides which auxiliary roles are available.
     const { main: _recommendedMain, ...auxiliaryDefaults } = defaults;
     const roles = automaticAuxiliary ? { ...(selected.main ? { main: selected.main } : {}), ...auxiliaryDefaults } : selected;
+    const requestedImage = input.selectImageRoute ?? (input.roles === undefined && input.automaticAuxiliary === undefined ? current?.configuration.pinnedImageRoute : undefined);
+    const pinnedImageRoute = routes.find(route => route.id === requestedImage && route.service === "image" && route.protocol === "kie-images" && kieImageModels.some(([model]) => model === route.upstreamModel))?.id;
+    if (input.selectImageRoute !== undefined && !pinnedImageRoute) throw new PlatformServiceError("该图像路由当前未开放，请同步目录后重新选择。", "INVALID_IMAGE_ROUTE", 400);
+    if (pinnedImageRoute) roles.imageGeneration = pinnedImageRoute;
     const sameCatalog = !!current && catalogConsent(current.configuration.routes) === catalogConsent(routes);
     if (input.fallbackEnabled === true) {
       if (!current || input.catalogRevision !== current.configuration.revision || !sameCatalog) throw new PlatformServiceError('目录或选择已更新，请先刷新、核对备用价格，再重新开启备用。', 'FALLBACK_CONFIRMATION_REQUIRED', 409);
@@ -123,7 +131,7 @@ export async function saveOfficialServices(input: { apiKey?: unknown; roles?: un
       }
     }
     const fallbackEnabled = input.fallbackEnabled ?? (sameCatalog && current?.configuration.fallbackEnabled) ?? false;
-    const configuration = serviceConfigurationSchema.parse({ version: 1, revision: randomUUID(), userId: session.user.id, origin: account.origin, routes, roles,
+    const configuration = serviceConfigurationSchema.parse({ version: 1, revision: randomUUID(), userId: session.user.id, origin: account.origin, routes, roles, pinnedImageRoute,
       auxiliaryEnabled: input.auxiliaryEnabled ?? current?.configuration.auxiliaryEnabled ?? false, automaticAuxiliary, fallbackEnabled, updatedAt: new Date().toISOString() });
     const before = await store.read();
     const beforeState = await readFile(paths.state, "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
@@ -218,9 +226,10 @@ export async function forgetOfficialKey(): Promise<void> {
   });
 }
 
-const imageCatalogRefreshes = new Map<string, Promise<{ configuration: ServiceConfiguration; client: PlatformGatewayClient }>>();
+type ImageCatalogSnapshot = { configuration: ServiceConfiguration; client: PlatformGatewayClient; publishedRoutes: OfficialServiceRoute[] };
+const imageCatalogRefreshes = new Map<string, Promise<ImageCatalogSnapshot>>();
 /** Fetch an image-only catalog snapshot without rewriting any saved account choices. */
-export async function refreshOfficialImageCatalog(): Promise<{ configuration: ServiceConfiguration; client: PlatformGatewayClient }> {
+export async function refreshOfficialImageCatalog(): Promise<ImageCatalogSnapshot> {
   const session = await requirePlatformScope(0), account = await getPlatformAccountClient(), binding = await readServiceBinding();
   if (!binding || binding.configuration.origin !== account.origin || binding.configuration.userId !== session.user.id) throw new PlatformServiceError("账户服务暂不可用，请稍后重试。", "SERVICE_NOT_CONFIGURED", 503);
   const paths = servicePaths(), identity = paths.state + ":" + digest(binding.credential.apiKey);
@@ -240,11 +249,12 @@ export async function refreshOfficialImageCatalog(): Promise<{ configuration: Se
     const images = routes.filter(route => route.service === "image"), otherRoutes = current.configuration.routes.filter(route => route.service !== "image");
     if (images.some(image => otherRoutes.some(route => route.id === image.id))) throw new PlatformServiceError("图像目录编号冲突，请联系管理员。", "INVALID_CATALOG", 503);
     const { imageGeneration: savedImage, ...otherRoles } = current.configuration.roles;
-    const imageGeneration = current.configuration.automaticAuxiliary ? defaults.imageGeneration
-      : images.some(route => route.id === savedImage) ? savedImage : defaults.imageGeneration;
+    const pinned = images.find(route => route.id === current.configuration.pinnedImageRoute);
+    const imageGeneration = pinned?.id ?? (current.configuration.automaticAuxiliary ? defaults.imageGeneration
+      : images.some(route => route.id === savedImage) ? savedImage : defaults.imageGeneration);
     const roles: ServiceRoles = { ...otherRoles, ...(imageGeneration ? { imageGeneration } : {}) };
     const configuration = serviceConfigurationSchema.parse({ ...current.configuration, roles, routes: [...otherRoutes, ...images] });
-    return { configuration, client: new PlatformGatewayClient(account, configuration, current.credential) };
+    return { configuration, client: new PlatformGatewayClient(account, configuration, current.credential), publishedRoutes: routes };
   })();
   imageCatalogRefreshes.set(identity, operation);
   try { return await operation; } finally { if (imageCatalogRefreshes.get(identity) === operation) imageCatalogRefreshes.delete(identity); }
@@ -466,8 +476,8 @@ export async function getPlatformGatewayClient(): Promise<PlatformGatewayClient>
   return new PlatformGatewayClient(account, binding.configuration, binding.credential);
 }
 
-export async function officialRole(role: OfficialRole): Promise<OfficialServiceRoute | null> {
-  if (!process.env.CCAGENT_ACCOUNT_ID) return null;
+export async function officialRole(role: OfficialRole, officialOnly = false): Promise<OfficialServiceRoute | null> {
+  if ((!officialOnly && localModelRuntime()) || !process.env.CCAGENT_ACCOUNT_ID) return null;
   const configuration = await readServiceConfiguration();
   if (!configuration?.auxiliaryEnabled) return null;
   const binding = await readServiceBinding();

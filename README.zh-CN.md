@@ -637,6 +637,7 @@ git diff | ccagent -p "审查这个补丁"              # 合并 stdin 与 Promp
 
 - 文件与代码工具：Read、Write、Edit、MultiEdit、Glob、Grep、Bash、PowerShell
 - 文档格式转换工具：MarkdownToPdf、WordToPdf、PdfToWord、PdfToMarkdown。工具接收工作区文件路径，包含输出签名校验、超时、隔离写入和安全覆盖，并可使用用户上传的模板。文本模板支持 `{{content}}`、`{{title}}`、`{{source}}`、`{{date}}` 以及 `template_data` 中的标量变量；DOCX/DOTX 模板合并当前使用 Windows 上的 Microsoft Word。LibreOffice 是跨平台 PDF 渲染回退，PDF 解析使用本地 `pdf2docx`、PyMuPDF 或 pdfplumber。
+- 在装有 Microsoft PowerPoint 的 Windows 上，生成或修改 `.pptx` 后可使用 `ReviewPowerPoint`。在同一路径保存不同版本，`draft` 会在首次核查后只渲染和检查受改动影响的页。`final` 会复用当前演示文稿，渲染并检查全稿，同时生成 PDF。需要交付 PDF 时指定 `output_path`。
 - Web 与外部工具：WebFetch、Jev 重排的 WebSearch、Jev 门禁的 BrowserSearch、`classic_words`（CNKGraph 古典文献）、MCP Tools、MCP Resources
 - Windows Computer Use：普通打开/搜索请求的免快照 BrowserSearch、目标窗口定点截图、UI Automation 元素、单动作执行、单次 Jev 门禁的普通浏览器动作组、Jev 有界导航、Qwen 感知路由、过期快照拒绝与动作时安全确认
 - 安全执行：Allow/Ask/Deny、Plan Mode、内部已启用 `tools_list` 加 Jev 的 Auto Mode 通用工具判断、项目可信判断、Hooks 和受支持平台上的 Shell Sandbox。Full Mode（`/mode full`）是显式免确认策略并由 Agent 继承，但工具/Agent 启用状态、输入校验、阻断型 Hooks、专用 Jev 结论、Computer Use 高影响确认、确定性拒绝和已启用的 Sandbox 仍是独立边界。

@@ -33,6 +33,7 @@ import {
   getSessionPaths,
 } from "../session/storage.js";
 import { getTaskMode, setTaskMode } from "../state/taskModeStore.js";
+import { ensureMemoryDirExists } from "../context/memory/memdir.js";
 import { startAccountFixture } from "./helpers/accountFixture.js";
 import { enterPlatformAccount } from "../platform/account.js";
 
@@ -308,7 +309,12 @@ async function buildRecording(): Promise<string> {
 
   await section("context", async () => {
     const e = makeEngine(isolatedCwd, { initialMessages: SEED_MESSAGES });
-    return [await record(e, "/context")];
+    // /context counts the characters in the process-specific tool temp path.
+    // Give this read-only display fixture a stable PID length for its token snapshot.
+    const pid = Object.getOwnPropertyDescriptor(process, "pid")!;
+    Object.defineProperty(process, "pid", { ...pid, value: 12345 });
+    try { return [await record(e, "/context")]; }
+    finally { Object.defineProperty(process, "pid", pid); }
   });
 
   // doctor (network probe normalized away) ------------------------------------
@@ -399,6 +405,8 @@ async function buildRecording(): Promise<string> {
   // memory --------------------------------------------------------------------
   await section("memory", async () => {
     const memCwd = await mkdtemp(path.join(tmpRoot, "mem-"));
+    // /memory is read-only. Seed the existing index that the picker scenario exercises.
+    await ensureMemoryDirExists(memCwd);
     registerPathReplacement(memCwd, "<MEMCWD>");
     const e = makeEngine(memCwd);
     return [

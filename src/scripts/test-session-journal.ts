@@ -70,6 +70,22 @@ const hold: Tool = { ...write, name: "JournalHold", call: async () => {
   await new Promise<void>(resolve => { releaseHold = resolve; }); return { content: "HOLD_RELEASED" };
 } };
 try {
+  {
+    const id = await fresh(), scope = { agentSessionId: id, turnId: randomUUID(), requestId: randomUUID(), step: 26 };
+    await event(id, scope, "turn_start");
+    await event(id, scope, "request_end", { status: "error" });
+    await event(id, scope, "turn_end", { status: "model_error" });
+    const legacy = (await restoreSession(workspace, id)).lastTurn;
+    assert.equal(legacy.reason, "model_error");
+    assert.deepEqual(legacy.failure, { source: "unknown", legacy: true, step: 26, requestId: scope.requestId });
+    const child = { ...scope, agentSessionId: randomUUID(), turnId: randomUUID() };
+    await event(id, child, "turn_start"); await event(id, child, "turn_end", { status: "completed" });
+    assert.deepEqual((await restoreSession(workspace, id)).lastTurn, legacy);
+    await message(id, { role: "user", content: "a newer prompt persisted before the worker stopped" });
+    await event(id, scope, "turn_end", { status: "completed" });
+    assert.deepEqual((await restoreSession(workspace, id)).lastTurn, { reason: "incomplete" });
+    pass("restore uses the latest root turn only and never invents a gateway code for a legacy failure");
+  }
   for (const legacy of [false, true]) {
     const id = await fresh(); await seed(id);
     const paths = await getSessionPaths(workspace, id);

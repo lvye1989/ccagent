@@ -15,7 +15,7 @@ export interface ExecutionScope {
 export interface ExecutionEvent extends ExecutionScope {
   id: string;
   timestamp: string;
-  phase: "turn_preparing" | "turn_start" | "turn_end" | "request_start" | "request_end" | "tool_call" | "tool_approval" | "tool_start" | "tool_result" | "tool_settled" | "billing_receipt";
+  phase: "turn_preparing" | "turn_start" | "turn_end" | "web_turn_end" | "request_start" | "request_end" | "tool_call" | "tool_approval" | "tool_start" | "tool_result" | "tool_settled" | "billing_receipt";
   toolUseId?: string;
   toolName?: string;
   model?: string;
@@ -31,8 +31,40 @@ export interface ExecutionEvent extends ExecutionScope {
   result?: ToolResult;
   billingStatus?: PlatformCallReceipt["status"];
   platformReceipt?: PlatformCallReceipt;
+  requestError?: { source: "gateway" | "provider" | "unknown"; code?: string; httpStatus?: number };
   reviewedExecutionKeys?: string[];
   timings?: import("../core/turnTimings.js").TurnTimings;
+}
+
+export interface TurnOutcome {
+  turnId?: string;
+  reason?: string;
+  failure?: { step: number; requestId?: string; legacy?: true; billingStatus?: PlatformCallReceipt["status"] } & NonNullable<ExecutionEvent["requestError"]>;
+}
+
+/** Project only the main agent's latest turn, using the same rules during execution and recovery. */
+export function projectTurnEvent(current: TurnOutcome, event: ExecutionEvent, sessionId: string): TurnOutcome {
+  if (event.agentSessionId !== sessionId) return current;
+  if (event.phase === "turn_start" || event.phase === "turn_preparing") return { turnId: event.turnId, reason: "incomplete" };
+  if (event.turnId !== current.turnId && event.phase !== "web_turn_end") return current;
+  if (event.phase === "request_start") return { turnId: event.turnId, reason: "incomplete" };
+  if (event.phase === "request_end" && event.status === "error") {
+    const issue = event.requestError;
+    const requestId = event.platformReceipt?.actualRequestId ?? event.requestId;
+    return { ...current, failure: {
+      step: event.step, source: issue?.source === "gateway" || issue?.source === "provider" ? issue.source : "unknown",
+      ...(!issue ? { legacy: true as const } : {}),
+      ...(event.platformReceipt ? { billingStatus: event.platformReceipt.authoritative ? event.platformReceipt.status : "unverified" } : {}),
+      ...(typeof requestId === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId) ? { requestId } : {}),
+      ...(typeof issue?.code === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(issue.code) ? { code: issue.code } : {}),
+      ...(typeof issue?.httpStatus === "number" && Number.isInteger(issue.httpStatus) && issue.httpStatus >= 400 && issue.httpStatus <= 599 ? { httpStatus: issue.httpStatus } : {}),
+    } };
+  }
+  if (event.phase === "turn_end" || event.phase === "web_turn_end") {
+    const reason = ["completed", "model_error", "delivery_review_failed", "aborted", "max_turns", "output_limit", "blocking_limit", "stopped_before_request", "error"].includes(event.status ?? "") ? event.status : "incomplete";
+    return { turnId: event.turnId, reason, ...(event.turnId === current.turnId && reason === "model_error" && current.failure ? { failure: current.failure } : {}) };
+  }
+  return current;
 }
 
 export interface UnresolvedToolExecution {

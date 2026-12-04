@@ -190,6 +190,8 @@ export interface ToolResult {
   content: string | ContentBlock[];
   /** Whether this call produced an error. */
   isError?: boolean;
+  /** The native slide review found blocking defects the model can edit. */
+  presentationNeedsRepair?: true;
 }
 
 // ─── Tool Interface ────────────────────────────────────────────────

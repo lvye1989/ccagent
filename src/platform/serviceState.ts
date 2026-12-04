@@ -2,6 +2,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { localModelRuntime } from "../services/localModelServices.js";
 import { getCCAgentHome } from "../utils/paths.js";
 import { accountHome, getPlatformHome } from "./account.js";
 import { normalizePlatformOrigin } from "./accountClient.js";
@@ -35,7 +36,7 @@ export function catalogDefaultRoles(input: unknown, routes: OfficialServiceRoute
 }
 export const serviceConfigurationSchema = z.object({
   version: z.literal(1), revision: z.uuid(), userId: z.string().min(1).max(200), origin: z.string().transform(normalizePlatformOrigin),
-  auxiliaryEnabled: z.boolean(), automaticAuxiliary: z.boolean().default(false), fallbackEnabled: z.boolean().default(false), roles: rolesSchema, routes: z.array(serviceRouteSchema).max(100), updatedAt: z.iso.datetime(),
+  auxiliaryEnabled: z.boolean(), automaticAuxiliary: z.boolean().default(false), pinnedImageRoute: routeId.optional(), fallbackEnabled: z.boolean().default(false), roles: rolesSchema, routes: z.array(serviceRouteSchema).max(100), updatedAt: z.iso.datetime(),
 }).strict();
 export type ServiceConfiguration = z.infer<typeof serviceConfigurationSchema>;
 export type ServiceCredential = { userId: string; origin: string; revision: string; apiKey: string };
@@ -60,7 +61,7 @@ export function serviceCredentialStore() {
 
 /** Synchronous capability checks used by existing permission/decision selectors. */
 export function officialAuxiliaryEnabled(): boolean {
-  if (!process.env.CCAGENT_ACCOUNT_ID) return false;
+  if (localModelRuntime() || !process.env.CCAGENT_ACCOUNT_ID) return false;
   try {
     const file = servicePaths().state, info = lstatSync(file);
     if (!info.isFile() || info.size > 1024 * 1024) throw new Error("invalid");

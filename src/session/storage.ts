@@ -7,7 +7,7 @@ import type { Usage } from "../types/message.js";
 import { getProjectPathInfo } from "../context/memory/memdir.js";
 import { getCCAgentHome } from "../utils/paths.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
-import { createMemoryExecutionJournal, executionHash, foldUnresolvedExecutions, recoverToolResults, type ExecutionEvent, type ExecutionRecorder, type ExecutionScope, type UnresolvedToolExecution } from "./execution.js";
+import { createMemoryExecutionJournal, executionHash, foldUnresolvedExecutions, projectTurnEvent, recoverToolResults, type ExecutionEvent, type ExecutionRecorder, type ExecutionScope, type TurnOutcome, type UnresolvedToolExecution } from "./execution.js";
 
 const MAX_SESSIONS = 20;
 
@@ -97,6 +97,7 @@ export type TranscriptEntry =
 
 export interface RestoredSession {
   summary: SessionSummary;
+  lastTurn: TurnOutcome;
   messages: MessageParam[];
   /** Reconstructed file-history snapshots (chronological), if any. */
   fileHistorySnapshots: FileHistorySnapshotRecord[];
@@ -691,13 +692,24 @@ export async function restoreSession(cwd: string, sessionId?: string): Promise<R
   // snapshots array stays chronological. Mirrors source's
   // buildFileHistorySnapshotChain.
   const fhMap = new Map<string, FileHistorySnapshotRecord>();
+  let lastTurn: TurnOutcome = {};
   for (const entry of entries) {
     if (entry.type === "file_history_snapshot") {
       fhMap.set(entry.snapshot.messageId, entry.snapshot);
+    } else if (entry.type === "execution") {
+      lastTurn = projectTurnEvent(lastTurn, entry.event, meta.sessionId);
+    } else if (entry.type === "message" && entry.role === "user" && typeof entry.message.content === "string") {
+      // A crash can land between saving the user's next prompt and starting its engine turn.
+      if (entry.executionScope?.agentSessionId === meta.sessionId && entry.executionScope.step === 0) {
+        lastTurn = { turnId: entry.executionScope.turnId, reason: "incomplete" };
+      } else if (!entry.executionScope && lastTurn.turnId) {
+        lastTurn = { reason: "incomplete" };
+      }
     }
   }
 
   return {
+    lastTurn,
     summary: {
       sessionId: meta.sessionId,
       cwd: meta.cwd,

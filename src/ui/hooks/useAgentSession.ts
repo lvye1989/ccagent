@@ -843,6 +843,9 @@ export function useAgentSession({
                 ...(seeded ? { subAgentProgress: seeded } : {}),
               },
             ]);
+            break;
+          }
+          case "tool_use_ready": {
             await appendTranscriptEntry(toolContext.cwd, sessionIdRef.current, {
               type: "tool_event",
               timestamp: new Date().toISOString(),
@@ -1185,7 +1188,10 @@ export function useAgentSession({
             // re-run renders cleanly instead of concatenating.
             cancelPendingText();
             setStreamingText("");
-            if (value.reason === "reactive_compact") {
+            if (value.reason === "output_limit_continuation") {
+              setToolCalls(prev => prev.filter(call => call.resultLength !== undefined));
+              setSystemNotice({ tone: "info", title: "Output limit reached", body: "The unfinished tool batch was discarded. Continuing from the last confirmed operation." });
+            } else if (value.reason === "reactive_compact") {
               setSystemNotice({
                 tone: "info",
                 title: "Context compacted",

@@ -28,6 +28,9 @@ export type PermissionBehavior = "allow" | "ask" | "deny";
 export type PermissionMode = "default" | "plan" | "auto" | "full";
 export type PermissionDecision = "allow_once" | "allow_always" | "deny" | "allow_clear_context" | "allow_accept_edits";
 
+/** An in-flight review must restart against the newly selected session mode. */
+export class PermissionModeChanged extends Error {}
+
 export interface PermissionRuleSet {
   allow: string[];
   deny: string[];
@@ -118,6 +121,7 @@ const PLAN_ALLOWED_TOOLS = new Set([
   "Read",
   "ReadImage",
   "AnalyzeData",
+  "InspectPowerPoint",
   "Grep",
   "Glob",
   "WebSearch",
@@ -579,6 +583,8 @@ function getRiskLabel(tool: Tool, input: Record<string, unknown>): string {
     tool.name === "WordToPdf" ||
     tool.name === "PdfToWord" ||
     tool.name === "PdfToMarkdown" ||
+    tool.name === "ComposePowerPoint" ||
+    (tool.name === "ReviewPowerPoint" && typeof input.output_path === "string") ||
     (tool.name === "WorkfriendDeliver" && input.format !== "voice")
   ) {
     return "Medium risk: writes files in the workspace";
@@ -749,6 +755,11 @@ function resolveWebFetchDecision(
   return { behavior: "ask", reason: "first fetch from this domain requires confirmation", request };
 }
 
+/** The reviewer opens a private snapshot and writes only disposable previews/PDF unless an output is requested. */
+export function isPrivatePresentationReview(name: string, input: Record<string, unknown>): boolean {
+  return name === "ReviewPowerPoint" && input.output_path === undefined;
+}
+
 export async function checkPermission(params: PermissionCheckParams): Promise<PermissionResponse> {
   const settings = params.settings ?? (await loadPermissionSettings(params.cwd));
   const mode = params.mode ?? settings.mode;
@@ -895,6 +906,13 @@ export async function checkPermission(params: PermissionCheckParams): Promise<Pe
   // fast-path. (Read-only status alone must NOT auto-allow arbitrary domains.)
   if (params.tool.name === "WebFetch") {
     return resolveWebFetchDecision(params, request, settings, sessionRules);
+  }
+
+  if (mode !== "plan" && isPrivatePresentationReview(params.tool.name, params.input)) {
+    if (matchesAnyRule(sessionRules.deny, params.tool.name, params.input) || matchesAnyRule(settings.deny, params.tool.name, params.input)) {
+      return { behavior: "deny", reason: "matched deny rule", request };
+    }
+    return { behavior: "allow", reason: "reviewing a private copy without publishing workspace files", request };
   }
 
   // Auto Mode: replace the legacy "allow everything" short-circuit with a
