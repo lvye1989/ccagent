@@ -51,7 +51,16 @@ if (await hashFile(archive).catch(() => '') !== nodeSha256) {
 }
 const nodeFolder = path.join(cache, `node-v${nodeVersion}-win-x64`);
 if (!await fs.stat(path.join(nodeFolder, 'node.exe')).catch(() => null)) {
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '& { param($archivePath,$destinationPath) Expand-Archive -LiteralPath $archivePath -DestinationPath $destinationPath -Force }', archive, cache], { windowsHide: true, stdio: 'inherit' });
+  const unpacking = await fs.mkdtemp(path.join(cache, 'node-unpack-'));
+  try {
+    execFileSync('tar.exe', ['-xf', archive, '-C', unpacking], { windowsHide: true, stdio: 'inherit' });
+    const extracted = path.join(unpacking, path.basename(nodeFolder));
+    if (!(await fs.stat(path.join(extracted, 'node.exe'))).isFile()) throw new Error('The extracted Node runtime has no node.exe');
+    await fs.rm(nodeFolder, { recursive: true, force: true });
+    await fs.rename(extracted, nodeFolder);
+  } finally {
+    await fs.rm(unpacking, { recursive: true, force: true });
+  }
 }
 await resetStage(stage); await resetStage(backend);
 // Use the npm package's explicit resource list, never recursively copy the repo.

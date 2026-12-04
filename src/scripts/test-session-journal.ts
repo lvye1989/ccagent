@@ -255,11 +255,11 @@ try {
   pass(`warm listing of 40 additional 128 KiB sessions reads zero transcript bodies (${Math.round(performance.now() - listStartedAt)} ms)`);
 
   await fs.writeFile(path.join(account.home, "settings.json"), JSON.stringify({ ...settings, disableAllHooks: false,
-    hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "sleep 20", timeout: 20 }] }] } }));
+    hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "sleep 20 & child=$!; : > hook-started; wait \"$child\"", timeout: 25 }] }] } }));
   resetSettingsCache(); _resetHooksSettingsCache();
   const hookEngine = new QueryEngine({ model: "journal-fixture", toolContext: { cwd: workspace, sessionId: "hook-fixture", scopedTools: [] } });
   const hookRun = (async () => { const iterator = hookEngine.submitMessage("Stop during the hook"); while (true) { const next = await iterator.next(); if (next.done) return next.value; } })();
-  await new Promise(resolve => setTimeout(resolve, 150));
+  await waitFor(() => fs.stat(path.join(workspace, "hook-started")).then(() => true, () => false), "hook spawned a child");
   const beforeStop = Date.now(), callsBefore = modelCalls;
   assert.equal(hookEngine.interrupt(), true);
   const stopped = await hookRun;

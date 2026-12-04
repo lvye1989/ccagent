@@ -2,7 +2,6 @@ import { lstat, readFile } from "node:fs/promises";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { localModelRuntime } from "../services/localModelServices.js";
 import { getCCAgentHome } from "../utils/paths.js";
 import { accountHome, getPlatformHome } from "./account.js";
 import { normalizePlatformOrigin } from "./accountClient.js";
@@ -61,7 +60,7 @@ export function serviceCredentialStore() {
 
 /** Synchronous capability checks used by existing permission/decision selectors. */
 export function officialAuxiliaryEnabled(): boolean {
-  if (localModelRuntime() || !process.env.CCAGENT_ACCOUNT_ID) return false;
+  if (!process.env.CCAGENT_ACCOUNT_ID) return false;
   try {
     const file = servicePaths().state, info = lstatSync(file);
     if (!info.isFile() || info.size > 1024 * 1024) throw new Error("invalid");
