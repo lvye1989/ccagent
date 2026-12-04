@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, execFile } from 'node:child_process';
+import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 const { freePort } = createRequire(import.meta.url)('../desktop/runtime.cjs');
@@ -23,6 +24,7 @@ let child, socket;
 const processEnv = { ...process.env, CCAGENT_DESKTOP_USER_DATA: userData, CCAGENT_HOME: home, CCAGENT_PLATFORM_HOME: home, CCAGENT_ENV_FILE: path.join(folder, 'empty.env'), CCAGENT_DESKTOP_WORKSPACE: path.join(folder, 'workspace') };
 for (const name of ['CCAGENT_ACCOUNT_ID', 'CCAGENT_AUTH_SESSION_FILE', 'NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE']) delete processEnv[name];
 await fs.writeFile(processEnv.CCAGENT_ENV_FILE, '');
+await fs.mkdir(processEnv.CCAGENT_DESKTOP_WORKSPACE);
 const installer = path.join(release, expected);
 const silentInstall = () => run(installer, ['/S', `/D=${install}`], { windowsHide: true, timeout: 180000, env: processEnv });
 try {
@@ -52,9 +54,22 @@ try {
   assert.match(state.title, /CCAGENT/); assert.equal(state.bridge, 'object'); assert.match(state.text, /环境|开始使用/); assert.equal(state.ready, 'complete');
   const screenshot = await call('Page.captureScreenshot', { format: 'png' }); await fs.writeFile(path.join(evidence, 'installed-guide.png'), Buffer.from(screenshot.data, 'base64'));
   await fs.writeFile(path.join(evidence, 'installed-guide.json'), JSON.stringify({ version: pkg.version, title: state.title, bridge: state.bridge, ready: state.ready, isolated: true }, null, 2));
-  // Close this exact test-owned application through its browser protocol.
-  await call('Browser.close').catch(() => {}); socket.close(); socket = undefined;
-  await Promise.race([new Promise(resolve => child.once('exit', resolve)), new Promise((_, reject) => setTimeout(() => reject(new Error('Packaged application did not shut down')), 15000))]);
+  // Close the guide like a user would. The last window triggers app shutdown.
+  const debuggerInfo = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+  const browserSocket = new WebSocket(debuggerInfo.webSocketDebuggerUrl);
+  try {
+    await once(browserSocket, 'open', { signal: AbortSignal.timeout(10000) });
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit', { signal: AbortSignal.timeout(20000) });
+      browserSocket.send(JSON.stringify({ id: 1, method: 'Target.closeTarget', params: { targetId: target.id } }));
+      await exited.catch(error => { throw new Error('Packaged application did not shut down', { cause: error }); });
+    }
+    assert.equal(child.exitCode, 0, 'Installed app shuts down cleanly');
+  } finally {
+    browserSocket.close();
+    socket.close();
+    socket = undefined;
+  }
   await silentInstall();
   assert.equal(await fs.readFile(path.join(userData, 'upgrade-retention.txt'), 'utf8'), 'keep isolated configuration');
   const uninstaller = (await fs.readdir(install)).find(name => /^Uninstall.*\.exe$/i.test(name)); assert(uninstaller, 'Installed uninstaller exists');
