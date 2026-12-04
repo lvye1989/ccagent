@@ -7,6 +7,7 @@
 !src/platform/money.ts
 !src/platform/zpay.ts
 !src/platform/pricingDefinition.ts
+!src/platform/kieImageModels.ts
 !desktop
 !desktop/update-manifest.cjs
 !desktop/update-manifest.d.cts
