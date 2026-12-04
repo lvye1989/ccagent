@@ -45,7 +45,9 @@ async function waitFor(predicate: () => Promise<boolean>, label: string) {
   while (Date.now() < end) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 20)); }
   throw new Error(label);
 }
-let releaseHold = () => {};
+let releaseHold!: () => void;
+// The journal can record tool_start before the handler actually begins.
+const heldToolCompletion = new Promise<void>(resolve => { releaseHold = resolve; });
 let modelCalls = 0;
 const supplier = createServer(async (request, response) => {
   for await (const _chunk of request) { /* consume only isolated fixture input */ }
@@ -67,7 +69,8 @@ const write: Tool = { name: "JournalWrite", description: "Isolated receipt fixtu
   decisionPolicy: "permission_only", isEnabled: () => true, isReadOnly: () => false, isConcurrencySafe: () => true,
   call: async () => { sideEffects++; await fs.appendFile(path.join(workspace, "effects.txt"), "effect\n"); return { content: "DURABLE_RECEIPT" }; } };
 const hold: Tool = { ...write, name: "JournalHold", call: async () => {
-  await new Promise<void>(resolve => { releaseHold = resolve; }); return { content: "HOLD_RELEASED" };
+  await heldToolCompletion;
+  return { content: "HOLD_RELEASED" };
 } };
 try {
   {
@@ -215,7 +218,19 @@ try {
   assert.equal(completed, false);
   const during = await restoreSession(workspace, liveId);
   assert.match(JSON.stringify(during.messages), /DURABLE_RECEIPT/); assert.match(JSON.stringify(during.messages), /Execution outcome unknown/);
-  releaseHold(); assert.equal((await running).reason, "max_turns");
+  releaseHold();
+  let receiptTimeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const completedTurn = await Promise.race([running, new Promise<never>((_resolve, reject) => {
+      receiptTimeout = setTimeout(() => {
+        engine.interrupt();
+        reject(new Error("Parallel receipt turn did not finish after the held tool was released"));
+      }, 30_000);
+    })]);
+    assert.equal(completedTurn.reason, "max_turns");
+  } finally {
+    clearTimeout(receiptTimeout);
+  }
   const events = await readSessionExecutionEvents(workspace, liveId);
   const request = events.find(item => item.phase === "request_start")!;
   assert.equal(events.filter(item => item.toolUseId === "fixture-0" && item.result?.content === "DURABLE_RECEIPT").length, 1, "Unchanged native/final receipts must not duplicate payloads");
