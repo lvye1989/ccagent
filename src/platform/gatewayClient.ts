@@ -422,10 +422,11 @@ export class PlatformGatewayClient {
       }
       let bytes = Buffer.from(text);
       if (bytes.byteLength > 3 * 1024 * 1024) { requestFile = await this.upload(bytes, options.signal); await mark({ requestFileId: requestFile }); bytes = Buffer.from(JSON.stringify({ request_file_id: requestFile })); }
+      const timeoutMs = endpoint === "chat/completions" && input.stream === true ? 210_000 : 185_000;
       const send = () => this.request(`/v1/${endpoint}`, { method: "POST", body: bytes, signal: options.signal,
         headers: { "content-type": "application/json", "idempotency-key": record.requestId, "x-ccagent-task-id": taskId, "x-ccagent-price-version": String(record.priceVersion ?? route.pricing.version),
           ...(record.priceFingerprint ? { 'x-ccagent-price-fingerprint': record.priceFingerprint } : {}), ...(record.fallback ? { 'x-ccagent-fallback-route': record.fallback.routeId,
-            'x-ccagent-fallback-price-version': String(record.fallback.version), 'x-ccagent-fallback-price-fingerprint': record.fallback.fingerprint } : {}) }, timeoutMs: 185000 });
+            'x-ccagent-fallback-price-version': String(record.fallback.version), 'x-ccagent-fallback-price-fingerprint': record.fallback.fingerprint } : {}) }, timeoutMs });
       sent = true;
       let response: Response;
       try { response = await send(); }
