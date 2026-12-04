@@ -309,12 +309,20 @@ async function buildRecording(): Promise<string> {
 
   await section("context", async () => {
     const e = makeEngine(isolatedCwd, { initialMessages: SEED_MESSAGES });
-    // /context counts the characters in the process-specific tool temp path.
-    // Give this read-only display fixture a stable PID length for its token snapshot.
-    const pid = Object.getOwnPropertyDescriptor(process, "pid")!;
-    Object.defineProperty(process, "pid", { ...pid, value: 12345 });
-    try { return [await record(e, "/context")]; }
-    finally { Object.defineProperty(process, "pid", pid); }
+    const usage = await record(e, "/context");
+    const summary = /Estimated used: ([\d,]+) \/ ([\d,]+) \([\d.]+%\)/.exec(usage);
+    assert.ok(summary, "Context usage lists used tokens and the context window");
+    const counts = new Map([...usage.matchAll(/^  \|   (.+?)\s+[█░]+\s+[\d.]+%\s+([\d,]+) tok$/gm)]
+      .map(([, label, count]) => [label!, Number(count!.replaceAll(",", ""))]));
+    const [used, window] = summary.slice(1).map(count => Number(count.replaceAll(",", "")));
+    const system = counts.get("System prompt");
+    assert.ok(system && counts.size === 5, "Context usage includes its five token buckets");
+    assert.equal(used, system + counts.get("AGENT.md + memory")! + counts.get("Tool definitions")! + counts.get("Conversation history")!);
+    assert.equal(window, used! + counts.get("Free space")!);
+    // The system prompt includes absolute runtime paths. Only its derived numbers vary by host.
+    return [usage
+      .replace(/^(  \|   (?:System prompt|Free space))\s+[█░]+\s+[\d.]+%\s+[\d,]+ tok$/gm, "$1 <PATH-DEPENDENT TOKEN ESTIMATE>")
+      .replace(/Estimated used: [\d,]+ \/ ([\d,]+) \([\d.]+%\)/, "Estimated used: <PATH-DEPENDENT TOKEN ESTIMATE> / $1")];
   });
 
   // doctor (network probe normalized away) ------------------------------------
@@ -477,7 +485,7 @@ async function main(): Promise<void> {
 
   let golden: string;
   try {
-    golden = (await readFile(GOLDEN_PATH, "utf8")).replace(/\r\n/g, "\n");
+    golden = (await readFile(GOLDEN_PATH, "utf8")).replace(/\r\n/g, "\n").trimEnd();
   } catch {
     process.stderr.write(
       `\u001b[31m[error]\u001b[0m no golden file found at ${GOLDEN_PATH}.\n` +

@@ -176,13 +176,13 @@ command[info]:
   |
   | Context window: 200,000 tokens
   |
-  |   System prompt          ░░░░░░░░░░░░░░░░░░░░   2.1%  4,102 tok
+  |   System prompt <PATH-DEPENDENT TOKEN ESTIMATE>
   |   AGENT.md + memory      ░░░░░░░░░░░░░░░░░░░░   0.0%  4 tok
   |   Tool definitions       ███░░░░░░░░░░░░░░░░░  14.7%  29,411 tok
   |   Conversation history   ░░░░░░░░░░░░░░░░░░░░   0.0%  42 tok
-  |   Free space             █████████████████░░░  83.2%  166,441 tok
+  |   Free space <PATH-DEPENDENT TOKEN ESTIMATE>
   |
-  | Estimated used: 33,559 / 200,000 (16.8%)
+  | Estimated used: <PATH-DEPENDENT TOKEN ESTIMATE> / 200,000
 <<< handled=true
 
 ### doctor
