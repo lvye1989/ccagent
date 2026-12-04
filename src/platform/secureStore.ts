@@ -7,13 +7,15 @@ import { withFileTransaction } from "../utils/fileTransaction.js";
 /** Windows credentials are encrypted for the current OS user with DPAPI. */
 async function dpapi(value: string, decrypt: boolean): Promise<string> {
   const operation = decrypt ? "Unprotect" : "Protect";
-  const script = `Add-Type -AssemblyName System.Security; $bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd()); $result = [Security.Cryptography.ProtectedData]::${operation}($bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($result))`;
+  const script = `$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Security; $bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd()); $result = [Security.Cryptography.ProtectedData]::${operation}($bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($result))`;
   const executable = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   return new Promise((resolve, reject) => {
     const child = execFile(executable, ["-NoProfile", "-NonInteractive", "-Command", script], {
-      windowsHide: true, timeout: 10_000, maxBuffer: 256 * 1024,
+      windowsHide: true, timeout: 25_000, maxBuffer: 256 * 1024,
     }, (error, stdout) => {
-      if (error || !/^[A-Za-z0-9+/]*={0,2}$/.test(stdout.trim())) {
+      if (error?.killed) {
+        reject(new Error("等待 Windows 用户的安全凭据存储超时。"));
+      } else if (error || !/^[A-Za-z0-9+/]+={0,2}$/.test(stdout.trim())) {
         reject(new Error("无法访问当前 Windows 用户的安全凭据存储。"));
       } else resolve(stdout.trim());
     });
