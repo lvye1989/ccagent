@@ -11,3 +11,18 @@ export function mentionsPresentation(value: unknown): boolean {
 export function presentationTools<T extends { name: string }>(tools: T[], relevant: boolean): T[] {
   return relevant ? tools : tools.filter(tool => !["InspectPowerPoint", "ComposePowerPoint", "ReviewPowerPoint"].includes(tool.name));
 }
+
+export type ExpansionTool = "InspectPowerPoint" | "ComposePowerPoint";
+
+export function presentationToolMenu<T extends { name: string }>(
+  tools: T[] | undefined, relevant: boolean, expansionTool: ExpansionTool | undefined, planning: boolean,
+): { tools: T[] | undefined; expansionTool?: ExpansionTool } {
+  const available = tools && presentationTools(tools, relevant || Boolean(expansionTool));
+  if (planning || !["InspectPowerPoint", "ComposePowerPoint"].every(name => available?.some(tool => tool.name === name))) {
+    return { tools: available };
+  }
+  return {
+    tools: expansionTool ? available?.filter(tool => tool.name === expansionTool) : available,
+    expansionTool,
+  };
+}

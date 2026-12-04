@@ -33,6 +33,8 @@ import { BUILTIN_COMMAND_NAMES } from "../commands/builtinCommandNames.js";
 import { getEnabledAgents } from "../agents/registry.js";
 import { getActiveOutputStyleName } from "../styles/registry.js";
 import { installStreamJsonStdoutGuard } from "../utils/streamJsonStdoutGuard.js";
+import { mentionsPresentation, presentationToolMenu } from "../context/powerpoint.js";
+import { isPresentationExpansion } from "../context/presentationExpansion.js";
 
 /** Output formats supported in headless mode. */
 export type OutputFormat = "text" | "json" | "stream-json";
@@ -96,7 +98,10 @@ function buildInitMessage(params: {
   sessionId: string;
   model: string;
   permissionMode: PermissionMode;
+  input: string;
 }): Record<string, unknown> {
+  const menu = presentationToolMenu(getToolsApiParams(params.permissionMode), mentionsPresentation(params.input),
+    isPresentationExpansion(params.input) ? "InspectPowerPoint" : undefined, params.permissionMode === "plan");
   return {
     type: "system",
     subtype: "init",
@@ -104,7 +109,7 @@ function buildInitMessage(params: {
     session_id: params.sessionId,
     model: params.model,
     permissionMode: params.permissionMode,
-    tools: getToolsApiParams(params.permissionMode).map((t) => t.name),
+    tools: menu.tools?.map(tool => tool.name) ?? [],
     slash_commands: [...BUILTIN_COMMAND_NAMES].sort(),
     agents: getEnabledAgents().map((a) => a.agentType),
     output_style: getActiveOutputStyleName(),
@@ -243,7 +248,7 @@ export async function runHeadless(options: RunHeadlessOptions): Promise<void> {
   // the init line as message #1.
   if (streaming) {
     installStreamJsonStdoutGuard();
-    writeJsonLine(buildInitMessage({ cwd, sessionId, model: resolvedModel, permissionMode: effectiveMode }));
+    writeJsonLine(buildInitMessage({ cwd, sessionId, model: resolvedModel, permissionMode: effectiveMode, input }));
   }
 
   let finalText = "";

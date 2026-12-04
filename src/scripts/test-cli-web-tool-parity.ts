@@ -184,6 +184,8 @@ try {
     assert.ok(expected.length > 35, "Builtins and discovered MCP must both reach the actual request");
     const names = expected.map(tool => tool.function.name);
     assert.equal(new Set(names).size, names.length, "No duplicate model-visible identities");
+    assert.ok(!names.some(name => ["InspectPowerPoint", "ComposePowerPoint", "ReviewPowerPoint"].includes(name)),
+      "Neither entrypoint advertises presentation tools to a plain-text task");
     assert.ok(names.includes("mcp__parity-local__echo")); assert.ok(names.includes("BrowserSearch")); assert.ok(names.includes("ReadImage")); assert.ok(names.includes("Agent"));
     assert.ok(names.includes("TeamCreate"), "Equivalent enabled team settings must preserve team tools");
     assert.equal(names.includes("EnterPlanMode"), mode !== "plan"); assert.equal(names.includes("ExitPlanMode"), mode === "plan");

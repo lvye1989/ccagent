@@ -66,7 +66,7 @@ import { estimateSystemPromptTokens, estimateToolDefinitionTokens, getContextWin
 import { resolveProfile } from "../services/api/providers/profile.js";
 import { fileHistoryTrackEdit } from "../session/fileHistory.js";
 import { unverifiedPresentationLinks } from "../tools/powerpointDelivery.js";
-import { mentionsPresentation, presentationTools } from "../context/powerpoint.js";
+import { mentionsPresentation, presentationToolMenu, type ExpansionTool } from "../context/powerpoint.js";
 import { hasInspectedSource, isPresentationExpansion } from "../context/presentationExpansion.js";
 import { setToolStatus } from "../state/toolStatusStore.js";
 import * as path from "node:path";
@@ -1403,7 +1403,7 @@ export async function* query(
   const pendingPresentations = new Set<string>();
   let wrotePresentation = false;
   let reviewingPresentation = params.toolContext.scopedTools !== undefined || mentionsPresentation(params.messages);
-  let expansionTool: "InspectPowerPoint" | "ComposePowerPoint" | undefined =
+  let expansionTool: ExpansionTool | undefined =
     !params.toolContext.scopedTools && isPresentationExpansion(params.directUserTurnText) ? "InspectPowerPoint" : undefined;
   let state: LoopState = {
     messages: [...params.messages],
@@ -1515,10 +1515,10 @@ export async function* query(
     // Snapshot the schemas once: the budget and the request must describe the
     // same tools, including MCP connections/mode changes since the last call.
     const availableTools = params.getTools ? params.getTools() : params.tools;
-    const generalTools = availableTools && presentationTools(availableTools, reviewingPresentation || !!expansionTool);
-    if ((params.toolContext.getPermissionMode?.() ?? params.permissionMode) === "plan" ||
-        !["InspectPowerPoint", "ComposePowerPoint"].every(name => generalTools?.some(tool => tool.name === name))) expansionTool = undefined;
-    const currentTools = expansionTool ? generalTools?.filter(tool => tool.name === expansionTool) : generalTools;
+    const menu: ReturnType<typeof presentationToolMenu<Anthropic.Tool>> = presentationToolMenu(availableTools, reviewingPresentation, expansionTool,
+      (params.toolContext.getPermissionMode?.() ?? params.permissionMode) === "plan");
+    expansionTool = menu.expansionTool;
+    const currentTools = menu.tools;
     const expansionPrompt = expansionTool === "InspectPowerPoint"
       ? "Inspect the source deck with InspectPowerPoint now. Without a path the tool discovers decks in the workspace. If this route cannot meet the request, briefly explain what is missing."
       : expansionTool === "ComposePowerPoint"
