@@ -128,7 +128,7 @@ globalThis.fetch = async (route, options = {}) => {
   else if (route.startsWith("/api/visualization?")) data = { workspace: "C:\\offline-project", datasets: [] };
   else if (route.startsWith("/api/workspaces/browse")) data = { path: "C:\\offline-project", parent: null, breadcrumbs: [], folders: [], total: 0 };
   else if (route === "/api/changes") data = { files: [] };
-  else if (route === "/api/models") data = { defaultModel: envEnabled ? envMain.id : "ccagent:qwen-vision", models: envEnabled ? [...models, envMain] : models };
+  else if (route === "/api/models") data = { defaultModel: envEnabled ? envMain.id : "ccagent:qwen-vision", localMode: envEnabled, localMain: envEnabled, models: envEnabled ? [envMain] : models };
   else if (route === "/api/customize/local-services") {
     if (payload?.op === "configure") {
       for (const [name, value] of Object.entries(payload.values)) {
@@ -141,12 +141,12 @@ globalThis.fetch = async (route, options = {}) => {
       if (envEnabled) envFile = payload.envFile;
     }
     const displayed = payload?.envFile || envFile;
-    data = { enabled: envEnabled, envFile: displayed, envFiles, mainHandle: envMain.id, writable: true, usesAccountOverrides: displayed === envFiles[1],
+    data = { enabled: envEnabled, activeFile: envEnabled ? envFile : undefined, envFile: displayed, envFiles, localOverrides: ["main"], mainHandle: envMain.id, writable: true, usesAccountOverrides: displayed === envFiles[1],
       configuredVariables: [...configuredEnvFields.keys()],
       modelOptions: localOptions,
       fields: { main: [{ name: "CCAGENT_MAIN_MODEL", label: "主模型", type: "text" }, { name: "CCAGENT_MAIN_PROTOCOL", label: "协议", type: "select", options: ["openai-chat"] }, { name: "CCAGENT_MAIN_BASE_URL", label: "地址", type: "url" }],
         search: [{ name: "WEB_SEARCH_ADAPTER", label: "搜索服务", type: "select", options: ["tavily", "bocha", "bing"] }, { name: "TAVILY_API_KEY", label: "Tavily API Key", type: "password" }] },
-      services: envServiceRows.map(([id, label, protocol, variables]) => ({ id, label, protocol, variables, routeId: id === "imageGeneration" ? envImageRoute : undefined, source: id === "imageGeneration" ? "official" : "environment", ready: id === "main" || (id === "search" && configuredEnvFields.has("TAVILY_API_KEY")), model: id === "main" && displayed === envFiles[1] ? "project-model" : "", detail: id === "main" ? "请选择支持工具调用的模型。" : "" })) };
+      services: envServiceRows.map(([id, label, protocol, variables]) => ({ id, label, protocol, variables, routeId: id === "imageGeneration" ? envImageRoute : undefined, source: id === "imageGeneration" ? "official" : "environment", ready: id === "main" || id === "imageGeneration" || (id === "search" && configuredEnvFields.has("TAVILY_API_KEY")), model: id === "main" && displayed === envFiles[1] ? "project-model" : "", endpoint: id === "main" ? "http://127.0.0.1:8080/v1" : undefined, detail: id === "main" ? "请选择支持工具调用的模型。" : "" })) };
   }
   else if (route === '/api/customize/official-services') {
     if (failAccess) throw new Error('Fixture permission lookup unavailable');
@@ -633,13 +633,22 @@ try {
   assert.equal($('editor-title').textContent, '接入大模型');
   $("edit-model-id").value = "new-ui-model"; $("edit-model-name").value = "new-model"; $("edit-model-url").value = "https://example.test/v1"; $("edit-model-key").value = "fake-ui-key";
   await click(action("保存模型")); assert([...$("home-model").options].some((o) => o.value === "new-ui-model"), "Saved model updates home selector");
-  await click([...$("settings-content").querySelectorAll("button")].find(b => b.textContent === "使用本机 .env"));
+  assert(!$("settings-content").textContent.includes("使用本机 .env"));
+  const beforePreview = calls.length;
+  await click('[data-setting="local"]');
   assert.equal(document.querySelector(".settings-nav .selected").dataset.setting, "local");
-  assert.equal($("local-services-source").value, "previous");
+  assert.equal($("settings-content").querySelector("h1").textContent, "本机环境配置");
+  assert(calls.slice(beforePreview).some(call => call.route.endsWith("/local-services") && !call.payload), "Entering the page reads the environment automatically");
+  assert(!$("settings-content").textContent.includes("读取本机 .env"));
+  assert.match($("settings-content").textContent, /当前使用默认模型来源/);
   assert.deepEqual([...$("local-services-file").options].map(o => o.value), envFiles);
   assert.deepEqual([...document.querySelectorAll(".local-service h3")].map(h => h.firstChild.textContent), envServiceRows.map(row => row[1]));
-  assert.match($("settings-content").textContent, /CCAGENT_MAIN_API_KEY/);
-  assert.match($("settings-content").textContent, /在官方服务中管理/);
+  assert.match($("settings-content").textContent, /http:\/\/127\.0\.0\.1:8080\/v1/);
+  assert(!$("settings-content").textContent.includes("CCAGENT_MAIN_API_KEY"));
+  const localRows = [...$("settings-content").querySelectorAll(".local-service")];
+  assert.equal(localRows.at(-1).querySelectorAll("button").length, 1, "The cloud image row has one configuration entry");
+  assert(!localRows.at(-1).textContent.includes("官方服务云端"));
+  assert(!localRows[1].textContent.includes("Qwen"), "Unavailable rows do not display model or protocol placeholders");
   assert.equal($("settings-content").querySelectorAll("input").length, 0, "Environment secrets stay on the host");
   const existingThreadModel = $("thread-model-select").value;
   $("local-services-file").value = envFiles[1];
@@ -648,7 +657,7 @@ try {
   assert.equal(envFile, envFiles[0], "Preview does not change the saved path");
   assert.match(document.querySelector(".local-service-list").textContent, /project-model/);
   assert.deepEqual(calls.filter(c => c.route.endsWith("/local-services")).at(-1).payload, { op: "preview", envFile: envFiles[1] });
-  const localButton = title => [...$("settings-content").querySelectorAll("button")].find(b => b.textContent === title);
+  const localButton = title => [...$("settings-content").querySelectorAll("button")].find(b => b.textContent === title || b.getAttribute("aria-label") === title);
   await click(localButton("同步账户模型目录"));
   assert.deepEqual(calls.filter(c => c.payload?.op === "refresh-catalog").at(-1).payload, { op: "refresh-catalog", envFile: envFiles[1] });
   await click(localButton("配置任务主模型"));
@@ -661,7 +670,7 @@ try {
   $("local-model-option").value = "1";
   await click(action("保存图像路由"));
   assert.equal(envImageRoute, "sunburst");
-  const openSearchSettings = () => click([...$("settings-content").querySelectorAll("button")].find(b => b.textContent === "配置搜索"));
+  const openSearchSettings = () => click(localButton("配置搜索"));
   await openSearchSettings();
   assert.equal($("local-field-TAVILY_API_KEY").type, "password");
   assert.deepEqual([...$("local-field-WEB_SEARCH_ADAPTER").options].map(option => option.value), ["", "tavily", "bocha", "bing"]);
@@ -680,17 +689,21 @@ try {
   $("local-field-WEB_SEARCH_ADAPTER").value = "bing";
   await click(action("保存功能配置"));
   assert.deepEqual(calls.filter(c => c.payload?.op === "configure").at(-1).payload.values, { WEB_SEARCH_ADAPTER: "bing" }, "An empty password preserves the stored credential");
-  $("local-services-source").value = "env";
-  $("local-services-source").dispatchEvent(new window.Event("change", { bubbles: true }));
-  const submitSource = async () => { $("settings-content").querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })); await settle(); };
-  await submitSource();
+  await click(localButton("切换至本地"));
   assert.deepEqual(calls.filter(c => c.route.endsWith("/local-services") && c.payload).at(-1).payload, { enabled: true, envFile: envFiles[1] });
   assert.equal($("home-model").value, envMain.id, "Applying .env refreshes the default for new chats");
-  assert.equal($("thread-model-select").value, existingThreadModel, "The existing conversation keeps its selected model");
-  $("local-services-source").value = "previous";
-  $("local-services-source").dispatchEvent(new window.Event("change", { bubbles: true })); await submitSource();
+  assert.equal($("thread-model-select").value, envMain.id, "The existing conversation follows the local source");
+  assert.match($("settings-content").textContent, /图像生成云端/);
+  assert.match($("settings-content").textContent, /本机 .env 优先，云端补充/);
+  await click('[data-setting="models"]');
+  await click('[data-setting="local"]');
+  const appliedLocal = localButton("已切换至本地");
+  assert(appliedLocal && !appliedLocal.hidden && appliedLocal.disabled, "Reopening settings visibly identifies the active local configuration");
+  await click(localButton("恢复到官方服务"));
   assert.deepEqual(calls.filter(c => c.route.endsWith("/local-services") && c.payload).at(-1).payload, { enabled: false });
-  assert.equal($("local-services-source").value, "previous");
+  assert.match($("settings-content").textContent, /当前使用默认模型来源/);
+  assert(localButton("切换至本地")?.disabled === false, "Restoring the source makes the switch available again");
+  assert.equal($("thread-model-select").value, existingThreadModel, "Restoring the source restores the conversation model");
   assert.equal($("home-model").value, "fixture", "Turning off .env restores the earlier selection");
   await click('[data-setting="execution"]'); $("settings-mode").value = "auto";
   assert.equal($("settings-directories").tagName, "TEXTAREA");

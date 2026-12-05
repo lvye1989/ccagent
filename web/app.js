@@ -16,7 +16,7 @@ import { folderIcon } from "./app-icons.js";
 
 const $ = (id) => document.getElementById(id);
 const initialWorkspace = new URLSearchParams(location.search).get("workspace") || "";
-const state = { workspace: initialWorkspace, model: "", mode: "default", selectedModel: "", availableModels: [], version: "", sessions: [], changes: [], sessionId: null, temporary: false, source: null, busy: false, pending: null, view: "tasks", composeMode: "work", activity: "changes", streamNode: null, toolNodes: new Map(), toolGroupNode: null, execution: null, executionNode: null, executionTimer: null, serverClockOffset: 0, storageWarningShown: false };
+const state = { workspace: initialWorkspace, model: "", mode: "default", selectedModel: "", availableModels: [], localMain: false, version: "", sessions: [], changes: [], sessionId: null, temporary: false, source: null, busy: false, pending: null, view: "tasks", composeMode: "work", activity: "changes", streamNode: null, toolNodes: new Map(), toolGroupNode: null, execution: null, executionNode: null, executionTimer: null, serverClockOffset: 0, storageWarningShown: false };
 let toastTimer;
 let sessionListRequest = 0;
 let openingSession = null;
@@ -1203,12 +1203,24 @@ function syncModelSelectors() {
 async function refreshModels() {
   try {
     const data = await api("/api/models");
+    const wasLocal = state.localMain;
+    state.localMain = Boolean(data.localMain);
     state.availableModels = data.models.filter((item) => item.mainModelSelectable !== false);
-    if (!state.selectedModel || !state.availableModels.some((item) => item.id === state.selectedModel && item.available)) {
+    if (state.localMain) {
+      state.selectedModel = data.defaultModel;
+      state.model = data.defaultModel;
+    } else if (!state.selectedModel || !state.availableModels.some((item) => item.id === state.selectedModel && item.available)) {
       const requested = state.selectedModel || data.defaultModel;
       const auxiliary = data.models.some((item) => item.id === requested && item.mainModelSelectable === false);
       state.selectedModel = requested?.startsWith("ccagent:") && !auxiliary ? requested : state.availableModels.find((item) => item.id === data.defaultModel && item.available)?.id
         || state.availableModels.find((item) => item.available)?.id || "";
+    }
+    if (wasLocal && !state.localMain && state.sessionId) {
+      const id = state.sessionId;
+      const session = await api(`/api/sessions/${id}`);
+      if (state.sessionId === id && !state.localMain) state.model = session.model;
+    } else if (wasLocal && !state.localMain) {
+      state.model = state.selectedModel;
     }
     syncModelSelectors();
   } catch (error) { toast(`无法载入模型：${error.message}`); }

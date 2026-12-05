@@ -64,6 +64,12 @@ try {
   assert.equal(process.env.OPENROUTER_API_KEY, undefined);
   assert.equal(await officialRole("search"), null); assert.equal((await createAdapter(envMain)).name, "bocha");
   assert.equal((await resolveProfile(envMain, cwd)).apiKey, "local-fixture-secret");
+  assert.equal((await resolveProfile("ccagent:previous-route", cwd)).id, envMain);
+  assert.equal((await resolveProfile("previous", cwd)).id, envMain);
+  assert.deepEqual(Object.keys((await loadProfiles(cwd)).profiles), [envMain, envVision]);
+  const activeView = await localServicesView(cwd);
+  assert.equal(activeView.services.find(service => service.id === "main")?.endpoint, base + "/v1");
+  assert.equal(activeView.services.find(service => service.id === "imageGeneration")?.source, "official");
   assert.equal(await resolveModelRole(["image"], cwd), envVision);
   assert.equal((await resolveVisionProfile(cwd))?.apiKey, "vision-fixture-secret");
   assert.equal((await loadProfiles(cwd)).defaultModel, envMain);
@@ -99,7 +105,8 @@ try {
   }
   await writeFile(file, "OPENAI_MODEL=test\nOPENAI_API_KEY=openai-fixture\nCCAGENT_MAIN_MAX_TOKENS=999\nCCAGENT_MAIN_CONTEXT_WINDOW=123");
   await loadEnv();
-  assert.equal((await localServicesView(cwd)).services[0]?.ready, false); await assert.rejects(resolveProfile(envMain), /不可用/);
+  assert.equal((await localServicesView(cwd)).services[0]?.source, "fallback");
+  assert.equal((await resolveProfile(envMain)).id, "previous", "An uncovered main model restores the preceding route");
   await saveLocalServices(cwd, { enabled: false }); assert.equal(localModelRuntime(), undefined);
   const state = JSON.parse(await readFile(path.join(account, "settings.json"), "utf8"));
   assert.equal(state.model, "previous"); assert.equal(state.defaultModel, "previousDefault");

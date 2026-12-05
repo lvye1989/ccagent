@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { localModelRuntime } from "../services/localModelServices.js";
+import { resolveVisionProfile } from "../services/vision/analyzeImage.js";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
 import type { ContentBlock, ImageBlock } from "../types/message.js";
 import { createMessage } from "../services/api/streaming.js";
@@ -294,8 +295,7 @@ function envPerceptionProfile(): ModelProfile | null {
 }
 
 async function resolvePerceptionProfile(cwd: string): Promise<ModelProfile | null> {
-  const local = localModelRuntime();
-  if (local) return local.vision ?? null;
+  if (localModelRuntime()) return resolveVisionProfile(cwd);
   const fromEnv = envPerceptionProfile();
   if (fromEnv) return fromEnv;
   const roles = await loadModelRoles(cwd);

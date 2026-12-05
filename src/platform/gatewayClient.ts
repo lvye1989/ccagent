@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { localModelRuntime } from "../services/localModelServices.js";
+import { hasLocalOverride } from "../services/localModelServices.js";
 import { kieImageModels } from "./kieImageModels.js";
 import { lstat, readFile, rm } from "node:fs/promises";
 import { requirePlatformScope, getPlatformAccountClient, getPlatformSessionFile } from "./account.js";
@@ -477,8 +477,8 @@ export async function getPlatformGatewayClient(): Promise<PlatformGatewayClient>
   return new PlatformGatewayClient(account, binding.configuration, binding.credential);
 }
 
-export async function officialRole(role: OfficialRole, officialOnly = false): Promise<OfficialServiceRoute | null> {
-  if ((!officialOnly && localModelRuntime()) || !process.env.CCAGENT_ACCOUNT_ID) return null;
+export async function officialRole(role: OfficialRole): Promise<OfficialServiceRoute | null> {
+  if (hasLocalOverride(role) || !process.env.CCAGENT_ACCOUNT_ID) return null;
   const configuration = await readServiceConfiguration();
   if (!configuration?.auxiliaryEnabled) return null;
   const binding = await readServiceBinding();

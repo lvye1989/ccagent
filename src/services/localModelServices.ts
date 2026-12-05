@@ -6,18 +6,19 @@ import { getCCAgentHome, getUserSettingsPath } from "../utils/paths.js";
 import { readJsonSettingsFile, updateUserSettings } from "../utils/settings.js";
 import { getPlatformAccountClient, getPlatformHome } from "../platform/account.js";
 import { normalizeOllamaBaseURL } from "./ollama.js";
+import { DEFAULT_MODEL } from "./api/client.js";
 import type { ModelProfile } from "./api/providers/profile.js";
 import { configureAccountModelEnv, localServiceFields, readModelEnvOverrides } from "../platform/localServiceEditor.js";
 import { resolveLocalVisionConnection, resolveLocalTtsConnection } from "./localVisionConnection.js";
 import { localModelOptions } from "./localModelOptions.js";
-import type { OfficialServiceRoute } from "../platform/serviceState.js";
+import type { OfficialRole, OfficialServiceRoute } from "../platform/serviceState.js";
 
 export const envMain = "env:main";
 export const envVision = "env:vision";
 type Env = Record<string, string>;
 type Preferences = { envFile: string; previousModel?: string; previousDefaultModel?: string };
 type Settings = { localModelServices?: Preferences; model?: string; defaultModel?: string; env?: Record<string, string> };
-type Service = { id: string; label: string; protocol: string; model: string; ready: boolean; variables: string[]; detail: string; source?: "official"; routeId?: string };
+type Service = { id: string; label: string; protocol: string; model: string; ready: boolean; variables: string[]; detail: string; endpoint?: string; source?: "official" | "fallback"; routeId?: string };
 
 const mainVariables = ["CCAGENT_MAIN_MODEL", "CCAGENT_MAIN_PROTOCOL", "CCAGENT_MAIN_BASE_URL", "CCAGENT_MAIN_API_KEY"];
 const deepSeekVariables = ["DEEPSEEK_MODEL", "DEEPSEEK_PROTOCOL", "DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"];
@@ -31,7 +32,8 @@ const translateVariables = ["QWEN_LIVETRANSLATE_MODEL", "DASHSCOPE_API_KEY", "DA
 // Native auxiliary adapters already consume these variables. Override only those
 // inputs in this account's worker, including clearing absent credentials.
 const auxiliaryVariables = Array.from(new Set([...visionVariables, ...searchVariables, ...voiceVariables, ...decisionVariables, ...translateVariables]));
-let active: { home: string; main?: ModelProfile; vision?: ModelProfile; voice: { endpoint: string; key?: string } } | undefined;
+let active: { home: string; main?: ModelProfile; vision?: ModelProfile; previousMain?: string; voice: { endpoint: string; key?: string }; overrides: ReadonlySet<string> } | undefined;
+let pendingRefresh: Promise<void> = Promise.resolve();
 const before = new Map<string, string | undefined>();
 let published: { revision: string; home: string; routes: OfficialServiceRoute[] } | undefined;
 
@@ -45,6 +47,17 @@ export function clearLocalModelRuntime(): void {
 
 export function localModelRuntime() {
   return active?.home === getCCAgentHome() ? active : undefined;
+}
+
+export function effectiveModelHandle(handle: string): string {
+  const local = localModelRuntime();
+  if (local?.main && handle !== envVision) return envMain;
+  if (local && handle === envMain) return local.previousMain ?? DEFAULT_MODEL;
+  return handle;
+}
+
+export function hasLocalOverride(role: OfficialRole): boolean {
+  return localModelRuntime()?.overrides.has(role) === true;
 }
 
 async function readSettings(strict = true): Promise<Settings> {
@@ -119,6 +132,14 @@ function profile(id: string, model: string, protocol: string, endpoint: string, 
   } catch { return { detail: "请检查服务地址。" }; }
 }
 
+function safeEndpoint(value: string | undefined, env: Env): string | undefined {
+  const url = URL.parse(value || "");
+  if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return;
+  const endpoint = url.origin + url.pathname;
+  if (Object.entries(env).some(([key, secret]) => /key|token|secret|password/i.test(key) && secret && endpoint.includes(secret))) return;
+  return endpoint;
+}
+
 function describe(env: Env) {
   const generic = mainVariables.some(name => env[name]);
   // Keep provider credentials, default URL, and protocol in the same tuple.
@@ -156,7 +177,7 @@ function describe(env: Env) {
   const automaticSearch = env.TAVILY_API_KEY || env.WEB_SEARCH_API_KEY ? "tavily" : env.BOCHA_API_KEY || env.bocha_API_KEY ? "bocha" : anthropicSearch ? "anthropic" : "bing";
   const adapter = env.WEB_SEARCH_ADAPTER?.toLowerCase();
   const search = adapter && adapter !== "auto" ? adapter : automaticSearch;
-  const readySearch = search === "bing" || (search === "tavily" && Boolean(env.TAVILY_API_KEY || env.WEB_SEARCH_API_KEY)) || (search === "bocha" && Boolean(env.BOCHA_API_KEY || env.bocha_API_KEY)) || (["api", "anthropic"].includes(search) && Boolean(anthropicSearch));
+  const readySearch = (search === "bing" && adapter === "bing") || (search === "tavily" && Boolean(env.TAVILY_API_KEY || env.WEB_SEARCH_API_KEY)) || (search === "bocha" && Boolean(env.BOCHA_API_KEY || env.bocha_API_KEY)) || (["api", "anthropic"].includes(search) && Boolean(anthropicSearch));
   const safeLabel = (value: string) => /^[\w.@~:/-]{1,200}$/.test(value) && !Object.entries(env).some(([k,v]) => /key|secret|token|password/i.test(k) && v === value) ? value : "";
   const services: Service[] = [
     { id: "main", label: "主对话与工具执行", protocol: safeLabel(selected.protocol), model: safeLabel(selected.model || ""), ready: !!main.profile, variables: [...mainVariables, ...mainLimits, ...deepSeekVariables, ...otherMainVariables], detail: main.detail },
@@ -166,6 +187,10 @@ function describe(env: Env) {
     { id: "voice", label: "语音合成", protocol: "DashScope HTTP TTS", model: safeLabel(env.QWEN_TTS_MODEL || "qwen-audio-3.1-tts-flash"), ready: !!voice.key, variables: voiceVariables, detail: "Workfriend 语音交付使用语音合成模型。" },
     { id: "liveTranslate", label: "实时语音翻译", protocol: "DashScope Realtime", model: safeLabel(env.QWEN_LIVETRANSLATE_MODEL || "qwen3.8-livetranslate-flash-realtime"), ready: !!env.DASHSCOPE_API_KEY, variables: translateVariables, detail: "供已安装的实时翻译技能使用，需要该服务的访问权限。" },
   ];
+  const endpoints = [main.profile?.baseURL, vision.profile?.baseURL, env.JEV_BASE_URL || "https://openrouter.ai/api/alpha/decisions",
+    search === "tavily" ? "https://api.tavily.com/search" : search === "bocha" ? "https://api.bochaai.com/v1/web-search" : undefined,
+    voice.endpoint];
+  endpoints.forEach((endpoint, index) => { services[index]!.endpoint = safeEndpoint(endpoint, env); });
   return { main: main.profile, vision: vision.profile, voice, services };
 }
 
@@ -173,16 +198,31 @@ export async function localServicesView(cwd: string, requestedFile?: unknown) {
   const settings = await readSettings(), files = await candidates(settings, cwd);
   const saved = settings.localModelServices?.envFile;
   const existing = await Promise.all(files.map(file => lstat(file).then(s => s.isFile(), () => false)));
-  const selected = requestedFile ?? (saved && files.includes(saved) ? saved : undefined) ?? files.find((_, index) => existing[index]) ?? files[0];
-  if (typeof selected !== "string" || !files.includes(selected)) throw new Error("只能选择当前账户或已授权工作区的 .env 文件。");
+  const initial = requestedFile ?? (saved && files.includes(saved) ? saved : undefined) ?? files.find((_, index) => existing[index]) ?? files[0];
+  if (typeof initial !== "string" || !files.includes(initial)) throw new Error("只能选择当前账户或已授权工作区的 .env 文件。");
+  let selected = initial;
   let values: Env = {}, sourceError = "";
   try { values = await valuesAt(selected); } catch { sourceError = "无法安全读取此 .env，请检查文件或选择其他来源。"; }
+  if (!requestedFile && !saved && !describe(values).services.some(service => service.ready)) {
+    for (const [index, file] of files.entries()) {
+      if (file === selected || !existing[index]) continue;
+      const candidate = await valuesAt(file).catch(() => null);
+      if (!candidate || !describe(candidate).services.some(service => service.ready)) continue;
+      selected = file;
+      values = candidate;
+      sourceError = "";
+      break;
+    }
+  }
   const { services } = describe(values);
   if (sourceError) { services[0]!.ready = false; services[0]!.detail = sourceError; }
   if (saved && !files.includes(saved) && !requestedFile) services[0]!.detail = "先前使用的 .env 已不可用。请重新选择并应用配置。";
-  const imageService: Service = { id: "imageGeneration", label: "图像生成与编辑", protocol: "官方 KIE Images", source: "official",
-    model: "", ready: false, variables: [], detail: "在官方服务中管理图像生成路由。" };
+  const localOverrides = services.filter(service => service.ready).map(service => service.id);
+  const imageService: Service = { id: "imageGeneration", label: "图像生成与编辑", protocol: "", source: "official",
+    model: "", ready: false, variables: [], detail: "使用账户的云端图像路由。" };
   let catalogRoutes: OfficialServiceRoute[] = [];
+  const mainCloudRoute = settings.localModelServices?.previousModel ?? settings.localModelServices?.previousDefaultModel ?? settings.model ?? settings.defaultModel;
+  let cloudRoutes: Partial<Record<string, OfficialServiceRoute>> = {};
   if (process.env.CCAGENT_ACCOUNT_ID) {
     const { readServiceBinding } = await import("../platform/serviceState.js");
     const binding = await readServiceBinding().catch(() => null);
@@ -191,12 +231,27 @@ export async function localServicesView(cwd: string, requestedFile?: unknown) {
       catalogRoutes = published?.home === getCCAgentHome() && published.revision === binding.configuration.revision ? published.routes : binding.configuration.routes;
       const routes = designImageRoutes(catalogRoutes);
       const selected = routes.find(route => route.id === binding.configuration.roles.imageGeneration) ?? routes[0];
-      if (selected) { imageService.model = selected.name; imageService.routeId = selected.id; imageService.ready = true; }
+      if (selected) { imageService.protocol = "官方 KIE Images"; imageService.model = selected.name; imageService.routeId = selected.id; imageService.ready = true; }
+      for (const role of ["main", "image", "decision", "search", "voice"] as const) {
+        if (role !== "main" && !binding.configuration.auxiliaryEnabled) continue;
+        const id = role === "main" && mainCloudRoute?.startsWith("ccagent:") ? mainCloudRoute.slice("ccagent:".length) : binding.configuration.roles[role];
+        cloudRoutes[role] = binding.configuration.routes.find(route => route.id === id);
+      }
     }
+  }
+  for (const service of services) {
+    if (service.ready) continue;
+    const route = cloudRoutes[service.id];
+    service.source = "fallback";
+    service.ready = Boolean(route);
+    service.protocol = route?.protocol ?? "";
+    service.model = route?.name ?? "";
+    service.endpoint = undefined;
+    if (route && !sourceError) service.detail = "此功能沿用账户的云端配置。";
   }
   services.push(imageService);
   const configuredVariables = [...new Set(Object.values(localServiceFields).flat().map(field => field.name))].filter(key => !!values[key]);
-  return { enabled: Boolean(settings.localModelServices), envFile: selected, envFiles: files, services, mainHandle: envMain,
+  return { enabled: Boolean(settings.localModelServices), activeFile: saved, envFile: selected, envFiles: files, services, localOverrides, mainHandle: envMain,
     writable: !sourceError && (selected === path.join(getCCAgentHome(), ".env") || existing[files.indexOf(selected)] === true),
     usesAccountOverrides: selected !== path.join(getCCAgentHome(), ".env"), fields: localServiceFields, configuredVariables, modelOptions: localModelOptions(catalogRoutes) };
 }
@@ -226,9 +281,11 @@ export async function saveLocalServices(cwd: string, input: Record<string, unkno
   if (typeof input.enabled !== "boolean") throw new Error("请选择要使用的模型来源。");
   if (input.enabled) {
     const view = await localServicesView(cwd, input.envFile);
-    if (!view.services[0]?.ready) throw new Error(view.services[0]?.detail || "请先配置主模型。");
+    if (!view.localOverrides.length) throw new Error("请在 .env 中配置至少一项模型地址或 API Key。");
     const pref: Preferences = settings.localModelServices ?? { envFile: view.envFile, previousModel: settings.model, previousDefaultModel: settings.defaultModel };
-    await updateUserSettings({ localModelServices: { ...pref, envFile: view.envFile }, model: envMain, defaultModel: envMain });
+    await updateUserSettings({ localModelServices: { ...pref, envFile: view.envFile },
+      ...(settings.model === envMain ? { model: pref.previousModel } : {}),
+      ...(settings.defaultModel === envMain ? { defaultModel: pref.previousDefaultModel } : {}) });
   } else if (settings.localModelServices) {
     const previous = settings.localModelServices;
     await updateUserSettings({ localModelServices: undefined, ...(settings.model === envMain ? { model: previous.previousModel } : {}),
@@ -238,14 +295,21 @@ export async function saveLocalServices(cwd: string, input: Record<string, unkno
   return localServicesView(cwd);
 }
 
-export async function refreshLocalModelRuntime(cwd: string): Promise<void> {
+export function refreshLocalModelRuntime(cwd: string): Promise<void> {
+  // Apply snapshots in order when multiple requests share one worker.
+  const refresh = pendingRefresh.then(() => loadLocalModelRuntime(cwd));
+  pendingRefresh = refresh.catch(() => {});
+  return refresh;
+}
+
+async function loadLocalModelRuntime(cwd: string): Promise<void> {
   const settings = await readSettings(false);
   if (!settings.localModelServices) { clearLocalModelRuntime(); return; }
   const file = settings.localModelServices.envFile;
   const allowed = (await candidates(settings, cwd)).includes(file);
   // Revocation or removal fails closed without disabling unrelated settings APIs.
   const values = allowed ? await valuesAt(file).catch(() => ({} as Env)) : {};
-  const { main, vision, voice } = describe(values);
+  const { main, vision, voice, services } = describe(values);
   clearLocalModelRuntime();
   for (const key of auxiliaryVariables) {
     // On Windows the two documented spellings of the Bocha key share a slot.
@@ -254,5 +318,7 @@ export async function refreshLocalModelRuntime(cwd: string): Promise<void> {
     const value = key === "BOCHA_API_KEY" ? values[key] || values.bocha_API_KEY : values[key];
     if (value) process.env[key] = value; else delete process.env[key];
   }
-  active = { home: getCCAgentHome(), main, vision, voice };
+  const previous = settings.localModelServices;
+  active = { home: getCCAgentHome(), main, vision, voice, previousMain: previous.previousModel ?? previous.previousDefaultModel,
+    overrides: new Set(services.filter(service => service.ready).map(service => service.id)) };
 }

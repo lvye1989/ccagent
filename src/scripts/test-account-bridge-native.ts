@@ -13,7 +13,7 @@ const workspace = path.join(temporary, "workspace"), home = path.join(temporary,
 await mkdir(workspace); await mkdir(home);
 const ticket = "t".repeat(43), state = "signedState.signature";
 let reply: unknown, gate: Promise<void> | undefined, entered: (() => void) | undefined, release: (() => void) | undefined;
-let exchanges = 0;
+let exchanges = 0, bridgeClockOffset = 0;
 let accessRequests = 0, accessReply: unknown, accessGate: Promise<void> | undefined, accessEntered: (() => void) | undefined, accessRelease: (() => void) | undefined;
 const permissions = new Map<string, string[]>([["fixture-account-a", ["admin.read"]], ["fixture-account-b", []]]);
 const maintenancePermissions = ["admin.read", "roles.write", "settings.write"];
@@ -34,7 +34,9 @@ const fixture = await startAccountFixture(home, { handleService: async (request,
   assert.equal(JSON.parse(body).state, state);
   if (!user) { response.writeHead(401); response.end("{}"); return true; }
   exchanges++; entered?.(); await gate;
-  response.end(JSON.stringify(reply ?? { ticket, expiresAt: new Date(Date.now() + 60000).toISOString() }));
+  const cloudTime = Date.now() + bridgeClockOffset;
+  response.setHeader("date", new Date(cloudTime).toUTCString());
+  response.end(JSON.stringify(reply ?? { ticket, expiresAt: new Date(cloudTime + 60000).toISOString() }));
   return true;
 } });
 const probe = createServer(); await new Promise<void>(resolve => probe.listen(0, "127.0.0.1", resolve));
@@ -153,9 +155,25 @@ try {
     const result = await post("/api/account/bridge", { state }); assert.equal(result.status, 200);
     assert.equal(result.headers.get("cache-control"), "no-store");
     const value = await result.json() as Record<string, unknown>;
-    assert.deepEqual(Object.keys(value).sort(), ["expiresAt", "origin", "ticket", "userId"]);
+    assert.deepEqual(Object.keys(value).sort(), ["expiresAt", "expiresInMs", "origin", "ticket", "userId"]);
     assert.equal(value.ticket, ticket); assert.equal(value.origin, fixture.origin); assert.equal(value.userId, fixture.users[0]!.id);
+    assert.ok(typeof value.expiresInMs === "number" && value.expiresInMs > 0 && value.expiresInMs <= 60000);
     assert.equal(result.headers.get("set-cookie"), null);
+  });
+  await test("cloud ticket lifetimes survive clock skew in either direction", async () => {
+    try {
+      for (bridgeClockOffset of [44_460_000, -44_460_000]) {
+        const response = await post("/api/account/bridge", { state });
+        assert.equal(response.status, 200);
+        const value = await response.json() as { expiresAt: string; expiresInMs: number };
+        assert.ok(Math.abs(Date.parse(value.expiresAt) - Date.now()) > 12 * 60 * 60 * 1000);
+        assert.ok(value.expiresInMs > 0 && value.expiresInMs <= 60000);
+        reply = { ticket, expiresAt: new Date(Date.now() + bridgeClockOffset - 60000).toISOString() };
+        const expired = await post("/api/account/bridge", { state });
+        assert.equal(expired.status, 502);
+        reply = undefined;
+      }
+    } finally { bridgeClockOffset = 0; reply = undefined; }
   });
   await test("malformed and oversized state fail before issuing, GET cannot issue", async () => {
     const before = exchanges;

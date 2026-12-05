@@ -38,7 +38,7 @@ import {
 import { officialModelPrefix, readServiceBinding } from "../../../platform/serviceState.js";
 import { getPlatformAccountClient } from "../../../platform/account.js";
 import { normalizeOllamaBaseURL } from "../../ollama.js";
-import { envMain, envVision, localModelRuntime } from "../../localModelServices.js";
+import { effectiveModelHandle, envMain, envVision, localModelRuntime } from "../../localModelServices.js";
 
 export type ModelProtocol =
   | "anthropic"
@@ -141,10 +141,9 @@ export async function loadModelRoles(
     }
   }
   const local = localModelRuntime();
-  if (local) {
+  if (local?.vision) {
     for (const role of ["image", "vision", "multimodal", "computerUse", "computer_use"]) {
-      if (local.vision) roles[role] = envVision;
-      else delete roles[role];
+      roles[role] = envVision;
     }
   }
   return roles;
@@ -230,7 +229,7 @@ export async function loadProfiles(cwd: string = process.cwd()): Promise<LoadedP
     } catch { warnings.push("官方服务配置需要重新验证；不会切换到其他供应商密钥。"); }
   }
   const local = localModelRuntime();
-  if (local?.main) profiles[envMain] = local.main;
+  if (local?.main) { profiles[envMain] = local.main; defaultModel = envMain; }
   if (local?.vision) profiles[envVision] = local.vision;
   return { profiles, defaultModel, warnings, disabledProfiles: Object.entries(merged).filter(([, raw]) => raw.disabled === true).map(([id]) => id) };
 }
@@ -304,6 +303,7 @@ export async function resolveProfile(
   handle: string,
   cwd: string = process.cwd(),
 ): Promise<ModelProfile> {
+  handle = effectiveModelHandle(handle);
   const { profiles, disabledProfiles } = await loadProfiles(cwd);
   const declared = profiles[handle];
   if (declared) return declared;

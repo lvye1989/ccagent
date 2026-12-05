@@ -413,9 +413,12 @@ export async function runWebServer(args: string[]): Promise<void> {
           // Restore a browser's encrypted session after a server restart without requiring a worker launch.
           locals.set(local.id, local);
           const ticket = await local.client.issueAccountBridge(body.state, session.user.id);
+          const receivedAt = performance.now();
           const current = await local.client.requireSession();
           if (!unchanged() || current.user.id !== session.user.id) throw new AccountError("当前账户已改变，请重新点击入口。", "account_changed", 401);
-          return json(res, 200, { ...ticket, origin: local.client.origin, userId: session.user.id });
+          const expiresInMs = Math.floor(ticket.expiresInMs - (performance.now() - receivedAt));
+          if (expiresInMs <= 0) throw new AccountError("账户中心授权已过期，请重新点击入口。", "bridge_expired", 410);
+          return json(res, 200, { ...ticket, expiresInMs, origin: local.client.origin, userId: session.user.id });
         }
         if (req.method === "POST" && route === "/api/account/logout") {
           local.loggingOut = true;

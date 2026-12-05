@@ -24,7 +24,7 @@ import { connectOfficialServices, forgetOfficialKey, officialServicesView, saveO
 import { importLegacyData, previewLegacyData } from "../platform/legacyData.js";
 import { getPlatformHome } from "../platform/account.js";
 import { discoverOllamaModels, normalizeOllamaBaseURL } from "../services/ollama.js";
-import { envMain, envVision, localServicesView, saveLocalServices } from "../services/localModelServices.js";
+import { effectiveModelHandle, envMain, envVision, localModelRuntime, localServicesView, saveLocalServices } from "../services/localModelServices.js";
 
 export interface TeamRole { name: string; prompt: string; agentType: string }
 export interface TeamPreset { id: string; name: string; description: string; enabled: boolean; roles: TeamRole[] }
@@ -81,6 +81,7 @@ export async function saveSessionTeam(workspace: string, id: string, selection: 
 }
 
 export async function modelText(model: string, prompt: string, system: string): Promise<string> {
+  model = effectiveModelHandle(model);
   const profiles = (await loadProfiles()).profiles;
   if (!Object.hasOwn(profiles, model)) throw new Error("Choose a configured model in Settings first.");
   const stream = streamMessage({ model, messages: [{ role: "user", content: prompt }], system, maxTokens: 4000, thinking: { type: "disabled" }, signal: AbortSignal.timeout(60000), querySource: "foreground" });
@@ -199,7 +200,8 @@ function publicUrl(value: string | undefined): string {
 async function modelsView(context: CustomizationContext) {
   const { profiles } = await loadProfiles(context.workspace);
   const own = map((await userSettings()).models);
-  return { defaultModel: context.defaultModel, models: [...Object.values(profiles).map((p) => ({ id: p.id, protocol: p.protocol, provider: p.provider, localModel: p.provider === "ollama", model: p.model, baseURL: publicUrl(p.baseURL), hasKey: Boolean(p.apiKey || p.platformService), managedByPlatform: Boolean(p.platformService), managedByEnvironment: p.id === envMain || p.id === envVision, mainModelSelectable: p.id !== envVision, maxTokens: p.maxTokens, contextWindow: p.contextWindow, editable: !p.platformService && Object.hasOwn(own, p.id) })),
+  const localMain = Boolean(localModelRuntime()?.main);
+  return { defaultModel: context.defaultModel, models: [...Object.values(profiles).map((p) => ({ id: p.id, protocol: p.protocol, provider: p.provider, localModel: p.provider === "ollama", model: p.model, baseURL: publicUrl(p.baseURL), hasKey: Boolean(p.apiKey || p.platformService), managedByPlatform: Boolean(p.platformService), managedByEnvironment: p.id === envMain || p.id === envVision, mainModelSelectable: p.id !== envVision && (!localMain || p.id === envMain), maxTokens: p.maxTokens, contextWindow: p.contextWindow, editable: !p.platformService && Object.hasOwn(own, p.id) })),
     ...Object.entries(own).filter(([id, value]) => !id.startsWith("ccagent:") && !profiles[id] && value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).disabled === true).map(([id, value]) => {
       const raw = object(value); return { id, protocol: raw.protocol, provider: raw.provider === "ollama" ? "ollama" : undefined, localModel: raw.provider === "ollama", model: raw.model, baseURL: publicUrl(typeof raw.baseURL === "string" ? raw.baseURL : ""), hasKey: raw.provider !== "ollama" && Boolean(resolveWebSecret(raw.apiKey)), managedByPlatform: false, editable: true, setupRequired: true };
     })] };

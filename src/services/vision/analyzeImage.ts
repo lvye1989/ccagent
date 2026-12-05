@@ -37,13 +37,14 @@ function envVisionProfile(): ModelProfile | null {
 
 export async function resolveVisionProfile(cwd: string, officialOnly = false): Promise<ModelProfile | null> {
   const local = localModelRuntime();
-  if (local && !officialOnly) return local.vision ?? null;
-  const official = await officialRole("image", officialOnly);
+  if (local?.vision) return local.vision;
+  const official = await officialRole("image");
   if (official) {
     if (official.limits.maxImages < 1) throw new Error("所选官方读图路由未开放图片输入，请在官方服务中重新选择。");
     return (await loadProfiles(cwd)).profiles["ccagent:" + official.id] ?? null;
   }
   if (officialOnly) throw new Error("官方读图辅助服务未启用或未配置；不会改用个人供应商 Key。");
+  if (local) return null;
   const fromEnv = envVisionProfile();
   if (fromEnv) return fromEnv;
   const roles = await loadModelRoles(cwd);

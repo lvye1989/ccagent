@@ -16,6 +16,7 @@ import { analyzeImageFile } from "../services/vision/analyzeImage.js";
 import { callOpenRouterJev } from "../services/jev/openRouterJev.js";
 import { createAdapter, createFallbackAdapters } from "../tools/webSearch/adapters.js";
 import { workfriendDeliverTool } from "../tools/workfriendDeliverTool.js";
+import { saveLocalServices } from "../services/localModelServices.js";
 import { inPlatformTask } from "../platform/taskScope.js";
 import { runAccountCommand } from "../entrypoint/account.js";
 
@@ -383,6 +384,26 @@ try {
   await test("voice downloads its authenticated WAV file into the authorized workspace", async () => {
     const result = await workfriendDeliverTool.call({ format: "voice", content: "Synthetic voice test", output_path: "official.wav" }, { cwd: workspace, sessionId: "voice-task" });
     assert.notEqual(result.isError, true); assert((await readFile(path.join(workspace, "official.wav"))).equals(wav));
+  });
+  await test("local search coverage leaves decisions and voice on official services", async () => {
+    const envFile = path.join(process.env.CCAGENT_HOME!, ".env");
+    await writeFile(envFile, "WEB_SEARCH_ADAPTER=bocha\nBOCHA_API_KEY=local-search-fixture");
+    try {
+      const view = await saveLocalServices(workspace, { enabled: true, envFile });
+      assert.deepEqual(view.localOverrides, ["search"]);
+      assert.equal(view.services.find(service => service.id === "decision")?.source, "fallback");
+      assert.equal((await createAdapter()).name, "bocha");
+      assert.equal(await officialRole("search"), null);
+      assert.equal((await officialRole("main"))?.id, roles.main);
+      const result = await callOpenRouterJev({ state: "fixture", questions: { q: { type: "choice", instructions: "Choose", criteria: { allow: "Allowed", deny: "Denied" } } } }, { apiKey: "" });
+      assert.equal(result.answers.q?.type, "choice");
+      assert.equal(sent.at(-1)!.path, "/v1/decisions");
+      const audio = await workfriendDeliverTool.call({ format: "voice", content: "Mixed source voice test", output_path: "mixed.wav" }, { cwd: workspace, sessionId: "mixed-voice" });
+      assert.notEqual(audio.isError, true);
+      assert((await readFile(path.join(workspace, "mixed.wav"))).equals(wav));
+    } finally {
+      await saveLocalServices(workspace, { enabled: false });
+    }
   });
   await test("async task attribution survives pauses and includes auxiliary calls", async () => {
     const start = sent.length;

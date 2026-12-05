@@ -257,12 +257,17 @@ async function runEngineFixture() {
         assert(result.events.some(event => event.type === "tool_use_done" && event.name === "ReadImage" && !event.result.isError));
         assertTextOnly(engine.getState().messages);
       }
-      await fs.writeFile(envFile, mainEnv + "CCAGENT_MAIN_MODEL=local-native");
+      await fs.writeFile(envFile, mainEnv + "CCAGENT_MAIN_MODEL=local-text");
       await saveLocalServices(workspace, { enabled: true, envFile });
-      const before = requests.length, result = await collect(makeEngine("local-native", { model: envMain }), "读取 @source.png");
+      const before = requests.length, result = await collect(makeEngine("local-main-cloud-image", { model: envMain }), "读取 @source.png");
       assert.equal(result.result.reason, "completed");
-      assert.deepEqual(requests.slice(before).map(item => item.body.model), ["local-native"]);
-      pass("local attachments and clipboard pixels use only the configured vision endpoint and credential; an unassigned visual role preserves native multimodal input");
+      assert.deepEqual(requests.slice(before).map(item => item.body.model), ["local-text", "official-vision", "local-text"]);
+      await fs.writeFile(envFile, "QWEN_MODEL=local-vision\nQWEN_API_KEY=vision-fixture\nQWEN_BASE_URL=" + baseURL);
+      await saveLocalServices(workspace, { enabled: true, envFile });
+      const reverse = requests.length, cloudMain = await collect(makeEngine("cloud-main-local-image"), "读取 @source.png");
+      assert.equal(cloudMain.result.reason, "completed");
+      assert.deepEqual(requests.slice(reverse).map(item => item.body.model), ["deepseek-main", "local-vision", "deepseek-main"]);
+      pass("Local .env overrides and official fallbacks can be mixed independently for main and vision");
     }
   } finally {
     allowedFixtureEndpoint = undefined;

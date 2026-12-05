@@ -369,39 +369,49 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
   function renderLocalServices(root, config, revision) {
     const workspace = getWorkspace();
     const form = el("form", "settings-form");
-    const source = field(form, "新对话的默认模型来源", "local-services-source", config.enabled ? "env" : "previous", {
-      choices: [["previous", "使用原有模型设置"], ["env", "从本机 .env 读取"]],
-    });
+    const mode = el("h2", "local-mode-heading");
+    form.append(mode);
     const files = config.envFiles;
-    const selectedFile = field(form, "运行 CCAGENT 的电脑上的配置文件", "local-services-file", files.includes(config.envFile) ? config.envFile : files[0], {
+    const selectedFile = field(form, "配置文件", "local-services-file", files.includes(config.envFile) ? config.envFile : files[0], {
       choices: files.length ? files.map(file => [file, file]) : [["", "尚未找到可用的 .env 文件"]],
     });
-    if (!files.length) {
-      form.append(el("p", "editor-hint", config.envFile ? `请在 ${config.envFile} 创建配置文件，然后重新读取。` : "请在当前账户的 CCAGENT 配置目录创建 .env 文件，然后重新读取。"));
-    }
-    form.append(el("p", "editor-hint", "启用后，新对话使用文件中的主模型。已有对话可在输入框旁切换模型。各项辅助功能的连接方式见下方列表。"));
-    const save = el("button", "settings-primary", "应用模型设置");
+    selectedFile.closest("label").hidden = files.length <= 1;
+    const filename = el("p", "editor-hint local-source-file", config.envFile || "尚未找到可用的 .env 文件");
+    if (files.length <= 1) form.append(filename);
+    form.append(el("p", "editor-hint", "切换后，已配置的功能优先使用本机 .env，其他功能继续使用云端服务。"));
+    const save = el("button", "settings-primary", "切换至本地");
     save.type = "submit";
-    const reload = button("重新读取", () => void preview(), "settings-secondary");
+    const restore = button("恢复到官方服务", () => void apply(false), "settings-secondary");
     const refreshCatalog = button("同步账户模型目录", () => void preview(true), "settings-secondary");
+    const toolbar = el("div", "local-source-actions");
+    toolbar.append(save, restore);
     const status = el("p", "editor-hint");
     status.setAttribute("role", "status");
-    form.append(save, reload, refreshCatalog, status);
+    form.append(toolbar, status);
+    const advanced = el("details", "local-source-advanced");
+    advanced.append(el("summary", "", "模型目录"), refreshCatalog);
+    form.append(advanced);
     const services = el("section", "local-service-list");
-    let saving = false, previewVersion = 0, loadedFile = config.envFile;
+    let saving = false, loading = false, previewVersion = 0, snapshot = config;
     function sync() {
-      source.disabled = reload.disabled = refreshCatalog.disabled = saving;
+      const usingSelectedFile = snapshot.enabled && snapshot.activeFile === selectedFile.value;
+      mode.textContent = snapshot.enabled ? "本机 .env 优先，云端补充" : "当前使用默认模型来源";
+      save.textContent = usingSelectedFile ? "已切换至本地" : "切换至本地";
+      restore.hidden = !snapshot.enabled;
+      refreshCatalog.disabled = restore.disabled = saving || loading;
       selectedFile.disabled = saving || !files.length;
-      save.disabled = saving || (source.value === "env" && (!loadedFile || loadedFile !== selectedFile.value));
+      save.disabled = usingSelectedFile || saving || loading || snapshot.envFile !== selectedFile.value || !snapshot.localOverrides?.length;
     }
     function current() { return revision === settingsRevision && getWorkspace() === workspace; }
-    function showDetails(snapshot) {
-      renderLocalServiceDetails(services, snapshot, item => {
-        const active = () => current() && loadedFile === snapshot.envFile;
+    function showDetails(result) {
+      snapshot = result;
+      renderLocalServiceDetails(services, result, item => {
+        const active = () => current() && !loading && snapshot === result && selectedFile.value === result.envFile;
         if (!active()) return;
-        localServiceEditor(item, snapshot, active, async updated => {
+        localServiceEditor(item, result, active, async updated => {
           if (!active()) return;
           showDetails(updated);
+          sync();
           if (updated.enabled) await changed("models");
         });
       });
@@ -411,63 +421,79 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
       if (!selectedFile.value) { await renderSettings(); return; }
       const version = ++previewVersion;
       const envFile = selectedFile.value;
-      if (!refreshModels) {
-        loadedFile = ""; sync();
-        services.replaceChildren();
-      }
+      loading = true;
+      sync();
       status.textContent = refreshModels ? "正在同步账户模型目录…" : "正在读取所选文件…";
       try {
         const result = await request("local-services", { op: refreshModels ? "refresh-catalog" : "preview", envFile });
         if (!current() || version !== previewVersion) return;
-        loadedFile = result.envFile;
         showDetails(result);
-        status.textContent = "";
+        status.textContent = refreshModels ? "已同步模型目录" : "";
       } catch (error) {
-        if (current() && version === previewVersion) status.textContent = error.message;
-      } finally { if (current() && version === previewVersion) sync(); }
+        if (current() && version === previewVersion) {
+          snapshot = { ...snapshot, envFile: "" };
+          status.textContent = error.message;
+        }
+      } finally { if (current() && version === previewVersion) { loading = false; sync(); } }
     }
-    source.addEventListener("change", sync);
     selectedFile.addEventListener("change", () => void preview());
-    sync();
-    form.addEventListener("submit", async event => {
-      event.preventDefault();
-      if (save.disabled || revision !== settingsRevision || getWorkspace() !== workspace) return;
-      const enabled = source.value === "env";
-      saving = true; previewVersion++; sync();
-      status.textContent = "正在应用模型设置…";
+    async function apply(enabled) {
+      if (!current() || saving || loading || (enabled && save.disabled)) return;
+      saving = true;
+      sync();
+      status.textContent = "正在切换模型来源…";
       try {
-        await request("local-services", enabled ? { enabled, envFile: selectedFile.value } : { enabled });
-        if (revision !== settingsRevision || getWorkspace() !== workspace) return;
+        const result = await request("local-services", enabled ? { enabled, envFile: selectedFile.value } : { enabled });
+        if (!current()) return;
+        selectedFile.value = result.envFile;
+        filename.textContent = result.envFile;
+        showDetails(result);
         await changed("models");
-        if (revision !== settingsRevision) return;
-        await renderSettings();
-        toast(enabled ? "已启用本机 .env" : "已恢复原有模型设置");
+        if (!current()) return;
+        status.textContent = enabled ? "" : "已恢复到官方服务";
       } catch (error) {
-        if (revision === settingsRevision) status.textContent = error.message;
+        if (current()) status.textContent = error.message;
       } finally { saving = false; sync(); }
+    }
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      void apply(true);
     });
     root.append(form, services);
     showDetails(config);
+    sync();
+    if (!config.localOverrides) status.textContent = "请重启本地服务以使用新版模型切换。";
   }
   function renderLocalServiceDetails(services, config, edit) {
     services.replaceChildren();
-    services.append(el("h2", "", "按功能填写 .env"));
-    if (config.envFile) services.append(el("p", "editor-hint", `当前来源：${config.envFile}`));
-    if (config.usesAccountOverrides) services.append(el("p", "editor-hint", "在这里填写的字段仅补充到当前账户，原文件由本机维护。"));
+    services.append(el("h2", "", "配置预览"));
+    const activeFile = config.enabled && config.envFile === config.activeFile;
+    const searchNames = { tavily: "Tavily", bocha: "博查", bing: "Bing", api: "Anthropic", anthropic: "Anthropic" };
     for (const item of config.services) {
       const section = el("section", "local-service");
       const title = el("h3", "", item.label);
-      const state = item.source === "official" ? (item.ready ? "官方服务已配置" : "官方服务") : item.ready ? "已配置" : "待配置";
+      const cloud = item.source === "official" || item.source === "fallback";
+      const state = item.ready ? (cloud ? "云端" : activeFile ? "本机 .env" : "本机预览") : "待配置";
       title.append(el("small", "", state));
-      section.append(title, el("p", "", [item.protocol, item.model].filter(Boolean).join(" · ")), el("p", "editor-hint", item.detail));
-      if (item.variables.length) {
-        const variables = el("div", "local-service-variables");
-        for (const name of item.variables) variables.append(el("code", "", name));
-        section.append(variables);
+      section.append(title);
+      if (item.ready) {
+        const model = item.id === "search" && !cloud ? searchNames[item.model] || item.model : item.model;
+        const protocol = ["main", "image"].includes(item.id) ? item.protocol : "";
+        const settings = [...new Set([model, protocol].filter(Boolean))];
+        if (settings.length) section.append(el("p", "", settings.join(" · ")));
+        if (item.endpoint) section.append(el("p", "editor-hint", item.endpoint));
+      } else if (item.id === "main" && item.detail) {
+        section.append(el("p", "editor-hint", item.detail));
       }
-      const canChooseOfficial = item.source === "official" && config.modelOptions?.[item.id]?.length;
-      if (canChooseOfficial || (config.writable && config.fields[item.id]?.length)) section.append(button(`配置${item.label}`, () => edit(item), "settings-secondary"));
-      if (item.source === "official") section.append(button("在官方服务中管理", () => { selectedSettings = "official"; void renderSettings(); }, "settings-secondary"));
+      const options = config.modelOptions?.[item.id] || [];
+      const canChooseOfficial = item.source === "official" && options.some(option => option.source === "catalog" && !option.disabled);
+      if (canChooseOfficial || (config.writable && config.fields[item.id]?.length)) {
+        const configure = button("配置", () => edit(item), "settings-secondary");
+        configure.setAttribute("aria-label", `配置${item.label}`);
+        section.append(configure);
+      } else if (item.source === "official") {
+        section.append(button("官方服务", () => { selectedSettings = "official"; void renderSettings(); }, "settings-secondary"));
+      }
       services.append(section);
     }
   }
@@ -606,7 +632,9 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
       ]);
       if (revision !== settingsRevision) return;
       root.replaceChildren();
-      const head = el("header", "settings-head"); head.append(el("div", "page-eyebrow", "PREFERENCES"), el("h1", "", selectedSettings === "admin" ? "本机管理员设置" : selectedSettings === "import" ? "导入原有数据" : selectedSettings === "official" ? "CCAGENT 官方服务" : selectedSettings === "local" ? "本机 .env 模型配置" : selectedSettings === "models" ? "模型接入" : selectedSettings === "execution" ? "权限与执行" : "通用设置"));
+      const head = el("header", "settings-head");
+      if (selectedSettings !== "local") head.append(el("div", "page-eyebrow", "PREFERENCES"));
+      head.append(el("h1", "", selectedSettings === "admin" ? "本机管理员设置" : selectedSettings === "import" ? "导入原有数据" : selectedSettings === "official" ? "CCAGENT 官方服务" : selectedSettings === "local" ? "本机环境配置" : selectedSettings === "models" ? "模型接入" : selectedSettings === "execution" ? "权限与执行" : "通用设置"));
       root.append(head);
       $("settings-nav").querySelectorAll("[data-setting]").forEach((b) => b.classList.toggle("selected", b.dataset.setting === selectedSettings));
       if (selectedSettings === "admin") { renderAccountConnection(root, access); return; }
@@ -680,7 +708,7 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
         return;
       }
       if (selectedSettings === "models") {
-        head.append(el("p", "editor-hint", "所有已配置模型与 CLI 共享。"), button("＋ 接入大模型", () => modelEditor(), "settings-primary"), button("接入 Ollama", () => modelEditor(undefined, "ollama"), "settings-secondary"), button("使用本机 .env", openLocalServices, "settings-secondary"));
+        head.append(el("p", "editor-hint", "所有已配置模型与 CLI 共享。"), button("＋ 接入大模型", () => modelEditor(), "settings-primary"), button("接入 Ollama", () => modelEditor(undefined, "ollama"), "settings-secondary"));
         if (!models.models.length) root.append(el("p", "settings-empty", "还没有模型，点击接入大模型开始。"));
         for (const item of models.models) {
           const row = el("article", "settings-row");

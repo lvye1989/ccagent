@@ -27,13 +27,14 @@ function containsImage(value: unknown): boolean {
 export async function prepareOfficialImageReferences(
   messages: MessageParam[], model: string, cwd: string, signal?: AbortSignal,
   dependencies: Dependencies = { configuration: readServiceConfiguration, profile: resolveProfile,
-    vision: () => officialRole("image", true), saveAttachment: saveWorkspaceAttachment },
+    vision: () => officialRole("image"), saveAttachment: saveWorkspaceAttachment },
   requireAuxiliary = true,
 ): Promise<{ messages: MessageParam[]; imageCount: number }> {
   signal?.throwIfAborted();
   if (!messages.some(message => containsImage(message.content))) return { messages, imageCount: 0 };
-  const useLocalVision = model === envMain && Boolean(localModelRuntime()?.vision);
-  if (!useLocalVision) {
+  const useLocalVision = Boolean(localModelRuntime()?.vision);
+  const useCloudVision = model === envMain && !useLocalVision && requireAuxiliary && Boolean(await dependencies.vision());
+  if (!useLocalVision && !useCloudVision) {
     if (!model.startsWith("ccagent:")) return { messages, imageCount: 0 };
     const profile = await dependencies.profile(model, cwd);
     const configuration = await dependencies.configuration();
@@ -45,7 +46,7 @@ export async function prepareOfficialImageReferences(
       if (!vision || vision.service !== "vision" || vision.limits.maxImages < 1) throw new Error("当前主模型路由未开放图片输入，请先选择可用的官方读图辅助服务。");
     }
   }
-  const routingNote = useLocalVision ? "该图片由本机配置的独立视觉模型处理。" : "当前主模型路由未开放图片输入。";
+  const routingNote = useLocalVision ? "该图片由本机配置的独立视觉模型处理。" : useCloudVision ? "该图片由账户的云端读图模型处理。" : "当前主模型路由未开放图片输入。";
   signal?.throwIfAborted();
   const paths = new Map<string, string>();
   let imageCount = 0;

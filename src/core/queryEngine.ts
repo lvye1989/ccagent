@@ -30,7 +30,7 @@ import { fileHistoryMakeSnapshot } from "../session/fileHistory.js";
 import { getToolsApiParams } from "../tools/index.js";
 import { buildUserMessageContent } from "./attachImages.js";
 import { prepareOfficialImageReferences } from "../services/vision/officialImageReferences.js";
-import { envMain } from "../services/localModelServices.js";
+import { effectiveModelHandle, envMain } from "../services/localModelServices.js";
 import { readServiceConfiguration } from "../platform/serviceState.js";
 import { toolToApiParam, type ToolContext } from "../tools/Tool.js";
 import type { Usage } from "../types/message.js";
@@ -1094,7 +1094,7 @@ export class QueryEngine {
   }
 
   private getActiveModel(): string {
-    return this.turnModelOverride ?? this.sessionModelOverride ?? this.defaultModel;
+    return effectiveModelHandle(this.turnModelOverride ?? this.sessionModelOverride ?? this.defaultModel);
   }
 
   private getModelSource(): "default" | "session" {

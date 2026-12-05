@@ -35,7 +35,7 @@ import { loadProfiles } from "../services/api/providers/profile.js";
 import { prepareBrowserSearchInput } from "../tools/browserSearchTool.js";
 import { readMergedStringSetting, readTrustedStringArraySetting } from "../utils/settings.js";
 import { loadEnv } from "../utils/loadEnv.js";
-import { envMain, envVision, refreshLocalModelRuntime } from "../services/localModelServices.js";
+import { effectiveModelHandle, envMain, envVision, localModelRuntime, refreshLocalModelRuntime } from "../services/localModelServices.js";
 import { syncWebSecrets } from "../utils/webSecrets.js";
 import { resolveApiKeyFromHelper } from "../services/api/apiKeyHelper.js";
 import { cleanupOldFileHistoryBackups } from "../session/fileHistory.js";
@@ -415,9 +415,18 @@ async function bootstrap(workspace: string): Promise<string> {
   } catch { /* Keep built-in thinking defaults. */ }
   void bootstrapMcp(workspace).catch((error) => console.warn(`[ccagent web] MCP: ${String(error)}`));
   void refreshActivePlugins(workspace).catch((error) => console.warn(`[ccagent web] Plugins: ${String(error)}`));
-  return (await readMergedStringSetting(workspace, "model").catch(() => undefined))
-    ?? (await readMergedStringSetting(workspace, "defaultModel").catch(() => undefined))
-    ?? DEFAULT_MODEL;
+  return workspaceDefaultModel(workspace);
+}
+
+async function workspaceDefaultModel(workspace: string): Promise<string> {
+  const configured = (await readMergedStringSetting(workspace, "model").catch(() => undefined))
+    ?? (await readMergedStringSetting(workspace, "defaultModel").catch(() => undefined));
+  if (configured && (configured !== envMain || localModelRuntime()?.main)) return configured;
+  const previous = localModelRuntime()?.previousMain;
+  if (previous) return previous;
+  const official = await readServiceConfiguration().catch(() => null);
+  const main = official?.routes.find(route => route.id === official.roles.main && route.service === "chat");
+  return main ? "ccagent:" + main.id : DEFAULT_MODEL;
 }
 
 export async function runWebWorker(args: string[]): Promise<void> {
@@ -502,9 +511,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT" || (error instanceof Error && error.message === "No saved session found for this project.")) throw new Error("Session not found");
       throw error;
     });
+    const savedModel = restored.summary.model === envMain && !localModelRuntime()?.main ? effectiveModelHandle(model) : restored.summary.model;
     let session!: WebSession;
     const engine = new QueryEngine({
-      model: restored.summary.model,
+      model: savedModel,
       toolContext: {
         cwd: sessionWorkspace, sessionId: id,
         recordExecutionEvent: observeExecution(() => session, createExecutionRecorder(sessionWorkspace, id)),
@@ -523,7 +533,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       onPermissionRequest: (request) => waitForPermission(session, request),
     });
     session = {
-      id, model: restored.summary.model, temporary: false, scheduled: false, team: await readSessionTeam(sessionWorkspace, id), engine, busy: false,
+      id, model: savedModel, temporary: false, scheduled: false, team: await readSessionTeam(sessionWorkspace, id), engine, busy: false,
       restoredSnapshots: restored.fileHistorySnapshots, lastTurn: restored.lastTurn,
       modelFiles: await modelFiles.list(id),
       clients: new Set(), events: [], interactions: [], nextEventId: 1, persistenceUnavailable: false,
@@ -538,6 +548,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
   }
 
   async function createSession(mode?: PermissionMode, selectedModel = model, temporary = false, scheduled = false, team = "off"): Promise<WebSession> {
+    const local = localModelRuntime();
+    if (local && selectedModel === envMain) selectedModel = local.previousMain ?? (model === envMain ? DEFAULT_MODEL : model);
     await sessionTeamInstructions(team);
     const id = createSessionId();
     const now = new Date().toISOString();
@@ -602,8 +614,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
 
   async function webModels() {
     const { profiles } = await loadProfiles(workspace);
-    const official = await readServiceConfiguration().catch(() => null);
-    return Object.values(profiles).map((profile) => ({
+    const local = localModelRuntime();
+    const official = local?.main ? null : await readServiceConfiguration().catch(() => null);
+    return Object.values(profiles).filter(profile => !local?.main || profile.id === envMain || profile.id === envVision).map((profile) => ({
       id: profile.id, label: profile.id === envMain ? `本机配置 · ${profile.model}` : profile.provider === "ollama" ? `Ollama · ${profile.model}` : ({ deepseek: "DeepSeek", "qwen-plus": "Qwen Plus" } as Record<string, string>)[profile.id] || profile.id,
       model: profile.model, configured: true,
       // Keep auxiliary profiles available to tools and existing sessions, but
@@ -615,7 +628,21 @@ export async function runWebWorker(args: string[]): Promise<void> {
   }
 
   async function validateWebModel(id: string): Promise<boolean> {
-    return (await webModels()).some((item) => item.id === id && item.available);
+    return (await webModels()).some((item) => item.id === effectiveModelHandle(id) && item.available);
+  }
+
+  function publishModelSource(wasLocal: boolean) {
+    const local = Boolean(localModelRuntime()?.main);
+    if (local === wasLocal) return;
+    for (const session of sessions.values()) {
+      if (!local && session.model === envMain) {
+        const fallback = effectiveModelHandle(model);
+        session.engine.selectSessionModel(fallback);
+        session.model = fallback;
+      }
+      const state = session.engine.getState();
+      publish(session, { type: "model", model: state.model, source: state.modelSource });
+    }
   }
 
   const whiteboardAI = createWhiteboardAIManager({
@@ -835,11 +862,14 @@ export async function runWebWorker(args: string[]): Promise<void> {
       // Other project processes may have saved account-level credentials.
       // Refresh only the generated credential namespace between turns; static
       // assets/status polling never contend on the credential transaction.
-      if (!activeTurn && !scheduleDispatching && !pluginMutationBusy && (req.method === "POST" || route === "/api/models"
-        || route.startsWith("/api/customize/") || route === "/api/whiteboards/design/config")) {
+      if (!activeTurn && !scheduleDispatching && !pluginMutationBusy && !getActiveTeam() && !getRunningAsyncAgents().length &&
+        (req.method === "POST" || route === "/api/models" || route.startsWith("/api/sessions/")
+          || route.startsWith("/api/customize/") || route === "/api/whiteboards/design/config")) {
+        const wasLocal = Boolean(localModelRuntime()?.main);
         await syncWebSecrets();
         await refreshLocalModelRuntime(workspace);
-        model = (await readMergedStringSetting(workspace, "model")) ?? (await readMergedStringSetting(workspace, "defaultModel")) ?? DEFAULT_MODEL;
+        model = await workspaceDefaultModel(workspace);
+        publishModelSource(wasLocal);
       }
       // Polling the shared schedule file is a short transaction, not a running
       // user task. Wait for it before deciding whether a mutation must be blocked.
@@ -856,13 +886,18 @@ export async function runWebWorker(args: string[]): Promise<void> {
       }
       if (route.startsWith("/api/customize/")) {
         const resource = route.slice("/api/customize/".length);
-        if (req.method === "GET") return json(res, 200, await handleCustomization(resource, "GET", {}, { workspace, defaultModel: model }));
+        if (req.method === "GET") return json(res, 200, await handleCustomization(resource, "GET", {}, { workspace, defaultModel: effectiveModelHandle(model) }));
         if (req.method === "POST") {
           if (activeTurn || scheduleDispatching || pluginMutationBusy) return json(res, 409, { error: "Wait for the active task or configuration operation" });
           pluginMutationBusy = true;
           try {
             const body = await readJson(req);
-            const result = await handleCustomization(resource, "POST", body, { workspace, defaultModel: model });
+            if (resource === "local-services" && typeof body.enabled === "boolean" && (getActiveTeam() || getRunningAsyncAgents().length)) {
+              return json(res, 409, { error: "请等待后台 Agent 或团队结束后切换模型来源。" });
+            }
+            const wasLocal = Boolean(localModelRuntime()?.main);
+            const result = await handleCustomization(resource, "POST", body, { workspace, defaultModel: effectiveModelHandle(model) });
+            if (resource === "local-services" && body.op === "preview") return json(res, 200, result);
             if (["agents", "local-skill"].includes(resource)) await refreshActivePlugins(workspace, { applyMcp: false });
             if (resource === "mcp") {
               const name = (result as { name: string }).name;
@@ -876,7 +911,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
               permissions = await loadPermissionSettings(workspace);
               const additional = await readTrustedStringArraySetting(workspace, "additionalDirectories");
               setAdditionalAllowedRoots(additional.map(directory => resolveSafePath(directory, workspace)));
-              model = (await readMergedStringSetting(workspace, "model")) ?? (await readMergedStringSetting(workspace, "defaultModel")) ?? DEFAULT_MODEL;
+              model = await workspaceDefaultModel(workspace);
+              publishModelSource(wasLocal);
               const sources = await loadSettingSources(workspace);
               configureThinkingDefaults({
                 alwaysThinkingEnabled: getScalarSetting<boolean>(sources, "alwaysThinkingEnabled", { predicate: (v) => typeof v === "boolean" }),
@@ -948,7 +984,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
         try { return json(res, action === "create" ? 201 : 200, await handleWhiteboard(action, body, workspace)); }
         finally { if (mutating) pluginMutationBusy = false; }
       }
-      if (req.method === "GET" && route === "/api/models") return json(res, 200, { defaultModel: model, models: await webModels() });
+      if (req.method === "GET" && route === "/api/models") {
+        const local = localModelRuntime();
+        return json(res, 200, { defaultModel: effectiveModelHandle(model), localMode: Boolean(local), localMain: Boolean(local?.main), models: await webModels() });
+      }
       if (req.method === "GET" && route === "/api/composer-tools") {
         const commands = [
           { name: "init", description: "分析项目并生成项目说明", kind: "命令" },
@@ -1389,7 +1428,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         }
         if (body.team !== undefined && typeof body.team !== "string") throw new Error("Invalid team selection.");
         const session = await createSession(mode as PermissionMode | undefined, requestedModel as string | undefined, body.temporary === true, false, typeof body.team === "string" ? body.team : "off");
-        return json(res, 201, { sessionId: session.id, model: session.model, temporary: session.temporary, team: session.team, snapshot: sessionSnapshot(session) });
+        return json(res, 201, { sessionId: session.id, model: session.engine.getState().model, temporary: session.temporary, team: session.team, snapshot: sessionSnapshot(session) });
       }
 
       const modelFileMatch = /^\/api\/sessions\/([0-9a-f-]{36})\/model-files\/([0-9a-f-]{36})\/open$/.exec(route);
@@ -1477,6 +1516,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
           if (typeof selected !== "string" || !(await validateWebModel(selected))) {
             return json(res, 400, { error: "Model profile is not configured or available" });
           }
+          if (localModelRuntime()?.main) return json(res, 200, { model: session.engine.getState().model });
           session.engine.selectSessionModel(selected);
           session.model = selected;
           await persistTranscript(session, { type: "model_change", timestamp: new Date().toISOString(), model: selected });
