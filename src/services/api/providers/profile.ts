@@ -38,6 +38,8 @@ import {
 import { officialModelPrefix, readServiceBinding } from "../../../platform/serviceState.js";
 import { getPlatformAccountClient } from "../../../platform/account.js";
 import { normalizeOllamaBaseURL } from "../../ollama.js";
+import { normalizeLlamaCppBaseURL } from "../../localModelDiscovery.js";
+import { isLocalGatewayModel, localGatewayBaseURL } from "../../localGateway.js";
 import { effectiveModelHandle, envMain, envVision, localModelRuntime } from "../../localModelServices.js";
 
 export type ModelProtocol =
@@ -52,8 +54,9 @@ export interface ModelProfile {
   anthropicBearer?: boolean;
   /** Supplier identity from the authenticated official catalog; not project metadata. */
   upstreamProvider?: string;
-  /** Dedicated local Ollama preset, transported through the shared OpenAI adapter. */
-  provider?: "ollama";
+  /** Local preset transported through the shared OpenAI adapter. */
+  provider?: "ollama" | "llamacpp";
+  displayName?: string;
   /** Only synthesized from the authenticated account's official catalog. Never read from project settings. */
   platformService?: string;
   /** Authenticated catalog metadata; never used to replace the gateway route id. */
@@ -77,6 +80,7 @@ export interface ModelProfile {
 
 interface RawProfile {
   provider?: unknown;
+  displayName?: unknown;
   disabled?: unknown;
   protocol?: unknown;
   model?: unknown;
@@ -182,6 +186,7 @@ export async function loadProfiles(cwd: string = process.cwd()): Promise<LoadedP
     const models = src.raw.models;
     if (models && typeof models === "object" && !Array.isArray(models)) {
       for (const [id, value] of Object.entries(models as Record<string, unknown>)) {
+        if (isLocalGatewayModel(id) && src.source !== "user") continue;
         if (!value || typeof value !== "object" || Array.isArray(value)) continue;
         const raw: RawProfile = { ...(value as RawProfile) };
 
@@ -257,6 +262,7 @@ function buildProfile(
   const profile: ModelProfile = { id, protocol: protocol as ModelProtocol, model };
 
   const ollama = raw.provider === "ollama";
+  const gateway = isLocalGatewayModel(id);
   if (ollama) {
     if (protocol !== "openai-chat") { warnings.push(`models.${id}: Ollama requires openai-chat — ignored`); return null; }
     try { profile.baseURL = normalizeOllamaBaseURL(typeof raw.baseURL === "string" ? interpolateEnv(raw.baseURL.trim()) : undefined); }
@@ -264,10 +270,23 @@ function buildProfile(
     profile.provider = "ollama";
   }
 
-  if (!ollama && typeof raw.baseURL === "string" && raw.baseURL.trim()) {
+  if (raw.provider === "llamacpp") {
+    if (protocol !== "openai-chat") { warnings.push(`models.${id}: llama.cpp requires openai-chat — ignored`); return null; }
+    try {
+      profile.baseURL = normalizeLlamaCppBaseURL(typeof raw.baseURL === "string" ? interpolateEnv(raw.baseURL.trim()) : undefined);
+      if (gateway && profile.baseURL !== localGatewayBaseURL()) return null;
+    }
+    catch { warnings.push(`models.${id}: invalid llama.cpp service address — ignored`); return null; }
+    profile.provider = "llamacpp";
+  }
+  if (gateway) {
+    if (profile.provider !== "llamacpp") return null;
+    if (typeof raw.displayName === "string" && raw.displayName.trim()) profile.displayName = raw.displayName.trim();
+  }
+  if (!profile.provider && typeof raw.baseURL === "string" && raw.baseURL.trim()) {
     profile.baseURL = interpolateEnv(raw.baseURL.trim());
   }
-  if (!ollama && typeof raw.apiKey === "string" && raw.apiKey.trim()) {
+  if (!ollama && !gateway && typeof raw.apiKey === "string" && raw.apiKey.trim()) {
     const key = interpolateEnv(raw.apiKey.trim());
     if (key) profile.apiKey = key;
   }
@@ -281,7 +300,7 @@ function buildProfile(
   ) {
     profile.contextWindow = Math.floor(raw.contextWindow);
   }
-  if (!ollama && raw.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers)) {
+  if (!ollama && !gateway && raw.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers)) {
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(raw.headers as Record<string, unknown>)) {
       if (typeof v === "string") out[k] = interpolateEnv(v);
@@ -307,6 +326,7 @@ export async function resolveProfile(
   const { profiles, disabledProfiles } = await loadProfiles(cwd);
   const declared = profiles[handle];
   if (declared) return declared;
+  if (isLocalGatewayModel(handle)) throw new Error("本地网关模型不可用，请从本地模型网关重新选择。");
   if (handle === envMain || handle === envVision) throw new Error("所选本机 .env 模型当前不可用，请检查账户的模型接入设置。");
   if (disabledProfiles?.includes(handle)) throw new Error("该导入模型尚未启用，请先在设置中补全配置并保存。");
   if (handle.startsWith(officialModelPrefix)) throw new Error("官方模型不可用，请验证平台 Key 并刷新服务目录。");

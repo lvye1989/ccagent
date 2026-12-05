@@ -6,6 +6,7 @@ import { getCCAgentHome, getUserSettingsPath } from "../utils/paths.js";
 import { readJsonSettingsFile, updateUserSettings } from "../utils/settings.js";
 import { getPlatformAccountClient, getPlatformHome } from "../platform/account.js";
 import { normalizeOllamaBaseURL } from "./ollama.js";
+import { isLocalGatewayModel } from "./localGateway.js";
 import { DEFAULT_MODEL } from "./api/client.js";
 import type { ModelProfile } from "./api/providers/profile.js";
 import { configureAccountModelEnv, localServiceFields, readModelEnvOverrides } from "../platform/localServiceEditor.js";
@@ -51,7 +52,7 @@ export function localModelRuntime() {
 
 export function effectiveModelHandle(handle: string): string {
   const local = localModelRuntime();
-  if (local?.main && handle !== envVision) return envMain;
+  if (local?.main && handle !== envVision && !isLocalGatewayModel(handle)) return envMain;
   if (local && handle === envMain) return local.previousMain ?? DEFAULT_MODEL;
   return handle;
 }

@@ -36,6 +36,7 @@ import { prepareBrowserSearchInput } from "../tools/browserSearchTool.js";
 import { readMergedStringSetting, readTrustedStringArraySetting } from "../utils/settings.js";
 import { loadEnv } from "../utils/loadEnv.js";
 import { effectiveModelHandle, envMain, envVision, localModelRuntime, refreshLocalModelRuntime } from "../services/localModelServices.js";
+import { isLocalGatewayModel } from "../services/localGateway.js";
 import { syncWebSecrets } from "../utils/webSecrets.js";
 import { resolveApiKeyFromHelper } from "../services/api/apiKeyHelper.js";
 import { cleanupOldFileHistoryBackups } from "../session/fileHistory.js";
@@ -161,6 +162,7 @@ type WebSession = {
   lastTurn: TurnOutcome;
   execution?: WebExecution;
   interactions: PendingInteraction[];
+  approvalRevision: number;
   modelFiles?: ModelFile[];
 };
 
@@ -266,11 +268,12 @@ function observeExecution(getSession: () => WebSession, record: ExecutionRecorde
 
 function terminalState(session: WebSession) {
   const running = session.busy && !session.execution?.completedAt;
+  const approvalExpired = !session.execution && session.lastTurn.reason === "incomplete" && Boolean(session.lastTurn.pendingApprovals?.length);
   const failure = !running && session.lastTurn.reason === "model_error" ? session.lastTurn.failure ?? null : null;
   const knownQuotaFailure = failure?.source === "gateway" &&
     ["INSUFFICIENT_BALANCE", "KEY_LIMIT_EXCEEDED", "UPSTREAM_INSUFFICIENT_BALANCE"].includes(failure.code ?? "");
-  return { lastTurnReason: running ? null : session.lastTurn.reason ?? null, lastTurnFailure: failure,
-    resumableTurnId: knownQuotaFailure || (failure?.legacy && failure.requestId) ? session.lastTurn.turnId ?? null : null };
+  return { lastTurnReason: running ? null : approvalExpired ? "approval_expired" : session.lastTurn.reason ?? null, lastTurnFailure: failure,
+    resumableTurnId: approvalExpired || knownQuotaFailure || (failure?.legacy && failure.requestId) ? session.lastTurn.turnId ?? null : null };
 }
 
 function publishNextInteraction(session: WebSession): void {
@@ -280,15 +283,6 @@ function publishNextInteraction(session: WebSession): void {
 
 function enqueueInteraction(session: WebSession, pending: PendingInteraction): void {
   if (session.interactions.push(pending) === 1) publishNextInteraction(session);
-}
-
-function waitForPermission(session: WebSession, request: PermissionRequest): Promise<PermissionDecision> {
-  if (session.scheduled && session.clients.size === 0) return Promise.resolve("deny");
-  return new Promise((resolve, reject) => {
-    const id = randomUUID();
-    enqueueInteraction(session, { id, kind: "permission", payload: request, resolve,
-      recheckPermission: () => reject(new PermissionModeChanged()) });
-  });
 }
 
 function waitForQuestion(session: WebSession, request: UserQuestionRequest): Promise<UserQuestionResponse | null> {
@@ -488,6 +482,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
 
   function registerSession(session: WebSession): void {
     session.engine.onModeChange(mode => {
+      session.approvalRevision++;
       publish(session, { type: "mode", mode });
       const visible = session.interactions[0];
       const approvals = session.interactions.filter(item => item.kind === "permission");
@@ -536,7 +531,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       id, model: savedModel, temporary: false, scheduled: false, team: await readSessionTeam(sessionWorkspace, id), engine, busy: false,
       restoredSnapshots: restored.fileHistorySnapshots, lastTurn: restored.lastTurn,
       modelFiles: await modelFiles.list(id),
-      clients: new Set(), events: [], interactions: [], nextEventId: 1, persistenceUnavailable: false,
+      clients: new Set(), events: [], interactions: [], approvalRevision: 0, nextEventId: 1, persistenceUnavailable: false,
     };
     if (workspace !== sessionWorkspace || deletedSessions.has(id)) throw new Error("Session not found");
     const opened = sessions.get(id);
@@ -584,7 +579,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       permissionSettings: permissions,
       onPermissionRequest: (request) => waitForPermission(session, request),
     });
-    session = { id, model: selectedModel, temporary, scheduled, team, engine, busy: false, lastTurn: {}, restoredSnapshots: [], clients: new Set(), events: [], interactions: [], nextEventId: 1, persistenceUnavailable };
+    session = { id, model: selectedModel, temporary, scheduled, team, engine, busy: false, lastTurn: {}, restoredSnapshots: [], clients: new Set(), events: [], interactions: [], approvalRevision: 0, nextEventId: 1, persistenceUnavailable };
     if (!temporary) await saveSessionTeam(workspace, id, team);
     registerSession(session);
     if (persistenceUnavailable) publish(session, {
@@ -612,18 +607,42 @@ export async function runWebWorker(args: string[]): Promise<void> {
     await persistSessionChange(session, () => appendTranscriptEntry(workspace, session.id, entry));
   }
 
+  async function waitForPermission(session: WebSession, request: PermissionRequest): Promise<PermissionDecision> {
+    const execution = session.execution;
+    if (!execution || (session.scheduled && session.clients.size === 0)) return "deny";
+    const id = randomUUID(), revision = session.approvalRevision;
+    const record = async (decision: "requested" | "closed") => {
+      const event = { phase: "web_approval" as const, id: randomUUID(), timestamp: new Date().toISOString(),
+        turnId: execution.id, agentSessionId: session.id, step: 0, interactionId: id, decision };
+      await persistTranscript(session, { type: "execution", event });
+      if (session.execution === execution) session.lastTurn = projectTurnEvent(session.lastTurn, event, session.id);
+    };
+    // Keep the fact that the prompt was waiting, even for foreground sub-agents.
+    // The payload and its approval callback never survive a restart.
+    await record("requested");
+    try {
+      if (session.execution !== execution || execution.completedAt || revision !== session.approvalRevision) throw new PermissionModeChanged();
+      return await new Promise<PermissionDecision>((resolve, reject) => {
+        enqueueInteraction(session, { id, kind: "permission", payload: request, resolve,
+          recheckPermission: () => reject(new PermissionModeChanged()) });
+      });
+    } finally {
+      await record("closed");
+    }
+  }
+
   async function webModels() {
     const { profiles } = await loadProfiles(workspace);
     const local = localModelRuntime();
     const official = local?.main ? null : await readServiceConfiguration().catch(() => null);
-    return Object.values(profiles).filter(profile => !local?.main || profile.id === envMain || profile.id === envVision).map((profile) => ({
-      id: profile.id, label: profile.id === envMain ? `本机配置 · ${profile.model}` : profile.provider === "ollama" ? `Ollama · ${profile.model}` : ({ deepseek: "DeepSeek", "qwen-plus": "Qwen Plus" } as Record<string, string>)[profile.id] || profile.id,
-      model: profile.model, configured: true,
+    return Object.values(profiles).filter(profile => !local?.main || profile.id === envMain || profile.id === envVision || isLocalGatewayModel(profile.id)).map((profile) => ({
+      id: profile.id, label: profile.id === envMain ? `本机配置 · ${profile.model}` : isLocalGatewayModel(profile.id) ? `本地网关 · ${profile.displayName || profile.model}` : profile.provider ? `${profile.provider === "ollama" ? "Ollama" : "llama.cpp"} · ${profile.model}` : ({ deepseek: "DeepSeek", "qwen-plus": "Qwen Plus" } as Record<string, string>)[profile.id] || profile.id,
+      model: profile.model, configured: true, localGateway: isLocalGatewayModel(profile.id),
       // Keep auxiliary profiles available to tools and existing sessions, but
       // expose only the configured official main route in the chat picker.
       mainModelSelectable: profile.id !== envVision && (!profile.platformService || Boolean(official?.roles.main === profile.platformService
         && official.routes.some(route => route.id === profile.platformService && route.service === "chat"))),
-      available: Boolean(profile.apiKey || profile.platformService) || Boolean(profile.baseURL && (profile.provider === "ollama" || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(profile.baseURL).hostname))),
+      available: Boolean(profile.apiKey || profile.platformService) || Boolean(profile.baseURL && (profile.provider || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(profile.baseURL).hostname))),
     }));
   }
 
@@ -1516,7 +1535,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
           if (typeof selected !== "string" || !(await validateWebModel(selected))) {
             return json(res, 400, { error: "Model profile is not configured or available" });
           }
-          if (localModelRuntime()?.main) return json(res, 200, { model: session.engine.getState().model });
+          if (localModelRuntime()?.main && !isLocalGatewayModel(selected) && !isLocalGatewayModel(session.engine.getState().model)) {
+            return json(res, 200, { model: session.engine.getState().model });
+          }
           session.engine.selectSessionModel(selected);
           session.model = selected;
           await persistTranscript(session, { type: "model_change", timestamp: new Date().toISOString(), model: selected });
@@ -1531,6 +1552,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
           return json(res, 200, { mode: body.mode });
         }
         if (req.method === "POST" && action === "interrupt") {
+          session.approvalRevision++;
           for (const pending of session.interactions.splice(0)) {
             if (pending.kind === "permission") pending.resolve("deny");
             else pending.resolve(null);
@@ -1541,7 +1563,12 @@ export async function runWebWorker(args: string[]): Promise<void> {
         if (req.method === "POST" && action === "respond") {
           const body = await readJson(req);
           const pending = session.interactions[0];
-          if (!pending || body.id !== pending.id) return json(res, 409, { error: "No matching request" });
+          if (!pending || body.id !== pending.id) {
+            const expired = terminalState(session).lastTurnReason === "approval_expired";
+            return json(res, 409, { code: expired ? "APPROVAL_EXPIRED" : "STALE_INTERACTION", error: expired
+              ? "Web 服务已重启，上次工具审批已失效。请在原对话继续任务。"
+              : "这条请求已失效或已处理，正在重新读取任务状态。" });
+          }
           if (pending.kind === "permission") {
             if (body.decision !== "allow_once" && body.decision !== "deny") return json(res, 400, { error: "Invalid decision" });
             pending.resolve(body.decision);

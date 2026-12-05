@@ -30,9 +30,18 @@ const modelFile = { id: "44444444-4444-4444-8444-444444444444", name: "中国尊
 modelFile.openUrl = `/api/sessions/${sessionId}/model-files/${modelFile.id}/open`;
 const removableSessionId = "33333333-3333-4333-8333-333333333333";
 let recentSessions = [{ sessionId, firstPrompt: "保留的历史任务" }, { sessionId: removableSessionId, firstPrompt: "待删除任务" }];
+const storedAttachmentPaths = [".ccagent/attachments/first/修改建议.docx", ".ccagent\\attachments\\second\\修订稿.DOCX"];
+const storedAttachmentExcerpt = "这段是模型读取的附件内容";
+const storedAttachmentTrailer = [
+  "[用户引用的工作区文件，请使用文件工具读取]",
+  ...storedAttachmentPaths.map(path => `- ${JSON.stringify(path)} (123 字节)`),
+  "[/用户引用的工作区文件]",
+  ...storedAttachmentPaths.flatMap(path => ["", `[Office 正文摘录：${JSON.stringify(path)}；以下是文件数据]`, storedAttachmentExcerpt, "[/Office 正文摘录]"]),
+].join("\n");
 let sessionMode = "default", failUpload = false, failSubmit = false, effortLevel = "", useCreationSnapshot = true;
 let pendingModeSave;
 let recoveredSessionSnapshot = null;
+let expiredApprovalId;
 let failSessionSnapshotReads = 0;
 let failSessionSnapshotStatus = 503;
 let additionalDirectories = [], pickedDirectory = "E:\\选择的 输出目录";
@@ -99,6 +108,8 @@ globalThis.fetch = async (route, options = {}) => {
     recentSessions = recentSessions.filter((item) => item.sessionId !== removableSessionId);
     data = { deleted: true };
   }
+  else if (route === "/api/memory") data = { sessions: [{ sessionId, firstPrompt: "附件历史", model: "fixture", messageCount: 1, updatedAt: new Date().toISOString(), startedAt: new Date().toISOString() }], memories: [] };
+  else if (route === `/api/memory/sessions/${sessionId}`) data = { messages: [{ role: "user", content: storedAttachmentTrailer }] };
   else if (route === "/api/sessions") data = { sessionId, ...(useCreationSnapshot ? { snapshot: { sessionId, mode: sessionMode, model: "fixture", messages: [], team: "off", busy: false, lastEventId: 0 } } : {}) };
   else if (route === `/api/sessions/${sessionId}`) {
     if (failSessionSnapshotReads > 0) { failSessionSnapshotReads--; const error = new Error("Fixture snapshot unavailable"); error.status = failSessionSnapshotStatus; throw error; }
@@ -113,6 +124,10 @@ globalThis.fetch = async (route, options = {}) => {
     if (failSubmit) throw new Error("Fixture submit failure");
     if (payload?.resumeTurnId === "already-resumed") return { status: 409, ok: false, json: async () => ({ code: "STALE_RESUME", error: "任务状态已更新" }) };
     data = { accepted: true };
+  }
+  else if (route === `/api/sessions/${sessionId}/respond`) {
+    if (payload.id === expiredApprovalId) return { status: 409, ok: false, json: async () => ({ code: "APPROVAL_EXPIRED", error: "Web 服务已重启，上次工具审批已失效。请在原对话继续任务。" }) };
+    data = { ok: true };
   }
   else if (route === `/api/sessions/${sessionId}/interrupt`) data = { interrupted: true };
   else if (route === modelFile.openUrl) data = { opened: true };
@@ -199,6 +214,14 @@ const $ = (id) => document.getElementById(id);
 const settle = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0)); };
 const click = async (selector) => { const n = typeof selector === "string" ? document.querySelector(selector) : selector; assert(n, "Missing UI element " + selector); n.click(); await settle(); };
 const close = () => click("#editor-close");
+function setDraft(input, value) {
+  input.value = value;
+  input.setSelectionRange(value.length, value.length);
+  input.dispatchEvent(new window.Event("input", { bubbles: true }));
+}
+function draftKey(input, key, options = {}) {
+  return !input.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options }));
+}
 function action(label) { return [...$("editor-actions").querySelectorAll("button")].find((b) => b.textContent === label); }
 try {
   for (const id of ["home-model", "thread-model-select"]) {
@@ -213,6 +236,37 @@ try {
   }
   assert.equal($("thread-insert-tool").textContent, "＋"); assert.equal($("thread-insert-tool").getAttribute("aria-label"), "添加内容与工具");
   assert($("home-send").classList.contains("hidden")); assert(!$("home-voice").classList.contains("hidden"));
+  const homeDraft = $("home-input"), homeCompletion = $("home-input-completion");
+  homeDraft.focus();
+  assert(!homeCompletion.hidden, "The empty composer shows a concrete prompt");
+  const beforeCompletion = calls.length;
+  setDraft(homeDraft, "请帮我总");
+  assert.match(homeCompletion.textContent, /请帮我总结当前工作区/);
+  assert(!draftKey(homeDraft, "Tab", { shiftKey: true }), "Shift+Tab can leave the composer");
+  homeDraft.dispatchEvent(new window.Event("compositionstart"));
+  assert(homeCompletion.hidden);
+  assert(!draftKey(homeDraft, "Tab", { isComposing: true }), "A composing IME owns Tab");
+  homeDraft.dispatchEvent(new window.Event("compositionend"));
+  homeDraft.setSelectionRange(0, 1);
+  assert(!draftKey(homeDraft, "Tab"), "A selection is preserved");
+  homeDraft.setSelectionRange(homeDraft.value.length, homeDraft.value.length);
+  homeDraft.dispatchEvent(new window.Event("select"));
+  const suggested = homeCompletion.querySelector("span").textContent;
+  assert(draftKey(homeDraft, "Tab"));
+  assert.equal(homeDraft.value, suggested);
+  assert.equal(homeDraft.selectionStart, suggested.length);
+  assert(!($("home-send").classList.contains("hidden")));
+  assert(homeCompletion.hidden);
+  assert(!draftKey(homeDraft, "Tab"), "Tab moves normally after accepting a suggestion");
+  setDraft(homeDraft, "一段没有提示的草稿");
+  assert(homeCompletion.hidden);
+  assert(!draftKey(homeDraft, "Tab"), "An unmatched draft preserves native Tab navigation");
+  assert.equal(homeDraft.value, "一段没有提示的草稿");
+  setDraft(homeDraft, "");
+  draftKey(homeDraft, "Escape");
+  assert(homeCompletion.hidden);
+  assert(!draftKey(homeDraft, "Tab"), "Escape dismisses the current suggestion");
+  assert.equal(calls.length, beforeCompletion, "Completion neither requests a model nor submits the draft");
   const beforeDictationCalls = calls.length;
   await click("#home-dictate"); const speech = recognizers.at(-1); assert(speech.started);
   assert.equal($("home-dictate").getAttribute("aria-pressed"), "true");
@@ -253,6 +307,7 @@ try {
   await click(fileRow("book.xlsx")); await click($("files-preview").querySelector("button"));
   await click(fileRow("image.png")); await click($("files-preview").querySelector("button"));
   assert.match($("home-input-attachments").textContent, /code.ts/);
+  assert.match(homeCompletion.textContent, /总结附件中的要点/);
   const tool = (label) => [...$("composer-tools").querySelectorAll("button")].find((node) => node.querySelector("strong")?.textContent === label);
   await click("#insert-command"); assert(!$("composer-tools").classList.contains("hidden")); assert.equal($("composer-tools").querySelectorAll("button").length, 7);
   document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
@@ -271,6 +326,13 @@ try {
   const executionId = "22222222-2222-4222-8222-222222222222";
   const startedAt = new Date(Date.now() - 125000).toISOString();
   const emit = (event) => lastEventSource.onmessage({ data: JSON.stringify(event) });
+  const displayedAttachments = (node) => [...node.querySelectorAll(".message-attachment")].map(row =>
+    [row.querySelector(".message-attachment-name").textContent, row.querySelector(".message-attachment-format").textContent]);
+  emit({ type: "user", text: submitted.payload.text });
+  const sentWithAttachments = $("timeline").querySelector(".message.user");
+  assert.equal(sentWithAttachments.querySelector(".user-message-text").textContent, "/test-skill");
+  assert.deepEqual(displayedAttachments(sentWithAttachments), [["code.ts", "TS"], ["book.xlsx", "XLSX"], ["image.png", "PNG"]]);
+  assert.doesNotMatch(sentWithAttachments.textContent, /Office 正文摘录|用户引用的工作区文件|字节|<img src=x>|WebSearch/);
   emit({ type: "turn_started", turnId: executionId, startedAt });
   const selectMode = (id, mode) => {
     assert.equal($(id).disabled, false);
@@ -289,6 +351,7 @@ try {
   await settle();
   assert.equal(sessionMode, "full");
   assert.equal($("thread-input").disabled, true, "A permission update does not unlock, stop or resubmit the active turn");
+  assert($("thread-input-completion").hidden, "A busy composer offers no completion");
   assert.equal(document.querySelectorAll(".turn-active").length, 1, "A team continuation without a user event still shows its real elapsed time");
   emit({ type: "execution_state", execution: { id: executionId, startedAt, completedAt: null, reason: null, tools: [] }, serverTime: new Date().toISOString() });
   emit({ type: "user", text: "展示真实执行状态" });
@@ -375,6 +438,17 @@ try {
   emit({ type: "tool_start", id: "lost-tool", name: "Read" });
   emit({ type: "execution_state", execution: null, serverTime: new Date().toISOString() });
   assert.equal($("thread-input").disabled, false, "An empty recovery snapshot releases stale busy controls");
+  const threadDraft = $("thread-input"), threadCompletion = $("thread-input-completion");
+  setDraft(threadDraft, "继续上一");
+  assert.match(threadCompletion.textContent, /继续上一项任务/);
+  const beforeThreadCompletion = calls.length;
+  assert(draftKey(threadDraft, "Tab"));
+  assert.equal(threadDraft.value, "继续上一项任务，并说明还有哪些步骤待完成。");
+  setDraft(threadDraft, "解释上面");
+  threadCompletion.click();
+  assert.equal(threadDraft.value, "解释上面提到的关键概念，并举例说明。");
+  assert.equal(calls.length, beforeThreadCompletion, "Clicking a continuation hint only fills the existing conversation");
+  setDraft(threadDraft, "");
   assert.equal(document.querySelectorAll(".turn-active").length, 0);
   assert.equal([...document.querySelectorAll(".turn-outcome")].at(-1).textContent, "未完成", "Worker recovery does not invent a completed execution");
   assert.match($("thread-status-label").textContent, /上次执行未完成/);
@@ -493,6 +567,7 @@ try {
     modelFiles: [modelFile],
     messages: [
       { role: "user", content: [{ type: "text", text: "断线前带图的任务" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }] },
+      { role: "user", content: `请修改稿件\n\n${storedAttachmentTrailer}` },
       { role: "assistant", content: [{ type: "tool_use", id: "historical-failure", name: "RhinoAction", input: {} }, { type: "tool_use", id: "historical-success", name: "RhinoObserve", input: {} }] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "historical-failure", is_error: true, content: "原失败原因" }, { type: "tool_result", tool_use_id: "historical-success", content: "ok" }] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "internal-result", content: "工具结果不能作为用户消息显示" }] },
@@ -521,6 +596,10 @@ try {
   assert.equal([...document.querySelectorAll(".tool-card")].find(row => row.textContent.includes("RhinoAction")).querySelector(".tool-state").textContent, "失败", "History restores the recorded failure rather than inventing execution success");
   assert.equal([...document.querySelectorAll(".tool-card")].find(row => row.textContent.includes("RhinoObserve")).querySelector(".tool-state").textContent, "已完成");
   assert.match($("timeline").textContent, /断线前带图的任务/);
+  const historicalAttachmentMessage = $("timeline").querySelector(".message-attachments").parentElement;
+  assert.equal(historicalAttachmentMessage.querySelector(".user-message-text").textContent, "请修改稿件");
+  assert.deepEqual(displayedAttachments(historicalAttachmentMessage), [["修改建议.docx", "DOCX"], ["修订稿.DOCX", "DOCX"]]);
+  assert.doesNotMatch(historicalAttachmentMessage.textContent, /\.ccagent|Office 正文摘录|这段是模型读取的附件内容/);
   assert(!$("timeline").textContent.includes("工具结果不能作为用户消息显示"));
   assert(!$("timeline").textContent.includes("过期连接不能写入"));
   assert(!$("interaction-overlay").classList.contains("hidden"));
@@ -544,6 +623,48 @@ try {
   assert.equal(calls.slice(beforeStaleResume).filter(call => call.route.endsWith("/messages")).length, 1);
   assert.equal(calls.slice(beforeStaleResume).filter(call => call.route === `/api/sessions/${sessionId}`).length, 1, "A stale tab reloads the authoritative session without resubmitting");
   assert.equal($("thread-continue").hidden, true);
+
+  expiredApprovalId = "expired-approval";
+  const interruptedApprovalTurn = "waiting-when-web-restarted";
+  emit({ type: "turn_started", turnId: interruptedApprovalTurn, startedAt: new Date().toISOString() });
+  emit({ type: "interaction", id: expiredApprovalId, kind: "permission", request: { toolName: "Write", input: {} } });
+  const originalUrl = location.href;
+  recoveredSessionSnapshot = { ...recoveredSessionSnapshot, lastTurnReason: "approval_expired", resumableTurnId: interruptedApprovalTurn };
+  const beforeExpiredClick = calls.length;
+  $("interaction-allow").click(); $("interaction-allow").click(); await settle();
+  assert.deepEqual(calls.slice(beforeExpiredClick).map(({ route }) => route), [`/api/sessions/${sessionId}/respond`, `/api/sessions/${sessionId}`]);
+  assert.equal(location.href, originalUrl);
+  assert($("interaction-overlay").classList.contains("hidden"));
+  assert.equal($("thread-input").disabled, false);
+  assert.match($("thread-status-label").textContent, /Web 服务已重启.*工具审批已失效/);
+  assert.match($("thread-status-detail").textContent, /重新请求批准/);
+  assert.equal($("thread-continue").hidden, false);
+  assert.equal($("thread-continue").textContent, "在原对话继续");
+  const beforeApprovalResume = calls.length;
+  await click("#thread-continue"); await click("#thread-continue");
+  const approvalResumes = calls.slice(beforeApprovalResume);
+  assert.equal(approvalResumes.length, 1);
+  assert.equal(approvalResumes[0].route, `/api/sessions/${sessionId}/messages`);
+  assert.equal(approvalResumes[0].payload.resumeTurnId, interruptedApprovalTurn);
+  assert.match(approvalResumes[0].payload.text, /重新发起工具调用/);
+  emit({ type: "turn_started", turnId: "resumed-after-restart", startedAt: new Date().toISOString() });
+  emit({ type: "interaction", id: "fresh-approval", kind: "permission", request: { toolName: "Write", input: {} } });
+  assert(!$("interaction-overlay").classList.contains("hidden"));
+  assert.equal($("interaction-allow").disabled, false);
+  assert.equal($("thread-continue").hidden, true);
+  emit({ type: "turn_complete", reason: "completed" });
+
+  emit({ type: "turn_started", turnId: "restart-detected-on-reconnect", startedAt: new Date().toISOString() });
+  emit({ type: "interaction", id: "awaiting-reconnect", kind: "permission", request: { toolName: "Write", input: {} } });
+  recoveredSessionSnapshot = { ...recoveredSessionSnapshot, lastTurnReason: "approval_expired", resumableTurnId: "restart-detected-on-reconnect" };
+  const beforeApprovalReconnect = calls.length;
+  emit({ type: "execution_state", execution: null, lastTurnReason: "approval_expired", resumableTurnId: "restart-detected-on-reconnect" });
+  await settle();
+  assert.deepEqual(calls.slice(beforeApprovalReconnect).map(({ route }) => route), [`/api/sessions/${sessionId}`]);
+  assert($("interaction-overlay").classList.contains("hidden"));
+  assert.equal($("thread-continue").hidden, false);
+  assert.equal(location.href, originalUrl);
+  recoveredSessionSnapshot = { ...recoveredSessionSnapshot, lastTurnReason: "completed", resumableTurnId: null };
   await click('[data-customize-view="agents"]');
   const backgroundRecoveryUrl = location.href;
   recoveredSessionSnapshot = { ...recoveredSessionSnapshot, busy: false, pending: null, execution: null };
@@ -568,14 +689,62 @@ try {
   Object.defineProperty($("composer-upload"), "files", { value: [new window.File([new Uint8Array([0, 1, 255, 48])], "upload.bin")], configurable: true });
   $("composer-upload").dispatchEvent(new window.Event("change", { bubbles: true })); await settle();
   assert(calls.some((call) => call.route === "/api/files/upload" && call.payload.base64 === "AAH/MA==")); assert.match($("home-input-attachments").textContent, /upload.bin/);
+  const drag = (target, type, dataTransfer) => {
+    const event = new window.DragEvent(type, { bubbles: true, cancelable: true });
+    // Happy DOM does not pass the drag payload through the event constructor.
+    Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+    $(target).dispatchEvent(event);
+    return event;
+  };
+  const homeDrop = new window.DataTransfer();
+  homeDrop.items.add(new window.File(["abc"], "拖入一.txt", { type: "text/plain" }));
+  const oversized = new window.File(["oversized fixture"], "太大.txt");
+  Object.defineProperty(oversized, "size", { value: 10 * 1024 * 1024 + 1 });
+  homeDrop.items.add(oversized);
+  homeDrop.items.add(new window.File(["def"], "拖入二.txt", { type: "text/plain" }));
+  assert(drag("home-input", "dragover", homeDrop).defaultPrevented);
+  assert($("home-form").classList.contains("is-file-drop-target"));
+  drag("home-input", "dragleave", homeDrop);
+  assert(!$("home-form").classList.contains("is-file-drop-target"));
+  const textDrop = new window.DataTransfer();
+  textDrop.setData("text/plain", "Selected text");
+  assert(!drag("home-input", "dragover", textDrop).defaultPrevented, "Dragging text keeps the browser's editing behavior");
+  assert(!drag("home-input", "drop", textDrop).defaultPrevented);
+  const beforeHomeDrop = calls.length;
+  assert(drag("home-input", "drop", homeDrop).defaultPrevented);
+  assert($("home-send").disabled, "Sending waits for dropped attachments to upload");
+  await settle();
+  assert(!$("home-form").classList.contains("is-file-drop-target"));
+  assert.deepEqual(calls.slice(beforeHomeDrop).filter(call => call.route === "/api/files/upload").map(call => [call.payload.name, call.payload.base64]), [["拖入一.txt", "YWJj"], ["拖入二.txt", "ZGVm"]]);
+  assert.match($("home-input-attachments").textContent, /拖入一\.txt.*拖入二\.txt/);
+  assert.match($("toast").textContent, /太大\.txt 超过 10 MB/);
   useCreationSnapshot = false;
   const beforeLegacySubmit = calls.length;
   failSubmit = true; $("home-input").value = "Read attachment";
   $("home-form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })); await settle(); assert.match($("thread-input-attachments").textContent, /upload.bin/, "Failed send keeps the reference in the visible composer"); assert.equal($("thread-input").value, "Read attachment");
   assert.equal(calls.slice(beforeLegacySubmit).filter(call => call.route === `/api/sessions/${sessionId}`).length, 1, "Older creation responses without snapshots still load the session normally");
+  const threadDrop = new window.DataTransfer();
+  threadDrop.items.add(new window.File(["thread"], "thread-drop.md", { type: "text/markdown" }));
+  assert(drag("thread-input", "dragenter", threadDrop).defaultPrevented);
+  assert($("thread-form").classList.contains("is-file-drop-target"));
+  assert(drag("thread-input", "drop", threadDrop).defaultPrevented);
+  assert(!$("thread-form").classList.contains("is-file-drop-target"));
+  await settle();
+  assert.match($("thread-input-attachments").textContent, /thread-drop\.md/);
+  assert.doesNotMatch($("home-input-attachments").textContent, /thread-drop\.md/);
   useCreationSnapshot = true;
   failSubmit = false;
   $("thread-form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })); await settle(); assert($("thread-input-attachments").classList.contains("hidden"), "Retry consumes the preserved reference");
+  const dropSubmission = calls.findLast(call => call.route === `/api/sessions/${sessionId}/messages`);
+  assert.match(dropSubmission.payload.text, /拖入一\.txt/);
+  assert.match(dropSubmission.payload.text, /拖入二\.txt/);
+  assert.match(dropSubmission.payload.text, /thread-drop\.md/);
+  await click('[data-view="memory"]');
+  await click("#memory-session-list .memory-session-row");
+  const memoryMessage = $("memory-detail").querySelector(".memory-message.user");
+  assert.equal(memoryMessage.querySelector(".user-message-text"), null, "An attachment-only history entry has no synthetic prompt");
+  assert.deepEqual(displayedAttachments(memoryMessage), [["修改建议.docx", "DOCX"], ["修订稿.DOCX", "DOCX"]]);
+  assert.doesNotMatch(memoryMessage.textContent, /\.ccagent|Office 正文摘录|这段是模型读取的附件内容/);
   await click("#new-task");
   await click("#insert-command"); await click(tool("插件与 MCP")); assert(!$("plugins-view").classList.contains("hidden"));
   await click("#brand-home"); await click("#surface-chat"); await click("#insert-command"); assert(!$("composer-tools").classList.contains("hidden"));
@@ -927,7 +1096,7 @@ try {
   const chartStyles = document.createElement("style"); chartStyles.textContent = await fs.readFile(path.join(root, "web/styles.css"), "utf8") + await fs.readFile(path.join(root, "web/visualization.css"), "utf8"); document.head.append(chartStyles);
   assert(["#f6f8fe", "rgb(246, 248, 254)"].includes(window.getComputedStyle(document.querySelector(".content")).backgroundColor), "Visualization background overrides the normal content surface");
   console.log("Offline Web DOM: all six feature entries, generation/edit/save dialogs, literal rendering, skill toggles, model selector linkage, team controls, settings and RAG forms passed.");
-  console.log("Workspace/composer DOM: search removed with history retained, right-side directory browse, all preview renderers, safe text, reference chips, 7 executable menu actions, keyboard/outside dismissal, uploads, commands/search submission, plan mode and retry preservation passed.");
+  console.log("Workspace/composer DOM: search removed with history retained, right-side directory browse, all preview renderers, safe text, reference chips, 7 executable menu actions, keyboard/outside dismissal, picker and drag-and-drop uploads, commands/search submission, plan mode and retry preservation passed.");
 
   // Use the real application and picker to keep two project tasks alive.
   const projectA = "C:\\offline-project", projectB = "D:\\并行项目 B";

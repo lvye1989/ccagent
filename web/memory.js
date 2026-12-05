@@ -1,3 +1,5 @@
+import { appendUserMessageContent } from "./composer-tools.js";
+
 export function createMemoryUI({ api, toast, onDelete }) {
   const $ = (id) => document.getElementById(id);
   const state = { sessions: [], memories: [], selected: null };
@@ -86,8 +88,13 @@ export function createMemoryUI({ api, toast, onDelete }) {
         if (!text.trim()) continue;
         const row = document.createElement("div"); row.className = `memory-message ${message.role}`;
         const label = document.createElement("strong"); label.textContent = message.role === "user" ? "你" : "CCAGENT";
-        const body = document.createElement("p"); body.textContent = text;
-        row.append(label, body); transcript.append(row);
+        row.append(label);
+        if (message.role === "user") appendUserMessageContent(row, text);
+        else {
+          const body = document.createElement("p"); body.textContent = text;
+          row.append(body);
+        }
+        transcript.append(row);
       }
       if (!transcript.childElementCount) transcript.textContent = "这条聊天尚无消息。";
     } catch (error) { transcript.textContent = error.message; }

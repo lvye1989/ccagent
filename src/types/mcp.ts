@@ -45,6 +45,8 @@ export interface McpHTTPServerConfig {
   type: "http";
   url: string;
   headers?: Record<string, string>;
+  /** Set to false to reject HTTP redirects before sending MCP traffic to another endpoint. */
+  followRedirects?: boolean;
   /** Explicit browser OAuth for a registered MCP client; credentials remain environment-backed. */
   oauth?: McpOAuthConfig;
   /** Connection/initialize timeout (1000–600000 ms). Overrides MCP_CONNECT_TIMEOUT. */

@@ -22,12 +22,16 @@ export const COMPACT_MAX_OUTPUT_TOKENS = 20_000;
 export const MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3;
 export const DEFAULT_MAX_TOKENS = CAPPED_DEFAULT_MAX_TOKENS;
 
-export function requestOutputTokens(profile: { maxTokens?: number; platformService?: string; environmentModel?: boolean }, requested?: number): number {
-  if (profile.platformService || (profile.environmentModel && profile.maxTokens !== undefined)) {
-    const limit = profile.maxTokens ?? DEFAULT_MAX_TOKENS;
-    return Math.min(limit, requested ?? limit);
-  }
-  return profile.maxTokens ?? requested ?? DEFAULT_MAX_TOKENS;
+export function requestOutputTokens(
+  profile: { maxTokens?: number; platformService?: string; environmentModel?: boolean },
+  requested?: number,
+  contextOutputLimit?: number,
+): number {
+  const limit = profile.maxTokens ?? DEFAULT_MAX_TOKENS;
+  const desired = profile.platformService || (profile.environmentModel && profile.maxTokens !== undefined)
+    ? Math.min(limit, requested ?? limit)
+    : profile.maxTokens ?? requested ?? DEFAULT_MAX_TOKENS;
+  return contextOutputLimit === undefined ? desired : Math.min(desired, contextOutputLimit);
 }
 
 // ─── Client Singleton ──────────────────────────────────────────────

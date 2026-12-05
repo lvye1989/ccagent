@@ -4,7 +4,8 @@ function node(tag, className = "", value = "") {
   const element = document.createElement(tag); element.className = className; element.textContent = value; return element;
 }
 const statusLabels = { available: "未安装", connected: "已连接", degraded: "工具加载异常", pending: "连接中", failed: "连接失败", disabled: "已断开", conflict: "配置已变更" };
-const connectionOnlyApps = ["canva", "figma", "autocad", "ssh-node"];
+const connectionOnlyApps = ["canva", "figma", "autocad", "ssh-node", "obsidian"];
+const discoveryOnlyApps = ["figma", "autocad", "obsidian"];
 function status(app) {
   if (connectionOnlyApps.includes(app.id) && app.state === "available") return app.auth === "local" ? "未配置" : "未连接";
   if (app.auth === "oauth" && app.state === "pending") return "待授权 / 连接中";
@@ -86,7 +87,7 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
         if (app.id === "comfyui") comfyTest = undefined;
         if (app.id === "sketchup") sketchupTest = undefined;
         show(state.apps.find((item) => item.id === app.id));
-        toast(app.auth === "local" ? ["figma", "autocad"].includes(app.id) ? `已添加 ${app.name} MCP 配置；请准备本机运行环境后重新检测连接。` : `已添加本机 MCP 配置；请点击‘测试连接’检查 ${app.name} 是否可用。` : ["google", "oauth"].includes(app.auth) ? "已添加 MCP 配置；请点击‘授权连接’，在浏览器中完成授权。" : "已添加 MCP 配置，正在检测连接。");
+        toast(app.auth === "local" ? discoveryOnlyApps.includes(app.id) ? `已添加 ${app.name} MCP 配置；请准备本机运行环境后重新检测连接。` : `已添加本机 MCP 配置；请点击‘测试连接’检查 ${app.name} 是否可用。` : ["google", "oauth"].includes(app.auth) ? "已添加 MCP 配置；请点击‘授权连接’，在浏览器中完成授权。" : "已添加 MCP 配置，正在检测连接。");
       } else { if (app.id === "photoshop") photoshopTest = undefined; if (app.id === "comfyui") comfyTest = undefined; if (app.id === "sketchup") sketchupTest = undefined; closeDialog(); toast(`${app.name} 已卸载。${app.auth === "local" ? "本机应用和工作文件保留。" : "远端资料保留。"}`); }
     } catch (error) { toast(error.message); }
     finally { state.loading = false; for (const button of buttons) button.disabled = false; }
@@ -348,6 +349,10 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
             body.append(node("p", "", "将移除当前账号中的 SSH Node 应用入口和 MCP 配置。节点和凭据继续由本机 SSH Node 管理。"));
             return;
           }
+          if (app.id === "obsidian") {
+            body.append(node("p", "", "将移除当前账号的 Obsidian MCP 配置和已保存的 API Key。"));
+            return;
+          }
           body.append(node("p", "", app.id === "sketchup" ? "将移除当前账号中的应用入口和 MCP 配置。本机 SketchUp、模型文件和已安装的 RBZ 扩展会保留；如需移除原生扩展，请在 SketchUp 扩展管理器中操作。" : app.id === "comfyui" ? "将移除当前账号中的应用入口和 MCP 配置。本机 ComfyUI、模型和工作流会保留。" : app.id === "autocad" ? "将移除当前账号中的应用入口和 MCP 配置。本机 AutoCAD、MCP 程序及 DWG / DXF 图纸会保留。" : app.id === "figma" ? "将移除当前账号中的应用入口和 MCP 配置。本机 Figma、设计文件及桌面版 MCP 设置会保留。" : app.auth === "local" ? "将移除当前账号中的应用入口和 MCP 配置。本机 Photoshop、已有文档和导出的测试文件会保留。" : "将移除当前账号中的应用入口、MCP 配置和专用令牌。远端资料不会删除；第三方授权可在对应平台的账号设置中撤销。"));
         }, [{ label: "取消", onClick: () => show(app) }, { label: "确认卸载", className: "danger", onClick: () => mutate(app, "uninstall") }]) },
       ]), { label: "完成", onClick: closeDialog },
@@ -358,6 +363,7 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
       if (app.id === "canva" && ((!app.oauthConfigured && (!credentials.clientId || !credentials.clientSecret)) || (!!credentials.clientId !== !!credentials.clientSecret))) return toast("请同时填写 Canva 客户端 ID 和客户端密钥。");
       if (app.id === "canva" && !credentials.redirectUri) return toast("请填写 Canva OAuth 回调地址。");
       if (app.id === "figma" && !figmaLocalUrl(credentials.localUrl)) return toast("请填写本机 Figma MCP 地址，例如 http://127.0.0.1:3845/mcp。");
+      if (app.id === "obsidian" && (!credentials.localUrl || !credentials.token)) return toast("请填写本机 Obsidian MCP 地址和 API Key。");
       if (app.id === "autocad" && !credentials.workingDirectory) return toast("请填写专用 CAD 工作目录的绝对路径。");
       if (app.id === "autocad" && credentials.progId && !/^AutoCAD\.Application\.\d+(?:\.\d+)?$/.test(credentials.progId)) return toast("请填写有效的 AutoCAD COM 标识，例如 AutoCAD.Application.25。");
       if (app.id === "comfyui" && !credentials.localUrl) return toast("请填写本机 ComfyUI 地址。");
@@ -378,7 +384,9 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
       if (app.id === "autocad") body.append(node("p", "app-connection-note", "使用社区 AutoCAD MCP，需要本机 Windows、AutoCAD 和 MCP 运行环境。所有图纸操作请使用专用工作目录；请先用副本验证。添加入口不会安装 AutoCAD，也不会自动执行图纸命令。"));
       if (app.installed) {
         body.append(node("p", "", `连接状态：${status(app)} · 可用工具：${app.tools}`));
-        if (app.state === "failed" || app.state === "degraded") body.append(node("p", "app-connection-note", app.id === "ssh-node" ? "请在运行 CCAGENT 的电脑上检查 SSH Node 安装与 MCP 接入配置，然后重新检测。" : app.auth === "local" ? ["autocad", "figma"].includes(app.id) ? `请检查 ${app.name} 与 MCP 运行环境、本机地址或程序路径及当前账号访问权限，再重新检测。MCP 已连接表示工具服务可用，实际操作结果将在对话中反馈。` : `请检查本机 MCP 是否已准备就绪、${app.name} 是否正在运行，再重新检测；MCP 连接与实机测试会分别显示结果。` : app.auth === "oauth" ? "请点击‘授权连接’并在浏览器中完成授权；若仍无法连接，请检查平台账号权限和网络后重新检测。" : app.auth === "google" ? "请完成浏览器授权。若仍无法连接，请检查 Google 客户端、组织权限或网络后重新检测。" : "请检查令牌权限和网络；如需更换令牌，可卸载后重新连接。"));
+        if (app.id === "obsidian" && ["failed", "degraded"].includes(app.state)) {
+          body.append(node("p", "app-connection-note", "请检查 Obsidian 是否已打开目标库、社区插件的服务地址及 API Key，然后重新检测。更换地址或密钥可卸载后重新添加。"));
+        } else if (app.state === "failed" || app.state === "degraded") body.append(node("p", "app-connection-note", app.id === "ssh-node" ? "请在运行 CCAGENT 的电脑上检查 SSH Node 安装与 MCP 接入配置，然后重新检测。" : app.auth === "local" ? ["autocad", "figma"].includes(app.id) ? `请检查 ${app.name} 与 MCP 运行环境、本机地址或程序路径及当前账号访问权限，再重新检测。MCP 已连接表示工具服务可用，实际操作结果将在对话中反馈。` : `请检查本机 MCP 是否已准备就绪、${app.name} 是否正在运行，再重新检测；MCP 连接与实机测试会分别显示结果。` : app.auth === "oauth" ? "请点击‘授权连接’并在浏览器中完成授权；若仍无法连接，请检查平台账号权限和网络后重新检测。" : app.auth === "google" ? "请完成浏览器授权。若仍无法连接，请检查 Google 客户端、组织权限或网络后重新检测。" : "请检查令牌权限和网络；如需更换令牌，可卸载后重新连接。"));
         if (app.state === "conflict") body.append(node("p", "app-connection-note", "配置已由其他设置修改或覆盖。请前往 MCP 服务检查，避免删除其他配置。"));
         if (app.id === "photoshop" && app.state !== "conflict") photoshopTesting(body, app);
         if (app.id === "comfyui" && app.state !== "conflict") comfyTesting(body, app);
@@ -396,6 +404,10 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
         }
         else if (app.auth === "token") input(body, "token", app.tokenLabel);
         else if (app.id === "figma") input(body, "localUrl", "本机 Figma MCP 地址", false, "text", "http://127.0.0.1:3845/mcp");
+        else if (app.id === "obsidian") {
+          input(body, "localUrl", "本机 Obsidian MCP 地址", false, "text", app.mcpUrl);
+          input(body, "token", app.tokenLabel);
+        }
         else if (app.id === "autocad") {
           input(body, "workingDirectory", "专用 CAD 工作目录绝对路径", false, "text");
           input(body, "progId", "AutoCAD COM 标识", true, "text", "AutoCAD.Application.25");
@@ -414,7 +426,7 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
           input(body, "mcpExecutable", "已安装的 sketchup-mcp2 可执行文件绝对路径", true, "text");
           body.append(node("p", "app-credential-hint", "留空 MCP 路径时优先复用本机已安装的专用运行环境，否则使用 uvx 运行 sketchup-mcp2 0.4.0。使用 uvx 需要已安装 uv 和 Python 3.10 以上，首次连接可能下载 MCP 工具。端口默认为 9876，可填写已安装的 sketchup-mcp2.exe 绝对路径。安装此入口不会自动安装 SketchUp 的 RBZ 扩展。"));
         }
-        body.append(node("p", "app-credential-hint", app.id === "ssh-node" ? "连接配置将保存到当前账号。测试连接可确认 CCAGENT 能调用本机 SSH Node。" : app.auth === "local" ? ["figma", "autocad"].includes(app.id) ? "添加入口会在当前账号中登记本机 MCP 服务；桌面软件和 MCP 运行环境需按项目说明另行准备。工具调用继续遵循当前权限设置。" : "安装会在当前账号中登记本机 MCP 服务。工具调用继续遵循当前权限设置；安装完成后可单独执行实机测试。" : app.auth === "oauth" ? "授权由对应平台确认，连接配置和客户端凭据保存在当前账号的本机私有配置目录。工具调用继续遵循当前权限设置。" : "凭据仅保存在当前账号的本机私有配置目录，不写入工作文件夹。连接后，工具调用继续遵循当前权限设置。"));
+        body.append(node("p", "app-credential-hint", app.id === "ssh-node" ? "连接配置将保存到当前账号。测试连接可确认 CCAGENT 能调用本机 SSH Node。" : app.id === "obsidian" ? "API Key 保存在当前账号的本机私有配置目录。连接成功后，笔记工具遵循当前权限设置。" : app.auth === "local" ? discoveryOnlyApps.includes(app.id) ? "添加入口会在当前账号中登记本机 MCP 服务；桌面软件和 MCP 运行环境需按项目说明另行准备。工具调用继续遵循当前权限设置。" : "安装会在当前账号中登记本机 MCP 服务。工具调用继续遵循当前权限设置；安装完成后可单独执行实机测试。" : app.auth === "oauth" ? "授权由对应平台确认，连接配置和客户端凭据保存在当前账号的本机私有配置目录。工具调用继续遵循当前权限设置。" : "凭据仅保存在当前账号的本机私有配置目录，不写入工作文件夹。连接后，工具调用继续遵循当前权限设置。"));
       }
     }, actions);
     if ((photoshopRequestPending && app.id === "photoshop") || (comfyRequestPending && app.id === "comfyui") || (sketchupRequestPending && app.id === "sketchup") || (sshNodeRequestPending && app.id === "ssh-node")) setDialogBusy(true);

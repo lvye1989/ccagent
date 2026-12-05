@@ -6,7 +6,9 @@
  * and yields the same QueryEngineEvent stream the original methods produced.
  */
 
-import { getAllTools, getToolsApiParams } from "../../../tools/index.js";
+import { getAllTools } from "../../../tools/index.js";
+import { deferMcpToolDefinitions } from "../../../tools/mcpToolSearch.js";
+import { isMcpToolName } from "../../../services/mcp/mcpStringUtils.js";
 import { getMcpRegistry } from "../../../services/mcp/registry.js";
 import { getTaskMode } from "../../../state/taskModeStore.js";
 import { getActiveOutputStyleName } from "../../../styles/registry.js";
@@ -16,9 +18,12 @@ import { readMemoryEntrypoint } from "../../../context/memory/memdir.js";
 import {
   buildTokenBudgetSnapshot,
   estimateSystemPromptTokens,
+  estimateToolDefinitionTokens,
   roughTokenCountEstimationForMessages,
   getContextWindowForModel,
 } from "../../../utils/tokens.js";
+import { fitToolDefinitionsToContext } from "../../../context/toolDefinitions.js";
+import { mentionsPresentation, presentationTools } from "../../../context/powerpoint.js";
 import { resolveProfile } from "../../../services/api/providers/profile.js";
 import {
   getShellSandboxStatus,
@@ -75,33 +80,35 @@ export async function* handleContextCommand(
   const model = ctx.getActiveModel();
   const messages = ctx.getMessages();
 
-  const systemParts = await buildSystemPrompt({ cwd });
+  const profile = await resolveProfile(model, cwd).catch(() => undefined);
+  const contextWindow = getContextWindowForModel(profile?.model ?? model, profile?.contextWindow);
+  const presentationTask = mentionsPresentation(messages);
+  const systemParts = await buildSystemPrompt({ cwd, presentationTask, applicationProtection: ctx.applicationProtection, contextWindow });
   const systemPrompt = renderSystemPrompt(systemParts);
-  const toolsJson = JSON.stringify(getToolsApiParams(ctx.getPermissionMode()));
   const [agentMd, memoryEntry] = await Promise.all([
     loadAgentMdContext(cwd).catch(() => null),
     readMemoryEntrypoint(cwd).catch(() => null),
   ]);
 
   const roughText = (s: string): number => Math.max(0, Math.round(s.length / 4));
-  const roughJson = (s: string): number => Math.max(0, Math.round(s.length / 2));
 
   const memoryTokens = roughText(`${agentMd ?? ""}\n${memoryEntry ?? ""}`);
   const systemTotalTokens = estimateSystemPromptTokens(systemPrompt);
   const systemCoreTokens = Math.max(0, systemTotalTokens - memoryTokens);
-  const toolTokens = roughJson(toolsJson);
   const historyTokens = roughTokenCountEstimationForMessages(messages);
 
-  const profile = await resolveProfile(model, cwd).catch(() => undefined);
-  const contextWindow = getContextWindowForModel(
-    profile?.model ?? model,
-    profile?.contextWindow,
-  );
+  const availableTools = presentationTools(ctx.getActiveTools(), presentationTask);
+  const visibleTools = deferMcpToolDefinitions(availableTools, messages);
+  const tools = fitToolDefinitionsToContext(visibleTools, systemPrompt, model, contextWindow);
+  const availableMcp = availableTools.filter(tool => isMcpToolName(tool.name)).length;
+  const loadedMcp = tools.filter(tool => isMcpToolName(tool.name)).length;
+  const toolTokens = estimateToolDefinitionTokens(tools);
   const used = systemCoreTokens + memoryTokens + toolTokens + historyTokens;
   const free = Math.max(0, contextWindow - used);
 
   const snapshot = buildTokenBudgetSnapshot(messages, {
     systemPrompt,
+    toolDefinitions: tools,
     model,
     contextWindow,
   });
@@ -132,6 +139,7 @@ export async function* handleContextCommand(
   if (snapshot.estimatedConversationTokens >= snapshot.autoCompactThreshold) {
     lines.push("", "⚠ Approaching the auto-compact threshold — consider /compact.");
   }
+  if (availableMcp) lines.push("", "MCP definitions loaded: " + loadedMcp + " / " + availableMcp);
   yield { type: "command", kind: "info", message: lines.join("\n") };
   return { handled: true };
 }

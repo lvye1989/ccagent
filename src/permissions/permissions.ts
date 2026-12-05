@@ -128,6 +128,7 @@ const PLAN_ALLOWED_TOOLS = new Set([
   "classic_words",
   "ListMcpResources",
   "ReadMcpResource",
+  "SearchMcpTools",
   "ComputerObserve",
   "RhinoObserve",
 ]);

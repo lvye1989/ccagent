@@ -170,7 +170,7 @@ export function prepareRequest(profile: ModelProfile, params: StreamRequestParam
 
   const anthropicBody = {
     model: profile.model,
-    max_tokens: requestOutputTokens(profile, params.maxTokens),
+    max_tokens: requestOutputTokens(profile, params.maxTokens, params.contextOutputLimit),
     messages: params.messages,
     ...(params.system ? { system: params.system } : {}),
     ...(params.tools && params.tools.length > 0 ? { tools: params.tools } : {}),
@@ -261,7 +261,7 @@ export function prepareRequest(profile: ModelProfile, params: StreamRequestParam
       body.thinking = { type: enabled ? "enabled" : "disabled" };
       const effort = params.effortLevel ?? getSessionEffortLevel();
       if (enabled && effort) body.reasoning_effort = effort === "medium" ? "high" : effort;
-    } else if (/^qwen3\.8-omni-flash(?:-|$)/i.test(profile.officialUpstreamModel ?? profile.model)) {
+    } else if (profile.provider !== "llamacpp" && /^qwen3\.8-omni-flash(?:-|$)/i.test(profile.officialUpstreamModel ?? profile.model)) {
       // Qwen 3.8 Omni maps "minimal" to low reasoning; only "none" switches
       // reasoning off. Honor explicit vision requests even when a session has
       // a higher effort selected. Keep the gateway route id in body.model.
@@ -273,7 +273,7 @@ export function prepareRequest(profile: ModelProfile, params: StreamRequestParam
       // models such as Qwen2.5. Use its documented off value; otherwise let
       // the model choose its own default rather than force OpenAI levels.
       if ((params.thinking ?? buildDefaultThinkingConfig()).type === "disabled" || process.env.CLAUDE_CODE_DISABLE_THINKING) body.reasoning_effort = "none";
-    } else if (reasoningEffort) body.reasoning_effort = reasoningEffort;
+    } else if (profile.provider !== "llamacpp" && reasoningEffort) body.reasoning_effort = reasoningEffort;
   }
   return {
     provider,

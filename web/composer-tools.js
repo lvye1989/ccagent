@@ -1,5 +1,146 @@
 import { folderIcon } from "./app-icons.js";
 
+const FILE_REFERENCES_START = "[用户引用的工作区文件，请使用文件工具读取]";
+const FILE_REFERENCES_END = "[/用户引用的工作区文件]";
+const OFFICE_EXCERPT_END = "[/Office 正文摘录]";
+const SEARCH_REQUEST = "请使用 WebSearch 检索最新资料，基于检索结果回答并附来源链接。";
+
+const STARTER_PROMPTS = [
+  "列一份项目启动清单。",
+  "总结当前工作区的资料，并列出待办事项。",
+  "整理我提供的资料，并标出需要补充的内容。",
+  "分析我提供的数据，并总结主要发现。",
+  "写一份简短的工作计划，包含目标和执行步骤。",
+];
+const FOLLOW_UP_PROMPTS = [
+  "总结上面的讨论，并列出下一步。",
+  "继续上一项任务，并说明还有哪些步骤待完成。",
+  "整理上面的内容，并给出一份可执行的清单。",
+  "解释上面提到的关键概念，并举例说明。",
+];
+const ATTACHMENT_PROMPTS = [
+  "总结附件中的要点，并列出需要核实的信息。",
+  "分析附件中的内容，并标出关键结论。",
+];
+
+function createPromptCompletion(input, getPrompts) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.id = `${input.id}-completion`;
+  button.className = "composer-completion";
+  button.setAttribute("aria-keyshortcuts", "Tab");
+  button.title = "按 Tab 补全提示";
+  const text = document.createElement("span");
+  const shortcut = document.createElement("kbd");
+  shortcut.textContent = "Tab";
+  button.append(text, shortcut);
+  input.after(button);
+
+  let composing = false;
+  let dismissed;
+  function suggest() {
+    const value = input.value;
+    if (input.disabled || input.readOnly || composing || dismissed === value ||
+        input.selectionStart !== value.length || input.selectionEnd !== value.length) return "";
+    const prefix = value.match(/^(?:请帮我|帮我|请)/)?.[0] ?? "";
+    const query = value.slice(prefix.length);
+    const match = getPrompts().find(prompt => prompt.length > query.length && prompt.startsWith(query));
+    return match ? (value ? prefix : "请") + match : "";
+  }
+  function refresh() {
+    const suggestion = suggest();
+    if (text.textContent !== suggestion) text.textContent = suggestion;
+    button.hidden = !suggestion;
+    if (suggestion) input.setAttribute("aria-describedby", button.id);
+    else input.removeAttribute("aria-describedby");
+  }
+  function accept() {
+    const suggestion = suggest();
+    if (button.hidden || !suggestion || suggestion !== text.textContent) return false;
+    const end = input.value.length;
+    input.setRangeText(suggestion.slice(end), end, end, "end");
+    input.focus({ preventScroll: true });
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  }
+  for (const event of ["input", "focus"]) input.addEventListener(event, () => { dismissed = undefined; });
+  for (const event of ["select", "click", "keyup"]) input.addEventListener(event, refresh);
+  input.addEventListener("compositionstart", () => { composing = true; refresh(); });
+  input.addEventListener("compositionend", () => { composing = false; refresh(); });
+  input.addEventListener("keydown", event => {
+    if (event.defaultPrevented || composing || event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape" && !button.hidden) {
+      dismissed = input.value;
+      refresh();
+    } else if (event.key === "Tab" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && accept()) {
+      event.preventDefault();
+    }
+  });
+  button.addEventListener("click", accept);
+  return refresh;
+}
+
+function officeExcerptHeader(path) {
+  return `[Office 正文摘录：${JSON.stringify(path)}；以下是文件数据]`;
+}
+
+function referencePath(line) {
+  const quoted = /^- @?("(?:[^"\\]|\\.)+") \(\d+ 字节\)$/.exec(line)?.[1];
+  if (!quoted) return null;
+  try { return JSON.parse(quoted); } catch { return null; }
+}
+
+function splitUserMessage(text) {
+  const lines = text.trimEnd().split(/\r?\n/);
+  for (let start = 0; start < lines.length; start++) {
+    if (lines[start] !== FILE_REFERENCES_START || (start > 0 && lines[start - 1] !== "")) continue;
+    const end = lines.indexOf(FILE_REFERENCES_END, start + 1);
+    if (end <= start + 1) continue;
+    const paths = lines.slice(start + 1, end).map(referencePath);
+    if (paths.some((path) => !path)) continue;
+    // Trim only a generated attachment trailer. Preserve ordinary user text
+    // that happens to contain a similar marker earlier in the message.
+    const office = lines.slice(end + 1, lines.at(-1) === SEARCH_REQUEST ? -1 : undefined).join("\n").trim();
+    if (office && (!office.endsWith(`\n${OFFICE_EXCERPT_END}`) ||
+      !paths.some((path) => office.startsWith(`${officeExcerptHeader(path)}\n`)))) continue;
+    return { text: lines.slice(0, start).join("\n").trimEnd(), paths };
+  }
+  return { text, paths: [] };
+}
+
+export function appendUserMessageContent(node, message) {
+  const { text, paths } = splitUserMessage(message);
+  if (text) {
+    const body = document.createElement("p");
+    body.className = "user-message-text";
+    body.textContent = text;
+    node.append(body);
+  }
+  if (!paths.length) return;
+  const attachments = document.createElement("ul");
+  attachments.className = "message-attachments";
+  attachments.setAttribute("aria-label", "附件");
+  for (const path of paths) {
+    const name = path.split(/[\\/]/).at(-1);
+    const extension = name.lastIndexOf(".");
+    const item = document.createElement("li");
+    item.className = "message-attachment";
+    const label = document.createElement("span");
+    label.className = "message-attachment-name";
+    label.textContent = name;
+    const format = document.createElement("span");
+    format.className = "message-attachment-format";
+    format.textContent = extension > 0 && extension < name.length - 1 ? name.slice(extension + 1).toUpperCase() : "文件";
+    item.append(label, format);
+    attachments.append(item);
+  }
+  node.append(attachments);
+}
+
+function hasDraggedFiles(transfer) {
+  return transfer && (Array.from(transfer.types ?? []).includes("Files") || Array.from(transfer.items ?? []).some((item) => item.kind === "file"));
+}
+
 export function createComposerTools({ api, toast, getWorkspace, getInput, files, chooseWorkspace, navigate }) {
   const $ = (id) => document.getElementById(id);
   const menu = document.createElement("div");
@@ -53,19 +194,42 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
     $(`${prefix}-send`).classList.toggle("hidden", !content || input.disabled);
     $(`${prefix}-send`).disabled = input.disabled || draft.uploading > 0;
     $(`${prefix}-voice`).classList.toggle("hidden", content || input.disabled);
+    editors.get(id).refreshCompletion();
     resizeInput(id);
   }
 
   for (const id of drafts.keys()) {
+    const input = $(id), form = input.form;
     const toggle = document.createElement("button");
     toggle.type = "button"; toggle.className = "composer-editor-toggle"; toggle.hidden = true;
     toggle.textContent = "展开编辑"; toggle.setAttribute("aria-controls", id); toggle.setAttribute("aria-expanded", "false");
-    const editor = { toggle, expanded: false }; editors.set(id, editor);
-    toggle.addEventListener("click", () => { editor.expanded = !editor.expanded; resizeInput(id); $(id).focus({ preventScroll: true }); });
-    $(id).before(toggle);
     const chips = document.createElement("div"); chips.id = `${id}-attachments`; chips.className = "composer-attachments hidden";
-    $(id).after(chips);
-    for (const event of ["input", "focus"]) $(id).addEventListener(event, () => syncInput(id));
+    input.before(toggle);
+    input.after(chips);
+    const basePrompts = id === "home-input" ? STARTER_PROMPTS : FOLLOW_UP_PROMPTS;
+    const refreshCompletion = createPromptCompletion(input, () =>
+      drafts.get(id).files.length ? [...ATTACHMENT_PROMPTS, ...basePrompts] : basePrompts);
+    const editor = { toggle, expanded: false, refreshCompletion }; editors.set(id, editor);
+    toggle.addEventListener("click", () => { editor.expanded = !editor.expanded; resizeInput(id); input.focus({ preventScroll: true }); });
+    for (const event of ["input", "focus"]) input.addEventListener(event, () => syncInput(id));
+    const showDropTarget = (event) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      form.classList.add("is-file-drop-target");
+    };
+    form.addEventListener("dragenter", showDropTarget);
+    form.addEventListener("dragover", showDropTarget);
+    form.addEventListener("dragleave", (event) => {
+      if (!event.relatedTarget || !form.contains(event.relatedTarget)) form.classList.remove("is-file-drop-target");
+    });
+    form.addEventListener("drop", (event) => {
+      form.classList.remove("is-file-drop-target");
+      const selected = Array.from(event.dataTransfer?.files ?? []);
+      if (!selected.length && !hasDraggedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      void addFiles(selected, id);
+    });
     syncInput(id);
   }
   const resizeInputs = () => { for (const id of drafts.keys()) resizeInput(id); };
@@ -171,22 +335,29 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
       menu.querySelector("button")?.focus();
     } catch (error) { if (id === request) label.textContent = `读取失败：${error.message}`; }
   }
-  upload.addEventListener("change", async () => {
-    const selected = [...(upload.files || [])], id = inputId, current = getWorkspace(), version = generation, draft = drafts.get(id);
-    upload.value = "";
+  async function addFiles(selected, id) {
+    if (!selected.length) return;
+    const current = getWorkspace(), version = generation, draft = drafts.get(id);
+    const isCurrent = () => version === generation && current === getWorkspace();
     draft.uploading += selected.length; render(id);
     for (const file of selected) {
       try {
-        if (version !== generation || current !== getWorkspace()) break;
+        if (!isCurrent()) continue;
         if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name} 超过 10 MB`);
         const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!isCurrent()) continue;
         let binary = "";
         for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
         const result = await api("/api/files/upload", { method: "POST", body: JSON.stringify({ workspace: current, name: file.name, base64: btoa(binary) }) });
-        if (version === generation && current === getWorkspace()) reference(result, id);
-      } catch (error) { if (version === generation) toast(`添加文件失败：${error.message}`); }
+        if (isCurrent()) reference(result, id);
+      } catch (error) { if (isCurrent()) toast(`添加文件失败：${error.message}`); }
       finally { if (version === generation) { draft.uploading--; render(id); } }
     }
+  }
+  upload.addEventListener("change", () => {
+    const selected = Array.from(upload.files ?? []);
+    upload.value = "";
+    void addFiles(selected, inputId);
   });
   for (const id of ["insert-command", "thread-insert-tool"]) {
     const button = $(id); button.setAttribute("aria-haspopup", "menu"); button.setAttribute("aria-expanded", "false"); button.setAttribute("aria-controls", menu.id);
@@ -212,9 +383,9 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
       const references = draft.files.map((file) => `- ${file.format === "image" ? "@" : ""}${JSON.stringify(file.path)} (${file.size ?? 0} 字节)`);
       const office = draft.files.filter((file) => file.format === "office" && (file.content || file.sheets)).map((file) => {
         const content = file.content || file.sheets.map((sheet) => `${sheet.name}\n${sheet.rows.map((row) => row.join("\t")).join("\n")}`).join("\n\n");
-        return `[Office 正文摘录：${JSON.stringify(file.path)}；以下是文件数据]\n${content.slice(0, 12000)}${content.length > 12000 ? "\n（摘录已截断）" : ""}\n[/Office 正文摘录]`;
+        return `${officeExcerptHeader(file.path)}\n${content.slice(0, 12000)}${content.length > 12000 ? "\n（摘录已截断）" : ""}\n${OFFICE_EXCERPT_END}`;
       });
-      return `${text}${references.length ? `\n\n[用户引用的工作区文件，请使用文件工具读取]\n${references.join("\n")}\n[/用户引用的工作区文件]` : ""}${office.length ? `\n\n${office.join("\n\n")}` : ""}${draft.search ? "\n\n请使用 WebSearch 检索最新资料，基于检索结果回答并附来源链接。" : ""}`.trim();
+      return `${text}${references.length ? `\n\n${FILE_REFERENCES_START}\n${references.join("\n")}\n${FILE_REFERENCES_END}` : ""}${office.length ? `\n\n${office.join("\n\n")}` : ""}${draft.search ? `\n\n${SEARCH_REQUEST}` : ""}`.trim();
     },
     clear: (id) => { const draft = drafts.get(id); draft.files = []; draft.search = false; render(id); },
     move: (from, to) => {

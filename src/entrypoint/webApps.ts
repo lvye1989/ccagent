@@ -17,9 +17,10 @@ import { buildFigmaMcpConfig } from "../services/mcp/figma.js";
 import { buildAutocadMcpConfig, removeAutocadMcpConfig } from "../services/mcp/autocad.js";
 import { clearBrowserMcpOAuthCredentials } from "../services/mcp/browserOAuth.js";
 
-type App = { id: string; name: string; description: string; category: string; auth: "google" | "token" | "local" | "oauth"; url: string; help: string; note: string; tokenLabel?: string };
+type App = { id: string; name: string; description: string; category: string; auth: "google" | "token" | "local" | "oauth"; url: string; help: string; note: string; tokenLabel?: string; mcpUrl?: string };
 export const CANVA_MCP_URL = "https://api.canva.com/connect/v1/mcp";
 export const DEFAULT_CANVA_REDIRECT_URI = "http://127.0.0.1:53683/oauth/callback";
+const DEFAULT_OBSIDIAN_MCP_URL = "http://127.0.0.1:27123/mcp/";
 export const COMMON_APPS: readonly App[] = [
   { id: "ssh-node", name: "SSH Node", description: "查看 SSHNODE 的工作空间、节点和任务状态", category: "开发", auth: "local", url: "", help: "", note: "复用与 CCAGENT 同一台电脑上的 SSH Node 客户端及工作空间。请先打开 SSH Node 完成节点配置。SSH 凭据和主机信任由 SSH Node 管理。" },
   { id: "canva", name: "Canva（可画）", description: "授权连接 Canva，调用账号可用的设计工具", category: "设计", auth: "oauth", url: "https://www.canva.com/", help: "https://www.canva.dev/docs/apps/mcp/access/", note: "使用 Canva 官方 MCP。需先在 Canva 开发者门户创建应用、启用 Canva MCP 并登记回调地址，再填写 Client ID / Secret 并点击授权连接。可用功能与账号及服务实际返回的工具有关；添加配置后尚未授权不代表已连接。" },
@@ -35,6 +36,7 @@ export const COMMON_APPS: readonly App[] = [
   { id: "google-sheets", name: "Google Sheets", description: "处理电子表格和数据", category: "数据", auth: "google", url: "https://sheets.google.com/", help: "https://developers.google.com/workspace/mcp", note: "需要 Google Workspace MCP 权限，表格访问范围以授权账号为准。" },
   { id: "google-slides", name: "Google Slides", description: "整理演示文稿与幻灯片", category: "演示", auth: "google", url: "https://slides.google.com/", help: "https://developers.google.com/workspace/mcp", note: "需要 Google Workspace MCP 权限，演示文稿访问范围以授权账号为准。" },
   { id: "github", name: "GitHub", description: "查看代码、议题和拉取请求", category: "开发", auth: "token", url: "https://github.com/", help: "https://github.com/settings/personal-access-tokens", tokenLabel: "GitHub Personal Access Token", note: "请创建仅包含所需仓库和权限的令牌。使用 GitHub 官方远程 MCP 服务。" },
+  { id: "obsidian", name: "Obsidian", description: "搜索、读取和编辑本机知识库中的笔记", category: "知识", auth: "local", url: "https://obsidian.md/", help: "https://community.obsidian.md/plugins/obsidian-local-rest-api", tokenLabel: "Obsidian API Key", mcpUrl: DEFAULT_OBSIDIAN_MCP_URL, note: "在与 CCAGENT 同一台电脑的 Obsidian 中打开目标库，启用社区插件 Local REST API with MCP，再从插件设置复制 API Key。默认地址需要启用本机 HTTP 服务。如已信任插件的 HTTPS 证书，也可填写 https://127.0.0.1:27124/mcp/。" },
   { id: "notion", name: "Notion", description: "连接笔记、知识库与数据库", category: "知识", auth: "token", url: "https://www.notion.so/", help: "https://www.notion.so/profile/integrations", tokenLabel: "Notion Integration Token", note: "令牌兼容模式：需将页面共享给集成。安装会运行固定版本的官方本地 MCP 包（需要 Node.js / npm）；该本地服务已停止活跃维护。" },
   { id: "linear", name: "Linear", description: "跟进项目、议题与团队工作", category: "项目", auth: "token", url: "https://linear.app/", help: "https://linear.app/settings/account/security", tokenLabel: "Linear API Key", note: "连接 Linear 官方远程 MCP。请按实际需要设置 API Key 的团队和权限范围。" },
 ];
@@ -60,6 +62,15 @@ function record(value: unknown): Installation | undefined {
 }
 function owns(installation: Installation | undefined, servers: Record<string, unknown>): installation is Installation {
   return !!installation && !!servers[installation.serverName] && fingerprint(servers[installation.serverName]) === installation.fingerprint;
+}
+
+function obsidianMcpUrl(value: unknown): string {
+  const supplied = value === undefined ? DEFAULT_OBSIDIAN_MCP_URL : value;
+  const match = typeof supplied === "string" && /^(https?):\/\/127\.0\.0\.1:([1-9]\d{0,4})\/mcp\/?$/.exec(supplied.trim());
+  if (!match || Number(match[2]) > 65535) {
+    throw new Error("请填写有效的本机 Obsidian MCP 地址，例如 http://127.0.0.1:27123/mcp/。");
+  }
+  return `${match[1]}://127.0.0.1:${match[2]}/mcp/`;
 }
 
 export async function webAppsView(workspace: string) {
@@ -123,6 +134,13 @@ export async function changeWebApp(workspace: string, body: Record<string, unkno
         else if (app.id === "figma") server = buildFigmaMcpConfig(credentials);
         else if (app.id === "autocad") server = createdAutocad = await buildAutocadMcpConfig(credentials);
         else if (app.id === "photoshop") server = await buildPhotoshopMcpConfig();
+        else if (app.id === "obsidian") {
+          const url = obsidianMcpUrl(credentials.localUrl);
+          const key = typeof credentials.token === "string" ? credentials.token.trim() : "";
+          if (!/^[\x21-\x7e]{1,512}$/.test(key)) throw new Error("请填写有效的 Obsidian API Key。");
+          const token = await save(app.tokenLabel!, key);
+          server = { type: "http", url, followRedirects: false, headers: { Authorization: `Bearer ${token}` } };
+        }
         else throw new Error("此本地应用尚未配置连接方式。");
       } else if (app.auth === "google") {
         const supplied = !!credentials.clientId || !!credentials.clientSecret;

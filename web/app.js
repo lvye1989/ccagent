@@ -8,7 +8,7 @@ import { createSchedulesUI } from "./schedules.js";
 import { createCustomizationUI } from "./customization.js";
 import { createWorkspacePicker } from "./workspace-picker.js";
 import { createWorkspaceFiles } from "./workspace-files.js";
-import { createComposerTools } from "./composer-tools.js";
+import { appendUserMessageContent, createComposerTools } from "./composer-tools.js";
 import { createVisualizationUI } from "./visualization.js";
 import { createCloudTVUI } from "./cloudtv.js";
 import { createWhiteboardUI } from "./whiteboard.js";
@@ -21,6 +21,7 @@ let toastTimer;
 let sessionListRequest = 0;
 let openingSession = null;
 let modeChange = null;
+let answeringInteraction = null;
 let sessionRecoveryTimer = null;
 let sessionRecoveryAttempt = 0;
 const deletingSessions = new Set();
@@ -33,6 +34,7 @@ let composeContext = 0;
 let submitRequest = 0;
 let taskConflict = null;
 let workspaceEpoch = 0;
+let gatewayConnecting = false;
 const workspaceSessions = new Map();
 const workspaceDrafts = new Map();
 const STALE_WORKSPACE = "工作区已切换，忽略原项目响应";
@@ -68,7 +70,11 @@ async function api(route, options = {}) {
   // A completed request still belongs to the project that initiated it.
   // Closing its view never cancels execution in the background Worker.
   if (epoch !== workspaceEpoch) throw new Error(STALE_WORKSPACE);
-  if (response.status === 401) { state.source?.close(); window.location.replace('/login'); }
+  if (response.status === 401) {
+    state.source?.close();
+    const ticket = new URLSearchParams(location.search).get("localGateway");
+    window.location.replace(/^[A-Za-z0-9_-]{32}$/.test(ticket || "") ? `/login?localGateway=${ticket}` : "/login");
+  }
   if (!response.ok) {
     const error = new Error(body.error || `HTTP ${response.status}`);
     error.status = response.status;
@@ -423,7 +429,7 @@ function appendTimeline(row) {
 function addUser(text) {
   const node = document.createElement("div");
   node.className = "message user";
-  node.textContent = text;
+  appendUserMessageContent(node, text);
   appendTimeline(node);
   if (state.execution && !state.execution.completedAt) {
     ensureExecutionNode(node);
@@ -717,7 +723,7 @@ function addModelFile(file) {
 const toolLabels = {
   Read: "读取文件", ReadImage: "查看图片", Glob: "查找文件", Grep: "搜索文件内容",
   Write: "写入文件", Edit: "编辑文件", MultiEdit: "编辑文件", Bash: "执行命令", PowerShell: "执行命令", GenerateImage: "生成图片",
-  WebSearch: "搜索网页", WebFetch: "读取网页", Task: "调用 Agent", Agent: "调用 Agent",
+  WebSearch: "搜索网页", WebFetch: "读取网页", SearchMcpTools: "搜索插件工具", Task: "调用 Agent", Agent: "调用 Agent",
   WhiteboardRead: "读取画布", WhiteboardDraw: "绘制画布", AskUserQuestion: "询问用户",
 };
 
@@ -1073,7 +1079,7 @@ function setResumableTurn(turnId) {
 }
 
 function syncThreadProgress() {
-  const terminal = { model_error: "模型回复中断，已完成的操作已保留", delivery_review_failed: "交付前全稿核查未通过，工作稿已保留，请查看核查记录", error: "本轮中断，请核对已完成的操作后继续", aborted: "已停止", max_turns: "已达执行轮数上限", output_limit: "模型连续达到单次输出上限，分段续作未完成，工作稿已保留", blocking_limit: "上下文已达上限，可输入 /compact 压缩后继续", stopped_before_request: "模型请求发送前已停止，请查看执行记录", incomplete: "上次执行未完成，请核对执行记录" };
+  const terminal = { model_error: "模型回复中断，已完成的操作已保留", delivery_review_failed: "交付前全稿核查未通过，工作稿已保留，请查看核查记录", error: "本轮中断，请核对已完成的操作后继续", aborted: "已停止", max_turns: "已达执行轮数上限", output_limit: "模型连续达到单次输出上限，分段续作未完成，工作稿已保留", blocking_limit: "上下文空间不足，请查看本轮详情", stopped_before_request: "模型请求发送前已停止，请查看执行记录", incomplete: "上次执行未完成，请核对执行记录" };
   const execution = state.execution;
   const activeTools = execution?.completedAt ? [] : (execution?.tools || []).filter(tool => !tool.completedAt);
   const currentTool = activeTools.findLast(tool => tool.phase === "running") || activeTools.at(-1);
@@ -1084,7 +1090,8 @@ function syncThreadProgress() {
   const current = state.pending ? state.pending.kind === "question" ? "等待你的回答" : "等待你的批准"
     : activeTools.length ? `${activeTools.every(tool => tool.phase === "preparing") ? "准备调用" : "正在调用"}：${tools}${activeTools.length > 2 ? ` 等 ${activeTools.length} 项工具` : ""}`
     : state.streamNode ? "正在生成回复" : execution?.tools.length ? "正在整理结果" : "正在思考";
-  const text = state.busy ? current : terminal[state.lastTurnReason] || "";
+  const approvalExpired = !state.busy && state.lastTurnReason === "approval_expired";
+  const text = state.busy ? current : approvalExpired ? "Web 服务已重启，上次工具审批已失效" : terminal[state.lastTurnReason] || "";
   const failure = !state.busy && state.lastTurnReason === "model_error" ? state.lastTurnFailure : null;
   const quota = failure?.source === "gateway" && Object.hasOwn(quotaGuidance, failure.code) ? quotaGuidance[failure.code] : "";
   const needsBillingReview = failure && ["pending", "held", "unverified"].includes(failure.billingStatus);
@@ -1092,9 +1099,10 @@ function syncThreadProgress() {
   const service = failure?.source === "gateway" ? "官方服务" : failure?.source === "provider" ? "模型服务" : "";
   const detail = failure ? [guidance, failure.step > 0 && `第 ${failure.step} 次模型请求`, service, failure.httpStatus && `HTTP ${failure.httpStatus}`,
     failure.code, failure.requestId && `请求编号 ${failure.requestId}`].filter(Boolean).join(" · ")
+    : approvalExpired ? "对话和已记录的工具结果已保留。继续后，需要授权的操作会重新请求批准。"
     : state.busy && !state.pending ? execution?.notice || currentTool?.progress || currentTool?.summary : "";
   $("thread-continue").hidden = !state.resumableTurnId;
-  $("thread-continue").textContent = quota ? "继续上次任务" : "核对后继续";
+  $("thread-continue").textContent = approvalExpired ? "在原对话继续" : quota ? "继续上次任务" : "核对后继续";
   const label = $("thread-status-label"), detailNode = $("thread-status-detail");
   detailNode.classList.toggle("request-failure", Boolean(failure));
   const detailText = typeof detail === "string" ? detail.trim().slice(0, 300) : "";
@@ -1135,7 +1143,8 @@ function syncSessionMode() {
     select.setAttribute("aria-busy", String(Boolean(modeChange)));
   }
   const updatingApproval = Boolean(modeChange) && state.pending?.kind === "permission";
-  $("interaction-allow").disabled = $("interaction-deny").disabled = updatingApproval;
+  const submittingAnswer = Boolean(state.pending && state.pending === answeringInteraction);
+  $("interaction-allow").disabled = $("interaction-deny").disabled = updatingApproval || submittingAnswer;
 }
 
 function receiveSessionMode(mode) {
@@ -1207,8 +1216,8 @@ async function refreshModels() {
     state.localMain = Boolean(data.localMain);
     state.availableModels = data.models.filter((item) => item.mainModelSelectable !== false);
     if (state.localMain) {
-      state.selectedModel = data.defaultModel;
-      state.model = data.defaultModel;
+      if (!state.availableModels.some(item => item.id === state.selectedModel && item.localGateway && item.available)) state.selectedModel = data.defaultModel;
+      if (!state.availableModels.some(item => item.id === state.model && item.localGateway && item.available)) state.model = data.defaultModel;
     } else if (!state.selectedModel || !state.availableModels.some((item) => item.id === state.selectedModel && item.available)) {
       const requested = state.selectedModel || data.defaultModel;
       const auxiliary = data.models.some((item) => item.id === requested && item.mainModelSelectable === false);
@@ -1270,7 +1279,7 @@ function showInteraction(pending) {
 async function answerInteraction(allow) {
   const pending = state.pending;
   const sessionId = state.sessionId;
-  if (!pending || !sessionId || (modeChange && pending.kind === "permission")) return;
+  if (!pending || !sessionId || pending === answeringInteraction || (modeChange && pending.kind === "permission")) return;
   let body;
   if (pending.kind === "permission") body = { id: pending.id, decision: allow ? "allow_once" : "deny" };
   else if (!allow) body = { id: pending.id, answers: null };
@@ -1283,13 +1292,26 @@ async function answerInteraction(allow) {
     }
     body = { id: pending.id, answers };
   }
+  answeringInteraction = pending;
+  syncSessionMode();
   try {
     await api(`/api/sessions/${sessionId}/respond`, { method: "POST", body: JSON.stringify(body) });
     if (state.sessionId !== sessionId || state.pending?.id !== pending.id) return;
     state.pending = null;
     syncThreadProgress();
     $("interaction-overlay").classList.add("hidden");
-  } catch (error) { if (state.sessionId === sessionId && state.pending?.id === pending.id) toast(error.message); }
+  } catch (error) {
+    if (state.sessionId !== sessionId || state.pending?.id !== pending.id) return;
+    if (error.code === "APPROVAL_EXPIRED" || error.code === "STALE_INTERACTION") {
+      state.pending = null;
+      $("interaction-overlay").classList.add("hidden");
+      syncThreadProgress();
+    }
+    toast(error.message);
+    if ((!error.status || error.status >= 500 || error.status === 409) && !openingSession) void openSession(sessionId, undefined, true);
+  } finally {
+    if (answeringInteraction === pending) { answeringInteraction = null; syncSessionMode(); }
+  }
 }
 
 function handleEvent(event) {
@@ -1307,6 +1329,7 @@ function handleEvent(event) {
       state.toolGroupNode = null;
       state.execution = { id: event.turnId || `live-${state.sessionId}`, startedAt: event.startedAt || event.timestamp, completedAt: null, reason: null, tools: [] };
       state.pending = null;
+      $("interaction-overlay").classList.add("hidden");
       ensureExecutionNode();
       state.executionTimer = setInterval(syncExecutionClock, 1000);
       setBusy(true);
@@ -1533,6 +1556,7 @@ async function openSession(id, initialSnapshot, recovery = false) {
 
 async function submit(text, mode) {
   if (state.switchingWorkspace) return false;
+  if (gatewayConnecting) { toast("正在连接本地模型，请稍候再发送。"); return false; }
   if (modeChange && state.view === "thread") { toast("正在切换权限模式，请稍后发送。"); return false; }
   const inputId = state.view === "thread" ? "thread-input" : "home-input";
   const input = composerTools.prepare(text.trim(), inputId);
@@ -1769,9 +1793,11 @@ function installHandlers() {
     const button = $("thread-continue"), sessionId = state.sessionId, resumeTurnId = state.resumableTurnId;
     if (!sessionId || !resumeTurnId || state.busy || button.disabled || button.hidden) return;
     button.disabled = true;
+    const text = "继续上次未完成的任务。请沿用对话中已完成的工具结果，从中断处继续；如果某项操作的结果未知，请先核对再决定下一步。" +
+      (state.lastTurnReason === "approval_expired" ? "上次等待的审批已经失效。如果仍需执行该操作，请重新发起工具调用并遵守当前权限规则。" : "");
     try {
       await api(`/api/sessions/${sessionId}/messages`, { method: "POST", body: JSON.stringify({
-        resumeTurnId, text: "继续上次未完成的任务。请沿用对话中已完成的工具结果，从中断处继续；如果某项操作的结果未知，请先核对再决定下一步。",
+        resumeTurnId, text,
       }) });
     } catch (error) {
       if (state.sessionId !== sessionId) return;
@@ -1863,13 +1889,32 @@ const params = new URLSearchParams(location.search);
 const savedSession = params.get("session");
 const earlySettings = !savedSession && ["settings", "power-settings"].includes(params.get("view"));
 if (earlySettings) await setView(params.get("view"));
+const gatewayTicket = !savedSession && !params.has("view") ? params.get("localGateway") : null;
+gatewayConnecting = Boolean(gatewayTicket);
 const startupViewRequest = viewRequest;
 const startup = await Promise.allSettled([refreshSessions(), refreshChanges(), refreshModels(), customizationUI.refreshTeams(), customizationUI.refreshPreferences()]);
 for (const result of startup) if (result.status === "rejected") toast(result.reason?.message || "部分工作区信息暂时无法读取，请刷新重试。");
 if (!earlySettings && startupViewRequest === viewRequest) {
-  if (savedSession && /^[0-9a-f-]{36}$/.test(savedSession)) await openSession(savedSession);
+  if (gatewayTicket) {
+    try {
+      const { id, name } = await api("/api/customize/local-gateway", { method: "POST", body: JSON.stringify({ ticket: gatewayTicket }) });
+      if (startupViewRequest === viewRequest) {
+        state.selectedModel = id;
+        await refreshModels();
+        if (startupViewRequest === viewRequest && state.availableModels.some(item => item.id === id && item.available)) {
+          setComposeMode("chat");
+          $("home-input").focus();
+          toast(`已连接本地模型：${name}`);
+        }
+      }
+    } catch (error) {
+      toast(error.message);
+    }
+  } else if (savedSession && /^[0-9a-f-]{36}$/.test(savedSession)) await openSession(savedSession);
   else if (["plugins", "skills", "agents", "mcp", "teams", "settings", "power-settings", "library", "memory", "schedules", "changes", "about", "visualization", "cloudtv", "whiteboard"].includes(params.get("view"))) await setView(params.get("view"));
   else setView("tasks");
 }
+gatewayConnecting = false;
+if (gatewayTicket && new URLSearchParams(location.search).get("localGateway") === gatewayTicket) history.replaceState(null, "", projectUrl());
 const homePromotion = createHomePromotion({ api, isIdle: () => state.view === "tasks" && !state.busy && !state.pending && !$("home-input").value.trim() });
 void homePromotion.start();

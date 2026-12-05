@@ -23,8 +23,10 @@ import { type TurnTimings, withTurnTimings, currentTurnTimings, snapshotTurnTimi
 import { reconcileSessionBilling } from "./queryEngine/commands/billing.js";
 import { recordExecution } from "../session/execution.js";
 import { compactMessages } from "../context/compaction.js";
+import { fitToolDefinitionsToContext } from "../context/toolDefinitions.js";
+import { deferMcpToolDefinitions } from "../tools/mcpToolSearch.js";
 import { autoCompactIfNeeded, calculateTokenWarningState, createAutoCompactState, resetAutoCompactFailures } from "../context/autoCompact.js";
-import { getContextWindowForModel, tokenCountWithEstimation } from "../utils/tokens.js";
+import { estimateToolDefinitionTokens, getContextWindowForModel, tokenCountWithEstimation } from "../utils/tokens.js";
 import { formatProjectSessionHistory } from "../session/history.js";
 import { fileHistoryMakeSnapshot } from "../session/fileHistory.js";
 import { getToolsApiParams } from "../tools/index.js";
@@ -743,6 +745,7 @@ export class QueryEngine {
         yield { type: "messages_updated", messages: [...this.messages] };
       }
       const presentationTask = mentionsPresentation(promptToSubmit) || mentionsPresentation(this.messages);
+      const activeContextWindow = await this.getActiveContextWindow();
       const previewSystemParts = await buildSystemPrompt({
         cwd: this.toolContext.cwd,
         userQuery: promptToSubmit,
@@ -751,10 +754,16 @@ export class QueryEngine {
         additionalInstructions: this.toolContext.sessionInstructions,
         agentTeamsAllowed: this.toolContext.agentTeamsAllowed,
         applicationProtection: this.toolContext.applicationProtection,
+        contextWindow: activeContextWindow,
       });
       const previewSystemPrompt = renderSystemPrompt(previewSystemParts);
-      const activeContextWindow = await this.getActiveContextWindow();
-      const previewTools = presentationTools(this.getActiveTools(), this.toolContext.scopedTools !== undefined || presentationTask);
+      const visibleTools = presentationTools(this.getActiveTools(), this.toolContext.scopedTools !== undefined || presentationTask);
+      const onDemandTools = deferMcpToolDefinitions(visibleTools, this.messages);
+      const previewTools = this.toolContext.scopedTools === undefined
+        ? fitToolDefinitionsToContext(onDemandTools, previewSystemPrompt, this.getActiveModel(), activeContextWindow)
+        : onDemandTools;
+      if (previewTools !== visibleTools && this.lastCallToolDefinitionTokens !== undefined
+        && estimateToolDefinitionTokens(previewTools) < this.lastCallToolDefinitionTokens) this.invalidateUsageAnchor();
       let initialCompactionFailed = false;
       let pendingAutoCompaction: Extract<QueryEngineEvent, { type: "compacted" }> | undefined;
       if (this.toolContext.abortSignal?.aborted) return { handled: true, reason: "aborted" };
@@ -1117,6 +1126,7 @@ export class QueryEngine {
       getActiveModel: () => this.getActiveModel(),
       getModelSource: () => this.getModelSource(),
       getPermissionMode: () => this.currentPermissionMode,
+      getActiveTools: () => this.getActiveTools(),
       getPrePlanMode: () => this.prePlanMode,
       applyRestoredSession: (messages, totalUsage) => {
         this.retainedWork = undefined;
@@ -1383,9 +1393,12 @@ export class QueryEngine {
         const signal = this.toolContext.abortSignal ? AbortSignal.any([controller.signal, this.toolContext.abortSignal]) : controller.signal;
         try {
           const focus = args.join(" ").trim();
-          const manualSystemParts = await buildSystemPrompt({ cwd: this.toolContext.cwd, temporaryChat: this.toolContext.temporaryChat, applicationProtection: this.toolContext.applicationProtection });
+          const model = this.getActiveModel();
+          const contextWindow = await this.getActiveContextWindow();
+          const manualSystemParts = await buildSystemPrompt({ cwd: this.toolContext.cwd, temporaryChat: this.toolContext.temporaryChat, applicationProtection: this.toolContext.applicationProtection, contextWindow });
           const manualSystemPrompt = renderSystemPrompt(manualSystemParts);
-          const result = await compactMessages(this.messages, focus || undefined, { ...this.usageEstimate(), systemPrompt: manualSystemPrompt, toolDefinitions: this.getActiveTools(), model: this.getActiveModel(), contextWindow: await this.getActiveContextWindow(), force: true, signal });
+          const tools = deferMcpToolDefinitions(this.getActiveTools(), this.messages);
+          const result = await compactMessages(this.messages, focus || undefined, { ...this.usageEstimate(), systemPrompt: manualSystemPrompt, toolDefinitions: tools, model, contextWindow, force: true, signal });
           this.messages = [...result.messages];
           if (result.didCompact || result.didMicroCompact) {
             this.invalidateUsageAnchor();

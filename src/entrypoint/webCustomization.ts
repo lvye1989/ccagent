@@ -24,6 +24,8 @@ import { connectOfficialServices, forgetOfficialKey, officialServicesView, saveO
 import { importLegacyData, previewLegacyData } from "../platform/legacyData.js";
 import { getPlatformHome } from "../platform/account.js";
 import { discoverOllamaModels, normalizeOllamaBaseURL } from "../services/ollama.js";
+import { discoverLlamaCppModels, normalizeLlamaCppBaseURL } from "../services/localModelDiscovery.js";
+import { isLocalGatewayModel, readLocalGatewayModel } from "../services/localGateway.js";
 import { effectiveModelHandle, envMain, envVision, localModelRuntime, localServicesView, saveLocalServices } from "../services/localModelServices.js";
 
 export interface TeamRole { name: string; prompt: string; agentType: string }
@@ -201,21 +203,30 @@ async function modelsView(context: CustomizationContext) {
   const { profiles } = await loadProfiles(context.workspace);
   const own = map((await userSettings()).models);
   const localMain = Boolean(localModelRuntime()?.main);
-  return { defaultModel: context.defaultModel, models: [...Object.values(profiles).map((p) => ({ id: p.id, protocol: p.protocol, provider: p.provider, localModel: p.provider === "ollama", model: p.model, baseURL: publicUrl(p.baseURL), hasKey: Boolean(p.apiKey || p.platformService), managedByPlatform: Boolean(p.platformService), managedByEnvironment: p.id === envMain || p.id === envVision, mainModelSelectable: p.id !== envVision && (!localMain || p.id === envMain), maxTokens: p.maxTokens, contextWindow: p.contextWindow, editable: !p.platformService && Object.hasOwn(own, p.id) })),
+  return { defaultModel: context.defaultModel, models: [...Object.values(profiles).map((p) => {
+    const gateway = isLocalGatewayModel(p.id);
+    return { id: p.id, displayName: p.displayName, protocol: p.protocol, provider: p.provider, localModel: Boolean(p.provider), model: p.model, baseURL: publicUrl(p.baseURL), hasKey: Boolean(p.apiKey || p.platformService),
+      managedByPlatform: Boolean(p.platformService), managedByEnvironment: p.id === envMain || p.id === envVision, managedByGateway: gateway,
+      mainModelSelectable: p.id !== envVision && (!localMain || p.id === envMain || gateway), maxTokens: p.maxTokens, contextWindow: p.contextWindow, editable: !p.platformService && !gateway && Object.hasOwn(own, p.id) };
+  }),
     ...Object.entries(own).filter(([id, value]) => !id.startsWith("ccagent:") && !profiles[id] && value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).disabled === true).map(([id, value]) => {
-      const raw = object(value); return { id, protocol: raw.protocol, provider: raw.provider === "ollama" ? "ollama" : undefined, localModel: raw.provider === "ollama", model: raw.model, baseURL: publicUrl(typeof raw.baseURL === "string" ? raw.baseURL : ""), hasKey: raw.provider !== "ollama" && Boolean(resolveWebSecret(raw.apiKey)), managedByPlatform: false, editable: true, setupRequired: true };
+      const raw = object(value);
+      const provider = raw.provider === "ollama" || raw.provider === "llamacpp" ? raw.provider : undefined;
+      return { id, protocol: raw.protocol, provider, localModel: Boolean(provider), model: raw.model, baseURL: publicUrl(typeof raw.baseURL === "string" ? raw.baseURL : ""), hasKey: provider !== "ollama" && Boolean(resolveWebSecret(raw.apiKey)), managedByPlatform: false, editable: true, setupRequired: true };
     })] };
 }
 async function saveModel(body: Record<string, unknown>, context: CustomizationContext) {
   const config = await userSettings();
   const id = safeDefinitionName(body.id);
+  if (isLocalGatewayModel(id)) throw new Error("请从本地模型网关更新此模型。");
   const models = map(config.models);
-  if (body.provider !== undefined && !["ollama", "custom"].includes(String(body.provider))) throw new Error("Choose a supported model provider.");
+  if (body.provider !== undefined && !["ollama", "llamacpp", "custom"].includes(String(body.provider))) throw new Error("Choose a supported model provider.");
   const ollama = body.provider === "ollama";
+  const llamacpp = body.provider === "llamacpp";
   if (!["anthropic", "openai-chat", "openai-responses", "gemini"].includes(String(body.protocol))) throw new Error("Choose a supported protocol.");
-  if (ollama && body.protocol !== "openai-chat") throw new Error("Ollama 接入使用 OpenAI Chat 兼容协议。");
+  if ((ollama || llamacpp) && body.protocol !== "openai-chat") throw new Error("本地模型接入使用 OpenAI Chat 兼容协议。");
   if (ollama && body.apiKey !== undefined && (typeof body.apiKey !== "string" || body.apiKey.trim())) throw new Error("Ollama 本地模型无需 API Key，请清空密钥后保存。");
-  const endpoint = ollama ? normalizeOllamaBaseURL(body.baseURL) : validateServiceUrl(text(body.baseURL, "API address", 4096)).replace(/\/$/, "");
+  const endpoint = ollama ? normalizeOllamaBaseURL(body.baseURL) : llamacpp ? normalizeLlamaCppBaseURL(body.baseURL) : validateServiceUrl(text(body.baseURL, "API address", 4096)).replace(/\/$/, "");
   if (new URL(endpoint).search) throw new Error("API address cannot contain query credentials.");
   const old = models[id] ? object(models[id]) : {};
   if (!ollama && old.disabled === true && typeof old.apiKey === "string" && old.apiKey.includes("CCAGENT_IMPORT_UNSET_") && !(typeof body.apiKey === "string" && body.apiKey.trim())) throw new Error("请补全此导入模型的 API Key 后再启用。");
@@ -223,6 +234,10 @@ async function saveModel(body: Record<string, unknown>, context: CustomizationCo
   delete next.disabled;
   delete next.legacyImport;
   if (ollama) { next.provider = "ollama"; next.apiKey = ""; delete next.headers; }
+  else if (llamacpp) {
+    next.provider = "llamacpp";
+    if (old.provider !== "llamacpp" || old.baseURL !== endpoint) { next.apiKey = ""; delete next.headers; }
+  }
   else delete next.provider;
   for (const key of ["maxTokens", "contextWindow"]) {
     const value = body[key];
@@ -230,9 +245,18 @@ async function saveModel(body: Record<string, unknown>, context: CustomizationCo
     else if (value === "") delete next[key];
   }
   if (!ollama && typeof body.apiKey === "string" && body.apiKey.trim()) next.apiKey = await storeWebSecret("model:" + id, body.apiKey);
-  else if (!ollama && !old.apiKey) next.apiKey = "";
-  await updateUserSettings({ models: { ...models, [id]: next }, ...(body.makeDefault === true ? { model: id, defaultModel: id } : {}) });
+  else if (!ollama && !next.apiKey) next.apiKey = "";
+  await updateUserSettings(current => ({ models: { ...map(current.models), [id]: next }, ...(body.makeDefault === true ? { model: id, defaultModel: id } : {}) }));
   return { id };
+}
+
+async function saveGatewayModel(ticket: unknown) {
+  const { id, baseURL, model, name, contextWindow } = await readLocalGatewayModel(ticket);
+  await userSettings();
+  await updateUserSettings(current => ({
+    models: { ...map(current.models), [id]: { provider: "llamacpp", protocol: "openai-chat", baseURL, model, displayName: name, contextWindow } },
+  }));
+  return { id, name };
 }
 
 export async function handleCustomization(resource: string, method: string, body: Record<string, unknown>, context: CustomizationContext): Promise<unknown> {
@@ -280,6 +304,17 @@ export async function handleCustomization(resource: string, method: string, body
   if (resource === "local-skill") return importLocalSkill(body, context);
   if (resource === "models") return saveModel(body, context);
   if (resource === "ollama-models") return discoverOllamaModels(body.baseURL);
+  if (resource === "llamacpp-models") {
+    const baseURL = normalizeLlamaCppBaseURL(body.baseURL);
+    const id = typeof body.id === "string" ? safeDefinitionName(body.id) : undefined;
+    const entry = id ? map((await userSettings()).models)[id] : undefined;
+    const saved = entry ? object(entry) : {};
+    const apiKey = typeof body.apiKey === "string" && body.apiKey.trim()
+      ? text(body.apiKey, "API key", 4096)
+      : saved.provider === "llamacpp" && saved.baseURL === baseURL ? resolveWebSecret(saved.apiKey) : undefined;
+    return discoverLlamaCppModels(baseURL, apiKey);
+  }
+  if (resource === "local-gateway") return saveGatewayModel(body.ticket);
   if (resource === "model-test") {
     const selected = text(body.id, "Model profile", 64);
     return { ok: true, reply: (await modelText(selected, "Reply with OK only.", "This is a connection test. No tools.")).slice(0, 500) };

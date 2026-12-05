@@ -154,6 +154,9 @@ function validateRemoteConfig(
       }
     }
   }
+  if (obj.followRedirects !== undefined && (type !== "http" || typeof obj.followRedirects !== "boolean")) {
+    return { ok: false, error: `mcpServers.${name} (${scope}): 'followRedirects' must be a boolean on an HTTP server` };
+  }
   let oauth: McpOAuthConfig | undefined;
   if (obj.oauth !== undefined) {
     if (type !== "http") {
@@ -171,6 +174,7 @@ function validateRemoteConfig(
       ...(typeof obj.enabled === "boolean" ? { enabled: obj.enabled } : {}),
       url: obj.url,
       ...(headers ? { headers } : {}),
+      ...(typeof obj.followRedirects === "boolean" ? { followRedirects: obj.followRedirects } : {}),
       ...(oauth ? { oauth } : {}),
       ...(typeof obj.connectTimeoutMs === "number" ? { connectTimeoutMs: obj.connectTimeoutMs } : {}),
       ...(typeof obj.toolTimeoutMs === "number" ? { toolTimeoutMs: obj.toolTimeoutMs } : {}),

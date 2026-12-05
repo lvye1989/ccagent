@@ -2,6 +2,8 @@ const $ = (id) => document.getElementById(id);
 let mode = 'login', busy = false;
 let interactionRevision = 0;
 let verificationEmail = '';
+const gatewayTicket = new URLSearchParams(window.location.search).get('localGateway');
+const workbenchURL = /^[A-Za-z0-9_-]{32}$/.test(gatewayTicket || '') ? `/?localGateway=${gatewayTicket}` : '/';
 function message(value, error = false) { $('status').textContent = value; $('status').dataset.error = String(error); }
 function verificationOption(email = '') { verificationEmail = email && email.toLowerCase() === $('email').value.trim().toLowerCase() ? email : ''; $('verification-actions').hidden = !verificationEmail; }
 async function api(route, body) {
@@ -49,7 +51,7 @@ $('account-form').addEventListener('submit', async event => {
   const password = $('password').value; $('password').value = '';
   try {
     const value = await api(action, { email, ...(action !== 'forgot' ? { password } : {}), ...(action === 'register' ? { name: $('name').value.trim() } : {}) });
-    if (action === 'login') { message('登录成功，正在打开工作区…'); window.location.replace('/'); }
+    if (action === 'login') { message('登录成功，正在打开工作区…'); window.location.replace(workbenchURL); }
     else { message(value.message); if (action === 'register') verificationOption(email); }
   } catch (error) { message(error.message, true); if (['email_not_verified', 'account_exists'].includes(error.code) || (action === 'register' && error.code === 'mail_unavailable')) verificationOption(email); } finally { setBusy(false); }
 });
@@ -57,6 +59,6 @@ try {
   const revision = interactionRevision, config = await api('config');
   if (revision === interactionRevision) {
     if (config.configured === false) message('账户服务尚未就绪，请稍后重试登录。', true);
-    else { try { await api('status'); if (revision === interactionRevision) window.location.replace('/'); } catch (error) { if (revision === interactionRevision && error.status !== 401) { message(error.message, true); if (['email_not_verified', 'account_exists'].includes(error.code)) verificationOption($('email').value.trim()); } } }
+    else { try { await api('status'); if (revision === interactionRevision) window.location.replace(workbenchURL); } catch (error) { if (revision === interactionRevision && error.status !== 401) { message(error.message, true); if (['email_not_verified', 'account_exists'].includes(error.code)) verificationOption($('email').value.trim()); } } }
   }
 } catch (error) { if (interactionRevision === 0) message('暂时无法读取账户服务设置。' + error.message, true); }

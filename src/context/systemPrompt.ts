@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { loadAgentMdContext } from "./claudeMd.js";
 import { buildMemoryPromptInstructions, ensureMemoryDirExists, formatMemorySystemLocation, readMemoryEntrypoint, shouldIgnoreMemory } from "./memory/memdir.js";
 import { buildMemoryAccessGuidance, buildMemoryExclusionGuidance, buildMemoryPersistenceBoundaryGuidance, buildMemoryTypeGuidance, buildMemoryValidationGuidance } from "./memory/memoryTypes.js";
-import { formatSkillsSystemReminder } from "../services/skills/budget.js";
+import { formatSkillsSystemReminder, getSkillCharBudget } from "../services/skills/budget.js";
 import { getModelVisibleSkills } from "../services/skills/registry.js";
 import { isAgentSkillsEnabled } from "../utils/agentSkillsEnabled.js";
 import { formatAgentsSystemReminder } from "../agents/promptInjection.js";
@@ -46,6 +46,7 @@ export interface BuildSystemPromptOptions {
   temporaryChat?: boolean;
   agentTeamsAllowed?: boolean;
   applicationProtection?: boolean;
+  contextWindow?: number;
 }
 
 // Identity framing — always present, regardless of output style.
@@ -175,8 +176,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions): Prom
   // Conditional skills (frontmatter `paths`) only appear here AFTER they've
   // been promoted in by activateConditionalSkillsForPaths(); see
   // skills/conditional.ts.
+  const skillBudget = options.contextWindow === undefined ? undefined
+    : Math.min(getSkillCharBudget(), Math.max(1, Math.floor(options.contextWindow * 0.04)));
   const skillsReminder = isAgentSkillsEnabled()
-    ? formatSkillsSystemReminder(getModelVisibleSkills())
+    ? formatSkillsSystemReminder(getModelVisibleSkills(), skillBudget)
     : "<system-reminder>Agent Skills is closed by the user. Do not invoke skills or automatically continue workflows from earlier skill instructions. Follow the user's current request using ordinary tools. Only the user can reopen skills with /agent-skill open.</system-reminder>";
 
   // Agents discovery listing — same pattern as skills. Tells the model

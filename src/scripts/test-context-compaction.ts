@@ -4,10 +4,11 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
+import type { MessageParam, Tool } from "@anthropic-ai/sdk/resources/messages.js";
 import {
   buildTokenBudgetSnapshot,
   getContextWindowForModel,
+  tokenCountWithEstimation,
 } from "../utils/tokens.js";
 import {
   calculateTokenWarningState,
@@ -15,6 +16,9 @@ import {
   getBlockingLimit,
 } from "../context/autoCompact.js";
 import { selectCompactionTail } from "../context/compaction.js";
+import { fitToolDefinitionsToContext } from "../context/toolDefinitions.js";
+import { createMcpToolSearchTool, deferMcpToolDefinitions, mcpDiscoveryInstruction } from "../tools/mcpToolSearch.js";
+import { toolToApiParam } from "../tools/Tool.js";
 import { query } from "../core/agenticLoop.js";
 import { resetGlobalStateCache, trustProject } from "../config/globalState.js";
 
@@ -49,6 +53,29 @@ const snapshot = buildTokenBudgetSnapshot(
 );
 assert.equal(snapshot.contextWindow, 320_000);
 assert.ok(snapshot.autoCompactThreshold < snapshot.manualCompactThreshold);
+
+console.log("=== conversation-scoped MCP discovery ===");
+const search = createMcpToolSearchTool(() => true);
+const echo: Tool = { name: "mcp__fixture__echo", input_schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } };
+const unrelated: Tool = { name: "mcp__fixture__unrelated", input_schema: { type: "object", properties: {} } };
+const catalogue = [toolToApiParam(search), echo, unrelated];
+const result = await search.call({ query: echo.name }, { cwd: process.cwd(), mcpToolSearchCatalog: [echo, unrelated] });
+assert.equal(typeof result.content, "string");
+const discovered: MessageParam[] = [
+  { role: "assistant", content: [{ type: "tool_use", id: "search-mcp", name: search.name, input: { query: echo.name } }] },
+  { role: "user", content: [{ type: "tool_result", tool_use_id: "search-mcp", content: String(result.content) + "\n\n[PostToolUse hook]\nfixture" }] },
+];
+assert.deepEqual(deferMcpToolDefinitions(catalogue, []).map(tool => tool.name), [search.name]);
+assert.equal(deferMcpToolDefinitions(catalogue, discovered)[0], echo);
+assert.match(mcpDiscoveryInstruction(deferMcpToolDefinitions(catalogue, discovered), discovered) ?? "", /mcp__fixture__echo/);
+assert.equal(mcpDiscoveryInstruction(catalogue, [...discovered, { role: "user", content: "A later turn" }]), undefined);
+const largeBuiltin: Tool = { name: "VerboseBuiltin", description: "long description ".repeat(4000), input_schema: { type: "object", properties: {} } };
+const fittedDiscovery = fitToolDefinitionsToContext([echo, catalogue[0]!, largeBuiltin], undefined, "qwen", 32_768);
+assert.equal(fittedDiscovery[0], echo, "Keep the matched MCP definition intact when shrinking the builtin menu is enough");
+assert.notEqual(fittedDiscovery[2], largeBuiltin);
+assert.deepEqual(deferMcpToolDefinitions([catalogue[0]!, unrelated], discovered).map(tool => tool.name), [search.name]);
+assert.deepEqual(deferMcpToolDefinitions(catalogue, discovered.slice(1)).map(tool => tool.name), [search.name]);
+assert.deepEqual(deferMcpToolDefinitions([echo], []), [echo]);
 
 console.log("=== token-bounded compaction tail ===");
 const smallHistory: MessageParam[] = Array.from({ length: 12 }, (_, index) => ({
@@ -97,8 +124,10 @@ process.env.CTX_TEST_KEY = "test-only";
 const originalFetch = globalThis.fetch;
 const originalCwd = process.cwd();
 let fetchCalls = 0;
-globalThis.fetch = (async () => {
+let lastMainRequest: { max_tokens?: number; tools?: unknown[] } = {};
+globalThis.fetch = (async (_target, options) => {
   fetchCalls++;
+  if (typeof options?.body === "string") lastMainRequest = JSON.parse(options.body);
   const content = fetchCalls === 1 ? "Durable compact summary." : "Continued after compaction.";
   const encoder = new TextEncoder();
   const body = new ReadableStream<Uint8Array>({
@@ -149,6 +178,63 @@ try {
   assert.ok(events.includes("text"), "generation continues after compaction");
   assert.deepEqual(errors, [], "the recovered turn does not surface a blocking error");
   assert.equal(next.value.reason, "completed");
+  assert.ok(next.value.state.messages.some(message => message.content === oversizedHistory.at(-1)?.content),
+    "Automatic in-turn compaction preserves the latest user request verbatim");
+
+  console.log("=== short prompts remain usable with a large default tool catalogue ===");
+  const verboseTools: Tool[] = Array.from({ length: 35 }, (_, index) => ({
+    name: `Tool${index}`, description: "Explain how to perform this operation. ".repeat(100),
+    input_schema: { type: "object", required: ["description"], additionalProperties: false, properties: {
+      description: { type: "string", description: "The value must be a literal input. ".repeat(10), enum: ["before", "after"] },
+    } },
+  }));
+  const normalPrompt: MessageParam[] = [{ role: "user", content: "17 + 25?" }];
+  const system = "System instruction. ".repeat(400);
+  const contextWindow = 32_768;
+  const fullEstimate = tokenCountWithEstimation(normalPrompt, { systemPrompt: system, toolDefinitions: verboseTools });
+  assert.ok(fullEstimate > getBlockingLimit("looptest", contextWindow));
+  const fitted = fitToolDefinitionsToContext(verboseTools, system, "looptest", contextWindow);
+  assert.ok(tokenCountWithEstimation(normalPrompt, { systemPrompt: system, toolDefinitions: fitted }) < getAutoCompactThreshold("looptest", contextWindow));
+  assert.equal(fitToolDefinitionsToContext(verboseTools, system, "looptest", 262_144), verboseTools);
+  assert.deepEqual(fitted.map(tool => tool.name), verboseTools.map(tool => tool.name));
+  assert.deepEqual(fitted[0]!.input_schema.required, ["description"]);
+  const properties = fitted[0]!.input_schema.properties as Record<string, { enum?: string[] }>;
+  assert.deepEqual(properties.description?.enum, ["before", "after"]);
+  assert.equal(fitted[0]!.input_schema.additionalProperties, false);
+  assert.ok(verboseTools[0]!.description!.length > fitted[0]!.description!.length);
+  const largestCatalogue = Array.from({ length: 120 }, (_, index) => ({
+    ...verboseTools[0]!, name: `Tool${index}`,
+  }));
+  const reducedCatalogue = fitToolDefinitionsToContext(largestCatalogue, system, "looptest", contextWindow);
+  const reducedProperties = reducedCatalogue[0]!.input_schema.properties as Record<string, Record<string, unknown>>;
+  assert.equal(reducedCatalogue.length, largestCatalogue.length);
+  assert.deepEqual(reducedProperties.description, { type: "string", enum: ["before", "after"] });
+  assert.ok(tokenCountWithEstimation(normalPrompt, { systemPrompt: system, toolDefinitions: reducedCatalogue }) < getBlockingLimit("looptest", contextWindow));
+  const beforeSmall = fetchCalls;
+  const small = query({ messages: normalPrompt, model: "looptest", contextWindow, systemPrompt: system,
+    tools: verboseTools, toolContext: { cwd: projectDir }, maxTurns: 2 });
+  let smallStep = await small.next();
+  while (!smallStep.done) smallStep = await small.next();
+  assert.equal(smallStep.value.reason, "completed");
+  assert.equal(fetchCalls - beforeSmall, 1, "Tool metadata is reduced before any history compaction");
+  assert.equal(lastMainRequest.tools?.length, verboseTools.length);
+
+  console.log("=== output capacity respects the remaining context ===");
+  const constrained = query({ messages: normalPrompt, model: "looptest", contextWindow: 12_000,
+    systemPrompt: "System instruction. ".repeat(1_500), toolContext: { cwd: projectDir }, maxTurns: 2 });
+  let constrainedStep = await constrained.next();
+  while (!constrainedStep.done) constrainedStep = await constrained.next();
+  assert.equal(constrainedStep.value.reason, "completed");
+  assert.ok(lastMainRequest.max_tokens && lastMainRequest.max_tokens < 8_000 && lastMainRequest.max_tokens > 1_000);
+
+  const singleOversized: MessageParam[] = [{ role: "user", content: "x".repeat(110_000) }];
+  const beforeOversized = fetchCalls;
+  const blocked = query({ messages: singleOversized, model: "looptest", contextWindow, toolContext: { cwd: projectDir }, maxTurns: 2 });
+  let blockedStep = await blocked.next();
+  while (!blockedStep.done) blockedStep = await blocked.next();
+  assert.equal(blockedStep.value.reason, "blocking_limit");
+  assert.deepEqual(blockedStep.value.state.messages, singleOversized);
+  assert.equal(fetchCalls, beforeOversized, "A new oversized input is preserved rather than replaced with a lossy summary");
 
   console.log("=== cancellation interrupts an in-flight summary ===");
   const abort = new AbortController();

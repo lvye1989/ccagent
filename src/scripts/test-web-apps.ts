@@ -22,9 +22,21 @@ const settingsFile = getUserSettingsPath();
 const readSettings = async () => JSON.parse(await fs.readFile(settingsFile, "utf8"));
 const token = "fixture-private-token-never-export";
 let calls = 0;
+let redirectObsidian = false;
+let followedRedirects = 0;
 const mock = createServer(async (req, res) => {
+  if (req.url === "/redirected") {
+    followedRedirects++;
+    res.writeHead(403).end();
+    return;
+  }
   assert.equal(req.headers.authorization, `Bearer ${token}`);
   if (req.method !== "POST") { res.writeHead(405); res.end(); return; }
+  assert.equal(req.url, "/mcp/");
+  if (redirectObsidian) {
+    res.writeHead(307, { location: "/redirected" }).end();
+    return;
+  }
   let text = ""; for await (const chunk of req) text += chunk;
   const rpc = JSON.parse(text);
   if (rpc.id === undefined) { res.writeHead(202); res.end(); return; }
@@ -44,9 +56,10 @@ globalThis.fetch = (input, options) => {
   return originalFetch(input, options);
 };
 let activeConfig: Awaited<ReturnType<typeof loadMcpConfigs>>["servers"][string] | undefined;
+let obsidianConfig: typeof activeConfig;
 try {
   await fs.writeFile(settingsFile, JSON.stringify({ sentinel: { preserve: true }, mcpServers: { manual: { command: "manual-only", enabled: false } } }));
-  assert.equal(COMMON_APPS.length, 16);
+  assert.ok(COMMON_APPS.some((app) => app.id === "obsidian" && app.auth === "local"));
   assert.ok((await webAppsView(workspace)).apps.every((app) => app.state === "available"));
   const beforeSketchup = await fs.readFile(settingsFile, "utf8");
   await assert.rejects(changeWebApp(workspace, { id: "sketchup", op: "install", credentials: { port: 0 } }), /端口/);
@@ -68,6 +81,40 @@ try {
   assert.equal((await webAppsView(workspace)).apps.find((app) => app.id === "comfyui")?.state, "pending");
   await changeWebApp(workspace, { id: "comfyui", op: "uninstall" });
   assert.ok(!(await readSettings()).mcpServers["app-comfyui"]);
+
+  const beforeObsidian = await fs.readFile(settingsFile, "utf8");
+  const obsidianInstall = { id: "obsidian", op: "install" };
+  for (const localUrl of ["https://remote.invalid:27124/mcp/", "http://127.0.0.1:65536/mcp/", "http://127.0.0.1:27123/mcp/?key=secret"]) {
+    await assert.rejects(changeWebApp(workspace, { ...obsidianInstall, credentials: { localUrl, token } }), /本机 Obsidian MCP 地址/);
+  }
+  await assert.rejects(changeWebApp(workspace, { ...obsidianInstall, credentials: { token: "invalid\nheader" } }), /Obsidian API Key/);
+  assert.equal(await fs.readFile(settingsFile, "utf8"), beforeObsidian);
+  await changeWebApp(workspace, { ...obsidianInstall, credentials: { localUrl: origin + "/mcp", token } });
+  obsidianConfig = (await loadMcpConfigs(workspace)).servers["app-obsidian"]!;
+  assert.ok(obsidianConfig.type === "http");
+  assert.equal(obsidianConfig.url, origin + "/mcp/");
+  assert.equal(obsidianConfig.followRedirects, false);
+  const obsidianHeaders = obsidianConfig.headers;
+  assert.equal(resolveMcpEnvironment(obsidianHeaders)?.Authorization, `Bearer ${token}`);
+  assert.ok(!(await fs.readFile(settingsFile, "utf8")).includes(token));
+  assert.ok(!JSON.stringify(await webAppsView(workspace)).includes(token));
+  redirectObsidian = true;
+  assert.equal((await startMcpServer("app-obsidian", obsidianConfig)).type, "failed");
+  assert.equal(followedRedirects, 0);
+  await clearServerCache("app-obsidian", obsidianConfig);
+  redirectObsidian = false;
+  assert.equal((await startMcpServer("app-obsidian", obsidianConfig)).type, "connected");
+  assert.equal((await webAppsView(workspace)).apps.find((app) => app.id === "obsidian")?.state, "connected");
+  const obsidianTool = getMcpRegistryEntry("app-obsidian")!.tools[0]!;
+  assert.equal((await obsidianTool.call({}, { cwd: workspace })).content, "CATALOG_TOOL_OK");
+  assert.equal(calls, 1);
+  await changeWebApp(workspace, { id: "obsidian", op: "uninstall" }, async (name, config) => {
+    deleteMcpRegistryEntry(name);
+    refreshGlobalToolRegistry();
+    await clearServerCache(name, { ...config, scope: "user" });
+  });
+  assert.ok(!(await readSettings()).mcpServers["app-obsidian"]);
+  assert.throws(() => resolveMcpEnvironment(obsidianHeaders), /not configured/);
   await Promise.all([
     changeWebApp(workspace, { id: "github", op: "install", credentials: { token } }),
     changeWebApp(workspace, { id: "linear", op: "install", credentials: { token: "linear-fixture" } }),
@@ -91,7 +138,7 @@ try {
   assert.equal((await startMcpServer("app-github", activeConfig)).type, "connected");
   assert.equal((await webAppsView(workspace)).apps.find((app) => app.id === "github")?.state, "connected");
   const tool = getMcpRegistryEntry("app-github")!.tools[0]!;
-  assert.equal((await tool.call({}, { cwd: workspace })).content, "CATALOG_TOOL_OK"); assert.equal(calls, 1);
+  assert.equal((await tool.call({}, { cwd: workspace })).content, "CATALOG_TOOL_OK"); assert.equal(calls, 2);
   await setMcpServerOpen("app-github", false);
   assert.equal((await webAppsView(workspace)).apps.find((app) => app.id === "github")?.state, "disabled");
   assert.ok((await tool.call({}, { cwd: workspace })).isError);
@@ -114,6 +161,7 @@ try {
   assert.equal(await fs.readFile(settingsFile, "utf8"), "{broken");
   console.log("Web app catalog: account isolation, concurrent persistence, credentials, rollback, real MCP tool execution, disconnect, uninstall, conflicts and malformed settings passed.");
 } finally {
+  if (obsidianConfig) { deleteMcpRegistryEntry("app-obsidian"); await clearServerCache("app-obsidian", obsidianConfig); }
   if (activeConfig) { deleteMcpRegistryEntry("app-github"); await clearServerCache("app-github", activeConfig); }
   globalThis.fetch = originalFetch;
   mock.closeAllConnections(); await new Promise<void>((resolve) => mock.close(() => resolve()));

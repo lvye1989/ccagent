@@ -99,9 +99,9 @@ export function formatSkillsWithinBudget(
  * in Claude Code for "ambient" context that should influence the model's
  * planning without being treated as a user instruction.
  */
-export function formatSkillsSystemReminder(skills: Skill[]): string {
+export function formatSkillsSystemReminder(skills: Skill[], budget?: number): string {
   if (skills.length === 0) return "";
-  const listing = formatSkillsWithinBudget(skills);
+  const listing = formatSkillsWithinBudget(skills, budget);
   if (!listing) return "";
   return [
     "<system-reminder>",

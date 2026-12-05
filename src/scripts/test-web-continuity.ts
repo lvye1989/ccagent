@@ -17,6 +17,7 @@ await fs.writeFile(path.join(workspace, "limit-input.txt"), "READ_ONLY_LIMIT_FIX
 const account = await startAccountFixture(base), profileId = "continuity-fixture";
 const requests: Array<{ user: string; history: string }> = [], supplierErrors: string[] = [];
 const held = new Set<ServerResponse>();
+const approvalRestartFile = path.join(workspace, "approval-restart.txt");
 let sequence = 0;
 function reply(response: ServerResponse, text: string, tool?: { name: string; input: Record<string, unknown> }, chunks = 0, inputTokens = 100) {
   response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
@@ -53,6 +54,15 @@ const supplier = createServer(async (request, response) => {
     } else if (user.includes("SSE_GAP_QUESTION")) {
       if (!calls.includes("AskUserQuestion")) reply(response, "", { name: "AskUserQuestion", input: { questions: [{ header: "Continue", question: "Continue the isolated fixture?", options: [{ label: "Continue" }, { label: "Stop" }] }] } }, 620);
       else reply(response, "QUESTION_CONTINUED_ONCE");
+    } else if (user === "TEAM_APPROVAL_RESTART") {
+      if (!calls.includes("TeamCreate")) reply(response, "", { name: "TeamCreate", input: { team_name: "approval-restart-fixture" } });
+      else reply(response, "", { name: "Write", input: { file_path: approvalRestartFile, content: "APPROVED_AFTER_RESTART" } });
+    } else if (user === "TEAM_APPROVAL_CONTINUE") {
+      assert.match(history, /TEAM_APPROVAL_RESTART/);
+      assert.ok(messages.some(message => message.role === "tool" && String(message.content).includes("approval-restart-fixture")), "Retain the completed team tool result");
+      assert.ok(body.tools.some((tool: any) => tool.function.name === "TeamCreate"), "Keep Agent Team enabled on continuation");
+      if (!calls.includes("Write")) reply(response, "", { name: "Write", input: { file_path: approvalRestartFile, content: "APPROVED_AFTER_RESTART" } });
+      else reply(response, "TEAM_APPROVAL_FINISHED");
     } else if (user === "FAIL_AFTER_READ" && !calls.includes("Read")) {
       reply(response, "", { name: "Read", input: { file_path: path.join(workspace, "resume-evidence.txt") } });
     } else if (user === "RESUME_FROM_SAVED_RESULTS") {
@@ -76,14 +86,14 @@ const supplierAddress = supplier.address(); assert.ok(supplierAddress && typeof 
 const home = accountHome(base, account.users[0]!.id); await fs.mkdir(home, { recursive: true });
 await fs.writeFile(path.join(home, "settings.json"), JSON.stringify({ model: profileId, defaultModel: profileId,
   models: { [profileId]: { protocol: "openai-chat", model: profileId, baseURL: `http://127.0.0.1:${supplierAddress.port}/v1`, apiKey: "fixture-only" } },
-  mcpServers: {}, disableAllHooks: true, agentTeams: false,
+  mcpServers: {}, disableAllHooks: true, agentTeams: true,
 }));
 const emptyEnv = path.join(temporary, "empty.env"); await fs.writeFile(emptyEnv, "");
 const reservation = createServer(); await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
 const address = reservation.address(); assert.ok(address && typeof address !== "string"); const port = address.port;
 await new Promise<void>(resolve => reservation.close(() => resolve()));
 const origin = `http://127.0.0.1:${port}`, environment: NodeJS.ProcessEnv = { ...process.env, CCAGENT_HOME: base, CCAGENT_PLATFORM_HOME: base, CCAGENT_ENV_FILE: emptyEnv, CCAGENT_DISABLE_STREAM_LOG: "1" };
-for (const key of Object.keys(environment)) if (/API.?KEY|SECRET|TOKEN/i.test(key) || /^(ANTHROPIC|OPENAI|QWEN|DASHSCOPE|OLLAMA|GEMINI)_/i.test(key) || ["CCAGENT_ACCOUNT_ID", "CCAGENT_AUTH_SESSION_FILE", "CCAGENT_DESKTOP_APP", "NODE_TLS_REJECT_UNAUTHORIZED"].includes(key)) delete environment[key];
+for (const key of Object.keys(environment)) if (/API.?KEY|SECRET|TOKEN/i.test(key) || /^(ANTHROPIC|OPENAI|QWEN|DASHSCOPE|OLLAMA|GEMINI)_/i.test(key) || ["CCAGENT_ACCOUNT_ID", "CCAGENT_AUTH_SESSION_FILE", "CCAGENT_DESKTOP_APP", "CCAGENT_TEAMS", "NODE_TLS_REJECT_UNAUTHORIZED"].includes(key)) delete environment[key];
 let child: ChildProcess | undefined, logs = "", cookie = "", checks = 0;
 const pause = (ms = 35) => new Promise(resolve => setTimeout(resolve, ms));
 async function waitFor(check: () => boolean | Promise<boolean>, message: string, timeout = 20000, pollInterval = 35) {
@@ -97,10 +107,11 @@ async function request(route: string, body?: Record<string, unknown>) {
 async function json(route: string, body?: Record<string, unknown>, expected = 200): Promise<any> {
   const response = await request(route, body); assert.equal(response.status, expected, await response.clone().text()); return response.json();
 }
-async function startWeb() {
+async function startWeb({ keepCookie = false } = {}) {
   child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(repository, "src/entrypoint/cli.ts"), "web", "--workspace", workspace, "--port", String(port)], { cwd: temporary, env: environment, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] });
   child.stdout!.on("data", bytes => { logs = (logs + bytes).slice(-10000); }); child.stderr!.on("data", bytes => { logs = (logs + bytes).slice(-10000); });
   await waitFor(async () => { if (child!.exitCode !== null) throw new Error(logs); try { return (await fetch(origin + "/api/health")).ok; } catch { return false; } }, "Own fixture Web startup failed");
+  if (keepCookie) return;
   cookie = "";
   const login = await request("/api/account/login", { email: account.users[0]!.email, password: account.password });
   assert.equal(login.status, 200); cookie = login.headers.get("set-cookie")!.split(";")[0]!;
@@ -208,6 +219,48 @@ try {
     assert.match(JSON.stringify(restored.messages), /Execution outcome unknown/);
     assert.equal(requests.filter(item => item.user === "SSE_GAP_QUESTION_CRASH").length, before);
     assert.equal((await run(id, "SEED_HISTORY_after_unknown_outcome")).lastTurnReason, "completed");
+  });
+  await test("a Web restart expires the Agent Team approval and continues the same conversation only after a fresh approval", async () => {
+    const { sessionId: id } = await json("/api/sessions", { mode: "default", model: profileId, team: "auto" }, 201);
+    const turn = `/api/sessions/${id}/messages`, respond = `/api/sessions/${id}/respond`;
+    await json(turn, { text: "TEAM_APPROVAL_RESTART" }, 202);
+    let before: any;
+    await waitFor(async () => { before = await state(id); return before.pending?.request?.toolName === "Write"; }, "Team lead must wait for Write approval");
+    assert.equal(before.execution.tools.find((tool: any) => tool.name === "TeamCreate")?.isError, false);
+    const oldDecision = { id: before.pending.id, decision: "allow_once" };
+    const modelCalls = requests.length;
+    await assert.rejects(fs.access(approvalRestartFile), { code: "ENOENT" });
+
+    await crashWeb(); await startWeb({ keepCookie: true });
+    const expired = await json(respond, oldDecision, 409);
+    assert.equal(expired.code, "APPROVAL_EXPIRED");
+    assert.match(expired.error, /Web 服务已重启.*审批已失效.*原对话/);
+    const restored = await state(id);
+    assert.equal(restored.sessionId, id); assert.equal(restored.team, "auto");
+    assert.equal(restored.busy, false); assert.equal(restored.pending, null);
+    assert.equal(restored.lastTurnReason, "approval_expired");
+    assert.equal(restored.resumableTurnId, before.execution.id);
+    assert.match(JSON.stringify(restored.messages), /permission request was interrupted/);
+    assert.equal((await firstEvent(id, restored.lastEventId)).lastTurnReason, "approval_expired");
+    assert.equal(requests.length, modelCalls, "Reopening cannot submit a model request automatically");
+
+    const continuation = { text: "TEAM_APPROVAL_CONTINUE", resumeTurnId: restored.resumableTurnId };
+    await json(turn, continuation, 202);
+    let resumed: any;
+    await waitFor(async () => { resumed = await state(id); return resumed.pending?.request?.toolName === "Write"; }, "Resumed turn must obtain a fresh approval");
+    assert.notEqual(resumed.execution.id, before.execution.id);
+    assert.notEqual(resumed.pending.id, oldDecision.id);
+    assert.equal((await json(respond, oldDecision, 409)).code, "STALE_INTERACTION");
+    assert.equal((await state(id)).pending.id, resumed.pending.id);
+    await assert.rejects(fs.access(approvalRestartFile), { code: "ENOENT" });
+    assert.equal((await json(turn, continuation, 409)).code, "STALE_RESUME");
+    await json(respond, { id: resumed.pending.id, decision: "allow_once" });
+    await waitFor(async () => { resumed = await state(id); return !resumed.busy; }, "Fresh approval must finish the continued turn");
+    assert.equal(resumed.lastTurnReason, "completed");
+    assert.match(JSON.stringify(resumed.messages), /TEAM_APPROVAL_FINISHED/);
+    assert.equal(await fs.readFile(approvalRestartFile, "utf8"), "APPROVED_AFTER_RESTART");
+    const journal = (await fs.readFile(await fixtureTranscript(id), "utf8")).trim().split(/\r?\n/).map(line => JSON.parse(line));
+    assert.equal(journal.filter(({ event }) => event?.phase === "tool_start" && event.toolName === "Write").length, 1);
   });
   await test("Web manual compaction survives worker restart and the next request uses the summary rather than old history", async () => {
     const id = await create(); for (let index = 0; index < 12; index++) await run(id, `SEED_HISTORY_${index} preserve the same goal`);

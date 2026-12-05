@@ -15,7 +15,8 @@ export interface ExecutionScope {
 export interface ExecutionEvent extends ExecutionScope {
   id: string;
   timestamp: string;
-  phase: "turn_preparing" | "turn_start" | "turn_end" | "web_turn_end" | "request_start" | "request_end" | "tool_call" | "tool_approval" | "tool_start" | "tool_result" | "tool_settled" | "billing_receipt";
+  phase: "turn_preparing" | "turn_start" | "turn_end" | "web_turn_end" | "web_approval" | "request_start" | "request_end" | "tool_call" | "tool_approval" | "tool_start" | "tool_result" | "tool_settled" | "billing_receipt";
+  interactionId?: string;
   toolUseId?: string;
   toolName?: string;
   model?: string;
@@ -39,7 +40,18 @@ export interface ExecutionEvent extends ExecutionScope {
 export interface TurnOutcome {
   turnId?: string;
   reason?: string;
+  pendingApprovals?: string[];
   failure?: { step: number; requestId?: string; legacy?: true; billingStatus?: PlatformCallReceipt["status"] } & NonNullable<ExecutionEvent["requestError"]>;
+}
+
+function approvalChange(event: ExecutionEvent): { key: string; pending: boolean } | undefined {
+  if (event.phase === "web_approval" && event.interactionId) {
+    return { key: `web/${event.interactionId}`, pending: event.decision === "requested" };
+  }
+  if (!event.toolUseId) return;
+  if (event.phase === "tool_approval" || event.phase === "tool_start" || event.phase === "tool_result" || event.phase === "tool_settled") {
+    return { key: executionKey(event), pending: event.phase === "tool_approval" && event.decision === "requested" };
+  }
 }
 
 /** Project only the main agent's latest turn, using the same rules during execution and recovery. */
@@ -48,6 +60,12 @@ export function projectTurnEvent(current: TurnOutcome, event: ExecutionEvent, se
   if (event.phase === "turn_start" || event.phase === "turn_preparing") return { turnId: event.turnId, reason: "incomplete" };
   if (event.turnId !== current.turnId && event.phase !== "web_turn_end") return current;
   if (event.phase === "request_start") return { turnId: event.turnId, reason: "incomplete" };
+  const approval = approvalChange(event);
+  if (approval) {
+    const pending = current.pendingApprovals ?? [];
+    if (pending.includes(approval.key) === approval.pending) return current;
+    return { ...current, pendingApprovals: approval.pending ? [...pending, approval.key] : pending.filter(key => key !== approval.key) };
+  }
   if (event.phase === "request_end" && event.status === "error") {
     const issue = event.requestError;
     const requestId = event.platformReceipt?.actualRequestId ?? event.requestId;
@@ -142,8 +160,13 @@ export function recoverToolResults(messages: MessageParam[], events: ExecutionEv
   messages: MessageParam[]; unknownToolIds: string[];
 } {
   const results = new Map<string, ExecutionEvent>();
+  const waiting = new Set<string>();
   for (const event of events) {
-    if (event.agentSessionId === sessionId && event.toolUseId && event.result
+    if (event.agentSessionId !== sessionId || !event.toolUseId) continue;
+    const approval = approvalChange(event);
+    if (approval?.pending) waiting.add(approval.key);
+    else if (approval) waiting.delete(approval.key);
+    if (event.result
       && (event.phase === "tool_result" || event.phase === "tool_settled")) {
       // A later hook failure cannot erase the already durable native receipt.
       const key = executionKey(event);
@@ -170,6 +193,10 @@ export function recoverToolResults(messages: MessageParam[], events: ExecutionEv
       // has exactly one matching request. Never use another turn's receipt.
       const event = scope ? results.get(executionKey({ ...scope, toolUseId: call.id })) : candidates.length === 1 ? candidates[0] : undefined;
       const known = event?.result && event.status !== "unknown" && event.result.executionOutcome !== "unknown";
+      if (!event && scope && waiting.has(executionKey({ ...scope, toolUseId: call.id }))) {
+        return { type: "tool_result" as const, tool_use_id: call.id, is_error: true,
+          content: `Tool ${call.name} was not executed because its permission request was interrupted. Request fresh permission if this operation is still needed.` };
+      }
       if (!known) unknownToolIds.push(call.id);
       const note = `Execution outcome unknown after interruption for ${call.name} (${call.id}). This call was NOT replayed. It may have produced external side effects. Inspect the target state or receipt before taking any further action; do not repeat the operation automatically.`;
       const previous = event?.result?.content;

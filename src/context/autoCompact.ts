@@ -128,7 +128,9 @@ export async function autoCompactIfNeeded(
   const state = options.state ?? defaultAutoCompactState;
   const estimatedTokens = tokenCountWithEstimation(messages, options);
 
-  if (!shouldAutoCompact(estimatedTokens, model, options.querySource, options.contextWindow, state)) {
+  const fixedPromptTokens = tokenCountWithEstimation([], { systemPrompt: options.systemPrompt, toolDefinitions: options.toolDefinitions });
+  if (fixedPromptTokens >= getBlockingLimit(model, options.contextWindow)
+    || !shouldAutoCompact(estimatedTokens, model, options.querySource, options.contextWindow, state)) {
     return {
       result: { messages, didCompact: false, didMicroCompact: false },
       didAutoCompact: false,

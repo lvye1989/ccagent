@@ -34,6 +34,7 @@ import { getEnabledAgents } from "../agents/registry.js";
 import { getActiveOutputStyleName } from "../styles/registry.js";
 import { installStreamJsonStdoutGuard } from "../utils/streamJsonStdoutGuard.js";
 import { mentionsPresentation, presentationToolMenu } from "../context/powerpoint.js";
+import { deferMcpToolDefinitions } from "../tools/mcpToolSearch.js";
 import { isPresentationExpansion } from "../context/presentationExpansion.js";
 
 /** Output formats supported in headless mode. */
@@ -109,7 +110,7 @@ function buildInitMessage(params: {
     session_id: params.sessionId,
     model: params.model,
     permissionMode: params.permissionMode,
-    tools: menu.tools?.map(tool => tool.name) ?? [],
+    tools: deferMcpToolDefinitions(menu.tools ?? [], []).map(tool => tool.name),
     slash_commands: [...BUILTIN_COMMAND_NAMES].sort(),
     agents: getEnabledAgents().map((a) => a.agentType),
     output_style: getActiveOutputStyleName(),

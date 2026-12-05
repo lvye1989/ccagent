@@ -68,6 +68,8 @@ export interface CompactionCheckOptions {
   systemPrompt?: string;
   toolDefinitions?: readonly unknown[];
   force?: boolean;
+  /** Keep the current user request and its attachments verbatim in an active turn. */
+  preservePendingUserMessage?: boolean;
   /** Clear old tool payloads without making a summarization API call. */
   microOnly?: boolean;
   /** Model handle used for the summarization call. Falls back to the default model when omitted. */
@@ -256,7 +258,7 @@ async function summarizeMessages(messages: MessageParam[], focus?: string, model
     messages: [
       {
         role: "user",
-        content: `Conversation to summarize:\n${JSON.stringify(messages, null, 2)}`,
+        content: `Conversation to summarize:\n${JSON.stringify(messages)}`,
       },
     ],
   }));
@@ -340,16 +342,21 @@ export async function compactMessages(
     };
   }
 
-  const summary = await summarizeMessages(microCompacted, focus, options.model, options.signal);
+  const lastMessage = microCompacted.at(-1);
+  const pending = options.preservePendingUserMessage && lastMessage?.role === "user"
+    && !collectToolResultIdsFromMessage(lastMessage).length ? lastMessage : undefined;
+  const history = pending ? microCompacted.slice(0, -1) : microCompacted;
+  if (!history.length) return { messages, didCompact: false, didMicroCompact: false };
+  const summary = await summarizeMessages(history, focus, options.model, options.signal);
   options.signal?.throwIfAborted();
   const desiredTailCount = 8;
   const maxTailTokens = Math.max(
     2_000,
     Math.min(20_000, Math.floor(budget.effectiveContextWindow * 0.1)),
   );
-  const tail = microCompacted.length <= desiredTailCount
+  const tail = history.length <= desiredTailCount
     ? [] // short conversation: the summary covers everything
-    : selectCompactionTail(microCompacted, desiredTailCount, maxTailTokens);
+    : selectCompactionTail(history, desiredTailCount, maxTailTokens);
   const compacted: MessageParam[] = [
     {
       role: "user",
@@ -362,6 +369,7 @@ export async function compactMessages(
       compactedToolIds: microcompactResult.compactedToolIds,
     }),
     ...tail,
+    ...(pending ? [pending] : []),
   ];
 
   debugLog("compact", "full_compact_applied", {

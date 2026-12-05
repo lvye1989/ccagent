@@ -51,8 +51,9 @@ const fixture = createServer(async (request, response) => {
     captures.push({ caseId, tools: body.tools, results });
     const index = results.length;
     const tool = index === 0 ? { name: "Read", arguments: { file_path: "evidence.txt" } }
-      : index === 1 ? { name: "mcp__parity-local__echo", arguments: { value: caseId } }
-      : index === 2 ? { name: "Write", arguments: { file_path: caseId + ".txt", content: "SHARED_WRITE_EVIDENCE" } }
+      : index === 1 ? { name: "SearchMcpTools", arguments: { query: "mcp__parity-local__echo" } }
+      : index === 2 ? { name: "mcp__parity-local__echo", arguments: { value: caseId } }
+      : index === 3 ? { name: "Write", arguments: { file_path: caseId + ".txt", content: "SHARED_WRITE_EVIDENCE" } }
       : undefined;
     if (tool) assert.ok(body.tools.some((offered: ApiTool) => offered.function.name === tool.name), "Actual entrypoint must offer " + tool.name);
     response.writeHead(200, { "content-type": "text/event-stream" });
@@ -84,7 +85,10 @@ await fs.writeFile(mcpScript, `import readline from "node:readline"; import { ap
 readline.createInterface({ input: process.stdin }).on("line", line => {
   const request = JSON.parse(line); if (request.id === undefined) return;
   const result = request.method === "initialize" ? { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "parity-local", version: "1" } }
-    : request.method === "tools/list" ? { tools: [{ name: "echo", description: "Read-only local parity evidence", inputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"], additionalProperties: false }, annotations: { readOnlyHint: true } }] }
+    : request.method === "tools/list" ? { tools: [
+      { name: "echo", description: "Read-only local parity evidence", inputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"], additionalProperties: false }, annotations: { readOnlyHint: true } },
+      { name: "unrelated", description: "Unused tool in the same plugin", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+    ] }
     : request.method === "tools/call" ? (appendFileSync(${JSON.stringify(mcpReceipt)}, request.params.arguments.value + "\\n"), { content: [{ type: "text", text: "SHARED_MCP_EVIDENCE:" + request.params.arguments.value }] }) : {};
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
 });\n`);
@@ -145,8 +149,8 @@ async function webCase(mode: Mode) {
       assert.equal(current.lastTurnReason, "completed");
       assert.equal(current.mode, mode);
       assert.match(JSON.stringify(current.messages), new RegExp("PARITY_FINISHED:" + caseId));
-      assert.deepEqual(current.execution.tools.map((tool: any) => tool.name), ["Read", "mcp__parity-local__echo", "Write"]);
-      assert.equal(current.execution.tools[2].isError, mode === "plan"); return;
+      assert.deepEqual(current.execution.tools.map((tool: any) => tool.name), ["Read", "SearchMcpTools", "mcp__parity-local__echo", "Write"]);
+      assert.equal(current.execution.tools[3].isError, mode === "plan"); return;
     }
     await pause();
   }
@@ -171,7 +175,7 @@ try {
   ready = false;
   for (let attempt = 0; attempt < 150; attempt++) {
     const state = await request("/api/mcp");
-    if (state.servers.some((server: any) => server.name === "parity-local" && server.state === "connected" && server.tools.length === 1)) { ready = true; break; }
+    if (state.servers.some((server: any) => server.name === "parity-local" && server.state === "connected" && server.tools.length === 2)) { ready = true; break; }
     await pause(100);
   }
   assert.ok(ready, "Web must finish the same MCP discovery that CLI print mode awaits");
@@ -179,31 +183,40 @@ try {
     const announced = await cliCase(mode);
     await webCase(mode);
     const cli = caseCaptures("cli-" + mode), webRequests = caseCaptures("web-" + mode);
-    assert.equal(cli.length, 4); assert.equal(webRequests.length, 4);
+    assert.equal(cli.length, 5); assert.equal(webRequests.length, 5);
     const expected = sortedTools(cli[0]!.tools);
-    assert.ok(expected.length > 35, "Builtins and discovered MCP must both reach the actual request");
+    assert.ok(expected.length > 35, "Core tools reach the first request");
     const names = expected.map(tool => tool.function.name);
     assert.equal(new Set(names).size, names.length, "No duplicate model-visible identities");
     assert.ok(!names.some(name => ["InspectPowerPoint", "ComposePowerPoint", "ReviewPowerPoint"].includes(name)),
       "Neither entrypoint advertises presentation tools to a plain-text task");
-    assert.ok(names.includes("mcp__parity-local__echo")); assert.ok(names.includes("BrowserSearch")); assert.ok(names.includes("ReadImage")); assert.ok(names.includes("Agent"));
+    assert.ok(names.includes("SearchMcpTools")); assert.ok(names.includes("BrowserSearch")); assert.ok(names.includes("ReadImage")); assert.ok(names.includes("Agent"));
+    assert.ok(names.every(name => !name.startsWith("mcp__")), "Initial requests carry only the search entry");
     assert.ok(names.includes("TeamCreate"), "Equivalent enabled team settings must preserve team tools");
     assert.equal(names.includes("EnterPlanMode"), mode !== "plan"); assert.equal(names.includes("ExitPlanMode"), mode === "plan");
     assert.deepEqual([...announced].sort(), [...names].sort(), "CLI init metadata matches its actual provider tools");
-    for (const capture of [...cli, ...webRequests]) assert.deepEqual(sortedTools(capture.tools), expected, "Full schemas/descriptions match across entrypoints and follow-up calls");
+    for (let step = 0; step < cli.length; step++) {
+      assert.deepEqual(sortedTools(cli[step]!.tools), sortedTools(webRequests[step]!.tools), "Model menus match across entrypoints");
+      const mcp = cli[step]!.tools.filter(tool => tool.function.name.startsWith("mcp__"));
+      assert.deepEqual(mcp.map(tool => tool.function.name), step < 2 ? [] : ["mcp__parity-local__echo"]);
+      if (mcp.length) assert.deepEqual(mcp[0]!.function.parameters, {
+        type: "object", properties: { value: { type: "string" } }, required: ["value"], additionalProperties: false,
+      });
+    }
     for (const group of [cli, webRequests]) {
-      assert.match(group[3]!.results[0]!, /SHARED_READ_EVIDENCE/);
+      assert.match(group[4]!.results[0]!, /SHARED_READ_EVIDENCE/);
+      assert.match(group[4]!.results[1]!, /"mcpToolMatches":\["mcp__parity-local__echo"\]/);
       if (mode === "plan") {
-        assert.match(group[3]!.results[1]!, /plan mode|Plan mode|denied/i);
-        assert.match(group[3]!.results[2]!, /plan mode|Plan mode|denied/i);
-      } else assert.match(group[3]!.results[1]!, /SHARED_MCP_EVIDENCE/);
+        assert.match(group[4]!.results[2]!, /plan mode|Plan mode|denied/i);
+        assert.match(group[4]!.results[3]!, /plan mode|Plan mode|denied/i);
+      } else assert.match(group[4]!.results[2]!, /SHARED_MCP_EVIDENCE/);
     }
     for (const surface of ["cli", "web"]) {
       const output = path.join(workspace, `${surface}-${mode}.txt`);
       if (mode === "plan") assert.equal(await fs.stat(output).then(() => true, () => false), false);
       else assert.equal(await fs.readFile(output, "utf8"), "SHARED_WRITE_EVIDENCE");
     }
-    pass(`${mode}: identical full tool schemas, builtin/MCP dispatch and permission outcomes in real CLI/Web`);
+    pass(`${mode}: matching entrypoint menus, selective MCP discovery, dispatch and permission outcomes`);
   }
   const normalizePolicies = (tools: Policy[]) => [...tools].sort((a, b) => a.name.localeCompare(b.name));
   const cliPolicy = policyCaptures.find(capture => capture.caseId === "cli-auto");

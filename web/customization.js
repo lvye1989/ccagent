@@ -276,46 +276,65 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
   }
 
   async function modelEditor(profile, preset) {
-    const body = openDialog(profile ? `编辑 ${profile.id}` : preset === "ollama" ? "接入 Ollama" : "接入大模型", "保存后模型会出现在首页与对话的模型列表。密钥不会回显到浏览器。");
+    const localPreset = preset === "local";
+    const body = openDialog(profile ? `编辑 ${profile.id}` : localPreset ? "本地模型" : "接入大模型", "保存后模型会出现在首页与对话的模型列表。");
     const generation = modalRequest, workspace = getWorkspace();
-    const initialOllama = profile?.provider === "ollama" || profile?.localModel === true || preset === "ollama";
-    const provider = field(body, "接入方式", "edit-model-provider", initialOllama ? "ollama" : "custom", { choices: [["custom", "服务商 API / 自定义接口"], ["ollama", "Ollama 本地大模型"]] });
+    const engines = {
+      ollama: { label: "Ollama", id: "ollama-local", url: "http://127.0.0.1:11434", example: "例如 qwen3:8b",
+        instructions: "请先启动 Ollama。还没有模型时，可在终端运行 ollama pull qwen3:8b。检测只读取模型列表，不会下载模型。",
+        help: "Ollama 无需 API 密钥。请选择对话模型，向量模型不能用于对话。",
+        download: "https://ollama.com/download/windows", empty: "Ollama 已连接，尚未安装模型。请先运行 ollama pull qwen3:8b，再重新检测。" },
+      llamacpp: { label: "llama.cpp", id: "llamacpp-local", url: "http://127.0.0.1:8080", example: "例如 llama-server 的模型别名",
+        instructions: "请先启动 llama-server，并填写其实际端口。检测通过 /v1/models 读取模型列表。",
+        help: "如果启动 llama-server 时配置了 API 密钥，请在下方填写。",
+        download: "https://github.com/ggml-org/llama.cpp/releases", empty: "llama.cpp 已连接，但没有返回对话模型。请确认模型已加载后重试。" },
+    };
+    const initial = profile?.provider || (profile?.localModel || localPreset ? "ollama" : "custom");
+    const choices = [["ollama", "Ollama"], ["llamacpp", "llama.cpp"]];
+    if (!localPreset) choices.unshift(["custom", "服务商 API / 自定义接口"]);
+    const provider = field(body, localPreset ? "本地引擎" : "接入方式", "edit-model-provider", initial, { choices });
     const grid = el("div", "editor-grid"); body.append(grid);
-    const id = field(grid, "配置名称", "edit-model-id", profile?.id || (initialOllama ? "ollama-local" : ""), { disabled: Boolean(profile), placeholder: "my-model" });
+    const id = field(grid, "配置名称", "edit-model-id", profile?.id || engines[initial]?.id || "", { disabled: Boolean(profile), placeholder: "my-model" });
     const protocol = field(grid, "API 协议", "edit-model-protocol", profile?.protocol || "openai-chat", { choices: [["openai-chat", "OpenAI 兼容 Chat Completions"], ["openai-responses", "OpenAI 兼容 Responses"], ["anthropic", "Anthropic 兼容 Messages"], ["gemini", "Gemini"]] });
-    const url = field(body, "API 地址", "edit-model-url", profile?.baseURL || (initialOllama ? "http://127.0.0.1:11434" : ""), { placeholder: "https://your-provider.example/v1" });
-    const ollama = el("section", "editor-generator"); ollama.id = "edit-ollama-tools";
-    const detect = button("检测已安装模型", () => { void discover(); }, "editor-generate"); detect.id = "edit-ollama-detect";
-    const installed = field(ollama, "已安装的 Ollama 模型", "edit-ollama-models", "", { choices: [["", "检测后选择模型，也可在下方手动填写"]] });
-    const discoveryStatus = el("p", "editor-hint"); discoveryStatus.id = "edit-ollama-status"; discoveryStatus.setAttribute("role", "status"); discoveryStatus.setAttribute("aria-live", "polite");
-    const instructions = el("p", "editor-hint", "请先安装并启动 Ollama。若没有模型，可在终端运行 ollama pull qwen3:8b，再检测已安装模型。检测只读取模型列表，不会下载模型。");
-    const download = el("a", "", "下载 Ollama"); download.href = "https://ollama.com/download/windows"; download.target = "_blank"; download.rel = "noopener noreferrer";
-    const originHint = el("p", "editor-hint", "服务地址指运行 CCAGENT 后端的电脑；默认使用本机 11434 端口。Ollama 无需 API 密钥。请选择对话模型；Agent 调用工具还需模型支持工具调用，向量模型不能用于对话。");
-    ollama.prepend(detect); ollama.append(discoveryStatus, instructions, download, originHint); body.append(ollama);
+    const url = field(body, "API 地址", "edit-model-url", profile?.baseURL || engines[initial]?.url || "", { placeholder: "https://your-provider.example/v1" });
+    const tools = el("section", "editor-generator"); tools.id = "edit-local-model-tools";
+    const detect = button("检测模型", () => { void discover(); }, "editor-generate"); detect.id = "edit-local-model-detect";
+    const installed = field(tools, "检测到的模型", "edit-local-model-list", "", { choices: [["", "检测后选择模型，也可在下方手动填写"]] });
+    const discoveryStatus = el("p", "editor-hint"); discoveryStatus.id = "edit-local-model-status"; discoveryStatus.setAttribute("role", "status"); discoveryStatus.setAttribute("aria-live", "polite");
+    const instructions = el("p", "editor-hint");
+    const download = el("a"); download.target = "_blank"; download.rel = "noopener noreferrer";
+    const engineHint = el("p", "editor-hint");
+    tools.prepend(detect); tools.append(discoveryStatus, instructions, download, engineHint); body.append(tools);
     const model = field(body, "模型名称", "edit-model-name", profile?.model, { placeholder: "服务商提供的模型名称" });
     const key = field(body, "API 密钥", "edit-model-key", "", { type: "password", placeholder: profile?.hasKey ? "已配置，留空保留原密钥" : "输入密钥；本地免密服务可留空" });
-    let discoveryRevision = 0, discoveryBusy = false;
+    let discoveryRevision = 0, discoveryBusy = false, currentProvider = initial;
     const active = () => generation === modalRequest && workspace === getWorkspace() && body.isConnected && !$("editor-overlay").classList.contains("hidden");
     function resetDiscovery(message = "") {
-      discoveryRevision++; discoveryBusy = false; detect.disabled = false; detect.textContent = "检测已安装模型";
+      discoveryRevision++; discoveryBusy = false; detect.disabled = false; detect.textContent = "检测模型";
       installed.replaceChildren(); const option = el("option", "", "检测后选择模型，也可在下方手动填写"); option.value = ""; installed.append(option); installed.disabled = true;
       discoveryStatus.textContent = message;
     }
     function syncProvider() {
-      const local = provider.value === "ollama";
-      ollama.hidden = !local; ollama.classList.toggle("hidden", !local); key.closest("label").hidden = local; key.closest("label").classList.toggle("hidden", local); key.disabled = local;
-      protocol.disabled = local; if (local) protocol.value = "openai-chat";
-      url.placeholder = local ? "http://127.0.0.1:11434" : "https://your-provider.example/v1";
-      model.placeholder = local ? "例如 qwen3:8b，需与 Ollama 中的模型名一致" : "服务商提供的模型名称";
+      const engine = engines[provider.value], noKey = provider.value === "ollama";
+      tools.hidden = !engine; tools.classList.toggle("hidden", !engine);
+      key.closest("label").hidden = noKey; key.closest("label").classList.toggle("hidden", noKey); key.disabled = noKey;
+      protocol.disabled = Boolean(engine); if (engine) protocol.value = "openai-chat";
+      url.placeholder = engine?.url || "https://your-provider.example/v1";
+      model.placeholder = engine?.example || "服务商提供的模型名称";
+      if (engine) {
+        instructions.textContent = engine.instructions; engineHint.textContent = engine.help;
+        download.href = engine.download; download.textContent = `下载 ${engine.label}`;
+      }
     }
     async function discover() {
-      if (modalBusy || discoveryBusy || provider.value !== "ollama" || !active()) return;
+      const kind = provider.value, engine = engines[kind];
+      if (modalBusy || discoveryBusy || !engine || !active()) return;
       const address = url.value.trim(), revision = ++discoveryRevision;
-      discoveryBusy = true; detect.disabled = true; detect.textContent = "正在检测…"; discoveryStatus.textContent = "正在读取 Ollama 已安装模型…";
+      discoveryBusy = true; detect.disabled = true; detect.textContent = "正在检测…"; discoveryStatus.textContent = `正在读取 ${engine.label} 模型…`;
       installed.disabled = true;
-      const current = () => active() && revision === discoveryRevision && provider.value === "ollama" && url.value.trim() === address;
+      const current = () => active() && revision === discoveryRevision && provider.value === kind && url.value.trim() === address;
       try {
-        const result = await request("ollama-models", { baseURL: address });
+        const result = await request(`${kind}-models`, { baseURL: address, ...(kind === "llamacpp" ? { id: profile?.id, apiKey: key.value } : {}) });
         if (!current()) return;
         installed.replaceChildren(); const off = el("option", "", "选择模型，或在下方手动填写"); off.value = ""; installed.append(off);
         const names = [...new Set((Array.isArray(result.models) ? result.models : []).map(item => item?.name).filter(name => typeof name === "string" && name.trim()))];
@@ -323,21 +342,24 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
         installed.disabled = !names.length;
         if (names.includes(model.value)) installed.value = model.value;
         if (typeof result.baseURL === "string" && result.baseURL) url.value = result.baseURL;
-        discoveryStatus.textContent = names.length ? `找到 ${names.length} 个已安装模型${result.truncated ? "（列表已截断，可手动填写其他模型名）" : ""}。` : "Ollama 已连接，尚未安装模型。请先运行 ollama pull qwen3:8b，再重新检测。";
+        discoveryStatus.textContent = names.length ? `找到 ${names.length} 个模型${result.truncated ? "（列表已截断，可手动填写其他模型名）" : ""}。` : engine.empty;
       } catch (error) {
-        if (current()) discoveryStatus.textContent = `无法读取 Ollama 模型：${error.message} 请检查服务地址，并确认 Ollama 已安装且正在运行；也可手动填写模型名称后保存。`;
+        if (current()) discoveryStatus.textContent = `无法读取 ${engine.label} 模型：${error.message} 请确认服务正在运行，也可手动填写模型名称。`;
       } finally {
-        if (active() && revision === discoveryRevision) { discoveryBusy = false; detect.disabled = false; detect.textContent = "检测已安装模型"; }
+        if (active() && revision === discoveryRevision) { discoveryBusy = false; detect.disabled = false; detect.textContent = "检测模型"; }
       }
     }
     provider.addEventListener("change", () => {
       key.value = ""; resetDiscovery();
-      url.value = provider.value === "ollama" ? "http://127.0.0.1:11434" : "";
+      const engine = engines[provider.value];
+      url.value = engine?.url || "";
       model.value = "";
-      if (provider.value === "ollama" && !id.value.trim()) id.value = "ollama-local";
+      if (!profile && (!id.value.trim() || id.value === engines[currentProvider]?.id)) id.value = engine?.id || "";
+      currentProvider = provider.value;
       syncProvider();
     });
-    url.addEventListener("input", () => resetDiscovery(provider.value === "ollama" ? "地址已更改，请重新检测模型。" : ""));
+    url.addEventListener("input", () => resetDiscovery(engines[provider.value] ? "地址已更改，请重新检测模型。" : ""));
+    key.addEventListener("input", () => { if (provider.value === "llamacpp") resetDiscovery(); });
     installed.addEventListener("change", () => { if (installed.value) model.value = installed.value; });
     model.addEventListener("input", () => { installed.value = [...installed.options].some(option => option.value === model.value) ? model.value : ""; });
     resetDiscovery(); syncProvider();
@@ -348,8 +370,8 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
     actions("保存模型", async () => {
       if (workspace !== getWorkspace()) throw new Error("工作区已切换，请关闭窗口并重新接入模型。");
       if (discoveryBusy) throw new Error("请等待本地模型检测完成，或修改地址后手动填写模型名称。");
-      const local = provider.value === "ollama";
-      await request("models", { id: id.value, provider: local ? "ollama" : "custom", protocol: local ? "openai-chat" : protocol.value, baseURL: url.value, model: model.value, apiKey: local ? "" : key.value, maxTokens: maxTokens.value, contextWindow: contextWindow.value, makeDefault: makeDefault.checked });
+      const kind = provider.value;
+      await request("models", { id: id.value, provider: kind, protocol: engines[kind] ? "openai-chat" : protocol.value, baseURL: url.value, model: model.value, apiKey: kind === "ollama" ? "" : key.value, maxTokens: maxTokens.value, contextWindow: contextWindow.value, makeDefault: makeDefault.checked });
       key.value = ""; await changed("models"); await renderSettings();
     });
   }
@@ -708,15 +730,16 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
         return;
       }
       if (selectedSettings === "models") {
-        head.append(el("p", "editor-hint", "所有已配置模型与 CLI 共享。"), button("＋ 接入大模型", () => modelEditor(), "settings-primary"), button("接入 Ollama", () => modelEditor(undefined, "ollama"), "settings-secondary"));
+        head.append(el("p", "editor-hint", "所有已配置模型与 CLI 共享。"), button("＋ 接入大模型", () => modelEditor(), "settings-primary"), button("本地模型", () => modelEditor(undefined, "local"), "settings-secondary"));
         if (!models.models.length) root.append(el("p", "settings-empty", "还没有模型，点击接入大模型开始。"));
         for (const item of models.models) {
           const row = el("article", "settings-row");
-          const local = item.provider === "ollama" || item.localModel === true;
-          const copy = el("div"); copy.append(el("strong", "", item.id + (item.id === data.defaultModel ? " · 默认" : "")), el("p", "", `${item.model} · ${local ? "Ollama 本地模型" : item.protocol}`), el("small", "", `${item.baseURL || "协议默认地址"} · ${local ? "本地服务，无需密钥" : item.hasKey ? "密钥已配置" : "未配置密钥"}`));
+          const modelType = item.managedByGateway ? "本地模型网关" : item.provider === "llamacpp" ? "llama.cpp" : item.provider === "ollama" ? "Ollama" : item.protocol;
+          const keyStatus = item.hasKey ? "密钥已配置" : item.localModel ? "使用免密连接" : "未配置密钥";
+          const copy = el("div"); copy.append(el("strong", "", (item.displayName || item.id) + (item.id === data.defaultModel ? " · 默认" : "")), el("p", "", `${item.model} · ${modelType}`), el("small", "", `${item.baseURL || "协议默认地址"} · ${keyStatus}`));
           const controls = el("div", "settings-row-actions");
           if (item.setupRequired) copy.append(el("p", "editor-hint", "从旧数据导入，需补全地址或凭据后保存启用。"));
-          controls.append(item.managedByEnvironment ? button("本机 .env 设置", openLocalServices) : item.managedByPlatform ? button("官方服务设置", () => { selectedSettings = "official"; void renderSettings(); }) : button("编辑", () => modelEditor(item)));
+          if (!item.managedByGateway) controls.append(item.managedByEnvironment ? button("本机 .env 设置", openLocalServices) : item.managedByPlatform ? button("官方服务设置", () => { selectedSettings = "official"; void renderSettings(); }) : button("编辑", () => modelEditor(item)));
           if (!item.setupRequired && item.mainModelSelectable !== false) controls.append(button("测试连接", async (event) => {
             const b = event.currentTarget; b.disabled = true; b.textContent = "测试中…";
             try { const result = await request("model-test", { id: item.id }); toast(`连接成功：${result.reply}`); }

@@ -126,6 +126,12 @@
 @media (prefers-reduced-motion: reduce) { .thread-progress .thread-status-dot.busy { animation: none; } }
 .timeline { padding: 20px max(28px, calc((100% - 770px) / 2)) 32px; gap: 18px; }
 .message.user { max-width: min(82%, 640px); background: #050505; color: #fff; border: 0; border-radius: 20px; font-size: 14px; font-weight: 500; padding: 12px 17px; }
+.message.user .user-message-text { margin: 0; }
+.message-attachments { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; white-space: normal; }
+.user-message-text + .message-attachments { margin-top: 7px; }
+.message-attachment { display: flex; align-items: baseline; justify-content: space-between; gap: 8px 12px; min-width: 0; padding: 4px 8px; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); border-radius: 7px; }
+.message-attachment-name { min-width: 0; overflow-wrap: anywhere; }
+.message-attachment-format { flex-shrink: 0; font-size: 11px; font-weight: 600; opacity: .78; white-space: nowrap; }
 .message.assistant { font-size: 14px; line-height: 1.7; }
 .message.assistant { display: flex; align-items: flex-start; gap: 12px; padding: 5px 0 9px; }
 .message.assistant .message-avatar { display: none; }

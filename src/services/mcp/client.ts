@@ -58,6 +58,7 @@ function getCacheKey(name: string, config: ScopedMcpServerConfig): string {
       type: config.type,
       url: config.url,
       headers: config.headers,
+      followRedirects: config.type === "http" ? config.followRedirects : undefined,
       oauth: config.type === "http" ? config.oauth : undefined,
       connectTimeoutMs: config.connectTimeoutMs,
       toolTimeoutMs: config.toolTimeoutMs,
@@ -245,6 +246,7 @@ function createHttpTransport(config: McpHTTPServerConfig & { scope: string }, op
     // only the MCP stream would otherwise leave those HTTP requests running.
     fetch: (input, init) => fetch(input, {
       ...init,
+      ...(config.followRedirects === false ? { redirect: "error" } : {}),
       signal: AbortSignal.any([options.signal, init?.signal].filter((s): s is AbortSignal => !!s)),
     }),
     requestInit: {

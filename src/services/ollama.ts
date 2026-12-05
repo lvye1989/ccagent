@@ -1,9 +1,8 @@
 /** Ollama local-server preset. Discovery never pulls, runs, or changes a model. */
 import { validateServiceUrl } from "./rag.js";
+import { MAX_LOCAL_MODELS, readLocalModelJson } from "./localModelDiscovery.js";
 
 export const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
-const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_MODELS = 200;
 
 export interface OllamaModel {
   name: string;
@@ -55,15 +54,7 @@ export async function discoverOllamaModels(
   }
   let raw: unknown;
   try {
-    if (Number(response.headers.get("content-length")) > MAX_RESPONSE_BYTES) { await response.body?.cancel(); throw new Error(); }
-    const chunks: Uint8Array[] = []; let bytes = 0;
-    for await (const chunk of response.body ?? []) {
-      bytes += chunk.length;
-      if (bytes > MAX_RESPONSE_BYTES || timeout.aborted) throw new Error();
-      chunks.push(chunk);
-    }
-    if (timeout.aborted) throw new Error();
-    raw = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    raw = await readLocalModelJson(response, timeout);
   } catch { throw new Error("Ollama 模型列表无效、过大或读取超时，请检查服务地址后重试。"); }
   if (!raw || typeof raw !== "object" || !Array.isArray((raw as { models?: unknown }).models)) {
     throw new Error("此地址没有返回 Ollama 模型列表，请填写 Ollama 服务地址。");
@@ -75,7 +66,7 @@ export async function discoverOllamaModels(
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const row = entry as Record<string, unknown>, name = cleanText(row.name ?? row.model);
     if (!name || seen.has(name)) continue;
-    if (models.length >= MAX_MODELS) { truncated = true; break; }
+    if (models.length >= MAX_LOCAL_MODELS) { truncated = true; break; }
     seen.add(name);
     const details = row.details && typeof row.details === "object" && !Array.isArray(row.details) ? row.details as Record<string, unknown> : {};
     const family = cleanText(details.family), parameterSize = cleanText(details.parameter_size), quantizationLevel = cleanText(details.quantization_level), modifiedAt = cleanText(row.modified_at);

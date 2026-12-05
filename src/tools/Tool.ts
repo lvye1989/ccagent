@@ -61,6 +61,8 @@ export interface ToolContext {
   findUnresolvedExecutions?: (toolName: string, inputHash: string) => Promise<UnresolvedToolExecution[]>;
   /** Runtime-only closed tool scope. An empty scope enables no tools; never fall back to the global registry. */
   scopedTools?: readonly Tool[];
+  /** MCP metadata available to the discovery tool in this model request. */
+  mcpToolSearchCatalog?: readonly import("./mcpToolSearch.js").McpSearchEntry[];
   /** Runtime-only constraint: a text-only official route must not use a personal vision key. */
   officialVisionOnly?: boolean;
   /** Entrypoint-owned application policy; never supplied or disabled by model input. */

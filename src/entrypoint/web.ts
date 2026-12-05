@@ -7,6 +7,7 @@ import path from "node:path";
 import { accountHome, configurePlatform, getDefaultPlatformOrigin, getPlatformAccountClient, getPlatformHome, getPlatformSessionFile, hasApplicationMaintenancePermissions, OFFICIAL_ACCOUNT_ORIGIN } from "../platform/account.js";
 import { AccountError, normalizePlatformOrigin, type AccountSession, type PlatformAccountClient, type VerifiedAccountCheck } from "../platform/accountClient.js";
 import { WEB_ASSET_MIME } from "./webAssets.js";
+import { localGatewayTicket } from "../services/localGateway.js";
 import { VERSION } from "../version.js";
 import { resolveWorkingFolder } from "./webWorkspaces.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
@@ -325,6 +326,7 @@ export async function runWebServer(args: string[]): Promise<void> {
   }
   const server = createServer(async (req, res) => {
     res.setHeader("x-frame-options", "DENY");
+    res.setHeader("referrer-policy", "no-referrer");
     const native = tokenEquals(req.headers["x-ccagent-desktop-token"], desktopToken);
     try {
       if (stopping) return json(res, 503, { error: "应用正在退出。" });
@@ -456,7 +458,11 @@ export async function runWebServer(args: string[]): Promise<void> {
       }
       catch (error) {
         if (local.revision === verificationRevision && !local.loggingOut && !loginBusy.has(local.id)) await stopLocal(local);
-        if (error instanceof AccountError && error.status === 401 && ["/", "/index.html"].includes(route)) { res.writeHead(303, { location: "/login", "cache-control": "no-store" }); return res.end(); }
+        if (error instanceof AccountError && error.status === 401 && ["/", "/index.html"].includes(route)) {
+          const ticket = localGatewayTicket(url.searchParams.get("localGateway"));
+          res.writeHead(303, { location: ticket ? `/login?localGateway=${ticket}` : "/login", "cache-control": "no-store" });
+          return res.end();
+        }
         throw error;
       }
       if (local.revision !== verificationRevision || local.closing || local.loggingOut || loginBusy.has(local.id)) throw new AccountError("当前账户状态已改变，请重新登录。", "account_changed", 401);

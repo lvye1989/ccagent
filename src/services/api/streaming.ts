@@ -63,6 +63,8 @@ export interface StreamRequestParams {
   messages: MessageParam[];
   model?: string;
   maxTokens?: number;
+  /** Upper bound imposed by the space remaining in the model's context. */
+  contextOutputLimit?: number;
   system?: string;
   tools?: Anthropic.Tool[];
   /**
@@ -125,7 +127,7 @@ async function* streamOnce(
 
   const client = getAnthropicClientForProfile(profile);
   const model = profile.model;
-  const maxTokens = requestOutputTokens(profile, params.maxTokens);
+  const maxTokens = requestOutputTokens(profile, params.maxTokens, params.contextOutputLimit);
 
   // ─── Stage 34: thinking + interleaved beta + effort ───────────────
   const thinkingCfg: ThinkingConfig =
@@ -569,7 +571,7 @@ export async function createMessage(
 
   const client = getAnthropicClientForProfile(profile);
   const model = profile.model;
-  const maxTokens = requestOutputTokens(profile, params.maxTokens);
+  const maxTokens = requestOutputTokens(profile, params.maxTokens, params.contextOutputLimit);
 
   // Single-shot calls (compaction summaries, etc.) get the same transient-
   // failure resilience as streaming, via the shared backoff policy. These are

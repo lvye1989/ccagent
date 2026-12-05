@@ -20,9 +20,29 @@ const model = "qwen3:8b-q4_K_M", profileId = "local-ollama";
 const staleKey = "fixture-stale-key-must-not-reach-ollama", staleHeader = "fixture-stale-header-must-not-reach-ollama";
 const supplierBody = "SUPPLIER_PRIVATE_ERROR_MUST_NOT_REACH_UI";
 const requests: Record<string, any>[] = [], supplierErrors: string[] = [], tagPaths: string[] = [];
+const gatewayTicket = "G".repeat(32), gatewayAlias = "fixture-gateway-model", llamaKey = "fixture-llamacpp-api-key";
 const supplier = createServer(async (req, res) => {
   try {
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/api/ccagent/model") {
+      if (req.headers.authorization !== `Bearer ${gatewayTicket}`) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ alias: gatewayAlias, name: "本地网关测试模型", contextWindow: 32768 }));
+    }
+    if (pathname === "/llama/v1/models") {
+      if (req.headers.authorization !== `Bearer ${llamaKey}`) { res.writeHead(401); return res.end(); }
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ data: [{ id: "fixture-chat.gguf" }, { id: "fixture-chat.gguf" },
+        { id: "tts", architecture: { output_modalities: ["audio"] } }] }));
+    }
+    if (pathname === "/v1/chat/completions") {
+      assert.equal(req.headers.authorization, undefined);
+      let input = ""; for await (const value of req) input += value;
+      const body = JSON.parse(input);
+      assert.equal(body.model, gatewayAlias); assert.equal(body.reasoning_effort, undefined);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      return res.end('data: {"choices":[{"index":0,"delta":{"content":"GATEWAY OK"},"finish_reason":null}]}\n\ndata: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    }
     assert.equal(req.headers.authorization, undefined, "Local Ollama must not inherit an old API key");
     assert.equal(req.headers["x-legacy-key"], undefined, "Local Ollama must not inherit old custom headers");
     if (pathname.endsWith("/api/tags")) {
@@ -73,7 +93,7 @@ const emptyEnv = path.join(temporary, "empty.env"); await fs.writeFile(emptyEnv,
 const probe = createServer(); await new Promise<void>(resolve => probe.listen(0, "127.0.0.1", resolve));
 const probeAddress = probe.address(); assert.ok(probeAddress && typeof probeAddress !== "string");
 const port = probeAddress.port, origin = `http://127.0.0.1:${port}`; await new Promise<void>(resolve => probe.close(() => resolve()));
-const environment: NodeJS.ProcessEnv = { ...process.env, CCAGENT_HOME: base, CCAGENT_PLATFORM_HOME: base, CCAGENT_ENV_FILE: emptyEnv, CCAGENT_DISABLE_STREAM_LOG: "1" };
+const environment: NodeJS.ProcessEnv = { ...process.env, CCAGENT_HOME: base, CCAGENT_PLATFORM_HOME: base, CCAGENT_ENV_FILE: emptyEnv, CCAGENT_DISABLE_STREAM_LOG: "1", CCAGENT_LOCAL_GATEWAY_PORT: String(supplierAddress.port) };
 for (const name of Object.keys(environment)) {
   if (/API.?KEY|SECRET|TOKEN/i.test(name) || /^(?:ANTHROPIC|OPENAI|QWEN|DASHSCOPE|OLLAMA|GEMINI)_/i.test(name) || ["CCAGENT_ACCOUNT_ID", "CCAGENT_AUTH_SESSION_FILE", "CCAGENT_DESKTOP_APP", "NODE_TLS_REJECT_UNAUTHORIZED"].includes(name)) delete environment[name];
 }
@@ -105,6 +125,40 @@ try {
     await pause(100);
   }
   assert.ok(ready, logs); const cookie = await login(0);
+  await test("llama.cpp lists compatible models and reuses a saved key only for the same endpoint", async () => {
+    const baseURL = supplierOrigin + "/llama";
+    const route = "/api/customize/llamacpp-models";
+    assert.equal((await request(route, cookie, { baseURL })).status, 400);
+    const found = await json(await request(route, cookie, { baseURL: baseURL + "/v1/models", apiKey: llamaKey }));
+    assert.deepEqual(found, { baseURL: baseURL + "/v1", models: [{ name: "fixture-chat.gguf" }], truncated: false });
+    await json(await request("/api/customize/models", cookie, {
+      id: "local-llamacpp", baseURL, apiKey: llamaKey, model: found.models[0].name, protocol: "openai-chat", provider: "llamacpp",
+    }));
+    const saved = await json(await request(route, cookie, { id: "local-llamacpp", baseURL }));
+    assert.deepEqual(saved.models, found.models);
+    const view = await json(await request("/api/customize/models", cookie));
+    const model = view.models.find((item: any) => item.id === "local-llamacpp");
+    assert.equal(model.provider, "llamacpp"); assert.equal(model.hasKey, true);
+    assert.ok(!JSON.stringify(view).includes(llamaKey));
+  });
+  await test("the gateway handoff survives login and connects through the account-specific model picker", async () => {
+    const loginRedirect = await fetch(origin + `/?localGateway=${gatewayTicket}`, { redirect: "manual" });
+    assert.equal(loginRedirect.status, 303); assert.equal(loginRedirect.headers.get("location"), `/login?localGateway=${gatewayTicket}`);
+    const route = "/api/customize/local-gateway";
+    assert.equal((await request(route, "", { ticket: gatewayTicket })).status, 401);
+    assert.equal((await request(route, cookie, { ticket: "X".repeat(32) })).status, 400);
+    const input = { ticket: gatewayTicket };
+    const connected = await json(await request(route, cookie, input));
+    assert.equal(connected.name, "本地网关测试模型");
+    assert.equal((await json(await request(route, cookie, input))).id, connected.id);
+    const picker = await json(await request("/api/models", cookie));
+    assert.equal(picker.defaultModel, profileId);
+    assert.equal(picker.models.find((item: any) => item.id === connected.id).label, "本地网关 · 本地网关测试模型");
+    const result = await json(await request("/api/customize/model-test", cookie, { id: connected.id }));
+    assert.equal(result.reply, "GATEWAY OK");
+    const created = await json(await request("/api/sessions", cookie, { model: connected.id }), 201);
+    assert.equal(created.model, connected.id);
+  });
   await test("Ollama discovery retains real login and CSRF protection", async () => {
     assert.equal((await request("/api/customize/ollama-models", "", { baseURL: ollamaRoot })).status, 401);
     const blocked = await fetch(origin + "/api/customize/ollama-models", { method: "POST", headers: { cookie, origin, "content-type": "application/json" }, body: JSON.stringify({ baseURL: ollamaRoot }) });

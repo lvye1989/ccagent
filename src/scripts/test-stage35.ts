@@ -377,6 +377,7 @@ async function main(): Promise<void> {
     getActiveModel: () => "test-model",
     getModelSource: () => "default",
     getPermissionMode: () => "default",
+    getActiveTools: () => [],
     getPrePlanMode: () => null,
     applyRestoredSession: () => {},
     getPermissionSettings: () => undefined,

@@ -102,7 +102,7 @@ export async function readJsonSettingsFile<T = unknown>(
  *   - Creates `~/.ccagent/` if it doesn't exist yet.
  */
 export async function updateUserSettings(
-  patch: Record<string, unknown>,
+  patch: Record<string, unknown> | ((current: Readonly<Record<string, unknown>>) => Record<string, unknown>),
 ): Promise<void> {
   await writeSettingsPatch(getUserSettingsPath(), patch);
 }
@@ -141,12 +141,12 @@ export async function updateLocalSettings(
  */
 async function writeSettingsPatch(
   filePath: string,
-  patch: Record<string, unknown>,
+  patch: Parameters<typeof updateUserSettings>[0],
 ): Promise<void> {
   await withFileTransaction(filePath, async () => {
     const { raw } = await readJsonSettingsFile<Record<string, unknown>>(filePath);
     const merged: Record<string, unknown> = { ...(raw ?? {}) };
-    for (const [key, value] of Object.entries(patch)) {
+    for (const [key, value] of Object.entries(typeof patch === "function" ? patch(raw ?? {}) : patch)) {
       if (value === undefined) delete merged[key];
       else merged[key] = value;
     }

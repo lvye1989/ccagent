@@ -13,7 +13,7 @@
  * command groups are extracted — only add what a handler genuinely needs.
  */
 
-import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
+import type { MessageParam, Tool } from "@anthropic-ai/sdk/resources/messages.js";
 import type { Usage } from "../../../types/message.js";
 import type {
   PermissionMode,
@@ -40,6 +40,8 @@ export interface CommandContext {
   getModelSource(): "default" | "session";
   /** Current permission mode (default | plan | auto | full). */
   getPermissionMode(): PermissionMode;
+  /** Available tool definitions before context-budget filtering. */
+  getActiveTools(): Tool[];
   /** Mode to restore to on plan exit, or null when not in plan mode. */
   getPrePlanMode(): PermissionMode | null;
 

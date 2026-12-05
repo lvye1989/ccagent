@@ -44,6 +44,7 @@ cloudTV 使用网站自身的登录状态，本地 CCAGENT 的账户凭据及模
 
 - `?view=agents`：点击“创建 Agent”，描述需求生成可编辑角色，或直接填写名称、使用场景与工作要求；保存为用户/项目 `.ccagent/agents/*.md`。自定义 Agent 可再次编辑，也可单独启停。
 - `?view=mcp`：点击“添加 MCP”，输入服务 URL、标准 `mcpServers` JSON 或带有具体包名/命令的需求，解析后核对并“添加并连接”。支持 stdio / HTTP / SSE，连接与工具发现状态会持续更新。
+- 「插件与应用 → Obsidian」可连接同一台电脑上的笔记库。用 Obsidian 打开目标库并启用 [Local REST API with MCP](https://community.obsidian.md/plugins/obsidian-local-rest-api)，在卡片中填写本机 MCP 地址和插件的 API Key。默认 HTTP 地址为 `http://127.0.0.1:27123/mcp/`，需在插件设置中启用 HTTP；也可填写证书已受信任的 HTTPS 地址。连接后可查看工具数、重新检测、断开或卸载连接。
 - `?view=skills`：支持导入单个 SKILL.md，或通过“加载技能目录”导入完整目录（含 scripts、references 等）。逐项启停状态持久化并同时控制模型发现、Skill 工具和 `/技能名` 调用。
 - `?view=settings`：通用、模型接入、权限与执行分类设置。LLM 支持 OpenAI 兼容 Chat Completions / Responses、Anthropic 兼容 Messages、Gemini；保存后在首页/对话模型选择器使用，“测试连接”发送简短请求验证实际调用。凭据保存在用户 CCAGENT 目录的 `web-secrets.env`，settings.json 仅保存环境变量引用，CLI 启动时同样加载。
 - “设置 → 模型接入 → 接入 Ollama”可连接本机或自行部署的 Ollama 服务，默认 `http://127.0.0.1:11434`，支持读取已安装模型、手工填写模型名及测试连接，无需 API Key。保存后在首页和对话选择 `Ollama · 模型名称`；Agent 任务应选择支持工具调用的模型。详见 [Ollama 接入说明](../docs/ollama-models.md)。
@@ -88,6 +89,8 @@ Web 和 CLI 的 BrowserSearch（显示为 Jev Browser Search）共用同一套�
 输入框左下角「+」在聊天、工作及后续对话中都可打开工具菜单：添加照片和文件、引用工作区文件、选择工作文件夹、技能和命令、网络搜索、计划模式、插件与 MCP。技能/命令来自当前运行时，关闭的技能不会出现；选择命令后填写参数并发送，调用同一个 QueryEngine。网络搜索选项随消息提交 WebSearch 要求，使用现有检索服务和权限。文件附件每个最大 10 MB，保存至当前工作区 `.ccagent/attachments/<唯一标识>/`，通过可删除的引用卡随消息提交，发送失败时保留；Office 可用正文摘录随引用提交。输入总长度仍限制为 50000 字符。切换工作区会清空旧目录的附件引用。
 
 输入框底栏按参考图采用左侧「+ / 权限」、右侧「模型 / 思考强度 / 麦克风 / 语音或发送」布局；权限选择与实际会话模式连接，完全访问模式显示橙色，不会因为参考图而自动开启。模型显示已配置的真实模型；紫色思考强度读取并保存现有 `effortLevel`，对支持该参数的模型生效。麦克风仅将识别结果追加到草稿，检查后手动发送；黑色波形按钮开启原有语音对话。输入文字或加入附件后，波形按钮切换为发送；运行中的后续对话显示停止按钮。语音输入依赖浏览器 SpeechRecognition 和麦克风授权。
+
+在首页或已有对话中看到带「Tab」的提示时，把光标放在输入末尾，按 Tab 或点击提示即可补全草稿。填写后可继续修改，再手动发送。按 Esc 可收起当前提示。
 
 图片附件与 CLI 的 `@图片路径` 使用同一个 `buildUserMessageContent`，含空格路径使用 `@"路径/图片 文件.png"`。图片会作为真实图像块发送，而不是仅发送文件名；`Read` 工具返回的图片也会转换为 Chat Completions 的 `image_url`、Responses 的 `input_image` 或 Gemini 的 `inlineData`，同时保留工具调用 ID 配对。配置的 `modelRoles.image/multimodal/vision` 与 CLI 共用；用户明确为当前会话选择模型时保留该选择。
 

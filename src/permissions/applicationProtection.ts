@@ -83,7 +83,7 @@ export async function isProtectedApplicationPath(value: string, cwd: string): Pr
     || (within(actual, await canonical(cwd)) && /^(?:agent|agents)\.md$/i.test(path.basename(actual)));
 }
 
-const READ_TOOLS = new Set(["Read", "ReadImage", "AnalyzeData", "Grep", "Glob", "KnowledgeSearch", "WebSearch", "WebFetch", "classic_words", "ListMcpResources", "ReadMcpResource", "RhinoObserve", "RhinoInspect", "ComputerObserve"]);
+const READ_TOOLS = new Set(["Read", "ReadImage", "AnalyzeData", "Grep", "Glob", "KnowledgeSearch", "WebSearch", "WebFetch", "classic_words", "ListMcpResources", "ReadMcpResource", "SearchMcpTools", "RhinoObserve", "RhinoInspect", "ComputerObserve"]);
 const PATH_KEY = /^(?:file_?(?:path|name)|path|paths|output_?(?:path|dir|directory|file)|target_?path|destination(?:_path)?|directory|dir|folder|cwd|working_?directory)$/i;
 const CODE_KEY = /^(?:command|commands|script|code|python_code|javascript|expression|text)$/i;
 

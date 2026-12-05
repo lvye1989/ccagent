@@ -25,7 +25,7 @@ import { pluginApprovalRule, pluginMayRequireApproval } from "../plugins/approva
 import { measureStage, currentTurnTimings } from "./turnTimings.js";
 import { streamMessage } from "../services/api/streaming.js";
 import { assertApplicationProtection } from "../permissions/applicationProtection.js";
-import { ESCALATED_MAX_TOKENS, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT } from "../services/api/client.js";
+import { DEFAULT_MAX_TOKENS, ESCALATED_MAX_TOKENS, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT } from "../services/api/client.js";
 import { DeepSeekStreamError } from "../services/api/providers/deepseekChat.js";
 import { canAdaptThinkingAfterLimit } from "../utils/thinking.js";
 import type { QuerySource } from "../services/api/withRetry.js";
@@ -67,6 +67,9 @@ import { resolveProfile } from "../services/api/providers/profile.js";
 import { fileHistoryTrackEdit } from "../session/fileHistory.js";
 import { unverifiedPresentationLinks } from "../tools/powerpointDelivery.js";
 import { mentionsPresentation, presentationToolMenu, type ExpansionTool } from "../context/powerpoint.js";
+import { fitToolDefinitionsToContext } from "../context/toolDefinitions.js";
+import { deferMcpToolDefinitions, mcpDiscoveryInstruction, MCP_TOOL_SEARCH } from "../tools/mcpToolSearch.js";
+import { isMcpToolName } from "../services/mcp/mcpStringUtils.js";
 import { hasInspectedSource, isPresentationExpansion } from "../context/presentationExpansion.js";
 import { setToolStatus } from "../state/toolStatusStore.js";
 import * as path from "node:path";
@@ -1518,18 +1521,34 @@ export async function* query(
     const menu: ReturnType<typeof presentationToolMenu<Anthropic.Tool>> = presentationToolMenu(availableTools, reviewingPresentation, expansionTool,
       (params.toolContext.getPermissionMode?.() ?? params.permissionMode) === "plan");
     expansionTool = menu.expansionTool;
-    const currentTools = menu.tools;
     const expansionPrompt = expansionTool === "InspectPowerPoint"
       ? "Inspect the source deck with InspectPowerPoint now. Without a path the tool discovers decks in the workspace. If this route cannot meet the request, briefly explain what is missing."
       : expansionTool === "ComposePowerPoint"
         ? "Use the inspected source path and SHA to extend the matching deck with ComposePowerPoint. Group the new slides in one compact call when they fit. If the source or supported layouts cannot meet the request, briefly explain the limitation."
         : undefined;
-    const systemPrompt = presentationDefects.size || expansionPrompt ? [
+    const baseSystemPrompt = presentationDefects.size || expansionPrompt ? [
       params.systemPrompt,
       expansionPrompt,
       ...(presentationDefects.size ? ["The final PowerPoint review found blocking defects. Fix the reported pages in the linked presentation, " +
       "then deliver the corrected revision. Include output_path in a final review if the user requested an exported PDF."] : []),
     ].filter(Boolean).join("\n\n") : params.systemPrompt;
+    executionContext.mcpToolSearchCatalog = menu.tools?.some(tool => tool.name === MCP_TOOL_SEARCH)
+      ? menu.tools.filter(tool => isMcpToolName(tool.name))
+      : undefined;
+    const modelContext = () => {
+      if (!menu.tools) return { tools: undefined, systemPrompt: baseSystemPrompt };
+      const visible = deferMcpToolDefinitions(menu.tools, state.messages);
+      const instruction = mcpDiscoveryInstruction(visible, state.messages);
+      const prompt = instruction ? [baseSystemPrompt, instruction].filter(Boolean).join("\n\n") : baseSystemPrompt;
+      const tools = params.toolContext.scopedTools === undefined
+        ? fitToolDefinitionsToContext(visible, prompt, params.model, activeContextWindow)
+        : visible;
+      return { tools, systemPrompt: prompt };
+    };
+    let { tools: currentTools, systemPrompt } = modelContext();
+    let currentToolTokens = estimateToolDefinitionTokens(currentTools);
+    if (currentTools !== menu.tools && lastCallToolDefinitionTokens !== undefined
+      && currentToolTokens < lastCallToolDefinitionTokens) invalidateUsageAnchor();
     // Token budget check and recovery before every API call.
     let estimatedTokens = tokenCountWithEstimation(state.messages, {
       usage: lastCallUsage,
@@ -1547,14 +1566,16 @@ export async function* query(
     let compactError: unknown;
     const skipProactiveThisIteration = skipInitialProactiveCompaction;
     skipInitialProactiveCompaction = false;
+    const underPressure = warningState.state === "error" || warningState.state === "blocking";
+    const fixedPromptTokens = underPressure ? tokenCountWithEstimation([], { systemPrompt, toolDefinitions: currentTools }) : 0;
 
     // A large user message or tool result can cross the threshold after the
     // between-turn check. Compact here before blocking, including turn one.
     if (
-      (warningState.state === "error" || warningState.state === "blocking") &&
+      underPressure && fixedPromptTokens < warningState.blockingLimit &&
       !skipProactiveThisIteration &&
       consecutiveProactiveCompactFailures < 3 &&
-      state.messages.length > 0
+      state.messages.length > 1
     ) {
       try {
         const compactResult = await compactMessages(state.messages, undefined, {
@@ -1564,9 +1585,12 @@ export async function* query(
           model: params.model,
           contextWindow: activeContextWindow,
           force: true,
+          preservePendingUserMessage: true,
         });
         if (compactResult.didCompact) {
           state = { ...state, messages: [...compactResult.messages] };
+          ({ tools: currentTools, systemPrompt } = modelContext());
+          currentToolTokens = estimateToolDefinitionTokens(currentTools);
           invalidateUsageAnchor();
           consecutiveProactiveCompactFailures = 0;
           yield {
@@ -1597,14 +1621,18 @@ export async function* query(
     }
 
     if (warningState.state === "blocking") {
-      const failureDetail = compactError instanceof Error
-        ? ` Automatic compaction failed (${compactError.message}).`
-        : " Automatic compaction could not free enough space.";
+      const failureDetail = fixedPromptTokens >= warningState.blockingLimit
+        ? ` 系统提示与工具已占约 ${fixedPromptTokens} token。请选用更大的上下文窗口，或关闭本轮不需要的插件。`
+        : state.messages.length === 1
+          ? " 当前输入超过了剩余空间。请缩短输入、拆分附件或选择上下文更大的模型。"
+          : compactError instanceof Error
+            ? ` 自动压缩失败（${compactError.message}）。请尝试 /compact，或缩短最新输入。`
+            : " 自动压缩后仍超出预算。请尝试 /compact、缩短最新输入或切换模型。";
       yield {
         type: "error",
         error: new Error(
           `Context window limit reached (${estimatedTokens} tokens estimated, blocking limit ${warningState.blockingLimit}, window ${warningState.contextWindow}).` +
-          `${failureDetail} Run /compact with a focus instruction, or /clear to start fresh.`,
+          failureDetail,
         ),
       };
       yield { type: "turn_complete", reason: finish("blocking_limit"), turnCount: nextTurnCount };
@@ -1617,6 +1645,8 @@ export async function* query(
     activePlatformReceipt = {};
     if (executionContext.recordExecutionEvent) await recordExecution(executionContext, { phase: "request_start", model: params.model,
       contextHash: executionHash(state.messages), systemHash: executionHash(systemPrompt), toolsHash: executionHash(currentTools), messageCount: state.messages.length });
+    const contextOutputLimit = Math.max(1,
+      activeContextWindow - estimatedTokens - Math.min(1024, Math.ceil(activeContextWindow / 100)));
     const stream = streamMessage({
       platformRequestId: executionContext.executionScope.requestId,
       onPlatformReceipt: receipt => { activePlatformReceipt.current = receipt; },
@@ -1628,6 +1658,7 @@ export async function* query(
       signal: params.abortSignal,
       // Stage 27: silent 64K escalation override (undefined → default cap).
       ...(maxOutputTokensOverride !== undefined ? { maxTokens: maxOutputTokensOverride } : {}),
+      contextOutputLimit,
       querySource: params.querySource,
     });
 
@@ -1657,7 +1688,7 @@ export async function* query(
         // The output is not covered by a history index until it is committed.
         lastCallUsageAnchorIndex = -1;
         lastCallSystemPromptTokens = systemPrompt ? estimateSystemPromptTokens(systemPrompt) : 0;
-        lastCallToolDefinitionTokens = estimateToolDefinitionTokens(currentTools);
+        lastCallToolDefinitionTokens = currentToolTokens;
         totalUsage.input_tokens += streamResult.usage.input_tokens;
         totalUsage.output_tokens += streamResult.usage.output_tokens;
         totalUsage.cache_creation_input_tokens =
@@ -1730,7 +1761,7 @@ export async function* query(
       if (
         streamError.category === "prompt_too_long" &&
         !hasAttemptedReactiveCompact &&
-        state.messages.length > 0
+        state.messages.length > 1
       ) {
         hasAttemptedReactiveCompact = true;
         try {
@@ -1741,6 +1772,7 @@ export async function* query(
             model: params.model,
             contextWindow: activeContextWindow,
             force: true,
+            preservePendingUserMessage: true,
           });
           if (compactResult.didCompact) {
             state = {
@@ -1784,7 +1816,8 @@ export async function* query(
       const thinkingOnly = !discardedToolCalls && Boolean(currentTools?.length) && assistantContent.length > 0 &&
         assistantContent.every(block => block.type === "thinking" && block.reasoningProvider === "deepseek");
       actAfterThinkingLimit = thinkingOnly && canAdaptThinkingAfterLimit();
-      if (!actAfterThinkingLimit && !discardedToolCalls && maxOutputTokensOverride === undefined && maxOutputTokensRecoveryCount === 0) {
+      if (!actAfterThinkingLimit && !discardedToolCalls && maxOutputTokensOverride === undefined && maxOutputTokensRecoveryCount === 0
+        && contextOutputLimit > DEFAULT_MAX_TOKENS) {
         const profile = await resolveProfile(params.model, params.toolContext.cwd).catch(() => undefined);
         if (profile && !profile.platformService && profile.maxTokens === undefined) {
           maxOutputTokensOverride = ESCALATED_MAX_TOKENS;

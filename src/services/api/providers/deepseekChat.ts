@@ -14,7 +14,7 @@ export interface DeepSeekProfileIdentity {
 }
 
 export function isDeepSeekProfile(profile: DeepSeekProfileIdentity): boolean {
-  if (profile.protocol !== "openai-chat" || profile.provider === "ollama") return false;
+  if (profile.protocol !== "openai-chat" || profile.provider === "ollama" || profile.provider === "llamacpp") return false;
   // This metadata is supplied by the authenticated official catalog. A named
   // route can use an arbitrary application handle such as deepseek-main.
   if (profile.upstreamProvider !== undefined) return profile.upstreamProvider.toLowerCase() === "deepseek";

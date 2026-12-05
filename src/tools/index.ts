@@ -25,6 +25,7 @@ import { webFetchTool } from "./webFetchTool.js";
 import { webSearchTool } from "./webSearchTool.js";
 import { classicWordsTool } from "./classicWordsTool.js";
 import { listMcpResourcesTool } from "./listMcpResourcesTool.js";
+import { createMcpToolSearchTool } from "./mcpToolSearch.js";
 import { readMcpResourceTool } from "./readMcpResourceTool.js";
 import { powerShellTool } from "./powerShellTool.js";
 import { powerpointReviewTool } from "./powerpointReviewTool.js";
@@ -101,6 +102,7 @@ const BUILTIN_TOOLS: Tool[] = [
   classicWordsTool,
   listMcpResourcesTool,
   readMcpResourceTool,
+  createMcpToolSearchTool(() => mcpTools.some(tool => tool.isEnabled())),
   memoryWriteTool,
   todoWriteTool,
   taskCreateTool,
@@ -216,9 +218,8 @@ export function getToolRegistryRevision(): number {
  * - In plan mode: hide EnterPlanMode, show ExitPlanMode
  * - Outside plan mode: show EnterPlanMode, hide ExitPlanMode
  *
- * MCP tools are always included; their visibility-in-plan is handled by
- * `checkPermission()` reading `tool.isReadOnly()` (which maps to MCP's
- * `annotations.readOnlyHint`).
+ * MCP tools are part of the runtime catalogue. The model sees discovered
+ * definitions on demand, and the normal permission checks gate execution.
  */
 export function getToolsApiParams(mode?: PermissionMode): Anthropic.Tool[] {
   const tools = getAllTools();

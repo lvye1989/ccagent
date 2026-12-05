@@ -83,6 +83,35 @@ try {
   clickAction("确认卸载"); await flush(); assert.ok($("plugin-dialog-overlay").classList.contains("hidden"));
   assert.ok(!$("installed-sidebar-list").textContent.includes("GitHub"));
 
+  const obsidianCard = document.querySelector('[data-app-id="obsidian"]');
+  assert.equal(obsidianCard.querySelector(".app-status").textContent, "未配置");
+  obsidianCard.click();
+  const obsidianUrl = $("plugin-dialog-body").querySelector('input[name="localUrl"]');
+  const obsidianKey = $("plugin-dialog-body").querySelector('input[name="token"]');
+  assert.equal(obsidianUrl.value, "http://127.0.0.1:27123/mcp/");
+  assert.equal(obsidianKey.type, "password");
+  assert.match($("plugin-dialog-body").textContent, /Local REST API with MCP/);
+  clickAction("添加并连接"); await flush();
+  assert.ok(!calls.some((call) => call.route === "/api/apps/action" && call.body.id === "obsidian"));
+  obsidianUrl.value = "https://127.0.0.1:27124/mcp/";
+  obsidianKey.value = "fixture-obsidian-key";
+  clickAction("添加并连接"); await flush();
+  assert.deepEqual(calls.find((call) => call.route === "/api/apps/action" && call.body.id === "obsidian").body, {
+    id: "obsidian", op: "install", credentials: { localUrl: "https://127.0.0.1:27124/mcp/", token: "fixture-obsidian-key" },
+  });
+  assert.equal($("plugin-dialog-body").querySelector('input[name="token"]'), null);
+  assert.match($("plugin-dialog-body").textContent, /连接中/);
+  clickAction("重新检测"); await flush();
+  assert.match($("plugin-dialog-body").textContent, /MCP 已连接.*可用工具：3/);
+  clickAction("断开连接"); await flush();
+  assert.match($("plugin-dialog-body").textContent, /已断开/);
+  clickAction("重新连接"); await flush();
+  assert.match($("plugin-dialog-body").textContent, /MCP 已连接/);
+  clickAction("卸载");
+  assert.match($("plugin-dialog-body").textContent, /已保存的 API Key/);
+  clickAction("确认卸载"); await flush();
+  assert.ok(!$("installed-sidebar-list").textContent.includes("Obsidian"));
+
   document.querySelector('[data-app-id="photoshop"]').click();
   assert.equal($("plugin-dialog-body").querySelectorAll("input").length, 0, "Local Photoshop installation requests no API key or token");
   assert.match($("plugin-dialog-body").textContent, /社区开源桥接/);
