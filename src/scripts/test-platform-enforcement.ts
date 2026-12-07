@@ -7,35 +7,54 @@ import { promisify } from "node:util";
 import net from "node:net";
 import { createHash } from "node:crypto";
 import { startAccountFixture } from "./helpers/accountFixture.js";
-import { accountHome, enterPlatformAccount } from "../platform/account.js";
+import { accountHome, enterPlatformAccount, getPlatformSessionFile } from "../platform/account.js";
 import { QueryEngine } from "../core/queryEngine.js";
 import { query, runTools } from "../core/agenticLoop.js";
-import { AccountError } from "../platform/accountClient.js";
+import { AccountError, type StoredAccountSession } from "../platform/accountClient.js";
+import { SecureCredentialStore } from "../platform/secureStore.js";
 
 const root = path.resolve(import.meta.dirname, "../.."), entry = path.join(root, "dist/ccagent.js");
 const temporary = await mkdtemp(path.join(os.tmpdir(), "ccagent-auth-enforcement-"));
 const base = path.join(temporary, "home"), workspace = path.join(temporary, "workspace");
 await mkdir(base); await mkdir(workspace);
-const fixture = await startAccountFixture(base);
+const fixture = await startAccountFixture(base, {
+  async handleService(request, response, user) {
+    if (request.url !== "/api/account/me" && request.url !== "/api/account/releases") return false;
+    response.writeHead(user ? 200 : 403);
+    if (!user) response.end(JSON.stringify({ code: "ACCOUNT_DISABLED" }));
+    else if (request.url === "/api/account/me") response.end(JSON.stringify({ user, permissions: ["admin.read", "roles.write", "settings.write"] }));
+    else response.end(JSON.stringify({ release: null }));
+    return true;
+  },
+});
 const previous = Object.fromEntries(["CCAGENT_HOME", "CCAGENT_PLATFORM_HOME", "CCAGENT_ACCOUNT_ID", "CCAGENT_AUTH_SESSION_FILE"].map(key => [key, process.env[key]]));
 process.env.CCAGENT_HOME = base; process.env.CCAGENT_PLATFORM_HOME = base; delete process.env.CCAGENT_ACCOUNT_ID; delete process.env.CCAGENT_AUTH_SESSION_FILE;
 const env: NodeJS.ProcessEnv = { ...process.env, CCAGENT_HOME: base, CCAGENT_PLATFORM_HOME: base, ANTHROPIC_API_KEY: "fixture-personal-key", DEEPSEEK_API_KEY: "fixture-custom-key" };
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 let child: ReturnType<typeof spawn> | undefined, passed = 0;
+let fixtureClosed = false;
+const runCli = (args: string[]) => promisify(execFile)(process.execPath, [entry, ...args], { cwd: workspace, env, windowsHide: true, timeout: 15000 });
+async function stopWeb() {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const instance = child, closed = new Promise<void>(resolve => instance.once("exit", () => resolve()));
+  if (instance.connected) instance.send("ccagent:shutdown", () => {});
+  const timeout = setTimeout(() => instance.kill(), 6000);
+  try { await closed; } finally { clearTimeout(timeout); }
+}
 async function test(label: string, run: () => Promise<void>) { await run(); console.log(`PASS ${++passed} ${label}`); }
 async function consume(generator: AsyncGenerator<unknown, unknown>) { for await (const _ of generator) { /* Exercise real guards, never call a model. */ } }
 try {
   await test("unauthenticated CLI blocks personal keys, settings, print mode, and prompt dumping", async () => {
     for (const args of [["-p", "hello"], ["--dump-system-prompt"], ["init"], ["--settings", "does-not-exist.json", "-p", "hello"]]) {
-      await assert.rejects(() => promisify(execFile)(process.execPath, [entry, ...args], { cwd: workspace, env, windowsHide: true, timeout: 15000 }), error => {
+      await assert.rejects(() => runCli(args), error => {
         const result = error as { stderr?: string }; return /先使用邮箱和密码登录/.test(result.stderr ?? "");
       });
     }
     assert.equal(fixture.counters().signIns, 0);
   });
   await test("CLI help remains public and private worker cannot be started as a public command", async () => {
-    assert.match((await promisify(execFile)(process.execPath, [entry, "--help"], { cwd: workspace, env, windowsHide: true })).stdout, /ccagent account/);
-    await assert.rejects(() => promisify(execFile)(process.execPath, [entry, "web-worker"], { cwd: workspace, env, windowsHide: true }), error => /private account worker/.test((error as { stderr?: string }).stderr ?? ""));
+    assert.match((await runCli(["--help"])).stdout, /ccagent account/);
+    await assert.rejects(() => runCli(["web-worker"]), error => /private account worker/.test((error as { stderr?: string }).stderr ?? ""));
   });
   await test("direct QueryEngine and agent loop cannot bypass login", async () => {
     const engine = new QueryEngine({ model: "fixture", toolContext: { cwd: workspace } });
@@ -49,15 +68,15 @@ try {
     await enterPlatformAccount();
     await consume(new QueryEngine({ model: "fixture", toolContext: { cwd: workspace } }).submitMessage("/help"));
   });
-  await test("account revoked while a tool waits for permission cannot execute the tool", async () => {
-    const file = path.join(workspace, "revoked-write.txt");
-    const result = await runTools([{ type: "tool_use", id: "revoke-at-confirmation", name: "Write", input: { file_path: file, content: "forbidden" } }], { cwd: workspace }, {
+  await test("local logout while a tool waits for permission prevents the tool from running", async () => {
+    const file = path.join(workspace, "signed-out-write.txt");
+    const result = await runTools([{ type: "tool_use", id: "logout-at-confirmation", name: "Write", input: { file_path: file, content: "forbidden" } }], { cwd: workspace }, {
       permissionMode: "default", permissionSettings: { allow: [], deny: [], mode: "default" },
-      onPermissionRequest: async () => { fixture.disable(fixture.users[0]!.id); return "allow_once"; },
+      onPermissionRequest: async () => { await fixture.nativeClient.signOut(); return "allow_once"; },
     });
     assert.equal(result.executions[0]?.result.isError, true);
     assert.equal(await stat(file).catch(() => null), null);
-    fixture.enable(fixture.users[0]!.id);
+    await assert.rejects(fixture.nativeClient.requireLocalSession(), (error: unknown) => error instanceof AccountError && error.status === 401);
   });
   await fixture.nativeClient.signIn(fixture.users[0]!.email, fixture.password);
   await writeFile(path.join(base, "legacy-sentinel.txt"), "legacy data remains untouched");
@@ -81,9 +100,24 @@ try {
   await writeFile(path.join(catalogHome, "web-secrets.env"), `${catalogReference.slice(2, -1)}=${JSON.stringify(catalogSecret)}\n`);
   const port = await new Promise<number>((resolve, reject) => { const probe = net.createServer(); probe.once("error", reject); probe.listen(0, "127.0.0.1", () => { const address = probe.address(); probe.close(() => address && typeof address !== "string" ? resolve(address.port) : reject(new Error("port"))); }); });
   const origin = `http://127.0.0.1:${port}`;
-  child = spawn(process.execPath, [entry, "web", "--workspace", workspace, "--port", String(port)], { cwd: workspace, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] });
-  let logs = ""; child.stdout?.on("data", chunk => { logs += String(chunk); }); child.stderr?.on("data", chunk => { logs += String(chunk); });
-  for (let i = 0; i < 100; i++) { if (await fetch(origin + "/api/health").then(response => response.ok, () => false)) break; if (child.exitCode !== null) throw new Error(logs); await delay(100); }
+  const desktopHeader = { "x-ccagent-desktop-token": "b".repeat(64) };
+  async function startWeb(desktop = false) {
+    const instance = child = spawn(process.execPath, [entry, "web", "--workspace", workspace, "--port", String(port)], {
+      cwd: workspace, env: { ...env, CCAGENT_DESKTOP_TOKEN: desktop ? desktopHeader["x-ccagent-desktop-token"] : undefined },
+      windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+    let output = "";
+    instance.stdout?.on("data", chunk => { output = (output + String(chunk)).slice(-4000); });
+    instance.stderr?.on("data", chunk => { output = (output + String(chunk)).slice(-4000); });
+    for (let attempt = 0; attempt < 100 && instance.exitCode === null && instance.signalCode === null; attempt++) {
+      const ready = await fetch(origin + "/api/health", { headers: desktop ? desktopHeader : undefined, signal: AbortSignal.timeout(1000) })
+        .then(response => response.ok, () => false);
+      if (ready) return;
+      await delay(100);
+    }
+    assert.fail("Web health did not become available: " + output);
+  }
+  await startWeb();
   const post = (route: string, body: unknown, cookie?: string, extra: Record<string, string> = {}) => fetch(origin + route, { method: "POST", headers: { origin, "x-ccagent-web": "1", "content-type": "application/json", ...(cookie ? { cookie } : {}), ...extra }, body: JSON.stringify(body) });
   const appMutations = ["/api/apps/action", "/api/apps/comfyui/test", "/api/apps/photoshop/test", "/api/apps/sketchup/test"];
   async function login(index: number) { const response = await post("/api/account/login", { email: fixture.users[index]!.email, password: fixture.password }); assert.equal(response.status, 200, await response.text()); const cookie = response.headers.get("set-cookie")?.split(";")[0]; assert.ok(cookie); return cookie; }
@@ -146,41 +180,51 @@ try {
     assert.notEqual(accountHome(base, fixture.users[0]!.id), accountHome(base, fixture.users[1]!.id));
     assert.equal(await readFile(path.join(base, "legacy-sentinel.txt"), "utf8"), "legacy data remains untouched");
   });
-  await test("an authentication outage blocks work and a fresh online session check recovers access", async () => {
+  await test("an account service outage leaves the workspace available and blocks cloud account operations", async () => {
+    assert.equal((await get("/api/account/releases", cookieA)).status, 200);
+    assert.equal((await get("/api/account/access", cookieA)).status, 200);
     fixture.setUnavailable(true);
     try {
-      assert.equal((await get("/api/apps", cookieA)).status, 503);
-      // The first failed verification closes the worker. Further business
-      // requests stay blocked until an online account/status check recovers it.
-      assert.equal((await get("/api/bootstrap", cookieA)).status, 401);
-      for (const route of appMutations) assert.equal((await post(route, {}, cookieA)).status, 401, route);
-    }
-    finally { fixture.setUnavailable(false); }
-    assert.equal((await get("/api/account/status", cookieA)).status, 200);
-    assert.equal((await get("/api/bootstrap", cookieA)).status, 200);
-    assert.equal((await get("/api/apps", cookieA)).status, 200);
+      assert.equal((await get("/api/account/releases", cookieA)).status, 503);
+      assert.equal((await get("/api/account/access", cookieA)).status, 503);
+      assert.equal((await post("/api/account/setup", {}, cookieA)).status, 503);
+      assert.equal((await get("/api/account/status", cookieA)).status, 200);
+      assert.equal((await get("/api/bootstrap", cookieA)).status, 200);
+      assert.equal((await get("/api/apps", cookieA)).status, 200);
+    } finally { fixture.setUnavailable(false); }
   });
-  await test("logout and account disable immediately block business APIs without affecting the other login", async () => {
-    assert.equal((await post("/api/account/logout", {}, cookieA)).status, 200);
+  let browserSessionId = "";
+  await test("offline logout blocks local access and cloud account disable only blocks cloud access", async () => {
+    fixture.setUnavailable(true);
+    try {
+      const signedOut = await post("/api/account/logout", {}, cookieA);
+      assert.equal(signedOut.status, 200);
+      assert.deepEqual(await signedOut.json(), { remoteRevoked: false });
+    } finally { fixture.setUnavailable(false); }
     assert.equal((await get("/api/bootstrap", cookieA)).status, 401);
     assert.equal((await get("/api/apps", cookieA)).status, 401);
     for (const route of appMutations) assert.equal((await post(route, {}, cookieA)).status, 401, route);
     assert.equal((await get("/api/bootstrap", cookieB)).status, 200);
     fixture.disable(fixture.users[1]!.id);
-    assert.equal((await get("/api/apps", cookieB)).status, 403);
-    assert.equal((await get("/api/bootstrap", cookieB)).status, 401);
-    for (const route of appMutations) assert.equal((await post(route, {}, cookieB)).status, 401, route);
+    assert.equal((await get("/api/account/releases", cookieB)).status, 403);
+    const before = fixture.counters().sessionChecks;
+    assert.equal((await get("/api/apps", cookieB)).status, 200);
+    assert.equal((await get("/api/bootstrap", cookieB)).status, 200);
+    const created = await post("/api/sessions", {}, cookieB);
+    assert.equal(created.status, 201, await created.clone().text());
+    browserSessionId = (await created.json() as { sessionId: string }).sessionId;
+    assert.equal(fixture.counters().sessionChecks, before, "The local worker never verifies the saved login against the cloud");
   });
   // Exercise the exact private-header path used by Electron, with a real login.
-  if (child.connected) { const closed = new Promise<void>(resolve => child!.once("exit", () => resolve())); child.send("ccagent:shutdown", () => {}); await closed; }
-  const desktopHeader = { "x-ccagent-desktop-token": "b".repeat(64) };
-  child = spawn(process.execPath, [entry, "web", "--workspace", workspace, "--port", String(port)], { cwd: workspace, env: { ...env, CCAGENT_DESKTOP_TOKEN: desktopHeader["x-ccagent-desktop-token"] }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] });
-  child.stdout?.resume(); child.stderr?.resume();
-  for (let i = 0; i < 100; i++) { if (await fetch(origin + "/api/health", { headers: desktopHeader }).then(response => response.ok, () => false)) break; await delay(100); }
-  await test("desktop private token and email login are both required, and native logout revokes access", async () => {
-    assert.equal((await fetch(origin + "/api/health")).status, 403);
-    assert.equal((await fetch(origin + "/api/account/status", { headers: desktopHeader })).status, 200);
-    assert.equal((await fetch(origin + "/api/bootstrap", { headers: desktopHeader })).status, 200);
+  await stopWeb();
+  await test("the desktop opens during an account outage and native logout revokes local access", async () => {
+    fixture.setUnavailable(true);
+    try {
+      await startWeb(true);
+      assert.equal((await fetch(origin + "/api/health")).status, 403);
+      assert.equal((await fetch(origin + "/api/account/status", { headers: desktopHeader })).status, 200);
+      assert.equal((await fetch(origin + "/api/bootstrap", { headers: desktopHeader })).status, 200);
+    } finally { fixture.setUnavailable(false); }
     assert.equal((await post("/api/account/logout", {}, undefined, desktopHeader)).status, 200);
     assert.equal((await fetch(origin + "/api/bootstrap", { headers: desktopHeader })).status, 401);
     assert.equal((await post("/api/account/login", { email: fixture.users[0]!.email, password: fixture.password }, undefined, desktopHeader)).status, 200);
@@ -194,10 +238,36 @@ try {
     assert.equal(status.user.id, fixture.users[1]!.id);
     assert.equal((await fetch(origin + "/api/bootstrap", { headers: desktopHeader })).status, 200);
   });
+  await test("fresh CLI and Web processes use the saved account after the cloud session expires and its server stops", async () => {
+    await stopWeb();
+    const browserId = /^ccagent\.local_session=([a-f0-9]{64})$/.exec(cookieB)?.[1];
+    assert.ok(browserId);
+    for (const file of [getPlatformSessionFile(), path.join(base, "platform", "web-sessions", browserId, "session.json")]) {
+      const store = new SecureCredentialStore<StoredAccountSession>(file), stored = await store.read();
+      assert.equal(stored?.user.id, fixture.users[1]!.id);
+      assert.ok(stored);
+      await store.write({ ...stored, expiresAt: new Date(0).toISOString() });
+    }
+    await fixture.close();
+    fixtureClosed = true;
+    assert.ok((await runCli(["account", "status"])).stdout.includes(fixture.users[1]!.email));
+    assert.match((await runCli(["--dump-system-prompt"])).stdout, /You are CCAGENT/);
+    await startWeb();
+    assert.equal((await get("/api/account/status", cookieB)).status, 200);
+    const releases = await get("/api/account/releases", cookieB);
+    assert.equal(releases.status, 401);
+    assert.equal((await releases.json() as { code: string }).code, "cloud_session_required");
+    assert.equal((await get("/", cookieB)).status, 200);
+    assert.equal((await get("/app.js", cookieB)).status, 200);
+    assert.equal((await get(`/api/sessions/${browserSessionId}`, cookieB)).status, 200);
+    assert.equal((await post("/api/sessions", {}, cookieB)).status, 201);
+    assert.equal((await get("/api/bootstrap", cookieA)).status, 401);
+    assert.equal((await fetch(origin + "/api/bootstrap")).status, 401);
+  });
   console.log(`${passed} authentication enforcement checks passed (real local HTTP and DPAPI; no production email or provider request).`);
 } finally {
-  if (child && child.exitCode === null && child.signalCode === null) { const closed = new Promise<void>(resolve => child!.once("exit", () => resolve())); child.send?.("ccagent:shutdown", () => {}); const timeout = setTimeout(() => child?.kill(), 6000); await closed; clearTimeout(timeout); }
-  await fixture.close();
+  await stopWeb();
+  if (!fixtureClosed) await fixture.close();
   for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   const target = path.resolve(temporary); assert.equal(path.dirname(target), path.resolve(os.tmpdir())); assert.ok(path.basename(target).startsWith("ccagent-auth-enforcement-"));
   await rm(target, { recursive: true, force: true });

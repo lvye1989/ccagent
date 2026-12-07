@@ -1,0 +1,68 @@
+export const emptyEnergyOutline = () => ({ added: [], removed: [] });
+
+export function energyHeadingTitle(value) {
+  return value.trim().replace(/^(?:\d+(?:[.．]\d+)*[.．、]?\s+|\d+(?:[.．]\d+)*[、．]\s*|[一二三四五六七八九十]+[、．]\s*)/u, "");
+}
+
+export function energyOutlineEntries(blocks, outline = emptyEnergyOutline(), edits = {}) {
+  const additions = new Map();
+  const known = new Set([...blocks.map(block => block.id), ...outline.added.map(item => item.id)]);
+  for (const item of outline.added) {
+    const after = known.has(item.after) ? item.after : null;
+    if (!additions.has(after)) additions.set(after, []);
+    additions.get(after).push(item);
+  }
+  const removed = new Set(outline.removed), ordered = [], seen = new Set();
+  function append(block, custom = false) {
+    if (seen.has(block.id)) return;
+    seen.add(block.id);
+    ordered.push({ block, custom, removed: removed.has(block.id) });
+    appendChildren(block.id);
+  }
+  function appendChildren(after) {
+    for (const item of additions.get(after) || []) append({ id: item.id, kind: "paragraph", style: `h${item.level}`, parts: [item.title] }, true);
+  }
+  appendChildren(null);
+  for (const block of blocks) append(block);
+
+  let roots = 0;
+  const active = [];
+  for (const entry of ordered) {
+    const { block } = entry;
+    if (entry.removed || block.kind !== "paragraph" || !/^h[1-3]$/.test(block.style)) continue;
+    const sourceLevel = Number(block.style.slice(1));
+    const baseTitle = block.parts.filter(part => typeof part === "string").join("");
+    const title = energyHeadingTitle(edits[block.id] ?? baseTitle);
+    if (!title) continue;
+    const appendix = !entry.custom && /^附录\s*([A-Z])(?:\s|$)/i.exec(baseTitle);
+    while (active.length && active.at(-1).sourceLevel >= sourceLevel) active.pop();
+    const parent = active.at(-1);
+    const number = appendix ? "" : parent ? `${parent.prefix}.${++parent.children}` : String(++roots);
+    const level = active.length + 1;
+    active.push({ sourceLevel, prefix: appendix ? appendix[1] : number, children: 0 });
+    entry.heading = { title, number, level };
+  }
+  return ordered;
+}
+
+export function energyHeadingText({ number, title }) {
+  return number ? `${number} ${title}` : title;
+}
+
+// Order media by its location in the proposal. An attachment at a table-cell
+// paragraph precedes one attached to the whole table.
+export function energyExhibitOrder(entries, exhibits) {
+  const anchors = new Map();
+  for (const { block } of entries) {
+    if (block.kind === "table") for (const row of block.rows) for (const cell of row) for (const paragraph of cell) anchors.set(paragraph.id, anchors.size);
+    anchors.set(block.id, anchors.size);
+  }
+  for (const { after } of exhibits) if (!anchors.has(after)) anchors.set(after, anchors.size);
+  return exhibits.slice().sort((left, right) => anchors.get(left.after) - anchors.get(right.after));
+}
+
+export function energyImageCaptions(entries, exhibits, titles = {}) {
+  let number = 0;
+  return new Map(energyExhibitOrder(entries, exhibits).flatMap(exhibit => exhibit.kind === "image"
+    ? [[exhibit.id, `图${++number}-${(titles[exhibit.id] ?? exhibit.title ?? "").trim() || "图片说明"}`]] : []));
+}

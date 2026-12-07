@@ -667,9 +667,10 @@ async function runPowerShell(
 async function convertWithMicrosoftWord(
   sourcePath: string,
   outputPath: string,
-  target: "pdf" | "docx",
+  target: "pdf" | "docx" | "doc",
   context: ToolContext,
   timeoutMs: number,
+  refreshIndexes = false,
 ): Promise<void> {
   const script = [
     powershellPreamble(),
@@ -678,7 +679,8 @@ async function convertWithMicrosoftWord(
     "  $word.Visible = $false",
     "  $word.DisplayAlerts = 0",
     "  $sourceDoc = $word.Documents.Open($env:CC_SOURCE, $false, $true)",
-    "  $format = if ($env:CC_TARGET -eq 'pdf') { 17 } else { 16 }",
+    "  if ($env:CC_REFRESH_INDEXES -eq '1') { $sourceDoc.Repaginate(); foreach ($index in $sourceDoc.TablesOfContents) { $index.Update() }; $sourceDoc.Repaginate() }",
+    "  $format = switch ($env:CC_TARGET) { 'pdf' { 17 } 'doc' { 0 } default { 16 } }",
     "  $sourceDoc.SaveAs2($env:CC_OUTPUT, $format)",
     "  if (-not (Test-Path -LiteralPath $env:CC_OUTPUT)) { throw 'Microsoft Word produced no output file.' }",
     "  Write-Output 'Microsoft Word COM'",
@@ -688,7 +690,7 @@ async function convertWithMicrosoftWord(
   ].join("\n");
   await runPowerShell(
     script,
-    { CC_SOURCE: sourcePath, CC_OUTPUT: outputPath, CC_TARGET: target },
+    { CC_SOURCE: sourcePath, CC_OUTPUT: outputPath, CC_TARGET: target, CC_REFRESH_INDEXES: refreshIndexes ? "1" : "0" },
     context,
     timeoutMs,
   );
@@ -805,6 +807,7 @@ async function convertWithLibreOffice(
   outputPath: string,
   context: ToolContext,
   timeoutMs: number,
+  target: "pdf" | "doc" | "docx" | "odg" = "pdf",
 ): Promise<void> {
   const executable = await findLibreOffice(context.cwd, timeoutMs);
   if (!executable) {
@@ -824,7 +827,7 @@ async function convertWithLibreOffice(
         "--headless",
         "-env:UserInstallation=" + pathToFileURL(profileDir).href,
         "--convert-to",
-        "pdf",
+        target === "doc" ? "doc:MS Word 97" : target,
         "--outdir",
         outputDir,
         sourcePath,
@@ -833,7 +836,7 @@ async function convertWithLibreOffice(
     );
     const converted = path.join(
       outputDir,
-      path.basename(sourcePath, path.extname(sourcePath)) + ".pdf",
+      path.basename(sourcePath, path.extname(sourcePath)) + "." + target,
     );
     await copyFile(converted, outputPath);
   });
@@ -844,13 +847,14 @@ async function convertOfficeToPdf(
   outputPath: string,
   context: ToolContext,
   timeoutMs: number,
+  refreshIndexes = false,
 ): Promise<string> {
   const failures: string[] = [];
   const preferred = process.env.CCAGENT_OFFICE_ENGINE?.trim().toLowerCase();
-  const tryWord = preferred !== "libreoffice" && process.platform === "win32";
+  const tryWord = (preferred === "word" || !refreshIndexes && preferred !== "libreoffice") && process.platform === "win32";
   if (tryWord) {
     try {
-      await convertWithMicrosoftWord(sourcePath, outputPath, "pdf", context, timeoutMs);
+      await convertWithMicrosoftWord(sourcePath, outputPath, "pdf", context, timeoutMs, refreshIndexes);
       return "Microsoft Word";
     } catch (error: unknown) {
       failures.push("Microsoft Word: " + (error instanceof Error ? error.message : String(error)));
@@ -864,7 +868,7 @@ async function convertOfficeToPdf(
   }
   if (!tryWord && process.platform === "win32") {
     try {
-      await convertWithMicrosoftWord(sourcePath, outputPath, "pdf", context, timeoutMs);
+      await convertWithMicrosoftWord(sourcePath, outputPath, "pdf", context, timeoutMs, refreshIndexes);
       return "Microsoft Word";
     } catch (error: unknown) {
       failures.push("Microsoft Word: " + (error instanceof Error ? error.message : String(error)));
@@ -921,6 +925,43 @@ async function extractPdfMarkdown(
     timeoutMs,
   );
   return result.stdout || "PDF text extractor";
+}
+
+/** Convert private Web uploads and downloads in an isolated directory with server-chosen names. */
+export async function convertDocumentBytes(
+  bytes: Uint8Array,
+  conversion: "word-to-pdf" | "docx-to-doc" | "doc-to-docx" | "pdf-to-markdown" | "pdf-to-docx" | "pdf-to-odg",
+  abortSignal?: AbortSignal,
+): Promise<Buffer> {
+  if (!bytes.length || bytes.length > MAX_DOCUMENT_BYTES) throw new ConversionError("Invalid document size.");
+  const specs = {
+    "word-to-pdf": ["docx", "pdf"],
+    "docx-to-doc": ["docx", "doc"],
+    "doc-to-docx": ["doc", "docx"],
+    "pdf-to-markdown": ["pdf", "md"],
+    "pdf-to-docx": ["pdf", "docx"],
+    "pdf-to-odg": ["pdf", "odg"],
+  } as const;
+  const [source, target] = specs[conversion];
+  return withTempDir("ccagent-document-bytes-", async (cwd) => {
+    const context = { cwd, abortSignal };
+    const input = path.join(cwd, `source.${source}`), output = path.join(cwd, `output.${target}`);
+    await writeFile(input, bytes, { mode: 0o600 });
+    if (target === "pdf") await convertOfficeToPdf(input, output, context, DEFAULT_TIMEOUT_MS, true);
+    else if (target === "md") await extractPdfMarkdown(input, output, context, DEFAULT_TIMEOUT_MS);
+    else if (target === "docx" && source === "pdf") await convertPdfToDocx(input, output, context, DEFAULT_TIMEOUT_MS);
+    else if (target === "docx" || target === "odg") await convertWithLibreOffice(input, output, context, DEFAULT_TIMEOUT_MS, target);
+    else {
+      try { await convertWithLibreOffice(input, output, context, DEFAULT_TIMEOUT_MS, target); }
+      catch (error) {
+        if (process.platform !== "win32" || abortSignal?.aborted) throw error;
+        await convertWithMicrosoftWord(input, output, target, context, DEFAULT_TIMEOUT_MS, true);
+      }
+    }
+    const info = await stat(output);
+    if (!info.isFile() || info.size > MAX_DOCUMENT_BYTES) throw new ConversionError("Invalid conversion result size.");
+    return readFile(output);
+  });
 }
 
 async function validateOutput(filePath: string, kind: DocumentConversionKind): Promise<number> {

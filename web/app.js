@@ -11,6 +11,8 @@ import { createWorkspaceFiles } from "./workspace-files.js";
 import { appendUserMessageContent, createComposerTools } from "./composer-tools.js";
 import { createVisualizationUI } from "./visualization.js";
 import { createCloudTVUI } from "./cloudtv.js";
+import { createEnergyUI } from "./energy.js";
+import { bindSplitPane } from "./split-pane.js";
 import { createWhiteboardUI } from "./whiteboard.js";
 import { folderIcon } from "./app-icons.js";
 
@@ -35,6 +37,7 @@ let submitRequest = 0;
 let taskConflict = null;
 let workspaceEpoch = 0;
 let gatewayConnecting = false;
+let activeGatewayTicket;
 const workspaceSessions = new Map();
 const workspaceDrafts = new Map();
 const STALE_WORKSPACE = "工作区已切换，忽略原项目响应";
@@ -43,6 +46,10 @@ function projectUrl(values = {}) {
   const params = new URLSearchParams(values);
   if (state.workspace) params.set("workspace", state.workspace);
   return params.size ? `/?${params}` : "/";
+}
+
+function gatewayTicketFromHash() {
+  return /^#localGateway=([A-Za-z0-9_-]{32})$/.exec(location.hash)?.[1];
 }
 
 function toast(message) {
@@ -56,7 +63,8 @@ function toast(message) {
 
 async function api(route, options = {}) {
   const epoch = workspaceEpoch;
-  const queryWorkspace = new URL(route, location.href).searchParams.get("workspace");
+  const requestURL = new URL(route, location.href);
+  const queryWorkspace = requestURL.searchParams.get("workspace");
   let bodyWorkspace;
   if (typeof options.body === "string") {
     try { bodyWorkspace = JSON.parse(options.body)?.workspace; } catch { /* Non-JSON requests carry the visible project. */ }
@@ -70,9 +78,11 @@ async function api(route, options = {}) {
   // A completed request still belongs to the project that initiated it.
   // Closing its view never cancels execution in the background Worker.
   if (epoch !== workspaceEpoch) throw new Error(STALE_WORKSPACE);
-  if (response.status === 401) {
+  const localAuthenticationFailed = response.status === 401
+    && ["unauthorized", "account_changed", "account_scope_required", "origin_changed"].includes(body?.code);
+  if (localAuthenticationFailed && !["/api/account/access", "/api/account/setup"].includes(requestURL.pathname)) {
     state.source?.close();
-    const ticket = new URLSearchParams(location.search).get("localGateway");
+    const ticket = gatewayTicketFromHash() || activeGatewayTicket || new URLSearchParams(location.search).get("localGateway");
     window.location.replace(/^[A-Za-z0-9_-]{32}$/.test(ticket || "") ? `/login?localGateway=${ticket}` : "/login");
   }
   if (!response.ok) {
@@ -343,6 +353,7 @@ async function setView(view) {
   if (state.view === "whiteboard" && view !== "whiteboard") {
     if (!await whiteboardUI.beforeLeave() || request !== viewRequest) return false;
   }
+  if (state.view === "energy" && view !== "energy") energyUI.close();
   if (view !== state.view) { composeContext++; clearTaskConflict(); }
   if (view !== state.view) voiceUI.stopDictation();
   state.view = view;
@@ -353,12 +364,17 @@ async function setView(view) {
   const feature = ["schedules", "library", "memory"].includes(view);
   document.querySelector(".main-area").classList.toggle("home-active", view === "tasks");
   $("sidebar").classList.toggle("hidden", customizing || feature || view === "settings" || view === "visualization" || view === "whiteboard");
+  refreshSidebarSize();
   document.querySelector(".main-area").classList.toggle("visualization-active", view === "visualization");
   document.querySelector(".main-area").classList.toggle("cloudtv-active", view === "cloudtv");
+  document.querySelector(".main-area").classList.toggle("energy-active", view === "energy");
   document.querySelector(".main-area").classList.toggle("whiteboard-active", view === "whiteboard");
   $("cloudtv-entry").classList.toggle("selected", view === "cloudtv");
   if (view === "cloudtv") $("cloudtv-entry").setAttribute("aria-current", "page");
   else $("cloudtv-entry").removeAttribute("aria-current");
+  $("energy-entry").classList.toggle("selected", view === "energy");
+  if (view === "energy") $("energy-entry").setAttribute("aria-current", "page");
+  else $("energy-entry").removeAttribute("aria-current");
   $("customize-sidebar").classList.toggle("hidden", !customizing);
   $("feature-sidebar").classList.toggle("hidden", !feature);
   document.querySelector(".main-area").classList.toggle("customizing", customizing);
@@ -383,6 +399,7 @@ async function setView(view) {
   $("teams-view").classList.toggle("hidden", view !== "teams");
   $("visualization-view").classList.toggle("hidden", view !== "visualization");
   $("cloudtv-view").classList.toggle("hidden", view !== "cloudtv");
+  $("energy-view").classList.toggle("hidden", view !== "energy");
   $("whiteboard-view").classList.toggle("hidden", view !== "whiteboard");
   $("header-title").textContent = view === "thread" ? $("thread-title").textContent : ({ tasks: "任务", changes: "代码更改", about: "关于工作区", library: "资料空间", memory: "记忆管理", schedules: "定时任务", plugins: "Plugins", skills: "Skills", agents: "Agents", mcp: "MCP 服务", teams: "Agent Teams", settings: "设置", "power-settings": "软件权限设置" })[view];
   document.querySelectorAll(".rail-button[data-view]").forEach((item) => item.classList.toggle("selected", item.dataset.view === (view === "thread" ? "tasks" : customizing ? "plugins" : view)));
@@ -400,6 +417,7 @@ async function setView(view) {
   if (view === "schedules") void schedulesUI.open();
   if (view === "visualization") { $("header-title").textContent = "数据可视化"; void visualizationUI.open(); }
   if (view === "cloudtv") { $("header-title").textContent = "cloudTV"; cloudTVUI.open(); }
+  if (view === "energy") { $("header-title").textContent = "彩云间合同能源管理"; energyUI.open(); }
   if (view === "whiteboard") { $("header-title").textContent = "画布 · Excalidraw"; void whiteboardUI.open(); }
   return true;
 }
@@ -1607,6 +1625,7 @@ async function refreshSessions() {
     if (whiteboardWorkspaceChanged && state.view === "whiteboard") void whiteboardUI.open();
     const visualizationWorkspaceChanged = visualizationUI.workspaceChanged(state.workspace);
     if (visualizationWorkspaceChanged && state.view === "visualization") void visualizationUI.open();
+    if (state.view === "energy") energyUI.workspaceChanged();
     await workspaceFiles.workspaceChanged(state.workspace);
     if (request !== sessionListRequest || epoch !== workspaceEpoch) return;
     if (!state.sessionId) state.model = data.model;
@@ -1778,12 +1797,17 @@ function installHandlers() {
   $("feature-memory-files").addEventListener("click", () => $("memory-file-list").scrollIntoView({ block: "start" }));
   $("workspace-entry").addEventListener("click", () => setView("about"));
   $("cloudtv-entry").addEventListener("click", () => setView("cloudtv"));
+  $("energy-entry").addEventListener("click", () => setView("energy"));
   $("sidebar-open").addEventListener("click", () => {
     const shell = document.querySelector(".app-shell");
     if (shell.classList.contains("sidebar-collapsed")) shell.classList.remove("sidebar-collapsed");
     else $(["plugins", "skills", "agents", "mcp", "teams"].includes(state.view) ? "customize-sidebar" : ["schedules", "library", "memory"].includes(state.view) ? "feature-sidebar" : "sidebar").classList.add("open");
+    refreshSidebarSize();
   });
-  $("sidebar-toggle").addEventListener("click", () => document.querySelector(".app-shell").classList.toggle("sidebar-collapsed"));
+  $("sidebar-toggle").addEventListener("click", () => {
+    document.querySelector(".app-shell").classList.toggle("sidebar-collapsed");
+    refreshSidebarSize();
+  });
   $("sidebar-close").addEventListener("click", () => $("sidebar").classList.remove("open"));
   document.querySelectorAll(".rail-button[data-view]").forEach((button) => button.addEventListener("click", () => { if (button.dataset.view === "tasks") newTask(); else setView(button.dataset.view); }));
   document.querySelectorAll(".activity-tab").forEach((button) => button.addEventListener("click", () => { state.activity = button.dataset.activity; renderActivity(); }));
@@ -1878,6 +1902,24 @@ const cloudTVUI = createCloudTVUI({ onBack: () => {
   if (state.sessionId) history.replaceState(null, "", projectUrl({ session: state.sessionId }));
   $(state.sessionId ? "thread-input" : "home-input").focus();
 } });
+const energyUI = createEnergyUI({ root: $("energy-view"), api, getWorkspace: () => state.workspace,
+  getModels: () => state.availableModels, getSelectedModel: () => state.selectedModel || state.model });
+const sidebarShell = document.querySelector(".app-shell");
+const sidebarHandle = $("sidebar-resizer");
+const iconRail = sidebarShell.querySelector(".icon-rail");
+const refreshSidebarSize = bindSplitPane({
+  handle: sidebarHandle,
+  container: sidebarShell,
+  property: "--workspace-sidebar-width",
+  storageKey: "ccagent.sidebar.width",
+  direction: 1,
+  bounds() {
+    const min = 196;
+    const mainMin = state.view === "energy" && window.innerWidth > 950 ? 600 : 350;
+    const available = sidebarShell.clientWidth - iconRail.offsetWidth - sidebarHandle.offsetWidth - mainMin;
+    return { min, max: Math.max(min, Math.min(440, available)), initial: 288 };
+  },
+});
 const whiteboardUI = createWhiteboardUI({ api, toast, getWorkspace: () => state.workspace });
 window.ccagentBeforeAccountChange = () => whiteboardUI.beforeLeave();
 const visualizationUI = createVisualizationUI({ api, toast, getWorkspace: () => state.workspace, onAnalyze: ({ dataset, analysis }) => {
@@ -1889,32 +1931,54 @@ const params = new URLSearchParams(location.search);
 const savedSession = params.get("session");
 const earlySettings = !savedSession && ["settings", "power-settings"].includes(params.get("view"));
 if (earlySettings) await setView(params.get("view"));
-const gatewayTicket = !savedSession && !params.has("view") ? params.get("localGateway") : null;
-gatewayConnecting = Boolean(gatewayTicket);
+const queryTicket = !savedSession && !params.has("view") ? params.get("localGateway") : null;
+gatewayConnecting = Boolean(queryTicket || gatewayTicketFromHash());
 const startupViewRequest = viewRequest;
 const startup = await Promise.allSettled([refreshSessions(), refreshChanges(), refreshModels(), customizationUI.refreshTeams(), customizationUI.refreshPreferences()]);
 for (const result of startup) if (result.status === "rejected") toast(result.reason?.message || "部分工作区信息暂时无法读取，请刷新重试。");
-if (!earlySettings && startupViewRequest === viewRequest) {
-  if (gatewayTicket) {
+
+let pendingGatewayTicket;
+async function connectGateway(ticket) {
+  pendingGatewayTicket = ticket;
+  if (activeGatewayTicket) return;
+  gatewayConnecting = true;
+  while (pendingGatewayTicket) {
+    activeGatewayTicket = pendingGatewayTicket;
+    pendingGatewayTicket = undefined;
+    const viewAtStart = viewRequest;
     try {
-      const { id, name } = await api("/api/customize/local-gateway", { method: "POST", body: JSON.stringify({ ticket: gatewayTicket }) });
-      if (startupViewRequest === viewRequest) {
+      const { id, name } = await api("/api/customize/local-gateway", { method: "POST", body: JSON.stringify({ ticket: activeGatewayTicket }) });
+      await refreshModels();
+      const available = state.availableModels.some(item => item.id === id && item.available);
+      if (available && viewAtStart === viewRequest && state.view === "tasks" && !state.busy && !state.pending && !$("home-input").value.trim()) {
         state.selectedModel = id;
-        await refreshModels();
-        if (startupViewRequest === viewRequest && state.availableModels.some(item => item.id === id && item.available)) {
-          setComposeMode("chat");
-          $("home-input").focus();
-          toast(`已连接本地模型：${name}`);
-        }
+        syncModelSelectors();
+        setComposeMode("chat");
+        $("home-input").focus();
       }
-    } catch (error) {
-      toast(error.message);
-    }
-  } else if (savedSession && /^[0-9a-f-]{36}$/.test(savedSession)) await openSession(savedSession);
-  else if (["plugins", "skills", "agents", "mcp", "teams", "settings", "power-settings", "library", "memory", "schedules", "changes", "about", "visualization", "cloudtv", "whiteboard"].includes(params.get("view"))) await setView(params.get("view"));
+      toast(available ? `已连接本地模型：${name}` : `已添加本地模型：${name}，请在网关中确认模型状态。`);
+    } catch (error) { toast(error.message); }
+  }
+  activeGatewayTicket = undefined;
+  gatewayConnecting = false;
+}
+
+function takeGatewayHash() {
+  const ticket = gatewayTicketFromHash();
+  if (ticket) history.replaceState(null, "", location.pathname + location.search);
+  return ticket;
+}
+window.addEventListener("hashchange", () => {
+  const ticket = takeGatewayHash();
+  if (ticket) void connectGateway(ticket);
+});
+const gatewayTicket = takeGatewayHash() || queryTicket;
+if (queryTicket && new URLSearchParams(location.search).get("localGateway") === queryTicket) history.replaceState(null, "", projectUrl());
+if (gatewayTicket) await connectGateway(gatewayTicket);
+else if (!earlySettings && startupViewRequest === viewRequest) {
+  if (savedSession && /^[0-9a-f-]{36}$/.test(savedSession)) await openSession(savedSession);
+  else if (["plugins", "skills", "agents", "mcp", "teams", "settings", "power-settings", "library", "memory", "schedules", "changes", "about", "visualization", "cloudtv", "energy", "whiteboard"].includes(params.get("view"))) await setView(params.get("view"));
   else setView("tasks");
 }
-gatewayConnecting = false;
-if (gatewayTicket && new URLSearchParams(location.search).get("localGateway") === gatewayTicket) history.replaceState(null, "", projectUrl());
 const homePromotion = createHomePromotion({ api, isIdle: () => state.view === "tasks" && !state.busy && !state.pending && !$("home-input").value.trim() });
 void homePromotion.start();

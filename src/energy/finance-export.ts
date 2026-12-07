@@ -1,0 +1,90 @@
+import { strToU8, zipSync } from "fflate";
+import { convertDocumentBytes } from "../tools/documentConversionRuntime.js";
+import { xmlText } from "./officeChart.js";
+import type { EnergyFinance } from "./finance.js";
+import { parseFinanceNumber } from "./finance-math.js";
+
+type ExportOptions = { projectName?: string; format: "doc" | "docx" | "pdf"; signal: AbortSignal };
+type WordValue = string | number | null | undefined;
+const mime = { doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", pdf: "application/pdf" };
+const PAGE_WIDTH = 14638;
+const amount = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4 });
+const WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
+const officeRelationships = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+function text(value: WordValue): string {
+  return typeof value === "number" && Number.isFinite(value) ? amount.format(value) : typeof value === "string" && value ? value : "—";
+}
+
+function paragraph(value: WordValue, { style = "", alignment = "", bold = false, red = false } = {}) {
+  const properties = style || alignment ? `<w:pPr>${style ? `<w:pStyle w:val="${style}"/>` : ""}${alignment ? `<w:jc w:val="${alignment}"/>` : ""}</w:pPr>` : "";
+  const format = bold || red ? `<w:rPr>${bold ? "<w:b/>" : ""}${red ? '<w:color w:val="A62F33"/>' : ""}</w:rPr>` : "";
+  return `<w:p>${properties}<w:r>${format}<w:t xml:space="preserve">${xmlText(text(value))}</w:t></w:r></w:p>`;
+}
+
+function table(columns: string[], rows: WordValue[][], redRows = false) {
+  const labelWidth = columns.length <= 4 ? Math.floor(PAGE_WIDTH * 0.35) : 3300;
+  const remainder = Math.floor((PAGE_WIDTH - labelWidth) / Math.max(columns.length - 1, 1));
+  const widths = columns.map((_, index) => index === 0 ? labelWidth : remainder);
+  const renderRow = (values: WordValue[], header: boolean) => `<w:tr><w:trPr><w:cantSplit/>${header ? "<w:tblHeader/>" : ""}</w:trPr>` + columns.map((_, index) => {
+    const value = values[index];
+    return `<w:tc><w:tcPr><w:tcW w:w="${widths[index]}" w:type="dxa"/>${header ? '<w:shd w:fill="EDF1F5"/>' : ""}</w:tcPr>${paragraph(value, { bold: header, red: redRows && !header, alignment: !header && typeof value === "number" ? "right" : "left" })}</w:tc>`;
+  }).join("") + "</w:tr>";
+  const borders = ["top", "left", "bottom", "right", "insideH", "insideV"].map(side => `<w:${side} w:val="single" w:sz="4" w:color="D9DFE6"/>`).join("");
+  return `<w:tbl><w:tblPr><w:tblW w:w="${PAGE_WIDTH}" w:type="dxa"/><w:tblBorders>${borders}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="75" w:type="dxa"/><w:left w:w="125" w:type="dxa"/><w:bottom w:w="75" w:type="dxa"/><w:right w:w="125" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${widths.map(width => `<w:gridCol w:w="${width}"/>`).join("")}</w:tblGrid>${renderRow(columns, true)}${rows.map(row => renderRow(row, false)).join("")}</w:tbl>`;
+}
+
+function wordPackage(finance: EnergyFinance, options: ExportOptions): Uint8Array {
+  const heading = (label: string) => paragraph(label, { style: "Heading1" });
+  const blocks = [paragraph("投资运营测算", { style: "Title" })];
+  if (options.projectName?.trim()) blocks.push(paragraph(options.projectName.trim(), { style: "Subtitle" }));
+  blocks.push(heading("测算指标"), table(["指标", "结果", "单位"], finance.metrics.map(metric => [metric.label, metric.value, metric.unit])));
+  if (finance.conflicts.length) blocks.push(heading("数据冲突"), table(["参数", "编辑方案", "投资运营测算"], finance.conflicts.map(conflict => [conflict.label, conflict.proposal, conflict.finance]), true));
+  for (const section of finance.sections) {
+    if (!section.rows.length || !section.columns.length) continue;
+    for (let first = 0; first < section.columns.length; first += 7) {
+      const columns = section.columns.slice(first, first + 7);
+      const title = section.columns.length <= 7 ? section.label : `${section.label}（${columns[0]}至${columns.at(-1)}）`;
+      blocks.push(heading(title), table(["项目", "单位", ...columns], section.rows.map(row => [row.label, row.unit, ...row.values.slice(first, first + 7)])));
+    }
+  }
+  for (const group of finance.groups) {
+    const rows = group.fields.map(field => {
+      const choice = field.choices?.find(item => item.value === field.value);
+      const number = field.type === "text" || field.choices ? NaN : parseFinanceNumber(field.value, field.unit);
+      const value = choice?.label ?? (Number.isFinite(number) ? number : field.value || (field.required ? "待填" : null));
+      return [field.label, value, field.unit];
+    });
+    blocks.push(heading(group.label), table(["输入参数", "数值", "单位"], rows));
+  }
+  const ns = "http://schemas.openxmlformats.org/package/2006/content-types";
+  const front = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const style = (id: string, label: string, size: number, extra: string) => `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${label}"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/>${extra}</w:pPr><w:rPr><w:b/><w:sz w:val="${size}"/></w:rPr></w:style>`;
+  const parts: Record<string, string> = {
+    "[Content_Types].xml": `<Types xmlns="${ns}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`,
+    "_rels/.rels": `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${officeRelationships}/officeDocument" Target="word/document.xml"/></Relationships>`,
+    "word/_rels/document.xml.rels": `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${officeRelationships}/styles" Target="styles.xml"/></Relationships>`,
+    "word/styles.xml": `<w:styles xmlns:w="${WORD}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Microsoft YaHei"/><w:sz w:val="21"/><w:color w:val="202733"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:before="0" w:after="0" w:line="300" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>${style("Title", "Title", 46, '<w:spacing w:after="200"/>')}${style("Subtitle", "Subtitle", 25, '<w:spacing w:after="140"/>')}${style("Heading1", "heading 1", 28, '<w:spacing w:before="300" w:after="110"/><w:outlineLvl w:val="0"/>')}</w:styles>`,
+    "word/document.xml": `<w:document xmlns:w="${WORD}"><w:body>${blocks.join("")}<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="830" w:right="1100" w:bottom="830" w:left="1100" w:header="370" w:footer="370" w:gutter="0"/></w:sectPr></w:body></w:document>`,
+  };
+  return zipSync(Object.fromEntries(Object.entries(parts).map(([name, content]) => [name, strToU8(front + content)])), { level: 5 });
+}
+
+export async function exportEnergyFinance(finance: EnergyFinance, options: ExportOptions) {
+  const { format, signal } = options;
+  signal.throwIfAborted();
+  const name = options.projectName?.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "").trim().slice(0, 75);
+  const filename = `${name ? `${name}-` : ""}投资运营测算.${format}`;
+  const docx = wordPackage(finance, options);
+  if (format === "docx") return { bytes: docx, mimeType: mime.docx, filename };
+  try {
+    const bytes = await convertDocumentBytes(docx, format === "doc" ? "docx-to-doc" : "word-to-pdf", signal);
+    const valid = format === "pdf" ? bytes.subarray(0, 5).toString("ascii") === "%PDF-" : bytes.subarray(0, 8).toString("hex") === "d0cf11e0a1b11ae1";
+    if (!valid) throw new Error("转换产物格式无效。");
+    return { bytes, mimeType: mime[format], filename };
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new Error(`无法导出 ${format.toUpperCase()}，请确认 Web 服务所在电脑可以运行 Microsoft Word 或 LibreOffice。`, { cause: error });
+  }
+}

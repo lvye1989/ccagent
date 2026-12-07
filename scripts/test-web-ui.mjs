@@ -1043,6 +1043,13 @@ try {
   adminPermissions = ['admin.read']; await click('[data-setting="official"]');
   failAccess = true; await click('[data-setting="official"]');
   assert.equal(adminEntry.hidden, true, 'A failed lookup cannot retain earlier admin visibility'); failAccess = false;
+  pendingAccess = Promise.resolve({ status: 401, ok: false, json: async () => ({ code: 'cloud_session_required', error: '云端登录已失效。' }) });
+  await click('[data-setting="general"]');
+  assert.ok($('settings-language'), 'Expired cloud permissions leave local settings available');
+  await click('[data-setting="official"]');
+  assert.match($('settings-content').textContent, /云端登录已失效/);
+  assert.equal(location.pathname, '/', 'An expired cloud session keeps the workbench open');
+  pendingAccess = null;
   let resolveAccess;
   pendingAccess = new Promise(resolve => { resolveAccess = resolve; });
   document.querySelector('[data-setting="official"]').click(); await settle();

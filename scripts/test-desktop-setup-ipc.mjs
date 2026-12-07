@@ -4,17 +4,19 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
 import { EventEmitter } from 'node:events';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const desktop = path.join(root, 'desktop');
+const { gatewayLinkTicket } = createRequire(import.meta.url)('../desktop/runtime.cjs');
 const [mainSource, preloadSource] = await Promise.all(['main.cjs', 'preload.cjs'].map(name => fs.readFile(path.join(desktop, name), 'utf8')));
 const clone = value => structuredClone(value);
 const channels = ['ccagent:prerequisites', 'ccagent:install-prerequisite', 'ccagent:cancel-prerequisite-install', 'ccagent:prerequisite-page', 'ccagent:review-prerequisites'];
 const guideVersion = 1;
 
-function harness({ requiredReady = true, running = false, reviewed = false } = {}) {
+function harness({ requiredReady = true, running = false, reviewed = false, argv = [] } = {}) {
   const handlers = new Map(), windows = [], writes = [], effects = [], managerCalls = [];
   const saved = { workspace: 'C:\\fixture\\workspace', ...(reviewed ? { environmentGuideVersion: guideVersion } : {}) };
   const environment = {
@@ -37,7 +39,8 @@ function harness({ requiredReady = true, running = false, reviewed = false } = {
       super(); this.options = options; this.destroyed = false; windows.push(this);
       const contents = new EventEmitter(); contents.mainFrame = { url: '' }; contents.getURL = () => contents.mainFrame.url;
       contents.setWindowOpenHandler = callback => { this.openHandler = callback; };
-      contents.executeJavaScript = async script => { effects.push(['executeJavaScript', script]); };
+      contents.isLoadingMainFrame = () => false;
+      contents.executeJavaScript = async script => { effects.push(['executeJavaScript', script]); return true; };
       contents.session = Object.assign(new EventEmitter(), { webRequest: { onBeforeSendHeaders() {} }, setPermissionCheckHandler() {}, setPermissionRequestHandler() {} });
       this.webContents = contents;
     }
@@ -64,6 +67,7 @@ function harness({ requiredReady = true, running = false, reviewed = false } = {
     },
     sameOrigin: (url, origin) => { try { return new URL(url).origin === origin; } catch { return false; } },
     externalUrl: value => { try { const url = new URL(value); return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password; } catch { return false; } },
+    gatewayLinkTicket,
     onboardingFinished: () => false,
     completeOnboarding: (state, account) => { assert.equal(account.user.id, 'fixture-account'); return { ...state, onboardingAccounts: ['fixture-account-marker'] }; },
   };
@@ -80,7 +84,7 @@ function harness({ requiredReady = true, running = false, reviewed = false } = {
     ['./prerequisites.cjs', prerequisiteModule], ['./prerequisite-manager.cjs', prerequisiteModule], ['./prerequisiteManager.cjs', prerequisiteModule]]);
   const context = vm.createContext({ require: id => { assert(modules.has(id), `Unmocked require: ${id}`); return modules.get(id); },
     __dirname: desktop, Buffer, URL, console: { log() {}, error() {}, warn() {} },
-    process: { env: {}, platform: 'win32', arch: 'x64', versions: { node: '24.22.2', electron: '45.2.3' }, resourcesPath: 'C:\\fixture\\resources', execPath: 'C:\\fixture\\CCAGENT.exe' },
+    process: { argv: ['CCAGENT.exe', ...argv], env: {}, platform: 'win32', arch: 'x64', versions: { node: '24.22.2', electron: '45.2.3' }, resourcesPath: 'C:\\fixture\\resources', execPath: 'C:\\fixture\\CCAGENT.exe' },
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, __fixtureState: clone(saved) });
   vm.runInContext(mainSource, context, { filename: path.join(desktop, 'main.cjs') });
   vm.runInContext("state = __fixtureState; stateFile = 'C:/fixture/desktop-state.json'; logFile = 'C:/fixture/desktop.log'; backendRoot = 'C:/fixture/backend'; origin = 'http://127.0.0.1:4317'; ready = true; prerequisites = createPrerequisiteManager({ backendRoot }); registerIpc(); showGuide();", context);
@@ -89,6 +93,23 @@ function harness({ requiredReady = true, running = false, reviewed = false } = {
   const invoke = (channel, body, source = event()) => { assert(handlers.has(channel), `Missing IPC channel: ${channel}`); return Promise.resolve().then(() => handlers.get(channel)(source, body)); };
   return { invoke, handlers, guide, event, environment, windows, writes, effects, managerCalls, context, runtime, manager, app };
 }
+
+test('gateway launch accepts only model tickets and reuses the existing desktop page', async () => {
+  const coldTicket = 'a'.repeat(32), warmTicket = 'b'.repeat(32);
+  const link = `ccagent://local-model?ticket=${coldTicket}`;
+  for (const invalid of [`${link}&url=https://example.com`, `${link}\n`, `${link}#fragment`, link.replace('local-model', 'other'), link.slice(0, -1)]) {
+    assert.equal(gatewayLinkTicket(['CCAGENT.exe', invalid]), undefined);
+  }
+  const fixture = harness({ reviewed: true, argv: [link] });
+  assert.equal(fixture.effects.filter(([kind]) => kind === 'loadURL').length, 1, 'first-use guide can finish before handoff');
+  await fixture.invoke('ccagent:login');
+  const main = fixture.windows.at(-1);
+  assert.equal(main.webContents.getURL(), `http://127.0.0.1:4317/?localGateway=${coldTicket}`);
+  const loadCount = fixture.effects.filter(([kind]) => kind === 'loadURL').length;
+  fixture.app.emit('second-instance', {}, ['CCAGENT.exe', `ccagent://local-model/?ticket=${warmTicket}`]);
+  assert.equal(fixture.effects.filter(([kind]) => kind === 'loadURL').length, loadCount);
+  assert.match(fixture.effects.at(-1)[1], new RegExp(`#localGateway=${warmTicket}`));
+});
 
 function preloadHarness() {
   const calls = []; let bridge;

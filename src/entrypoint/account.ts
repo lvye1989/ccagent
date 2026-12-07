@@ -112,8 +112,8 @@ export async function runAccountCommand(args: string[], options: { prompter?: Ac
       return 0;
     }
     if (command === "status") {
-      const session = await client.requireSession();
-      output.write(`已登录：${session.user.email}\n账户服务：${client.origin}\n会话有效期：${session.expiresAt}\n`);
+      const session = await client.requireLocalSession();
+      output.write(`已登录：${session.user.email}\n账户服务：${client.origin}\n云端会话到期时间：${session.expiresAt}\n`);
       return 0;
     }
     if (command === "logout") {

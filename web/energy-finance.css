@@ -1,0 +1,52 @@
+.energy-bar-actions .energy-button.selected { background: #edf3fa; color: #244c83; }
+.energy-field.energy-field-conflict { color: #9c242a; background: #fff3f3; box-shadow: 0 0 0 1px #d99498; }
+.energy-formula.energy-formula-conflict { color: #9c242a; background: #fff3f3; border-color: #d99498; }
+.energy-finance { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; color: #20252d; background: #fff; }
+.energy-finance-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 20px clamp(14px, 2.2vw, 38px); }
+.energy-finance-metrics { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.energy-finance-metric { min-width: 0; display: grid; gap: 8px; padding: 13px; border: 1px solid #e0e5eb; border-radius: 8px; }
+.energy-finance-metric > span { color: #526070; font-size: 12px; line-height: 1.45; }
+.energy-finance-metric strong { color: #202a39; font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.energy-finance-metric strong span { margin-inline-start: 5px; font-size: 11px; font-weight: 500; color: #526070; }
+.energy-finance-body { display: grid; grid-template-columns: minmax(250px, 0.76fr) minmax(0, 1.5fr); gap: 16px; align-items: start; margin-top: 16px; }
+.energy-finance-parameters, .energy-finance-results { min-width: 0; border: 1px solid #e0e5eb; border-radius: 8px; }
+.energy-finance-parameters > h2, .energy-finance-result-header h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.energy-finance-parameters > h2 { padding: 13px; }
+.energy-finance-group { border-top: 1px solid #e8ebef; }
+.energy-finance-group > summary { padding: 11px 13px; color: #303b4d; cursor: pointer; font-size: 13px; font-weight: 600; }
+.energy-finance-fields { display: grid; padding: 0 13px 11px; gap: 7px; }
+.energy-finance-field { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, 1fr); gap: 9px; align-items: center; }
+.energy-finance-label { font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.energy-finance-control { display: flex; gap: 5px; align-items: center; min-width: 0; }
+.energy-finance-input, .energy-finance-schedule { min-width: 0; min-height: 32px; padding: 5px 7px; border: 1px solid #d8dfe7; border-radius: 6px; background: #fff; color: #262e3a; font: inherit; font-size: 12px; }
+.energy-finance-input { width: 100%; font-variant-numeric: tabular-nums; }
+.energy-finance-input:focus-visible, .energy-finance-schedule:focus-visible { outline: 2px solid #3672bc; outline-offset: 1px; }
+.energy-finance-required .energy-finance-input::placeholder { color: #687488; }
+.energy-finance-unit { flex: 0 0 auto; max-width: 46px; white-space: normal; font-size: 11px; line-height: 1.3; color: #546173; }
+.energy-finance-conflict .energy-finance-input, .energy-finance-input[aria-invalid="true"] { border-color: #c25358; background: #fff6f6; color: #9c242a; }
+.energy-finance-conflict .energy-modal-input { border-color: #c25358; background: #fff6f6; color: #9c242a; }
+.energy-parameter.energy-finance-conflict > span { color: #9c242a; }
+.energy-finance-conflict .energy-finance-label { color: #9c242a; }
+.energy-finance-conflict-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-top: 9px; padding: 9px 11px; border: 1px solid #edbcbd; border-radius: 7px; background: #fff8f8; color: #9c242a; }
+.energy-finance-conflict-content { display: flex; flex-wrap: wrap; gap: 5px 11px; align-items: center; font-size: 12px; }
+.energy-finance-conflict-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.energy-finance-conflict-actions .energy-button { padding: 4px 8px; min-height: 26px; }
+.energy-finance-result-header { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 9px 12px; }
+.energy-finance-schedule { max-width: 100%; }
+.energy-finance-sheet { min-width: 0; max-width: 100%; overflow-x: auto; }
+.energy-finance-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.energy-finance-table :is(th,td) { min-width: 90px; padding: 9px 11px; border-top: 1px solid #e5e9ed; white-space: nowrap; }
+.energy-finance-table th { font-weight: 550; }
+.energy-finance-table thead th { background: #f5f7fa; color: #424f61; }
+.energy-finance-table tbody tr:nth-child(even) { background: #fafbfc; }
+.energy-finance-table tr > th:first-child { position: sticky; z-index: 1; inset-inline-start: 0; min-width: 126px; background: #fff; text-align: left; box-shadow: 1px 0 #e5e9ed; }
+.energy-finance-table thead tr > th:first-child { background: #f5f7fa; }
+.energy-finance-table tbody tr:nth-child(even) > th:first-child { background: #fafbfc; }
+.energy-finance-table-unit { margin-inline-start: 6px; color: #5e6a7a; font-size: 10px; }
+.energy-finance-negative { color: #a22b31; }
+.energy-finance-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 8px; padding: 10px clamp(14px, 2.2vw, 38px); border-top: 1px solid #e0e5eb; background: #fff; }
+.energy-finance-status { margin-inline-end: auto; color: #4c586a; font-size: 12px; }
+.energy-finance-status.energy-error { color: #a22b31; }
+@media (max-width: 1100px) { .energy-finance-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (max-width: 900px) { .energy-finance-body { grid-template-columns: minmax(0, 1fr); } .energy-finance-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 430px) { .energy-finance-scroll { padding: 12px 9px; } .energy-finance-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .energy-finance-footer { padding: 8px; gap: 5px; } }

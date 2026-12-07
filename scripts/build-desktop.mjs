@@ -13,9 +13,15 @@ const output = path.join(root, 'output', 'desktop');
 const stage = path.join(output, 'app'), backend = path.join(output, 'backend'), cache = path.join(output, 'cache'), assets = path.join(output, 'assets');
 const pkg = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'));
 const nodeVersion = '24.22.2';
-const nodeSha256 = 'ca1bff5d8ead13c9f2ea404a176db46bd430704d5b5113734049fa365e7799e2';
+const nodeChecksums = {
+  x64: 'ca1bff5d8ead13c9f2ea404a176db46bd430704d5b5113734049fa365e7799e2',
+  arm64: 'f47968c213105077f64c6510f007632c0ca2574802a0b5067c327c49abe1c468',
+};
+const architecture = process.arch;
 const policy = await releasePolicy(process.argv.slice(2), process.env);
-if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('This release script builds Windows x64 on Windows x64.');
+if (process.platform !== 'win32' || !Object.hasOwn(nodeChecksums, architecture)) throw new Error('Desktop builds require native Windows x64 or ARM64.');
+if (!policy.development && architecture !== 'x64') throw new Error('The signed update manifest currently supports Windows x64. Use --unsigned-development for a local ARM64 installer.');
+const nodeSha256 = nodeChecksums[architecture];
 // Never accept a development-shell TLS bypass in downloaded release assets.
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '1';
 process.env.NODE_USE_SYSTEM_CA = '1';
@@ -39,7 +45,7 @@ async function copy(relative, destination = backend) {
   await fs.mkdir(path.dirname(target), { recursive: true });
   await fs.copyFile(path.join(root, relative), target);
 }
-const archiveName = `node-v${nodeVersion}-win-x64.zip`, archive = path.join(cache, archiveName);
+const archiveName = `node-v${nodeVersion}-win-${architecture}.zip`, archive = path.join(cache, archiveName);
 const hashFile = async filename => createHash('sha256').update(await fs.readFile(filename)).digest('hex');
 if (await hashFile(archive).catch(() => '') !== nodeSha256) {
   console.log(`Downloading verified Node.js ${nodeVersion} runtime from nodejs.org…`);
@@ -49,7 +55,7 @@ if (await hashFile(archive).catch(() => '') !== nodeSha256) {
   if (createHash('sha256').update(bytes).digest('hex') !== nodeSha256) throw new Error('Node runtime checksum mismatch');
   await fs.writeFile(archive, bytes);
 }
-const nodeFolder = path.join(cache, `node-v${nodeVersion}-win-x64`);
+const nodeFolder = path.join(cache, path.basename(archiveName, '.zip'));
 if (!await fs.stat(path.join(nodeFolder, 'node.exe')).catch(() => null)) {
   const unpacking = await fs.mkdtemp(path.join(cache, 'node-unpack-'));
   try {
@@ -68,8 +74,9 @@ const payload = ['plugin-api.mjs', 'dist/ccagent.js', 'dist/charts.js', ...pkg.f
 for (const relative of payload) await copy(relative);
 await fs.cp(path.join(root, 'dist', 'whiteboard'), path.join(backend, 'dist', 'whiteboard'), { recursive: true });
 await fs.cp(nodeFolder, path.join(backend, 'runtime'), { recursive: true, filter: source => !['install_tools.bat', 'node_etw_provider.man'].includes(path.basename(source)) });
-const runtimeVersion = execFileSync(path.join(backend, 'runtime', 'node.exe'), ['--version'], { windowsHide: true, encoding: 'utf8' }).trim();
-if (runtimeVersion !== 'v' + nodeVersion) throw new Error('Unexpected bundled runtime');
+const runtime = JSON.parse(execFileSync(path.join(backend, 'runtime', 'node.exe'),
+  ['-p', 'JSON.stringify({version:process.versions.node,architecture:process.arch})'], { windowsHide: true, encoding: 'utf8' }));
+if (runtime.version !== nodeVersion || runtime.architecture !== architecture) throw new Error('Unexpected bundled Node.js version or architecture');
 execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'scripts', 'desktop-assets.ps1'), '-Destination', assets], { windowsHide: true, stdio: 'inherit' });
 await fs.mkdir(path.join(stage, 'desktop'), { recursive: true });
 const desktopFiles = ['main.cjs', 'runtime.cjs', 'prerequisites.cjs', 'updates.cjs', 'update-manifest.cjs', 'verified-installer.ps1', 'preload.cjs', 'welcome.html', 'welcome.css', 'welcome.js'];
@@ -78,7 +85,8 @@ await fs.writeFile(path.join(stage, 'desktop', 'release-keys.json'), JSON.string
 await fs.copyFile(path.join(assets, 'icon.ico'), path.join(stage, 'desktop', 'icon.ico'));
 await copy('LICENSE', stage);
 await fs.writeFile(path.join(stage, 'package.json'), JSON.stringify({ name: 'ccagent-desktop', version: pkg.version, private: true, description: 'CCAGENT AI 桌面工作区', author: 'CCAGENT', license: 'MIT', main: 'desktop/main.cjs' }, null, 2));
-const license = 'CCAGENT Windows 桌面版\r\n\r\n本应用按 MIT 许可证提供，许可证全文见下方。\r\n\r\n使用准备：\r\n1. Windows 10 / Server 2016 或更高版本，x64 架构。安装包自带 Node.js、npm / npx 和浏览器内核。\r\n2. 首次启动先检查环境；Git Bash、Python、LibreOffice 按功能需要安装，可跳过可选组件后登录。\r\n3. 官方服务使用人民币预付余额，按公开成本、实际用量和 1.3 倍率结算；也可使用自己的供应商或本地模型配置。\r\n4. 部分 MCP 与专业软件工具需要额外宿主程序或库，请按具体工具说明配置。\r\n5. 升级和卸载保留用户配置与工作文件；删除配置请另行手动处理。\r\n6. 工具按应用权限规则执行，开始任务前请确认工作范围。\r\n\r\n' + await fs.readFile(path.join(root, 'LICENSE'), 'utf8');
+const architectureLabel = architecture === 'arm64' ? 'ARM64' : 'x64';
+const license = 'CCAGENT Windows 桌面版\r\n\r\n本应用按 MIT 许可证提供，许可证全文见下方。\r\n\r\n使用准备：\r\n1. Windows 10 / Server 2016 或更高版本，' + architectureLabel + ' 架构。安装包自带 Node.js、npm / npx 和浏览器内核。\r\n2. 首次启动先检查环境；Git Bash、Python、LibreOffice 按功能需要安装，可跳过可选组件后登录。\r\n3. 官方服务使用人民币预付余额，按公开成本、实际用量和 1.3 倍率结算；也可使用自己的供应商或本地模型配置。\r\n4. 部分 MCP 与专业软件工具需要额外宿主程序或库，请按具体工具说明配置。\r\n5. 升级和卸载保留用户配置与工作文件；删除配置请另行手动处理。\r\n6. 工具按应用权限规则执行，开始任务前请确认工作范围。\r\n\r\n' + await fs.readFile(path.join(root, 'LICENSE'), 'utf8');
 await fs.writeFile(path.join(assets, 'license.txt'), '\ufeff' + license, 'utf8');
 // Include notices for all installed build/runtime dependencies. This intentionally
 // over-includes notices rather than omit a bundled transitive dependency license.
@@ -96,13 +104,16 @@ for (const relative of Object.keys(lock.packages)) {
 }
 await fs.writeFile(path.join(backend, 'THIRD-PARTY-NOTICES.txt'), notices.join('\n'));
 const manifest = { version: pkg.version, nodeVersion, nodeArchiveSha256: nodeSha256, builtAt: new Date().toISOString(), releaseMode: policy.development ? 'development' : 'signed',
-  environmentGuideVersion: 1, platform: 'win32', architecture: 'x64', minimumWindowsMajor: 10, desktop: [], payload: [] };
+  environmentGuideVersion: 1, platform: 'win32', architecture, minimumWindowsMajor: 10, desktop: [], payload: [] };
 for (const filename of desktopFiles) manifest.desktop.push({ path: 'desktop/' + filename, sha256: await hashFile(path.join(stage, 'desktop', filename)) });
 for (const relative of payload) manifest.payload.push({ path: relative, sha256: await hashFile(path.join(backend, relative)) });
 await fs.writeFile(path.join(backend, 'desktop-manifest.json'), JSON.stringify(manifest, null, 2));
 console.log(`Prepared desktop payload: ${payload.length} application files, Node.js ${nodeVersion}, credentials/configuration excluded.`);
 if (process.argv.includes('--prepare-only')) process.exit(0);
-const artifacts = await build({ projectDir: stage, targets: Platform.WINDOWS.createTarget(process.argv.includes('--dir') ? ['dir'] : ['nsis'], Arch.x64), config: {
+const artifactName = policy.development && architecture === 'arm64'
+  ? 'CCAGENT-Setup-${version}-${arch}-Local-Unsigned.${ext}'
+  : 'CCAGENT-Setup-${version}-${arch}.${ext}';
+const artifacts = await build({ projectDir: stage, targets: Platform.WINDOWS.createTarget(process.argv.includes('--dir') ? ['dir'] : ['nsis'], Arch[architecture]), config: {
   appId: 'pro.ccagent.desktop', productName: 'CCAGENT', copyright: 'CCAGENT contributors · MIT',
   forceCodeSigning: !policy.development,
   directories: { output: path.join(output, 'release'), buildResources: assets },
@@ -112,7 +123,7 @@ const artifacts = await build({ projectDir: stage, targets: Platform.WINDOWS.cre
   files: ['package.json', 'desktop/**', 'LICENSE'],
   extraResources: [{ from: backend, to: 'backend', filter: ['**/*'] }],
   electronLanguages: ['en-US', 'zh-CN'],
-  win: { icon: path.join(assets, 'icon.ico'), executableName: 'CCAGENT', target: ['nsis'], requestedExecutionLevel: 'asInvoker', signAndEditExecutable: true, artifactName: 'CCAGENT-Setup-${version}-${arch}.${ext}' },
+  win: { icon: path.join(assets, 'icon.ico'), executableName: 'CCAGENT', target: ['nsis'], requestedExecutionLevel: 'asInvoker', signAndEditExecutable: true, artifactName },
   nsis: { oneClick: false, allowToChangeInstallationDirectory: true, allowElevation: true, perMachine: false, selectPerMachineByDefault: false,
     installerLanguages: ['zh_CN', 'en_US'], language: '2052', displayLanguageSelector: false,
     createDesktopShortcut: 'always', createStartMenuShortcut: true, shortcutName: 'CCAGENT', runAfterFinish: true, deleteAppDataOnUninstall: false,

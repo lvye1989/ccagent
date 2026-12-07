@@ -6,7 +6,7 @@ const { execFile, spawn } = require('node:child_process');
 const win = path.win32;
 const definitions = Object.freeze([
   { id: 'windows', name: 'Windows 系统', description: 'Windows 10 / Server 2016 或更高版本，建议使用 Windows 11。', optional: false, bundled: false },
-  { id: 'architecture', name: '处理器架构', description: '当前安装包适用于 Windows x64。', optional: false, bundled: false },
+  { id: 'architecture', name: '处理器架构', description: 'Windows 处理器架构须与安装包匹配。', optional: false, bundled: false },
   { id: 'powershell', name: 'Windows PowerShell', description: '账户加密保存、文件夹选择与 Windows 工具使用系统 PowerShell。', optional: false, bundled: false },
   { id: 'bundled-node', name: '内置 Node.js', description: '应用随安装包提供 Node.js，无需安装全局 Node.js。', optional: false, bundled: true },
   { id: 'bundled-npm', name: '内置 npm / npx', description: '随内置 Node.js 提供，用于按需启动 Node MCP 与插件。', optional: false, bundled: true },
@@ -91,6 +91,8 @@ function createPrerequisiteManager(options = {}) {
   const platform = options.platform || process.platform;
   const machine = String(options.machine || os.machine()).toLowerCase();
   const arch = options.arch || (/arm64|aarch64/.test(machine) ? 'arm64' : process.arch);
+  const packageArch = options.packageArch || process.arch;
+  const architectureReady = platform === 'win32' && (arch === 'x64' || arch === 'arm64') && arch === packageArch;
   const release = options.release || os.release(), environment = { ...(options.env || process.env) };
   const systemRoot = environment.SystemRoot || environment.SYSTEMROOT || 'C:\\Windows';
   const backendRoot = win.resolve(options.backendRoot), runtime = win.join(backendRoot, 'runtime'), node = win.join(runtime, 'node.exe');
@@ -172,14 +174,15 @@ function createPrerequisiteManager(options = {}) {
     const found = new Map(), set = (id, status, message, extra = {}) => found.set(id, { status, message, ...extra });
     const parts = release.split('.').map(Number), windowsReady = platform === 'win32' && parts[0] >= 10 && (parts[0] > 10 || (parts[2] || 0) >= minimumWindowsBuild);
     set('windows', windowsReady ? 'ready' : 'unsupported', windowsReady ? '系统满足运行要求。' : '需要 Windows 10 / Server 2016 或更高版本。', { version: /^[0-9.]{1,30}$/.test(release) ? release : undefined });
-    set('architecture', platform === 'win32' && arch === 'x64' ? 'ready' : 'unsupported', arch === 'x64' ? '使用 x64 安装包。' : '当前安装包只支持 x64；ARM64 未作为原生支持平台验证。', { version: ['x64', 'arm64', 'ia32'].includes(arch) ? arch : 'unknown' });
+    const architectureLabel = arch === 'arm64' ? 'ARM64' : arch;
+    set('architecture', architectureReady ? 'ready' : 'unsupported', architectureReady ? `正在使用 Windows ${architectureLabel} 原生安装包。` : '请使用与本机 Windows 处理器架构匹配的安装包。', { version: ['x64', 'arm64', 'ia32'].includes(arch) ? arch : 'unknown' });
     if (platform === 'win32') {
       const powershell = await probe([win.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')],
         ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '[Console]::Write($PSVersionTable.PSVersion.ToString())'],
         output => { const value = version(output); return value && Number(value.split('.')[0]) >= 5 ? value : null; }, signal);
       set('powershell', powershell ? 'ready' : 'missing', powershell ? '系统 Windows PowerShell 可用。' : '系统 PowerShell 不可用，请通过 Windows 官方说明修复系统组件。', { version: powershell?.version });
       const bundled = await probe([node], ['-p', 'JSON.stringify({version:process.versions.node,arch:process.arch,platform:process.platform})'], output => {
-        try { const value = JSON.parse(output); return typeof value.version === 'string' && /^\d+\.\d+\.\d+$/.test(value.version) && Number(value.version.split('.')[0]) >= 22 && value.platform === 'win32' && value.arch === 'x64' ? value.version : null; } catch { return null; }
+        try { const value = JSON.parse(output); return typeof value.version === 'string' && /^\d+\.\d+\.\d+$/.test(value.version) && Number(value.version.split('.')[0]) >= 22 && value.platform === 'win32' && value.arch === packageArch ? value.version : null; } catch { return null; }
       }, signal);
       let manifestVersion = null;
       try { const value = JSON.parse(await fileSystem.readFile(win.join(backendRoot, 'desktop-manifest.json'), 'utf8')); if (typeof value.nodeVersion === 'string') manifestVersion = value.nodeVersion; } catch {}
@@ -221,13 +224,13 @@ function createPrerequisiteManager(options = {}) {
       wingetPath = winget?.file || null;
       report.installer = { available: !!winget, version: winget?.version, message: winget ? '可按用户选择使用 Windows 软件包源安装；不会自动接受许可或提升权限。' : '未检测到可用 WinGet，可打开官方说明或各组件官网下载。', canOpenOfficial: true, officialId: 'winget' };
     } else {
-      for (const item of definitions.filter(item => !found.has(item.id))) set(item.id, 'unsupported', '此检测适用于 Windows x64 客户端。');
+      for (const item of definitions.filter(item => !found.has(item.id))) set(item.id, 'unsupported', '此检测适用于 Windows 桌面客户端。');
       wingetPath = null; report.installer = { available: false, message: '此安装引导仅适用于 Windows。', canOpenOfficial: true, officialId: 'winget' };
     }
     if (signal?.aborted || disposed) throw failure('PREREQUISITE_CANCELLED', '检测已取消。');
     const components = definitions.map(item => {
       const value = found.get(item.id);
-      return { ...item, ...value, canInstall: windowsReady && arch === 'x64' && !!wingetPath && Object.hasOwn(installPackages, item.id) && value.status !== 'ready' && !value.customConfiguration,
+      return { ...item, ...value, canInstall: windowsReady && architectureReady && !!wingetPath && Object.hasOwn(installPackages, item.id) && value.status !== 'ready' && !value.customConfiguration,
         canOpenOfficial: Object.hasOwn(officialPages, item.id) };
     });
     const requiredReady = components.every(item => item.optional || item.status === 'ready');

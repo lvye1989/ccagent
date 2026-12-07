@@ -33,7 +33,8 @@ const env = { ...process.env, CCAGENT_HOME: platformBase, CCAGENT_PLATFORM_HOME:
 delete env.CCAGENT_ACCOUNT_ID; delete env.CCAGENT_AUTH_SESSION_FILE;
 const manifest = JSON.parse(await fs.readFile(path.join(backendRoot, 'desktop-manifest.json'), 'utf8'));
 assert.equal(manifest.environmentGuideVersion, 1);
-assert.equal(manifest.platform, 'win32'); assert.equal(manifest.architecture, 'x64');
+assert.equal(manifest.platform, 'win32');
+assert.equal(manifest.architecture, process.arch);
 assert.equal(manifest.minimumWindowsMajor, 10);
 assert(manifest.desktop.some(file => file.path === 'desktop/prerequisites.cjs'));
 for (const file of manifest.desktop) {
@@ -47,6 +48,7 @@ for (const file of manifest.payload) {
 }
 const runtime = path.join(backendRoot, 'runtime');
 assert.equal(execFileSync(path.join(runtime, 'node.exe'), ['--version'], { windowsHide: true, encoding: 'utf8' }).trim(), 'v' + manifest.nodeVersion);
+assert.equal(execFileSync(path.join(runtime, 'node.exe'), ['-p', 'process.arch'], { windowsHide: true, encoding: 'utf8' }).trim(), manifest.architecture);
 assert.match(execFileSync(path.join(runtime, 'node.exe'), [path.join(runtime, 'node_modules/npm/bin/npm-cli.js'), '--version'], { windowsHide: true, encoding: 'utf8' }), /^\d+\./);
 const cleaned = backendEnvironment({ Path: 'original-path', NODE_OPTIONS: '--inspect', NODE_TLS_REJECT_UNAUTHORIZED: '0', ELECTRON_RUN_AS_NODE: '1' }, runtime, 'fixture');
 assert.equal(cleaned.NODE_OPTIONS, undefined); assert.equal(cleaned.NODE_TLS_REJECT_UNAUTHORIZED, '1'); assert(cleaned.PATH.startsWith(runtime));
@@ -74,6 +76,11 @@ try {
   assert.equal((await fetch(origin + '/api/health', { headers: { 'x-ccagent-desktop-token': token, origin: 'https://untrusted.example' } })).status, 403);
   assert.equal((await api('/api/health')).ok, true);
   await assert.rejects(() => api('/api/bootstrap'), /邮箱和密码登录/);
+  await assert.rejects(() => api('/api/account/status'), /邮箱和密码登录/);
+  const gatewayTicket = 'G'.repeat(32);
+  const gatewayRedirect = await fetch(origin + `/?localGateway=${gatewayTicket}`, { redirect: 'manual', headers: { 'x-ccagent-desktop-token': token } });
+  assert.equal(gatewayRedirect.status, 303);
+  assert.equal(gatewayRedirect.headers.get('location'), `/login?localGateway=${gatewayTicket}`);
   await api('/api/account/login', { email: accountFixture.users[0].email, password: accountFixture.password });
   assert.equal(await fs.realpath((await api('/api/workspaces')).current), await fs.realpath(path.join(home, 'workspace')), 'Fresh account uses its own folder instead of machine-level previous workspace');
   await api('/api/workspaces/select', { path: workspace });

@@ -59,6 +59,6 @@ if (button) {
     catch (error) { message.textContent = error.message; }
   }
   await refresh();
-  // Revoked/disabled sessions return to login even while the user is idle.
+  // Notice local logout or account changes even while the user is idle.
   setInterval(() => { if (!busy) void refresh(); }, 15000);
 }

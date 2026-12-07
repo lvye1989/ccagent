@@ -1,0 +1,342 @@
+import { readFile } from "node:fs/promises";
+import { XMLSerializer } from "@xmldom/xmldom";
+import { strFromU8, strToU8, unzipSync, zipSync, type Unzipped } from "fflate";
+import { energyExhibitOrder, energyHeadingText, energyImageCaptions, energyOutlineEntries, type EnergyOutlineEntry } from "../../web/energy-outline.js";
+import { convertDocumentBytes } from "../tools/documentConversionRuntime.js";
+import { CHART_NS, DRAW_NS, PACKAGE_REL_NS, REL_NS, createOfficeChart, officeText, xmlText } from "./officeChart.js";
+import { WORD_NS, parseEnergyXml, wordChildren } from "./sourceDocuments.js";
+import type { EnergyCalculations, EnergyExhibit, EnergyGraphic, EnergyParagraph, EnergyState, EnergyTemplate } from "./types.js";
+
+export { extractEnergySource, rasterizeEnergyPdf } from "./sourceDocuments.js";
+
+const WORD_DRAW_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+const PIC_NS = "http://schemas.openxmlformats.org/drawingml/2006/picture";
+const CONTENT_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
+const XML_NS = "http://www.w3.org/XML/1998/namespace";
+const DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+export type EnergyExportFormat = "doc" | "docx" | "pdf";
+export interface ExportEnergyProposalInput {
+  templatePath: string;
+  template: EnergyTemplate;
+  state: EnergyState;
+  calculations: EnergyCalculations;
+  loadImage(assetId: string): Promise<Uint8Array>;
+  signal?: AbortSignal;
+}
+
+function xmlPart(files: Unzipped, part: string) {
+  const contents = files[part];
+  if (!contents) throw new Error("方案模版缺少必需的 Word 内容。");
+  return parseEnergyXml(strFromU8(contents));
+}
+
+function xmlBytes(document: Document) {
+  return strToU8(new XMLSerializer().serializeToString(document));
+}
+
+function snippet(document: Document, contents: string): Element {
+  const tree = parseEnergyXml(`<root xmlns:w="${WORD_NS}" xmlns:wp="${WORD_DRAW_NS}" xmlns:a="${DRAW_NS}" xmlns:pic="${PIC_NS}" xmlns:r="${REL_NS}" xmlns:c="${CHART_NS}">${contents}</root>`);
+  return document.importNode(tree.documentElement!.firstChild!, true) as Element;
+}
+
+function anchorMap(body: Element) {
+  const anchors = new Map<string, Element>();
+  let paragraphIndex = 0, tableIndex = 0;
+  for (const child of wordChildren(body)) {
+    if (child.localName === "p") anchors.set(`p${paragraphIndex++}`, child);
+    else if (child.localName === "tbl") {
+      const id = `t${tableIndex++}`;
+      anchors.set(id, child);
+      wordChildren(child, "tr").forEach((row, rowIndex) => {
+        wordChildren(row, "tc").forEach((cell, columnIndex) => {
+          wordChildren(cell, "p").forEach((paragraph, index) => anchors.set(`${id}-r${rowIndex}-c${columnIndex}-p${index}`, paragraph));
+        });
+      });
+    }
+  }
+  return anchors;
+}
+
+function textElements(node: Element) {
+  return Array.from(node.getElementsByTagNameNS(WORD_NS, "t"));
+}
+
+function replaceText(node: Element, start: number, end: number, replacement: string) {
+  replacement = officeText(replacement);
+  const text = textElements(node);
+  let offset = 0, inserted = false;
+  for (const [index, part] of text.entries()) {
+    const value = part.textContent ?? "", limit = offset + value.length;
+    if (limit < start || (limit === start && index < text.length - 1)) { offset = limit; continue; }
+    if (offset >= end && inserted) break;
+    const left = Math.max(0, start - offset), right = Math.max(0, end - offset);
+    part.textContent = value.slice(0, left) + (inserted ? "" : replacement) + value.slice(right);
+    part.setAttributeNS(XML_NS, "xml:space", "preserve");
+    inserted = true;
+    offset = limit;
+  }
+  if (!inserted && replacement) node.appendChild(snippet(node.ownerDocument!, `<w:r><w:t xml:space="preserve">${xmlText(replacement)}</w:t></w:r>`));
+}
+
+function editParagraph(node: Element, paragraph: EnergyParagraph, values: Record<string, string>, edits: Record<string, string>) {
+  const original = textElements(node).map((part) => part.textContent ?? "").join("");
+  const yearSlot = /^(?:t2-r[1-3]-c0-p0|t[67]-r0-c[2-4]-p0)$/.test(paragraph.id);
+  const placeholders = Array.from(original.matchAll(yearSlot ? /【[^【】]*】|20XX(?=年)/g : /【[^【】]*】/g));
+  const fields = paragraph.parts.flatMap((part) => typeof part === "string" ? [] : [part.field]);
+  const annotations = Array.from(original.matchAll(/[ \t]*\[公式引用[:：][^\]\r\n]*\]/g));
+  const replacements = annotations.map((match) => ({ index: match.index!, length: match[0].length, value: "" }));
+  // Match only equivalent versions of the source paragraph so a shifted field cannot populate a different blank.
+  if (placeholders.length === fields.length) {
+    placeholders.forEach((match, index) => {
+      const value = values[fields[index]!] ?? "";
+      const inline = /^【(.+?)__(%)】$/u.exec(match[0]);
+      if (value.trim()) replacements.push({ index: match.index!, length: match[0].length, value: inline ? inline[1] + value + inline[2] : value });
+    });
+  }
+  replacements.sort((a, b) => b.index - a.index).forEach(({ index, length, value }) => replaceText(node, index, index + length, value));
+  if (!Object.hasOwn(edits, paragraph.id)) return;
+  const edited = edits[paragraph.id]!;
+  const current = textElements(node).map((part) => part.textContent ?? "").join("");
+  if (current === edited) return;
+  let prefix = 0, suffix = 0;
+  const shared = Math.min(current.length, edited.length);
+  while (prefix < shared && current[prefix] === edited[prefix]) prefix++;
+  while (suffix < shared - prefix && current.at(-suffix - 1) === edited.at(-suffix - 1)) suffix++;
+  replaceText(node, prefix, current.length - suffix, edited.slice(prefix, edited.length - suffix));
+}
+
+function after(anchor: Element, nodes: Element[]): Element {
+  const parent = anchor.parentNode!;
+  const next = anchor.nextSibling;
+  for (const element of nodes) parent.insertBefore(element, next);
+  return nodes.at(-1) ?? anchor;
+}
+
+function preserveLineBreaks(document: Document) {
+  for (const part of textElements(document.documentElement!)) {
+    const lines = part.textContent?.split(/\r\n|\n|\r/);
+    if (!lines || lines.length < 2) continue;
+    part.textContent = lines[0]!;
+    after(part, lines.slice(1).flatMap((line) => [snippet(document, '<w:br/>'), snippet(document, `<w:t xml:space="preserve">${xmlText(line)}</w:t>`)]));
+  }
+}
+
+function rebuildHeadingIndex(document: Document, body: Element, anchors: Map<string, Element>, entries: EnergyOutlineEntry[]) {
+  const cache = wordChildren(body, "p").filter(paragraph => /^TOC[1-9]$/.test(headingStyle(paragraph)?.getAttributeNS(WORD_NS, "val") ?? ""));
+  if (!cache.length) return;
+  const ending = cache.at(-1)?.nextSibling;
+  let bookmarkId = Math.max(0, ...Array.from(document.getElementsByTagNameNS(WORD_NS, "bookmarkStart"), item => Number(item.getAttributeNS(WORD_NS, "id")) || 0));
+  let index = 0;
+  for (const { block, heading } of entries) {
+    const source = anchors.get(block.id);
+    if (!heading || !source) continue;
+    const id = ++bookmarkId, name = `EnergyHeading${id}`;
+    source.insertBefore(snippet(document, `<w:bookmarkStart w:id="${id}" w:name="${name}"/>`), wordChildren(source, "pPr")[0]?.nextSibling ?? source.firstChild);
+    source.appendChild(snippet(document, `<w:bookmarkEnd w:id="${id}"/>`));
+    const start = index++ === 0 ? '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>' : "";
+    body.insertBefore(snippet(document, `<w:p><w:pPr><w:pStyle w:val="TOC${heading.level}"/></w:pPr>${start}<w:hyperlink w:anchor="${name}"><w:r><w:t xml:space="preserve">${xmlText(energyHeadingText(heading))}</w:t></w:r></w:hyperlink></w:p>`), cache[0]!);
+  }
+  cache.forEach(paragraph => body.removeChild(paragraph));
+  if (!index && ending?.parentNode === body && (ending as Element).getElementsByTagNameNS?.(WORD_NS, "fldChar")[0]?.getAttributeNS(WORD_NS, "fldCharType") === "end") body.removeChild(ending);
+}
+
+function headingStyle(paragraph: Element) {
+  return wordChildren(wordChildren(paragraph, "pPr")[0] ?? paragraph, "pStyle")[0];
+}
+
+function caption(document: Document, title: string, keepNext = true) {
+  return snippet(document, `<w:p><w:pPr>${keepNext ? "<w:keepNext/>" : ""}<w:spacing w:before="160" w:after="110"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="21"/></w:rPr><w:t>${xmlText(title)}</w:t></w:r></w:p>`);
+}
+
+function tableBlock(document: Document, exhibit: EnergyGraphic) {
+  const { columns, rows } = exhibit;
+  const rowXml = (row: string[], heading: boolean) => `<w:tr>${heading ? '<w:trPr><w:tblHeader/></w:trPr>' : ""}${columns.map((_column, index) => `<w:tc><w:tcPr>${heading ? '<w:shd w:fill="E8EFF3"/>' : ""}</w:tcPr><w:p><w:pPr><w:spacing w:before="75" w:after="75"/></w:pPr><w:r><w:rPr>${heading ? "<w:b/>" : ""}<w:sz w:val="21"/></w:rPr><w:t xml:space="preserve">${xmlText(row[index] ?? "")}</w:t></w:r></w:p></w:tc>`).join("")}</w:tr>`;
+  const borders = ["top", "left", "bottom", "right", "insideH", "insideV"].map((edge) => `<w:${edge} w:val="single" w:sz="4" w:color="CDD8DE"/>`).join("");
+  return snippet(document, `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:jc w:val="center"/><w:tblBorders>${borders}</w:tblBorders></w:tblPr><w:tblGrid>${columns.map(() => `<w:gridCol w:w="${Math.floor(9000 / columns.length)}"/>`).join("")}</w:tblGrid>${rowXml(columns, true)}${rows.map((row) => rowXml(row, false)).join("")}</w:tbl>`);
+}
+
+function dimensions(bytes: Uint8Array, mime: string): [number, number] {
+  const image = Buffer.from(bytes);
+  if (mime === "image/png" && image.length >= 24 && image.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") {
+    return [image.readUInt32BE(16), image.readUInt32BE(20)];
+  }
+  if (mime === "image/jpeg" && image[0] === 0xff && image[1] === 0xd8) {
+    for (let cursor = 2; cursor + 8 < image.length;) {
+      if (image[cursor++] !== 0xff) break;
+      while (image[cursor] === 0xff) cursor++;
+      const marker = image[cursor++];
+      if (cursor + 7 >= image.length || marker === 0xda || marker === 0xd9) break;
+      const size = image.readUInt16BE(cursor);
+      if (size < 2 || cursor + size > image.length) break;
+      if (size >= 7 && [0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker!)) return [image.readUInt16BE(cursor + 5), image.readUInt16BE(cursor + 3)];
+      cursor += size;
+    }
+  }
+  throw new Error("方案中的一张图片已损坏或格式不受支持。");
+}
+
+function drawing(document: Document, index: number, title: string, width: number, height: number, graphicUri: string, contents: string, keepNext = false) {
+  return snippet(document, `<w:p><w:pPr>${keepNext ? "<w:keepNext/>" : ""}<w:spacing w:before="80" w:after="160"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${width}" cy="${height}"/><wp:docPr id="${index}" name="方案附图 ${index}" descr="${xmlText(title)}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="${graphicUri}">${contents}</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`);
+}
+
+function addRelationship(document: Document, index: number, type: string, filename: string) {
+  const id = `rIdEnergy${index}`;
+  const relationship = document.createElementNS(PACKAGE_REL_NS, "Relationship");
+  relationship.setAttribute("Id", id);
+  relationship.setAttribute("Type", `${REL_NS}/${type}`);
+  relationship.setAttribute("Target", filename);
+  document.documentElement!.appendChild(relationship);
+  return id;
+}
+
+function addContentType(document: Document, key: "Extension" | "PartName", value: string, mimeType: string) {
+  const kind = key === "Extension" ? "Default" : "Override";
+  if (Array.from(document.getElementsByTagNameNS(CONTENT_NS, kind)).some((item) => item.getAttribute(key) === value)) return;
+  const element = document.createElementNS(CONTENT_NS, kind);
+  element.setAttribute(key, value);
+  element.setAttribute("ContentType", mimeType);
+  document.documentElement!.appendChild(element);
+}
+
+async function exhibitBlocks(document: Document, files: Unzipped, relationships: Document, contentTypes: Document, exhibit: EnergyExhibit, index: number, loadImage: ExportEnergyProposalInput["loadImage"], imageTitle?: string) {
+  if (exhibit.kind === "image") {
+    const image = await loadImage(exhibit.assetId);
+    const [width, height] = dimensions(image, exhibit.mimeType);
+    if (!width || !height || width > 20000 || height > 20000) throw new Error("方案图片尺寸不受支持。");
+    const factor = Math.min(5_350_000 / width, 3_700_000 / height, 9525);
+    const cx = Math.round(width * factor), cy = Math.round(height * factor);
+    const ext = exhibit.mimeType === "image/png" ? "png" : "jpg";
+    const filename = `media/energy-image-${index}.${ext}`;
+    files[`word/${filename}`] = image;
+    addContentType(contentTypes, "Extension", ext, exhibit.mimeType);
+    const id = addRelationship(relationships, index, "image", filename);
+    return [drawing(document, index, exhibit.title, cx, cy, PIC_NS, `<pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="${xmlText(exhibit.title)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>`, true),
+      caption(document, imageTitle ?? exhibit.title, false)];
+  }
+  const blocks = [caption(document, exhibit.title || (exhibit.kind === "chart" ? "数据图表" : "数据表"))];
+  if (exhibit.kind === "table") return [...blocks, tableBlock(document, exhibit)];
+  const chart = createOfficeChart(exhibit, index);
+  if (!chart) return [...blocks, tableBlock(document, exhibit)];
+  const part = `charts/energy-chart-${index}.xml`;
+  files[`word/${part}`] = chart.chart;
+  files[`word/charts/_rels/energy-chart-${index}.xml.rels`] = chart.relationships;
+  files[`word/embeddings/energy-chart-${index}.xlsx`] = chart.workbook;
+  addContentType(contentTypes, "PartName", `/word/${part}`, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml");
+  addContentType(contentTypes, "Extension", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  const id = addRelationship(relationships, index, "chart", part);
+  blocks.push(drawing(document, index, exhibit.title, 5_350_000, 3_150_000, CHART_NS, `<c:chart r:id="${id}"/>`));
+  return blocks;
+}
+
+function formulaNotes(document: Document, paragraph: EnergyParagraph, formulas: EnergyCalculations) {
+  return (paragraph.formulas ?? []).flatMap((id) => {
+    const calculation = formulas[id];
+    if (!calculation) return [];
+    const value = calculation.value === null ? "待核算" : `${calculation.value.toLocaleString("zh-CN", { maximumFractionDigits: 6 })} ${calculation.unit}`.trim();
+    const text = `${calculation.label}：${calculation.expression}　${value}`;
+    return [snippet(document, `<w:p><w:pPr><w:spacing w:before="60" w:after="90"/></w:pPr><w:r><w:rPr><w:color w:val="39576B"/><w:sz w:val="18"/></w:rPr><w:t>${xmlText(text)}</w:t></w:r></w:p>`)];
+  });
+}
+
+async function renderWordTemplate(input: ExportEnergyProposalInput) {
+  const files = unzipSync(await readFile(input.templatePath));
+  const doc = xmlPart(files, "word/document.xml"), relationships = xmlPart(files, "word/_rels/document.xml.rels"), contentTypes = xmlPart(files, "[Content_Types].xml");
+  const body = doc.getElementsByTagNameNS(WORD_NS, "body")[0];
+  if (!body) throw new Error("方案模版没有正文。");
+  const anchors = anchorMap(body), following = new Map<string, Element>();
+  const { template, state, calculations } = input;
+  const entries = energyOutlineEntries(template.blocks, state.outline, state.edits);
+  const imageTitles = energyImageCaptions(entries, state.exhibits);
+  const values = { ...state.values };
+  for (const [id, result] of Object.entries(calculations)) {
+    if (result.value !== null) values[id] = result.value.toLocaleString("zh-CN", { maximumFractionDigits: 6, useGrouping: false });
+  }
+  let previousBlock: Element | undefined;
+  const firstBlock = anchors.get(template.blocks[0]?.id ?? "");
+  for (const { block, custom, heading } of entries) {
+    if (custom) {
+      const source = snippet(doc, `<w:p><w:pPr><w:pStyle w:val="${heading?.level ?? 1}"/></w:pPr></w:p>`);
+      if (previousBlock) after(previousBlock, [source]);
+      else body.insertBefore(source, firstBlock ?? body.firstChild);
+      anchors.set(block.id, source);
+    }
+    previousBlock = anchors.get(block.id) ?? previousBlock;
+  }
+  const structuralHeadings = new Map(entries.flatMap(entry => entry.heading ? [[entry.block.id, entry.heading] as const] : []));
+  const paragraphs = entries.flatMap(({ block }) => block.kind === "paragraph" ? [block] : block.rows.flat(2));
+  for (const paragraph of paragraphs) {
+    const source = anchors.get(paragraph.id);
+    if (!source) throw new Error("方案模版与当前字段定义不匹配。");
+    const heading = structuralHeadings.get(paragraph.id);
+    editParagraph(source, paragraph, values, heading ? { [paragraph.id]: energyHeadingText(heading) } : state.edits);
+    if (heading) headingStyle(source)?.setAttributeNS(WORD_NS, "w:val", String(heading.level));
+    const notes = formulaNotes(doc, paragraph, calculations);
+    if (notes.length) following.set(paragraph.id, after(source, notes));
+  }
+  rebuildHeadingIndex(doc, body, anchors, entries);
+  const headerPart = "word/header1.xml";
+  const cover = template.blocks.find((block): block is EnergyParagraph => block.kind === "paragraph" && block.id === "p3");
+  if (cover && files[headerPart]) {
+    const header = xmlPart(files, headerPart);
+    for (const paragraph of wordChildren(header.documentElement!, "p")) editParagraph(paragraph, cover, values, {});
+    files[headerPart] = xmlBytes(header);
+  }
+  for (const [id, source] of anchors) {
+    if (!source.parentNode || source.localName !== "p" && id !== "t19") continue;
+    const raw = textElements(source).map((part) => part.textContent ?? "").join("").trim();
+    if (id === "t19" || /^p(?:8[4-8]|28[6-9]|29[0-7]|299)$/.test(id) || /^〔编写要点〕/.test(raw)) {
+      source.parentNode.removeChild(source);
+    } else {
+      // The reference stores stale formula markers in the cover, TOC and headings as visible runs.
+      for (const marker of Array.from(raw.matchAll(/[ \t]*\[公式引用[:：][^\]\r\n]*\]/g)).reverse()) {
+        const fullText = textElements(source).map((part) => part.textContent ?? "").join("");
+        const position = fullText.lastIndexOf(marker[0]);
+        if (position >= 0) replaceText(source, position, position + marker[0].length, "");
+      }
+    }
+  }
+  const exhibitSequence = new Map(state.exhibits.map((exhibit, index) => [exhibit.id, index + 1]));
+  for (const exhibit of energyExhibitOrder(entries, state.exhibits)) {
+    input.signal?.throwIfAborted();
+    const storedAnchor = following.get(exhibit.after) ?? anchors.get(exhibit.after);
+    const anchor = storedAnchor?.parentNode ? storedAnchor : Array.from(body.childNodes).reverse().find((node): node is Element => node.nodeType === 1 && (node as Element).localName !== "sectPr");
+    if (!anchor?.parentNode) continue;
+    const blocks = await exhibitBlocks(doc, files, relationships, contentTypes, exhibit, exhibitSequence.get(exhibit.id)!, input.loadImage, imageTitles.get(exhibit.id));
+    if ((anchor.parentNode as Element).localName === "tc" && blocks.at(-1)?.localName === "tbl") blocks.push(snippet(doc, "<w:p/>"));
+    following.set(exhibit.after, after(anchor, blocks));
+  }
+  for (const entry of entries) {
+    if (!entry.removed) continue;
+    const source = anchors.get(entry.block.id);
+    if (source) source.parentNode?.removeChild(source);
+  }
+  preserveLineBreaks(doc);
+  files["word/document.xml"] = xmlBytes(doc);
+  files["word/_rels/document.xml.rels"] = xmlBytes(relationships);
+  files["[Content_Types].xml"] = xmlBytes(contentTypes);
+  const settingsPart = "word/settings.xml";
+  const settings = xmlPart(files, settingsPart);
+  const root = settings.documentElement!;
+  const update = wordChildren(root, "updateFields")[0] ?? snippet(settings, '<w:updateFields/>');
+  update.setAttributeNS(WORD_NS, "w:val", "true");
+  if (!update.parentNode) root.insertBefore(update, wordChildren(root, "hdrShapeDefaults")[0] ?? wordChildren(root, "footnotePr")[0] ?? null);
+  files[settingsPart] = xmlBytes(settings);
+  return zipSync(files, { level: 5 });
+}
+
+export async function exportEnergyProposal(input: ExportEnergyProposalInput, format: EnergyExportFormat): Promise<{ bytes: Uint8Array; mimeType: string; filename: string }> {
+  const document = await renderWordTemplate(input);
+  const title = input.template.title.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "").trim() || "办公楼合同能源管理方案";
+  const filename = `${title}.${format}`;
+  if (format === "docx") return { bytes: document, mimeType: DOCX_TYPE, filename };
+  try {
+    const bytes = await convertDocumentBytes(document, format === "pdf" ? "word-to-pdf" : "docx-to-doc", input.signal);
+    if (format === "pdf" && bytes.subarray(0, 5).toString("ascii") === "%PDF-") return { bytes, mimeType: "application/pdf", filename };
+    if (format === "doc" && bytes.subarray(0, 8).toString("hex") === "d0cf11e0a1b11ae1") return { bytes, mimeType: "application/msword", filename };
+    throw new Error("转换产物格式无效。");
+  } catch (error) {
+    if (input.signal?.aborted) throw input.signal.reason;
+    throw new Error(`无法导出 ${format.toUpperCase()}，请确认 Web 服务所在电脑可以运行 Microsoft Word 或 LibreOffice。`, { cause: error });
+  }
+}

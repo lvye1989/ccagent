@@ -13,6 +13,7 @@ function channelId() {
 }
 function responseError(status, code) {
   if (['bridge_expired', 'state_expired', 'ticket_expired', 'bridge_state_expired'].includes(code)) return new Error('账户连接已过期，请重新点击打开。');
+  if (code === 'cloud_session_required') return new Error('云端登录已失效，请重新登录后再打开用户中心。');
   if (status === 401) return new Error('本地登录已失效，请重新登录后再打开用户中心。');
   if (status === 403) return new Error('当前账户无法建立连接，请确认登录状态或联系管理员。');
   if (status === 429) return new Error('操作过于频繁，请稍后重新点击打开。');

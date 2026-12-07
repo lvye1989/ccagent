@@ -99,6 +99,12 @@ function sameOrigin(url, origin) {
 function externalUrl(url) {
   try { const parsed = new URL(url); return ['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password; } catch { return false; }
 }
+function gatewayLinkTicket(argv) {
+  for (const argument of argv) {
+    const match = /^ccagent:\/\/local-model\/?\?ticket=([A-Za-z0-9_-]{32})$/i.exec(argument);
+    if (match && match[0] === argument) return match[1];
+  }
+}
 function onboardingAccountKey(account) {
   if (!account || typeof account.user?.id !== 'string' || !account.user.id || !externalUrl(account.origin)) throw new Error('请先登录账户。');
   return createHash('sha256').update(account.origin + '\0' + account.user.id).digest('hex');
@@ -110,4 +116,4 @@ function completeOnboarding(state, account) {
   const keys = Array.isArray(state.onboardingAccounts) ? state.onboardingAccounts.filter(key => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)) : [];
   return { ...state, onboardingAccounts: [...new Set([...keys, onboardingAccountKey(account)])] };
 }
-module.exports = { readState, writeState, freePort, serviceRequest, backendEnvironment, startBackend, waitForBackend, stopBackend, sameOrigin, externalUrl, onboardingFinished, completeOnboarding };
+module.exports = { readState, writeState, freePort, serviceRequest, backendEnvironment, startBackend, waitForBackend, stopBackend, sameOrigin, externalUrl, gatewayLinkTicket, onboardingFinished, completeOnboarding };

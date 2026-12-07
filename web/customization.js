@@ -183,7 +183,7 @@ export function createCustomizationUI({ api, toast, navigate, changed, getModel,
         status.textContent = "账户服务地址无需更改。";
       } catch (error) {
         status.textContent = error.message;
-        if (error.status === 403 && adminAccess === access) clearAdminAccess();
+        if ([401, 403].includes(error.status) && adminAccess === access) clearAdminAccess();
       } finally {
         if (adminAccess === access) origin.disabled = save.disabled = false;
       }

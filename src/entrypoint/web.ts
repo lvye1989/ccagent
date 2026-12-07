@@ -131,7 +131,7 @@ function browserId(req: IncomingMessage): string | undefined {
 }
 function setCookie(res: ServerResponse, id?: string): void {
   // The loopback server is HTTP. Cloud credentials stay DPAPI-encrypted on disk.
-  res.setHeader("set-cookie", `${COOKIE}=${id ?? ""}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${id ? 30 * 24 * 3600 : 0}`);
+  res.setHeader("set-cookie", `${COOKIE}=${id ?? ""}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${id ? 400 * 24 * 3600 : 0}`);
 }
 async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = []; let size = 0;
@@ -217,7 +217,7 @@ async function startWorker(local: LocalClient, session: AccountSession, workspac
           }
         });
       });
-      const current = await local.client.requireSession();
+      const current = await local.client.requireLocalSession();
       if (local.closing || revision !== local.revision || current.user.id !== session.user.id) throw new AccountError("账户状态已改变，请重新登录。", "account_changed", 401);
       return worker;
     } catch (error) { await stopWorker(worker); throw error; }
@@ -373,7 +373,7 @@ export async function runWebServer(args: string[]): Promise<void> {
         const local = await localClient(req);
         if (req.method === "GET" && route === "/api/account/releases") {
           const revision = local.revision;
-          const session = await local.client.requireSession();
+          const session = await local.client.requireLocalSession();
           const response = await local.client.serviceRequest("/api/account/releases", session.user.id, { timeoutMs: 12000, maximumBytes: 65536 });
           if (local.revision !== revision || local.closing || local.loggingOut || loginBusy.has(local.id)) throw new AccountError("当前账户已改变。", "account_changed", 401);
           if (!response.ok) throw new AccountError("版本信息暂时不可用，请稍后重试。", "release_unavailable", response.status === 401 || response.status === 403 ? response.status : 503);
@@ -434,9 +434,10 @@ export async function runWebServer(args: string[]): Promise<void> {
           if (local.loggingOut) throw new AccountError("当前登录正在退出。", "account_changed", 401);
           const revision = local.revision;
           try {
-            const session = await local.client.requireSession();
+            const session = await local.client.requireLocalSession();
             if (stopping || local.loggingOut || loginBusy.has(local.id) || local.revision !== revision) throw new AccountError("当前账户状态已改变，请重新登录。", "account_changed", 401);
             local.closing = false;
+            if (!native) setCookie(res, local.id);
             return json(res, 200, { ...session, origin: local.client.origin });
           }
           catch (error) {
@@ -458,11 +459,6 @@ export async function runWebServer(args: string[]): Promise<void> {
       }
       catch (error) {
         if (local.revision === verificationRevision && !local.loggingOut && !loginBusy.has(local.id)) await stopLocal(local);
-        if (error instanceof AccountError && error.status === 401 && ["/", "/index.html"].includes(route)) {
-          const ticket = localGatewayTicket(url.searchParams.get("localGateway"));
-          res.writeHead(303, { location: ticket ? `/login?localGateway=${ticket}` : "/login", "cache-control": "no-store" });
-          return res.end();
-        }
         throw error;
       }
       if (local.revision !== verificationRevision || local.closing || local.loggingOut || loginBusy.has(local.id)) throw new AccountError("当前账户状态已改变，请重新登录。", "account_changed", 401);
@@ -532,6 +528,7 @@ export async function runWebServer(args: string[]): Promise<void> {
         if (!unchanged()) throw new AccountError("账户状态正在改变，请重试。", "account_changed", 401);
         return json(res, 200, { ...folders, current: worker.workspace, activeWorkers: statuses });
       }
+      if (!native && req.method === "GET" && ["/", "/index.html"].includes(route)) setCookie(res, local.id);
       proxy(req, res, worker, check);
     } catch (error) {
       if (res.headersSent) { res.destroy(); return; }
@@ -540,7 +537,18 @@ export async function runWebServer(args: string[]): Promise<void> {
         res.writeHead(303, { location: "/", "cache-control": "no-store" }); return res.end();
       }
       if (known && req.method === "GET" && /^\/(?:index\.html)?(?:\?|$)/.test(req.url ?? "/")) {
-        res.writeHead(303, { location: "/login", "cache-control": "no-store" }); return res.end();
+        const query = new URL(req.url ?? "/", `http://127.0.0.1:${port}`).searchParams;
+        const ticket = localGatewayTicket(query.get("localGateway"));
+        let location = "/login";
+        if (ticket) location += `?localGateway=${ticket}`;
+        else if (query.get("view") === "energy") {
+          const target = new URLSearchParams({ view: "energy" });
+          const workspace = query.get("workspace");
+          if (workspace && workspace.length <= 2048) target.set("workspace", workspace);
+          location += `?${target}`;
+        }
+        res.writeHead(303, { location, "cache-control": "no-store" });
+        return res.end();
       }
       json(res, known ? error.status || (["configuration", "network", "service_unavailable"].includes(error.code) ? 503 : 400) : 500, { error: known ? error.message : "本地账户服务暂时不可用，请重试。", ...(known ? { code: error.code } : {}) });
     }

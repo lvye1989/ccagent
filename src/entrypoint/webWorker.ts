@@ -103,6 +103,8 @@ import { createWhiteboardDesignManager, WhiteboardDesignError } from "./webWhite
 import { getDesignImageConfig, saveDesignImageConfig, DesignImageError } from "../services/images/designImageProvider.js";
 import { bootstrapWorkfriendScheduler, clearWorkfriendTimers } from "../workfriend/scheduler.js";
 import { sanitizeToolProgress, toolProgressSummary } from "../tools/toolProgress.js";
+import { ENERGY_DRAFT_LIMIT, ENERGY_REQUEST_LIMIT, EnergyError, EnergyWorkbench } from "../energy/workbench.js";
+import { energyAsk } from "../energy/agent.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 64 * 1024;
@@ -437,6 +439,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
   const modelFiles = new WebModelFiles();
   const deletedSessions = new Set<string>();
   let activeTurn: string | null = null;
+  let energyTurn: string | null = null;
   let teamOwner: string | null = null;
   let pluginMutationBusy = false;
   let folderPickerBusy = false;
@@ -467,6 +470,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     }
   }
   if (!webRoot) throw new Error("Web assets are missing. Run npm run build or reinstall CCAGENT.");
+  const energy = new EnergyWorkbench(getCCAgentPath(), workspace, webRoot);
   // Source-mode entrypoints and the packaged binary have different parents.
   const chartsPath = path.join(webRoot, "../dist/charts.js");
 
@@ -739,6 +743,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         : "另一个任务正在执行，请查看该任务或停止后再发送。";
       return { error: message, code: "TASK_BUSY", reason, activeSessionId: owner.id, canInterrupt: owner.busy };
     }
+    if (activeTurn && activeTurn === energyTurn) return { error: "合同能源方案正在处理，请稍后再发送。", code: "TASK_BUSY", reason: "configuration_busy", activeSessionId: null, canInterrupt: false };
     if (activeTurn) return { error: "白板任务正在执行，请在白板中查看或停止后再发送。", code: "TASK_BUSY", reason: "whiteboard_running", activeSessionId: null, canInterrupt: false };
     return { error: "工作区或配置操作正在进行，请稍后再发送。", code: "TASK_BUSY", reason: "configuration_busy", activeSessionId: null, canInterrupt: false };
   }
@@ -902,6 +907,41 @@ export async function runWebWorker(args: string[]): Promise<void> {
           busy: Boolean(activeTurn || scheduleDispatching || pluginMutationBusy || getActiveTeam() || getRunningAsyncAgents().length),
           activeSessionId: owner?.id ?? null, pending: owner?.interactions[0]?.kind ?? null,
         });
+      }
+      if (route === "/api/energy" || route.startsWith("/api/energy/")) {
+        const action = route.slice("/api/energy/".length);
+        if (req.method === "GET" && route === "/api/energy") return json(res, 200, await energy.view());
+        const controller = new AbortController();
+        res.once("close", () => controller.abort());
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(240_000)]);
+        if (req.method === "GET" && (action === "export" || action === "finance/export" || action === "image")) {
+          const file = action === "image" ? await energy.imageAsset(url.searchParams.get("id") ?? "")
+            : await energy.export(url.searchParams.get("format") ?? "", signal, action === "finance/export" ? "finance" : "proposal");
+          await requirePlatformScope(0);
+          signal.throwIfAborted();
+          const disposition = "filename" in file && typeof file.filename === "string" ? `attachment; filename*=UTF-8''${encodeURIComponent(file.filename).replaceAll("'", "%27")}` : "inline";
+          res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length, "content-disposition": disposition,
+            "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'", "cache-control": "no-store" });
+          return res.end(file.bytes);
+        }
+        const supported = ["calculate", "save", "chat", "import", "media", "visualize", "resolve", "product", "remove-exhibit"];
+        if (req.method !== "POST" || !supported.includes(action)) return json(res, 404, { error: "未知的方案操作。" });
+        const body = await readJson(req, ["import", "media"].includes(action) ? ENERGY_REQUEST_LIMIT : ENERGY_DRAFT_LIMIT);
+        if (action === "calculate") return json(res, 200, energy.calculate(body));
+        const assertCurrent = async () => { await requirePlatformScope(0); };
+        const modelOperation = ["chat", "import", "visualize"].includes(action);
+        if (!modelOperation) return json(res, 200, await energy.mutate(action, body, { signal, assertCurrent }));
+        if (activeTurn || scheduleDispatching || pluginMutationBusy || teamOwner || getActiveTeam() || getRunningAsyncAgents().length) throw new EnergyError("请等待当前任务完成后再操作合同能源方案。", 409, "ENERGY_BUSY");
+        const owner = randomUUID();
+        energyTurn = activeTurn = owner;
+        try {
+          const selected = effectiveModelHandle(typeof body.model === "string" && body.model ? body.model : model);
+          const allowed = (await webModels()).some(item => item.id === selected && item.available && item.mainModelSelectable);
+          return json(res, 200, await energy.mutate(action, body, { signal, assertCurrent, ...(allowed && { ask: energyAsk(selected, signal) }) }));
+        } finally {
+          if (activeTurn === owner) activeTurn = null;
+          energyTurn = null;
+        }
       }
       if (route.startsWith("/api/customize/")) {
         const resource = route.slice("/api/customize/".length);
@@ -1627,7 +1667,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
       }
       return json(res, 404, { error: "Not found" });
     } catch (error) {
-      if (error instanceof WhiteboardDesignError || error instanceof DesignImageError) return json(res, error.status, { error: error.message, code: error.code });
+      if (res.destroyed) return;
+      if (error instanceof EnergyError || error instanceof WhiteboardDesignError || error instanceof DesignImageError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof WhiteboardAIError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof WhiteboardError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof AccountError) return json(res, error.status || 503, { error: error.message, code: error.code });

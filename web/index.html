@@ -19,6 +19,8 @@
   <link rel="stylesheet" href="/workbench.css">
   <link rel="stylesheet" href="/visualization.css">
   <link rel="stylesheet" href="/cloudtv.css">
+  <link rel="stylesheet" href="/energy.css">
+  <link rel="stylesheet" href="/energy-finance.css">
   <link rel="stylesheet" href="/whiteboard.css">
   <link rel="stylesheet" href="/whiteboard-ai.css">
   <link rel="stylesheet" href="/whiteboard-design.css">
@@ -35,6 +37,7 @@
       <button class="rail-button" data-view="memory" title="记忆管理" aria-label="记忆管理"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 3v3m6-3v3M9 18v3m6-3v3M3 9h3m-3 6h3M18 9h3m-3 6h3M10 10h4v4h-4z"/></svg></button>
       <button class="rail-button" data-view="visualization" title="数据可视化" aria-label="数据可视化"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 3v17h17M8 16v-5m5 5V7m5 9v-3"/></svg></button>
       <button class="rail-button" data-view="cloudtv" title="cloudTV" aria-label="cloudTV"><img class="cloudtv-mark" src="/cloudtv-logo.jpg" alt=""></button>
+      <button class="rail-button" data-view="energy" title="彩云间合同能源管理" aria-label="彩云间合同能源管理"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m13 2-8 12h6l-1 8 9-12h-6z"/></svg></button>
       <button class="rail-button" data-view="whiteboard" title="画布 · Excalidraw" aria-label="画布 Excalidraw"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m7 16 1-4 7-7 4 4-7 7-5 1zM13 7l4 4"/></svg></button>
       <button class="rail-button" data-view="plugins" title="Plugins" aria-label="Plugins"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 3v4m8-4v4M6 7h12v5a6 6 0 0 1-12 0V7zM12 18v3"/></svg></button>
       <div class="rail-divider"></div>
@@ -53,6 +56,7 @@
       <button class="new-task" id="new-task"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="m16 3 5 5-9 9-5 1 1-5zM14 5l5 5"/></svg><span>新聊天</span></button>
       <button class="workspace-entry" id="workspace-entry"><span class="workspace-entry-mark" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></span><span>本地工作区</span><span class="workspace-entry-dot" aria-hidden="true"></span></button>
       <button class="cloudtv-entry" id="cloudtv-entry" type="button" aria-controls="cloudtv-view"><img class="cloudtv-mark" src="/cloudtv-logo.jpg" alt=""><span><strong>cloudTV</strong><small>cjai.pro</small></span><span class="cloudtv-entry-arrow" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 17 17 7M7 7h10v10"/></svg></span></button>
+      <button class="cloudtv-entry energy-entry" id="energy-entry" type="button" aria-controls="energy-view"><span class="energy-entry-mark" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" focusable="false"><path d="m13 2-8 12h6l-1 8 9-12h-6z"/></svg></span><strong>彩云间合同能源管理</strong></button>
       <a class="cloudtv-entry city-renewal-entry" id="city-renewal-entry" href="https://cloud.cjai.pro/" title="打开彩云间城市更新主页" aria-label="彩云间城市更新（在新标签页打开）" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"><img class="cloudtv-mark" src="/caiyunjian-logo.jpg" alt=""><span><strong>彩云间城市更新</strong><small>cloud.cjai.pro</small></span><span class="cloudtv-entry-arrow" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 17 17 7M7 7h10v10"/></svg></span></a>
       <div class="section-heading"><span>项目</span></div>
       <button class="workspace-project" id="workspace-project"><span class="sidebar-item-mark" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zM3 8h18"/></svg></span><span id="workspace-project-name">当前工作区</span></button>
@@ -84,6 +88,7 @@
       <div id="installed-sidebar-list" class="installed-sidebar-list"><div class="sidebar-empty">正在加载插件…</div></div>
     </aside>
 
+    <div class="column-resizer sidebar-resizer" id="sidebar-resizer" role="separator" tabindex="0" aria-label="调整左侧栏宽度" aria-controls="sidebar" aria-orientation="vertical"></div>
     <div class="main-area">
       <header class="topbar">
         <button class="icon-button menu-button" id="sidebar-open" aria-label="打开侧边栏"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
@@ -152,6 +157,7 @@
 
         <section class="page-view hidden" id="changes-view"><div class="page-content"><div class="page-eyebrow">WORKSPACE CHANGES</div><h1>代码更改</h1><p>查看当前工作区相对于 Git 工作树的变更。</p><div id="changes-list" class="changes-list"></div><div id="diff-view" class="diff-view hidden"><div class="diff-head"><strong id="diff-title"></strong><button id="close-diff" class="mini-button">关闭</button></div><pre id="diff-content"></pre></div></div></section>
         <section class="page-view hidden" id="visualization-view" aria-label="数据可视化"><div class="viz-page" id="visualization-root"></div></section>
+        <section class="energy-view hidden" id="energy-view" aria-label="彩云间合同能源管理"></section>
         <section class="whiteboard-view hidden" id="whiteboard-view" aria-label="画布 Excalidraw"></section>
         <section class="page-view hidden" id="about-view"><div class="page-content"><div class="page-eyebrow">CCAGENT WEB</div><h1>关于工作区</h1><p>Web 界面与命令行使用同一个 CCAGENT 任务引擎和会话存储。</p><div class="info-grid"><div class="info-card"><span>项目路径</span><strong id="about-workspace">—</strong></div><div class="info-card"><span>当前模型</span><strong id="about-model">—</strong></div><div class="info-card"><span>版本</span><strong id="about-version">—</strong></div><div class="info-card"><span>访问方式</span><strong>仅本机 · 127.0.0.1</strong></div></div></div></section>
         <section class="page-view hidden" id="library-view" aria-label="资料空间"><div class="library-page"><div class="library-head"><div><div class="page-eyebrow">WORKSPACE LIBRARY</div><h1>资料空间</h1><p>查找当前工作文件夹中的文档与成果文件</p></div><button type="button" id="library-refresh" class="library-refresh">刷新</button></div><label class="library-search"><span class="sr-only">搜索文档名称或文本内容</span><input id="library-query" type="search" placeholder="搜索文档名称或文本内容"></label><div class="library-filters" id="library-filters"><button type="button" class="selected" data-kind="all">全部</button><button type="button" data-kind="文档">文档</button><button type="button" data-kind="PDF">PDF</button><button type="button" data-kind="Word">Word</button><button type="button" data-kind="演示">演示</button><button type="button" data-kind="表格">表格</button><button type="button" data-kind="图片">图片</button></div><div class="library-columns"><div><div class="library-list-head"><span>名称</span><span>类型</span><span>最近修改</span></div><div id="library-list" class="library-list"></div></div><aside id="library-preview" class="library-preview"><div class="library-preview-empty">选择文档查看详情</div></aside></div></div></section>

@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
 const { pathToFileURL } = require('node:url');
-const { readState, writeState, freePort, serviceRequest, startBackend, waitForBackend, stopBackend, sameOrigin, externalUrl, onboardingFinished, completeOnboarding } = require('./runtime.cjs');
+const { readState, writeState, freePort, serviceRequest, startBackend, waitForBackend, stopBackend, sameOrigin, externalUrl, gatewayLinkTicket, onboardingFinished, completeOnboarding } = require('./runtime.cjs');
 const { createPrerequisiteManager } = require('./prerequisites.cjs');
 
 app.setName('CCAGENT');
@@ -12,6 +12,7 @@ const productVersion = app.isPackaged ? app.getVersion() : readState(path.resolv
 if (process.env.CCAGENT_DESKTOP_USER_DATA) app.setPath('userData', path.resolve(process.env.CCAGENT_DESKTOP_USER_DATA));
 const locked = app.requestSingleInstanceLock();
 if (!locked) app.quit();
+let pendingGatewayTicket = gatewayLinkTicket(process.argv.slice(1));
 let mainWindow, guideWindow, child, origin, state, stateFile, logFile, backendRoot;
 let ready = false, startupError = '', quitting = false, exitPrompt = false;
 let prerequisites, backendStarting;
@@ -31,6 +32,19 @@ function trustedGuide(event) {
   if (!guideWindow || event.sender !== guideWindow.webContents || event.senderFrame !== guideWindow.webContents.mainFrame || event.senderFrame.url !== guideUrl) throw new Error('Invalid desktop request');
 }
 function reveal(window) { if (window?.isMinimized()) window.restore(); window?.show(); window?.focus(); }
+async function deliverGatewayTicket() {
+  const contents = mainWindow?.webContents;
+  if (!pendingGatewayTicket || quitting || !sameOrigin(contents?.getURL(), origin) || contents.isLoadingMainFrame()) return;
+  const ticket = pendingGatewayTicket;
+  pendingGatewayTicket = undefined;
+  // A fragment delivers the model to the current page without reloading drafts or tasks.
+  const delivered = await contents.executeJavaScript(`(() => {
+    if (location.origin !== ${JSON.stringify(origin)} || !['/', '/login'].includes(location.pathname)) return false;
+    location.replace(${JSON.stringify('#localGateway=' + ticket)});
+    return true;
+  })()`).catch(() => false);
+  if (!delivered) pendingGatewayTicket ??= ticket;
+}
 function configureWindow(window) {
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (externalUrl(url)) void shell.openExternal(url);
@@ -62,7 +76,9 @@ async function showMain(view = '') {
   if (!ready) throw new Error(startupError || '本地服务正在启动，请稍候。');
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (view || !sameOrigin(mainWindow.webContents.getURL(), origin)) await mainWindow.loadURL(origin + (view ? '/?view=' + encodeURIComponent(view) : '/'));
-    reveal(mainWindow); return;
+    reveal(mainWindow);
+    await deliverGatewayTicket();
+    return;
   }
   mainWindow = new BrowserWindow({ width: state.width || 1440, height: state.height || 940, minWidth: 1000, minHeight: 700,
     title: 'CCAGENT', backgroundColor: '#faf9f6', icon: path.join(__dirname, 'icon.ico'), show: false,
@@ -71,6 +87,7 @@ async function showMain(view = '') {
   configureWindow(mainWindow);
   mainWindow.webContents.on('did-finish-load', () => {
     if (!sameOrigin(mainWindow?.webContents.getURL(), origin)) return;
+    void deliverGatewayTicket();
     let route; try { route = new URL(mainWindow.webContents.getURL()).pathname; } catch { return; }
     if (route === '/') void api('/api/account/status').then(account => { if (!onboardingFinished(state, account)) showGuide(); }).catch(() => {});
   });
@@ -101,7 +118,11 @@ async function showMain(view = '') {
   });
   mainWindow.on('closed', () => { mainWindow = null; });
   mainWindow.once('ready-to-show', () => mainWindow?.show());
-  await mainWindow.loadURL(origin + (view ? '/?view=' + encodeURIComponent(view) : '/'));
+  const ticket = !view ? pendingGatewayTicket : undefined;
+  if (ticket) pendingGatewayTicket = undefined;
+  const query = ticket ? '?localGateway=' + ticket : view ? '?view=' + encodeURIComponent(view) : '';
+  try { await mainWindow.loadURL(`${origin}/${query}`); }
+  catch (error) { pendingGatewayTicket ??= ticket; throw error; }
   mainWindow?.show();
 }
 async function requestExit() {
@@ -310,7 +331,14 @@ async function bootBackend() {
   ready = true; log(`Started version ${productVersion}`);
   return true;
 }
-app.on('second-instance', () => reveal(mainWindow || guideWindow));
+app.on('second-instance', (_event, argv) => {
+  const ticket = gatewayLinkTicket(argv);
+  if (ticket) {
+    pendingGatewayTicket = ticket;
+    void deliverGatewayTicket();
+  }
+  reveal(mainWindow || guideWindow);
+});
 app.on('window-all-closed', () => { if (!quitting) { quitting = true; app.quit(); } });
 let stopped = false;
 app.on('before-quit', event => {

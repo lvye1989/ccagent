@@ -5,10 +5,32 @@
     SetErrorLevel 1633
     Quit
   ${EndIf}
-  ${IfNot} ${IsNativeAMD64}
-    MessageBox MB_ICONSTOP|MB_OK "此 CCAGENT 安装包适用于 Windows x64。当前处理器架构不在本安装包的支持范围内。"
-    SetErrorLevel 1633
-    Quit
+  !ifdef APP_ARM64
+    ${IfNot} ${IsNativeARM64}
+      MessageBox MB_ICONSTOP|MB_OK "请选择与本机架构匹配的安装包。此安装包适用于 Windows ARM64。"
+      SetErrorLevel 1633
+      Quit
+    ${EndIf}
+  !else
+    ${IfNot} ${IsNativeAMD64}
+      MessageBox MB_ICONSTOP|MB_OK "请选择与本机架构匹配的安装包。此安装包适用于 Windows x64。"
+      SetErrorLevel 1633
+      Quit
+    ${EndIf}
+  !endif
+!macroend
+
+!macro customInstall
+  WriteRegStr SHCTX "Software\Classes\ccagent" "" "URL:CCAGENT"
+  WriteRegStr SHCTX "Software\Classes\ccagent" "URL Protocol" ""
+  WriteRegStr SHCTX "Software\Classes\ccagent\DefaultIcon" "" "$INSTDIR\CCAGENT.exe,0"
+  WriteRegStr SHCTX "Software\Classes\ccagent\shell\open\command" "" '$\"$INSTDIR\CCAGENT.exe$\" $\"%1$\"'
+!macroend
+
+!macro customUnInstall
+  ReadRegStr $0 SHCTX "Software\Classes\ccagent\shell\open\command" ""
+  ${If} $0 == '$\"$INSTDIR\CCAGENT.exe$\" $\"%1$\"'
+    DeleteRegKey SHCTX "Software\Classes\ccagent"
   ${EndIf}
 !macroend
 
@@ -52,7 +74,11 @@
     ${EndIf}
     ${NSD_CreateLabel} 0 0 100% 11% "安装位置：$INSTDIR"
     Pop $0
-    ${NSD_CreateLabel} 0 13% 100% 9% "系统检查通过：Windows 10 或更高版本，x64 架构。"
+    !ifdef APP_ARM64
+      ${NSD_CreateLabel} 0 13% 100% 9% "系统检查通过：Windows 10 或更高版本，ARM64 架构。"
+    !else
+      ${NSD_CreateLabel} 0 13% 100% 9% "系统检查通过：Windows 10 或更高版本，x64 架构。"
+    !endif
     Pop $0
     ${NSD_CreateLabel} 0 24% 100% 18% "正在检查系统 Windows PowerShell…"
     Pop $ccagentPowerShellStatus

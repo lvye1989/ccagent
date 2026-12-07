@@ -17,7 +17,7 @@ const python = win.join(env.LOCALAPPDATA, 'Programs', 'Python', 'Python314', 'py
 const bash = win.join(env.LOCALAPPDATA, 'Programs', 'Git', 'bin', 'bash.exe');
 function fixture(changes = {}) {
   const state = { files: new Set([node, power, winget].map(normalize)), calls: [], opened: [], npm: true, npx: true,
-    pythonVersion: '3.14.1', nodeVersion: '24.22.2', manifestVersion: '24.22.2', sourceTrusted: true, installs: [], ...changes };
+    pythonVersion: '3.14.1', nodeVersion: '24.22.2', nodeArch: 'x64', manifestVersion: '24.22.2', sourceTrusted: true, installs: [], ...changes };
   const fileSystem = {
     async stat(file) { if (!state.files.has(normalize(file))) throw new Error('ENOENT'); return { isFile: () => true }; },
     async readFile(file) { assert.equal(normalize(file), normalize(win.join(root, 'desktop-manifest.json'))); return JSON.stringify({ nodeVersion: state.manifestVersion }); },
@@ -31,7 +31,7 @@ function fixture(changes = {}) {
     if (state.overrideRun) { const custom = await state.overrideRun(file, args, settings); if (custom) return custom; }
     if (normalize(file) === normalize(power)) return { ok: true, stdout: '5.1.22621.1', stderr: '' };
     if (normalize(file) === normalize(node)) {
-      if (args[0] === '-p') return { ok: true, stdout: JSON.stringify({ version: state.nodeVersion, arch: 'x64', platform: 'win32' }), stderr: '' };
+      if (args[0] === '-p') return { ok: true, stdout: JSON.stringify({ version: state.nodeVersion, arch: state.nodeArch, platform: 'win32' }), stderr: '' };
       if (args[0].endsWith('npm-cli.js')) return { ok: state.npm, stdout: state.npm ? '11.9.0' : '', stderr: '' };
       if (args[0].endsWith('npx-cli.js')) return { ok: state.npx, stdout: state.npx ? '11.9.0' : '', stderr: '' };
       assert.fail('Unexpected bundled Node command');
@@ -51,7 +51,7 @@ function fixture(changes = {}) {
     if (normalize(file) === normalize(bash)) return { ok: true, stdout: 'GNU bash, version 5.2.37(1)-release (x86_64-pc-msys)', stderr: '' };
     assert.fail('Unexpected fixture executable: ' + file);
   }
-  const manager = createPrerequisiteManager({ backendRoot: root, platform: 'win32', arch: 'x64', release: '10.0.22631', env: { ...env, ...changes.env },
+  const manager = createPrerequisiteManager({ backendRoot: root, platform: 'win32', arch: 'x64', packageArch: 'x64', release: '10.0.22631', env: { ...env, ...changes.env },
     fileSystem, run, openExternal: async url => state.opened.push(url), probeTimeoutMs: 100, installTimeoutMs: 200, stopGraceMs: 60, ...changes.options });
   return { manager, state };
 }
@@ -86,7 +86,7 @@ test('damaged npm/npx or a manifest/runtime version mismatch requires client rep
     finally { await manager.dispose(); }
   }
 });
-test('Windows startup minimum differs from optional WinGet minimum; ARM64 is not claimed as native support', async () => {
+test('Windows startup minimum differs from optional WinGet minimum; the app must match the OS architecture', async () => {
   const old = fixture({ options: { release: '10.0.14393' } });
   try { const report = await old.manager.detect(); assert.equal(report.requiredReady, true); assert.equal(report.installer.available, false); assert.equal(old.state.installs.length, 0); }
   finally { await old.manager.dispose(); }
@@ -94,6 +94,17 @@ test('Windows startup minimum differs from optional WinGet minimum; ARM64 is not
     const { manager, state } = fixture({ options });
     try { const report = await manager.detect(); assert.equal(report.requiredReady, false); assert.ok(report.components.every(value => !value.canInstall)); if (options.platform) assert.equal(state.calls.length, 0); }
     finally { await manager.dispose(); }
+  }
+});
+test('native ARM64 setup requires the bundled ARM64 Node.js runtime', async () => {
+  for (const nodeArch of ['arm64', 'x64']) {
+    const { manager } = fixture({ nodeArch, options: { arch: 'arm64', packageArch: 'arm64' } });
+    try {
+      const report = await manager.detect();
+      assert.equal(item(report, 'architecture').status, 'ready');
+      assert.equal(item(report, 'bundled-node').status, nodeArch === 'arm64' ? 'ready' : 'failed');
+      assert.equal(report.canContinue, nodeArch === 'arm64');
+    } finally { await manager.dispose(); }
   }
 });
 test('Python requires 3.10+ and explicit invalid overrides are not hidden by another installed copy', async () => {

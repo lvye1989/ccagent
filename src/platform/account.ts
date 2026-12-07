@@ -91,8 +91,9 @@ export async function withVerifiedPlatformRequest<T>(header: unknown, run: () =>
       const value = JSON.parse(Buffer.from(header, "base64url").toString("utf8")) as VerifiedAccountCheck;
       if (typeof value.origin === "string" && typeof value.sessionFile === "string" && typeof value.revision === "string"
         && typeof value.checkedAt === "number" && Number.isFinite(value.checkedAt) && typeof value.session?.user?.id === "string"
-        && typeof value.session.user.email === "string" && typeof value.session.expiresAt === "string") check = value;
-    } catch { /* A malformed assertion never replaces live verification. */ }
+        && typeof value.session.user.email === "string" && typeof value.session.expiresAt === "string"
+        && Number.isFinite(Date.parse(value.session.expiresAt))) check = value;
+    } catch { /* A malformed assertion never replaces local verification. */ }
   }
   const scope = { active: true, check };
   return requestChecks.run(scope, async () => { try { return await run(); } finally { scope.active = false; } });
@@ -102,7 +103,7 @@ export async function hasStoredPlatformSession(): Promise<boolean> {
   return (await accountStores().session.revision()) !== null;
 }
 
-/** A short bounded lease coalesces parallel local requests; no offline grace. */
+/** A short bounded lease reuses the saved local identity for an unchanged credential. */
 export async function requirePlatformAccount(maxAgeMs = 0): Promise<AccountSession> {
   const client = await getPlatformAccountClient();
   const revision = await accountStores().session.revision();
@@ -112,15 +113,15 @@ export async function requirePlatformAccount(maxAgeMs = 0): Promise<AccountSessi
   const scoped = requestChecks.getStore(), verified = scoped?.active ? scoped.check : undefined;
   if (verified && verified.origin === client.origin && verified.sessionFile === getPlatformSessionFile()
     && verified.revision === revision && verified.session.user.id === expectedId && now >= verified.checkedAt
-    && now - verified.checkedAt < 1500 && Date.parse(verified.session.expiresAt) > now) return structuredClone(verified.session);
+    && now - verified.checkedAt < 1500) return structuredClone(verified.session);
   const maximumAge = Math.max(0, Math.min(maxAgeMs, 1500));
   const lease = leases.get(key);
-  if (maximumAge > 0 && lease && now >= lease.checkedAt && now - lease.checkedAt < maximumAge && Date.parse(lease.session.expiresAt) > now) {
+  if (maximumAge > 0 && lease && now >= lease.checkedAt && now - lease.checkedAt < maximumAge) {
     return structuredClone(lease.session);
   }
   let check = checks.get(key);
   if (!check) {
-    check = client.requireSession().then(session => {
+    check = client.requireLocalSession().then(session => {
       if (expectedId && session.user.id !== expectedId) throw new AccountError("当前运行实例所属账户已改变，请重新打开应用。", "account_changed", 401);
       leases.set(key, { session, checkedAt: Date.now() });
       if (leases.size > 32) leases.delete(leases.keys().next().value!);

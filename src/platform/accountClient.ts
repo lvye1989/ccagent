@@ -22,6 +22,14 @@ export class AccountError extends Error {
   constructor(message: string, readonly code: string, readonly status = 0) { super(message); this.name = "AccountError"; }
 }
 
+function cloudSessionRequired(): AccountError {
+  return new AccountError("云端会话已失效，请联网重新登录后使用此服务。", "cloud_session_required", 401);
+}
+
+function assertCloudSessionUnexpired(expiresAt: string): void {
+  if (!(Date.parse(expiresAt) > Date.now())) throw cloudSessionRequired();
+}
+
 export function normalizePlatformOrigin(value: string): string {
   let url: URL;
   try { url = new URL(value); } catch { throw new AccountError("请配置有效的 CCAGENT 官方服务地址。", "configuration"); }
@@ -167,26 +175,23 @@ export class PlatformAccountClient {
   }
 
   async verifiedSession(): Promise<VerifiedAccountCheck> {
-    const revision = await this.store.revision();
-    const session = await this.requireSession();
-    if (!revision || await this.store.revision() !== revision) throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
-    return { origin: this.origin, sessionFile: this.store.file, revision, checkedAt: Date.now(), session };
+    const { revision, stored: { user, expiresAt } } = await this.readLocalSession();
+    return { origin: this.origin, sessionFile: this.store.file, revision, checkedAt: Date.now(), session: { user, expiresAt } };
   }
 
-  /** Reuse only the short asset-loading burst; business requests still verify online. */
+  /** Reuse the local verification only for the short asset-loading burst. */
   async currentAssetCheck(check?: VerifiedAccountCheck): Promise<VerifiedAccountCheck | undefined> {
     if (check && check.origin === this.origin && check.sessionFile === this.store.file && Date.now() >= check.checkedAt
-      && Date.now() - check.checkedAt < 1500 && Date.parse(check.session.expiresAt) > Date.now()
-      && await this.store.revision() === check.revision) return structuredClone(check);
+      && Date.now() - check.checkedAt < 1500 && await this.store.revision() === check.revision) return structuredClone(check);
   }
 
   /** Live account permissions need only this browser's native session, never a model Key or worker. */
   async accountAccess(): Promise<AccountAccess> {
-    const stored = await this.store.read();
-    const valid = (value: StoredAccountSession | null): value is StoredAccountSession => Boolean(value && value.user?.id
-      && value.origin === this.origin && validCookie(value.cookie) && Number.isFinite(Date.parse(value.expiresAt)) && Date.parse(value.expiresAt) > Date.now());
-    if (!valid(stored)) throw new AccountError("请先使用邮箱和密码登录 CCAGENT。", "unauthorized", 401);
-    const result = checked(await requestJson(this.origin, "/api/account/me", undefined, stored.cookie));
+    const { stored, revision } = await this.readLocalSession();
+    assertCloudSessionUnexpired(stored.expiresAt);
+    const reply = await requestJson(this.origin, "/api/account/me", undefined, stored.cookie);
+    if (reply.status === 401) throw cloudSessionRequired();
+    const result = checked(reply);
     if (!result || typeof result !== "object") throw new AccountError("账户权限响应无效，请重新打开设置。", "invalid_response", 502);
     const value = result as { user?: unknown; permissions?: unknown };
     let user: AccountUser;
@@ -197,20 +202,19 @@ export class PlatformAccountClient {
       throw new AccountError("账户权限响应无效，请重新打开设置。", "invalid_response", 502);
     }
     // Discard a response that raced logout, login replacement, or session rotation.
-    const current = await this.store.read();
-    if (!valid(current) || current.user.id !== stored.user.id || current.cookie !== stored.cookie) throw new AccountError("当前账户已改变，请重新打开设置。", "account_changed", 401);
+    if (await this.store.revision() !== revision) throw new AccountError("当前账户已改变，请重新打开设置。", "account_changed", 401);
+    assertCloudSessionUnexpired(stored.expiresAt);
     return { origin: this.origin, user, permissions: [...new Set(value.permissions as string[])].sort() };
   }
 
   /** Fixed-purpose device Key management; never widens the generic service route allowlist. */
   async applicationKeySession(expectedUserId: string): Promise<ApplicationKeySession> {
-    const stored = await this.store.read();
-    const valid = (value: StoredAccountSession | null): value is StoredAccountSession => Boolean(value && value.user?.id === expectedUserId
-      && value.origin === this.origin && validCookie(value.cookie) && Number.isFinite(Date.parse(value.expiresAt)) && Date.parse(value.expiresAt) > Date.now());
-    if (!valid(stored)) throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
+    const { stored, revision } = await this.readLocalSession();
+    if (stored.user.id !== expectedUserId) throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
+    assertCloudSessionUnexpired(stored.expiresAt);
     const assertCurrent = async () => {
-      const current = await this.store.read();
-      if (!valid(current) || current.cookie !== stored.cookie) throw new AccountError("当前账户已改变，请重新连接官方服务。", "account_changed", 401);
+      if (await this.store.revision() !== revision) throw new AccountError("当前账户已改变，请重新连接官方服务。", "account_changed", 401);
+      assertCloudSessionUnexpired(stored.expiresAt);
     };
     const revoke = async (id: string) => {
       if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id)) throw new AccountError("应用 Key 标识无效。", "invalid_response", 502);
@@ -223,6 +227,7 @@ export class PlatformAccountClient {
       try { reply = await requestJson(this.origin, "/api/account/keys", { name: "CCAGENT 应用专用 Key" }, stored.cookie, "POST"); }
       catch { throw new AccountError("应用 Key 创建结果尚未确认，请先在用户中心核对，勿重复创建；也可手动关联已有 Key。", "application_key_result_unknown", 503); }
       if (reply.status >= 500) throw new AccountError("应用 Key 创建结果尚未确认，请先在用户中心核对，勿重复创建；也可手动关联已有 Key。", "application_key_result_unknown", 503);
+      if (reply.status === 401) throw cloudSessionRequired();
       const result = checked(reply) as { key?: { id?: unknown; prefix?: unknown }; secret?: unknown } | null;
       const id = typeof result?.key?.id === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(result.key.id) ? result.key.id : null;
       if (!id || typeof result?.secret !== "string" || !/^ccagent_[A-Za-z0-9_-]{43}$/.test(result.secret) || result.key?.prefix !== result.secret.slice(0, 16)) {
@@ -238,13 +243,14 @@ export class PlatformAccountClient {
     if (typeof state !== "string" || state.length > 8192 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(state)) {
       throw new AccountError("账户中心授权请求无效，请重新点击入口。", "invalid_input", 400);
     }
-    const stored = await this.store.read();
-    if (!stored || stored.user.id !== expectedUserId || stored.origin !== this.origin || !validCookie(stored.cookie)
-      || !Number.isFinite(Date.parse(stored.expiresAt)) || Date.parse(stored.expiresAt) <= Date.now()) {
+    const { stored, revision } = await this.readLocalSession();
+    if (stored.user.id !== expectedUserId) {
       throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
     }
+    assertCloudSessionUnexpired(stored.expiresAt);
     const requestedAt = performance.now();
     const response = await requestJson(this.origin, "/api/account/bridge/issue", { state }, stored.cookie);
+    if (response.status === 401) throw cloudSessionRequired();
     const value = checked(response);
     const reply = value as Partial<AccountBridgeTicket> | null;
     const expires = typeof reply?.expiresAt === "string" ? Date.parse(reply.expiresAt) : NaN;
@@ -259,8 +265,7 @@ export class PlatformAccountClient {
     // transit time without comparing a cloud timestamp to the local clock.
     const deadline = (hasCloudTime ? requestedAt - 1000 : performance.now()) + lifetime;
     // Logout or account switching while the exchange is in flight must discard the ticket.
-    const current = await this.store.read();
-    if (current?.origin !== stored.origin || current.user.id !== expectedUserId || current.cookie !== stored.cookie) {
+    if (await this.store.revision() !== revision) {
       throw new AccountError("当前账户已改变，请重新点击入口。", "account_changed", 401);
     }
     const expiresInMs = Math.floor(deadline - performance.now());
@@ -278,10 +283,9 @@ export class PlatformAccountClient {
     }
     // Each destination endpoint performs authoritative session validation. Avoid
     // a second remote login lookup before every chunk/file request.
-    const stored = await this.store.read();
-    if (stored?.user.id !== expectedUserId || stored.origin !== this.origin || !validCookie(stored.cookie) || !Number.isFinite(Date.parse(stored.expiresAt)) || Date.parse(stored.expiresAt) <= Date.now()) {
-      throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
-    }
+    const { stored } = await this.readLocalSession();
+    if (stored.user.id !== expectedUserId) throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
+    assertCloudSessionUnexpired(stored.expiresAt);
     const headers = { ...options.headers, origin: this.origin, cookie: stored.cookie, "cache-control": "no-store" };
     return platformRequest(new URL(route, this.origin), { ...options, headers });
   }
@@ -325,17 +329,32 @@ export class PlatformAccountClient {
     checked(await requestJson(this.origin, "/api/auth/send-verification-email", { email, callbackURL: this.origin + "/login?verified=1" }));
   }
 
-  async requireSession(): Promise<AccountSession> {
+  /** The saved login proves local identity independently of the cloud cookie's lifetime. */
+  private async readLocalSession(): Promise<{ revision: string; stored: StoredAccountSession }> {
     const revision = await this.store.revision();
+    if (!revision) throw new AccountError("请先使用邮箱和密码登录 CCAGENT。", "unauthorized", 401);
     const stored = await this.store.read();
     if (!stored) throw new AccountError("请先使用邮箱和密码登录 CCAGENT。", "unauthorized", 401);
+    let user: AccountUser | undefined;
+    try { user = userIdentity(stored.user); } catch { /* Report malformed stored data below. */ }
     if (typeof stored.origin !== "string" || typeof stored.cookie !== "string" || !validCookie(stored.cookie) ||
-        !stored.user || typeof stored.user.id !== "string" || !stored.user.id) {
+        typeof stored.expiresAt !== "string" || !Number.isFinite(Date.parse(stored.expiresAt)) || !user) {
       await this.store.clearIfRevision(revision);
       throw new AccountError("登录凭据格式错误，请重新登录。", "unauthorized", 401);
     }
-    if (stored.origin !== this.origin) throw new AccountError("服务地址已改变，请明确新服务地址后重新登录。", "origin_changed");
+    if (stored.origin !== this.origin) throw new AccountError("服务地址已改变，请明确新服务地址后重新登录。", "origin_changed", 401);
     if (await this.store.revision() !== revision) throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
+    return { revision, stored: { ...stored, user } };
+  }
+
+  async requireLocalSession(): Promise<AccountSession> {
+    const { stored: { user, expiresAt } } = await this.readLocalSession();
+    return { user, expiresAt };
+  }
+
+  /** Live verification for operations that explicitly use the cloud account. */
+  async requireSession(): Promise<AccountSession> {
+    const { revision, stored } = await this.readLocalSession();
     let checks = sessionChecks.get(this.store);
     if (!checks) { checks = new Map(); sessionChecks.set(this.store, checks); }
     const key = JSON.stringify([this.origin, revision, stored.user.id, stored.cookie]);
@@ -344,13 +363,12 @@ export class PlatformAccountClient {
       check = (async () => {
         try {
           const session = await this.resolveSession(stored.cookie);
-          if (session.user.id !== stored.user.id) throw new AccountError("登录账户已改变，请重新登录。", "unauthorized", 401);
+          if (session.user.id !== stored.user.id) throw new AccountError("云端会话所属账户已改变，请联网重新登录。", "cloud_session_required", 401);
           // An old response must not restore a login replaced or cleared in flight.
           if (await this.store.revision() !== revision) throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
           return session;
         } catch (error) {
-          // A rejected old credential must never clear a newer login.
-          if (error instanceof AccountError && [401, 403].includes(error.status)) await this.store.clearIfRevision(revision);
+          if (error instanceof AccountError && error.status === 401 && error.code === "unauthorized") throw cloudSessionRequired();
           throw error;
         }
       })().finally(() => { checks.delete(key); });
@@ -360,13 +378,18 @@ export class PlatformAccountClient {
   }
 
   async signOut(): Promise<{ remoteRevoked: boolean }> {
-    let remoteRevoked = false;
+    const revision = await this.store.revision();
+    if (!revision) return { remoteRevoked: false };
+    const stored = await this.store.read().catch(() => null);
+    if (!await this.store.clearIfRevision(revision)) {
+      if (await this.store.revision()) throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
+      return { remoteRevoked: false };
+    }
+    // Stop granting local access before attempting an optional network request.
+    if (!stored || stored.origin !== this.origin || !validCookie(stored.cookie)) return { remoteRevoked: false };
     try {
-      const stored = await this.store.read();
-      if (stored && stored.origin === this.origin && validCookie(stored.cookie)) {
-        try { checked(await requestJson(this.origin, "/api/auth/sign-out", {}, stored.cookie)); remoteRevoked = true; } catch { /* Local logout still succeeds; report remote uncertainty. */ }
-      }
-    } finally { await this.store.clear(); }
-    return { remoteRevoked };
+      checked(await requestJson(this.origin, "/api/auth/sign-out", {}, stored.cookie));
+      return { remoteRevoked: true };
+    } catch { return { remoteRevoked: false }; }
   }
 }

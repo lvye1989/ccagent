@@ -72,7 +72,7 @@ try {
     assert.equal(received, 1);
   });
 
-  await test("completed success is not cached and later revocation is checked remotely", async () => {
+  await test("cloud revocation is checked remotely and preserves the local login", async () => {
     const store = new MemoryStore(session());
     const client = new PlatformAccountClient(origin, store);
     handler = (_req, res) => reply(res);
@@ -80,7 +80,8 @@ try {
     handler = (_req, res) => { res.writeHead(403, { "content-type": "application/json" }); res.end("{}"); };
     await assert.rejects(() => client.requireSession(), (error: unknown) => error instanceof AccountError && error.status === 403);
     assert.equal(received, 2);
-    assert.equal(await store.read(), null);
+    assert.equal((await client.requireLocalSession()).user.id, identity.id);
+    assert.equal(received, 2);
   });
 
   await test("failed verification is not cached", async () => {
@@ -155,7 +156,7 @@ try {
     assert.ok(await store.read());
   });
 
-  await test("an old authentication rejection cannot clear a login written during delayed conditional cleanup", async () => {
+  await test("malformed credentials cannot clear a login written during delayed conditional cleanup", async () => {
     const parent = await realpath(os.tmpdir());
     const directory = await mkdtemp(path.join(parent, "ccagent-session-cleanup-"));
     try {
@@ -168,15 +169,15 @@ try {
       }
       const file = path.join(directory, "fixture.json");
       const store = new DelayedClearStore(file), writer = new SecureCredentialStore<StoredAccountSession>(file);
-      await store.write(session());
-      handler = (_req, res) => { res.writeHead(401, { "content-type": "application/json" }); res.end("{}"); };
-      const pending = new PlatformAccountClient(origin, store).requireSession();
+      await store.write(session("invalid-cookie"));
+      const pending = new PlatformAccountClient(origin, store).requireLocalSession();
       const rejected = assert.rejects(pending, (error: unknown) => error instanceof AccountError && error.status === 401);
       await enteringCleanup.promise;
       const replacement = session("ccagent.session_token=fixture-conditional-replacement.signature");
       await writer.write(replacement);
       continueCleanup.resolve(); await rejected;
       assert.deepEqual(await writer.read(), replacement);
+      assert.equal(received, 0);
     } finally {
       const relative = path.relative(parent, directory);
       assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative));

@@ -121,6 +121,7 @@ try {
   await test("stored credentials are not sent to a changed service origin", async () => {
     const before = requests;
     const other = new PlatformAccountClient("https://other.example", store);
+    await assert.rejects(() => other.requireLocalSession(), (error: unknown) => error instanceof AccountError && error.code === "origin_changed");
     await assert.rejects(() => other.requireSession(), (error: unknown) => error instanceof AccountError && error.code === "origin_changed");
     assert.equal(requests, before);
   });
@@ -137,14 +138,16 @@ try {
       (error: unknown) => error instanceof AccountError && error.code === "invalid_input");
     assert.equal(requests, beforeRequests, "Invalid resend emails never reach the service");
   });
-  await test("service outage blocks access but preserves encrypted credentials and hides response secrets", async () => {
+  await test("service outage blocks cloud verification and preserves encrypted local access", async () => {
     outage = true;
     try { await client.requireSession(); assert.fail("Expected outage"); } catch (error) {
       assert.ok(error instanceof AccountError);
       assert.equal(String(error).includes(password), false);
       assert.equal(error.code, "service_unavailable");
     }
-    assert.ok(await store.read());
+    const before = requests;
+    assert.deepEqual((await client.requireLocalSession()).user, identity);
+    assert.equal(requests, before);
     outage = false;
   });
   await test("a missing account route is reported as a deployment/address problem rather than an account restriction", async () => {
@@ -214,23 +217,23 @@ try {
       assert.deepEqual(await readFile(file), before);
     } finally { disconnected = false; }
   });
-  await test("disabled accounts lose their saved session", async () => {
+  await test("disabled cloud accounts keep their original local login", async () => {
     disabled = true;
     await assert.rejects(() => client.requireSession(), (error: unknown) => error instanceof AccountError && error.status === 403);
-    assert.equal(await store.read(), null);
+    assert.deepEqual((await client.requireLocalSession()).user, identity);
     disabled = false;
   });
   await test("server-side account substitution is rejected", async () => {
     await client.signIn(identity.email, password);
     user = { ...identity, id: "another-user" };
     await assert.rejects(() => client.requireSession());
-    assert.equal(await store.read(), null);
+    assert.deepEqual((await client.requireLocalSession()).user, identity);
     user = { ...identity };
   });
   await test("malformed stored identity is rejected before contacting the server", async () => {
     await store.write({ origin, cookie: `ccagent.session_token=${token}` } as StoredAccountSession);
     const before = requests;
-    await assert.rejects(() => client.requireSession(), (error: unknown) => error instanceof AccountError && error.status === 401);
+    await assert.rejects(() => client.requireLocalSession(), (error: unknown) => error instanceof AccountError && error.status === 401);
     assert.equal(requests, before);
     assert.equal(await store.read(), null);
   });
@@ -245,6 +248,7 @@ try {
     outage = true;
     assert.deepEqual(await client.signOut(), { remoteRevoked: false });
     assert.equal(await store.read(), null);
+    await assert.rejects(() => client.requireLocalSession(), (error: unknown) => error instanceof AccountError && error.status === 401);
     outage = false;
   });
   await test("corrupted or downgraded credential envelope fails closed", async () => {
