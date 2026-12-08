@@ -15,6 +15,7 @@ import { localModelOptions } from "./localModelOptions.js";
 import type { OfficialRole, OfficialServiceRoute } from "../platform/serviceState.js";
 
 export const envMain = "env:main";
+export const envDeepSeek = "env:deepseek";
 export const envVision = "env:vision";
 type Env = Record<string, string>;
 type Preferences = { envFile: string; previousModel?: string; previousDefaultModel?: string };
@@ -33,7 +34,7 @@ const translateVariables = ["QWEN_LIVETRANSLATE_MODEL", "DASHSCOPE_API_KEY", "DA
 // Native auxiliary adapters already consume these variables. Override only those
 // inputs in this account's worker, including clearing absent credentials.
 const auxiliaryVariables = Array.from(new Set([...visionVariables, ...searchVariables, ...voiceVariables, ...decisionVariables, ...translateVariables]));
-let active: { home: string; main?: ModelProfile; vision?: ModelProfile; previousMain?: string; voice: { endpoint: string; key?: string }; overrides: ReadonlySet<string> } | undefined;
+let active: { home: string; main?: ModelProfile; deepseek?: ModelProfile; deepseekIsMain: boolean; vision?: ModelProfile; previousMain?: string; voice: { endpoint: string; key?: string }; overrides: ReadonlySet<string> } | undefined;
 let pendingRefresh: Promise<void> = Promise.resolve();
 const before = new Map<string, string | undefined>();
 let published: { revision: string; home: string; routes: OfficialServiceRoute[] } | undefined;
@@ -52,6 +53,7 @@ export function localModelRuntime() {
 
 export function effectiveModelHandle(handle: string): string {
   const local = localModelRuntime();
+  if (handle === envDeepSeek) return local?.deepseekIsMain ? envMain : handle;
   if (local?.main && handle !== envVision && !isLocalGatewayModel(handle)) return envMain;
   if (local && handle === envMain) return local.previousMain ?? DEFAULT_MODEL;
   return handle;
@@ -170,6 +172,13 @@ function describe(env: Env) {
       if (contextWindow) main.profile.contextWindow = contextWindow;
     }
   }
+  const deepseekProfile = main.profile && (env.DEEPSEEK_MODEL || deepseek.key) &&
+    (deepseek.protocol === "openai-chat" || deepseek.protocol === "openai-responses")
+    ? profile(envDeepSeek, deepseek.model, deepseek.protocol, deepseek.base, deepseek.key || "", env).profile : undefined;
+  const deepseekIsMain = Boolean(main.profile && deepseekProfile &&
+    main.profile.model === deepseekProfile.model && main.profile.protocol === deepseekProfile.protocol &&
+    main.profile.baseURL?.replace(/\/$/, "") === deepseekProfile.baseURL?.replace(/\/$/, "") &&
+    main.profile.apiKey === deepseekProfile.apiKey);
   const { protocol: visionProtocol, base: visionBase, keyName: visionKey } = resolveLocalVisionConnection(env);
   const vision = profile(envVision, env.QWEN_MODEL || "", visionProtocol, visionBase, env[visionKey] || "", env);
   const tts = resolveLocalTtsConnection(env);
@@ -192,7 +201,7 @@ function describe(env: Env) {
     search === "tavily" ? "https://api.tavily.com/search" : search === "bocha" ? "https://api.bochaai.com/v1/web-search" : undefined,
     voice.endpoint];
   endpoints.forEach((endpoint, index) => { services[index]!.endpoint = safeEndpoint(endpoint, env); });
-  return { main: main.profile, vision: vision.profile, voice, services };
+  return { main: main.profile, deepseek: deepseekIsMain ? undefined : deepseekProfile, deepseekIsMain, vision: vision.profile, voice, services };
 }
 
 export async function localServicesView(cwd: string, requestedFile?: unknown) {
@@ -310,7 +319,7 @@ async function loadLocalModelRuntime(cwd: string): Promise<void> {
   const allowed = (await candidates(settings, cwd)).includes(file);
   // Revocation or removal fails closed without disabling unrelated settings APIs.
   const values = allowed ? await valuesAt(file).catch(() => ({} as Env)) : {};
-  const { main, vision, voice, services } = describe(values);
+  const { main, deepseek, deepseekIsMain, vision, voice, services } = describe(values);
   clearLocalModelRuntime();
   for (const key of auxiliaryVariables) {
     // On Windows the two documented spellings of the Bocha key share a slot.
@@ -320,6 +329,6 @@ async function loadLocalModelRuntime(cwd: string): Promise<void> {
     if (value) process.env[key] = value; else delete process.env[key];
   }
   const previous = settings.localModelServices;
-  active = { home: getCCAgentHome(), main, vision, voice, previousMain: previous.previousModel ?? previous.previousDefaultModel,
+  active = { home: getCCAgentHome(), main, deepseek, deepseekIsMain, vision, voice, previousMain: previous.previousModel ?? previous.previousDefaultModel,
     overrides: new Set(services.filter(service => service.ready).map(service => service.id)) };
 }

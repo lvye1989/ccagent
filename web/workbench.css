@@ -32,6 +32,11 @@
 .files-row { display: flex; align-items: center; gap: 9px; width: 100%; border: 0; border-radius: 6px; padding: 8px; background: transparent; text-align: left; color: #43444c; }
 .files-row:hover { background: #efeff2; }
 .files-row.selected { background: #e9edf4; }
+.files-context-menu { position: fixed; z-index: 25; display: grid; min-width: 142px; max-width: calc(100vw - 8px); padding: 4px; border: 1px solid #e1e2e7; border-radius: 8px; background: #fff; box-shadow: 0 8px 26px #18182320; }
+.files-context-menu[hidden] { display: none; }
+.files-context-menu button { padding: 8px 10px; border: 0; border-radius: 5px; background: transparent; color: #303138; font-size: 12px; text-align: left; }
+.files-context-menu button:hover:not(:disabled), .files-context-menu button:focus-visible { background: #efeff2; outline: none; }
+.files-context-menu button:disabled { color: #a0a1a9; }
 .files-icon { display: grid; place-items: center; width: 29px; flex-shrink: 0; color: #7b889d; }
 .files-icon .folder-icon { width: 17px; height: 17px; }
 .files-icon.folder { color: #a99b71; }

@@ -6,13 +6,17 @@ import { accountHome } from "../platform/account.js";
 import { getProjectHash } from "../session/storage.js";
 import { startWhiteboardAIFixture } from "./helpers/whiteboardAIFixture.js";
 
-const fixture = await startWhiteboardAIFixture({ reviewReads: true }), { origin } = fixture;
+const fixture = await startWhiteboardAIFixture({ reviewReads: true, scriptedTool(prompt) {
+  if (prompt !== "RUN_NATIVE_SHELL_UNTIL_STOPPED") return undefined;
+  return { name: "Bash", input: { command: "node interrupt-child.cjs", timeout: 15_000 } };
+} }), { origin } = fixture;
 const deadline = AbortSignal.timeout(65000);
 const pause = () => new Promise(resolve => setTimeout(resolve, 50));
 let checks = 0;
 type Execution = { id: string; startedAt: string; completedAt: string | null; reason: string | null;
   tools: Array<{ id: string; name: string; startedAt: string; completedAt: string | null; phase?: string; isError?: boolean }> };
 type WebEvent = { type: string; id?: string; kind?: string; reason?: string; text?: string; name?: string; timestamp: string; turnId?: string;
+  steering?: boolean; prompts?: string[]; model?: string;
   startedAt?: string; completedAt?: string; isError?: boolean; execution?: Execution | null; serverTime?: string };
 type EventFeed = { next: () => Promise<WebEvent>; close: () => Promise<void>; lastId: () => number };
 const feeds: EventFeed[] = [];
@@ -230,6 +234,99 @@ try {
   assert.equal(parallelState.pending, null);
   assert.deepEqual(parallelState.execution.tools.map(tool => [tool.name, tool.isError]), [["Read", false], ["Read", false]]);
   pass("a mode switch rechecks both the visible approval and the queued parallel approval without leaving the task stuck");
+
+  const steer = (text: string) => request(`/api/sessions/${sessionId}/messages`, owner, { text, steering: true });
+  const modelRoute = `/api/sessions/${sessionId}/model`;
+  const firstPrompt = "HOLD_WEB_TOOL supersede this draft tool before dispatch";
+  const addedPrompt = "WEB_RESPONSE_COMPLETE apply my new requirement";
+  assert.equal((await turn(firstPrompt)).status, 202);
+  const discardedTool = await until(feed, event => event.type === "tool_preparing" && event.name === "Write");
+  const accepted = await steer(addedPrompt);
+  assert.equal(accepted.status, 202);
+  assert.deepEqual(await accepted.json(), { accepted: true, steering: true });
+  assert.equal((await until(feed, event => event.type === "stream_restart" && event.reason === "live_update")).turnId, discardedTool.turnId);
+  const applied = await until(feed, event => event.type === "user" && event.steering === true);
+  assert.equal(applied.turnId, discardedTool.turnId);
+  assert.equal(applied.text, addedPrompt);
+  assert.equal((await until(feed, event => event.type === "text" && event.text === "WEB_RESUMED_EXPLICITLY")).turnId, discardedTool.turnId);
+  assert.equal((await until(feed, event => event.type === "turn_complete")).reason, "completed");
+  assert.deepEqual(fixture.requests.at(-1)!.userMessages.slice(-2), [firstPrompt, addedPrompt]);
+  await assert.rejects(fs.access(path.join(fixture.workspace, "must-not-exist.txt")), { code: "ENOENT" });
+  const repr = async () => (await (await request(`/api/sessions/${sessionId}`, owner)).json()) as {
+    messages: Array<{ role: string; content: unknown; steering?: boolean }>; draftSteering: string[]; model: string;
+  };
+  assert.deepEqual((await repr()).messages.filter(message => message.steering).map(message => message.content), [addedPrompt]);
+  pass("the append replaces unfinished inference in the same turn, preserves both prompts and discards a drafted write");
+
+  assert.equal((await turn("LIVE_SWITCH_MODEL continue the same task with a second model")).status, 202);
+  const oldModel = await until(feed, event => event.type === "text" && event.text === "PARTIAL_WEB_RESPONSE");
+  assert.equal((await request(modelRoute, other, { model: "steering-fixture" })).status, 404);
+  assert.equal((await request(modelRoute, owner, { model: "not-configured" })).status, 400);
+  const changed = await request(modelRoute, owner, { model: "steering-fixture" });
+  assert.equal(changed.status, 200);
+  assert.deepEqual(await changed.json(), { model: "steering-fixture", source: "session", appliesOnNextRequest: true });
+  assert.equal((await until(feed, event => event.type === "model" && event.model === "steering-fixture")).turnId, oldModel.turnId);
+  assert.equal((await until(feed, event => event.type === "text" && event.text === "LIVE_SWITCH_COMPLETE")).turnId, oldModel.turnId);
+  assert.equal((await until(feed, event => event.type === "turn_complete")).reason, "completed");
+  assert.deepEqual(fixture.requests.slice(-2).map(call => call.model), ["whiteboard-fixture", "steering-fixture"]);
+  assert.equal((await repr()).model, "steering-fixture");
+  pass("the selected model takes over the active run and receives its unchanged context");
+
+  assert.equal((await request(modelRoute, owner, { model: "whiteboard-fixture" })).status, 200);
+  assert.equal((await turn("LIVE_SWITCH_BACKOFF change models while waiting to retry")).status, 202);
+  const retrying = await until(feed, event => event.type === "notice");
+  const retrySwitch = await request(modelRoute, owner, { model: "steering-fixture" });
+  assert.equal((await retrySwitch.json() as { appliesOnNextRequest: boolean }).appliesOnNextRequest, true);
+  assert.equal((await until(feed, event => event.type === "text" && event.text === "LIVE_SWITCH_COMPLETE")).turnId, retrying.turnId);
+  assert.equal((await until(feed, event => event.type === "turn_complete")).reason, "completed");
+  assert.deepEqual(fixture.requests.slice(-2).map(call => call.model), ["whiteboard-fixture", "steering-fixture"]);
+  pass("the model switch exits provider retry backoff and continues the same run on the selected model");
+
+  await changeMode("default");
+  const nextAfterPermission = "WEB_RESPONSE_COMPLETE execute after the approval is decided";
+  assert.equal((await turn("WAIT_WEB_PERMISSION finish the approval in the original run")).status, 202);
+  const approval = await until(feed, event => event.type === "interaction" && event.kind === "permission");
+  assert.equal((await steer(nextAfterPermission)).status, 202);
+  const duringApproval = await (await request(`/api/sessions/${sessionId}`, owner)).json() as { pending: { id: string } };
+  assert.equal(duringApproval.pending.id, approval.id);
+  assert.equal((await respond({ id: approval.id, decision: "deny" })).status, 200);
+  assert.equal((await until(feed, event => event.type === "tool_done" && event.name === "Write")).isError, true);
+  const afterApproval = await until(feed, event => event.type === "user" && event.steering === true);
+  assert.equal(afterApproval.turnId, approval.turnId);
+  assert.equal(afterApproval.text, nextAfterPermission);
+  assert.equal((await until(feed, event => event.type === "turn_complete")).reason, "completed");
+  pass("an append leaves the current approval intact and executes with the tool result in the original turn");
+
+  const savedDraft = "WEB_RESPONSE_COMPLETE keep this append as a draft if stopped";
+  assert.equal((await turn("WAIT_WEB_PERMISSION stop with a queued follow-up")).status, 202);
+  await until(feed, event => event.type === "interaction" && event.kind === "permission");
+  assert.equal((await steer(savedDraft)).status, 202);
+  assert.equal((await stop()).status, 200);
+  assert.deepEqual((await until(feed, event => event.type === "steering_cancelled")).prompts, [savedDraft]);
+  assert.equal((await until(feed, event => event.type === "turn_complete")).reason, "aborted");
+  assert.deepEqual((await repr()).draftSteering, [savedDraft]);
+  const recovered = await request(`/api/sessions/${sessionId}/messages`, owner, { text: savedDraft, restoredSteering: [savedDraft] });
+  assert.equal(recovered.status, 202);
+  assert.equal((await until(feed, event => event.type === "turn_complete")).reason, "completed");
+  assert.deepEqual((await repr()).draftSteering, []);
+  pass("an append waiting on a tool becomes a recoverable draft on stop and resubmits exactly once");
+  if (process.platform === "win32") {
+    await fs.writeFile(path.join(fixture.workspace, "interrupt-child.cjs"),
+      "require('node:fs').writeFileSync('interrupt-child.pid', String(process.pid)); setInterval(() => {}, 1000);");
+    await changeMode("full");
+    assert.equal((await turn("RUN_NATIVE_SHELL_UNTIL_STOPPED")).status, 202);
+    const marker = path.join(fixture.workspace, "interrupt-child.pid");
+    for (let attempt = 0; attempt < 100 && !await fs.stat(marker).catch(() => undefined); attempt++) await pause();
+    const recorded = await fs.readFile(marker, "utf8").catch(() => undefined);
+    assert.ok(recorded, JSON.stringify((await repr()).messages.slice(-4)));
+    const pid = Number(recorded);
+    assert.ok(pid > 0);
+    assert.equal((await stop()).status, 200);
+    assert.equal((await until(feed, event => event.type === "turn_complete")).reason, "aborted");
+    assert.equal((await snapshot()).busy, false);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    pass("interrupt terminates a running native child process before the session leaves busy state");
+  }
   console.log(`${checks} Web interruption checks passed (actual QueryEngine and HTTP; synthetic auth/model, no cloud settlement or provider charge).`);
 } finally {
   await Promise.allSettled(feeds.map(feed => feed.close()));

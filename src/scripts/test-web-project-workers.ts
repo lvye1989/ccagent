@@ -5,6 +5,8 @@ import path from "node:path";
 import { createServer } from "node:http";
 import { spawn, execFileSync } from "node:child_process";
 import { startWhiteboardAIFixture } from "./helpers/whiteboardAIFixture.js";
+import { getProjectPathInfo } from "../context/memory/memdir.js";
+import { accountHome } from "../platform/account.js";
 
 const fixture = await startWhiteboardAIFixture();
 const { origin, workspace } = fixture;
@@ -27,6 +29,7 @@ type Snapshot = {
 type WebEvent = { type: string; execution?: Snapshot["execution"]; text?: string; reason?: string };
 type Selection = { workspace: string; activeSessionId: string | null; preservedBackgroundTasks: boolean };
 type Bootstrap = { workspace: string; activeTurn: string | null };
+type ProjectChats = { projects: Array<{ workspace: string; chats: Array<{ sessionId: string; firstPrompt: string }> }> };
 
 async function request(route: string, cookie: string, project?: string, body?: Record<string, unknown>) {
   return fetch(origin + route, {
@@ -167,6 +170,31 @@ try {
   assert.ok(initialBootstrap.every(item => item.workspace === workspace && item.activeTurn === null));
   assert.deepEqual((await json<{ activeWorkers: Array<{ workspace: string }> }>("/api/workspaces", owner)).activeWorkers.map(item => item.workspace), [workspace]);
   pass("simultaneous first project bootstrap requests share one opened worker");
+
+  const coldRepo = path.join(fixture.temp, "closed Git project"), coldSubfolder = path.join(coldRepo, "预算附件");
+  await fs.mkdir(path.join(coldRepo, ".git"), { recursive: true });
+  await fs.mkdir(coldSubfolder);
+  const coldProjectKey = (await getProjectPathInfo(coldRepo)).projectKey;
+  assert.equal((await getProjectPathInfo(coldSubfolder)).projectKey, coldProjectKey);
+  const listPath = path.join(accountHome(fixture.base, fixture.account.users[0]!.id), "projects", coldProjectKey);
+  await fs.mkdir(listPath, { recursive: true });
+  for (const [cwd, title, sessionId] of [
+    [coldRepo, "项目原始记录", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+    [coldSubfolder, "子文件夹记录", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"],
+  ] as const) {
+    const timestamp = new Date().toISOString();
+    await fs.writeFile(path.join(listPath, `${sessionId}.jsonl`), [
+      JSON.stringify({ type: "session_meta", sessionId, cwd, startedAt: timestamp, model: "whiteboard-fixture" }),
+      JSON.stringify({ type: "message", timestamp, role: "user", message: { role: "user", content: title } }),
+    ].join("\n") + "\n");
+  }
+  const directoryGroups = (await json<ProjectChats>("/api/workspaces/chats", owner, workspace)).projects;
+  assert.deepEqual(directoryGroups.find(group => group.workspace === coldRepo)?.chats.map(chat => chat.firstPrompt), ["项目原始记录"]);
+  assert.deepEqual(directoryGroups.find(group => group.workspace === coldSubfolder)?.chats.map(chat => chat.firstPrompt), ["子文件夹记录"]);
+  assert.ok(!(await json<ProjectChats>("/api/workspaces/chats", other, workspace)).projects.some(group => group.workspace === coldRepo || group.workspace === coldSubfolder));
+  assert.deepEqual((await json<{ activeWorkers: Array<{ workspace: string }> }>("/api/workspaces", owner)).activeWorkers.map(item => item.workspace), [workspace]);
+  pass("sidebar reads this account's archived conversations from the exact work folders without starting inactive workers");
+
   const first = await create(owner, workspace), sameProject = await create(owner, workspace);
   await send(first, owner, workspace, "HOLD_WEB_RESPONSE project A retains its process");
   const runningA = await waitFor(() => snapshot(first, owner, workspace), value => value.busy && Boolean(value.execution), "Project A did not start");
@@ -200,6 +228,8 @@ try {
   assert.ok(overview.recent.includes(workspace) && overview.recent.includes(await fs.realpath(secondWorkspace)));
   assert.deepEqual(overview.activeWorkers.map(item => [item.workspace, item.busy, item.activeSessionId, item.pending]).sort(),
     [[workspace, true, first, null], [await fs.realpath(secondWorkspace), true, second, null]].sort());
+  const sidebar = await json<ProjectChats>("/api/workspaces/chats", owner);
+  assert.ok(!sidebar.projects.some(group => group.chats.some(chat => [first, sameProject, second].includes(chat.sessionId))), "Temporary chats stay out of the project sidebar even while running");
   const unopened = await request("/api/bootstrap", owner, fixture.secondWorkspace);
   assert.equal(unopened.status, 409);
   assert.equal((await unopened.json() as { code: string }).code, "workspace_not_open");

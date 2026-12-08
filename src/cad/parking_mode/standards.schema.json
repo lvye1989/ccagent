@@ -1,0 +1,1362 @@
+{
+  "title": "CCAGENT parking_mode design standards",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "type": "number",
+      "const": 1
+    },
+    "rulesetVersion": {
+      "type": "string"
+    },
+    "asOf": {
+      "$ref": "#/$defs/__schema0"
+    },
+    "units": {
+      "type": "object",
+      "properties": {
+        "distance": {
+          "type": "string",
+          "const": "m"
+        },
+        "area": {
+          "type": "string",
+          "const": "m²"
+        },
+        "slopes": {
+          "type": "string",
+          "const": "%"
+        },
+        "ratios": {
+          "type": "string",
+          "const": "fraction"
+        },
+        "power": {
+          "type": "string",
+          "const": "kW"
+        }
+      },
+      "required": [
+        "distance",
+        "area",
+        "slopes",
+        "ratios",
+        "power"
+      ],
+      "additionalProperties": false
+    },
+    "sources": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "jurisdiction": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/__schema1"
+              },
+              {
+                "type": "string",
+                "const": "national"
+              },
+              {
+                "type": "string",
+                "const": "engineering"
+              }
+            ]
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "starts": {
+            "$ref": "#/$defs/__schema0"
+          },
+          "expires": {
+            "$ref": "#/$defs/__schema0"
+          },
+          "notes": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "jurisdiction",
+          "url"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "scenarios": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/__schema2"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "requiredInputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "refs": {
+            "$ref": "#/$defs/__schema3"
+          }
+        },
+        "required": [
+          "name",
+          "requiredInputs",
+          "refs"
+        ],
+        "additionalProperties": false
+      },
+      "required": [
+        "outdoor",
+        "indoor",
+        "underground"
+      ]
+    },
+    "vehicles": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/__schema6"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "length": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "width": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "height": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "clearHeight": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "wheelbase": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "frontOverhang": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "rearOverhang": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "frontTrack": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "turnRadiusMin": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "turnRadiusMax": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "clearanceSide": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "clearanceColumn": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "clearanceWallSide": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "clearanceEnd": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "clearanceParallelEnd": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "clearanceWallEnd": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "equivalents": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "refs": {
+            "$ref": "#/$defs/__schema3"
+          }
+        },
+        "required": [
+          "name",
+          "length",
+          "width",
+          "height",
+          "clearHeight",
+          "wheelbase",
+          "frontOverhang",
+          "rearOverhang",
+          "frontTrack",
+          "turnRadiusMin",
+          "turnRadiusMax",
+          "clearanceSide",
+          "clearanceColumn",
+          "clearanceWallSide",
+          "clearanceEnd",
+          "clearanceParallelEnd",
+          "clearanceWallEnd",
+          "equivalents",
+          "refs"
+        ],
+        "additionalProperties": false
+      },
+      "required": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ]
+    },
+    "layouts": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/__schema8"
+      }
+    },
+    "aisle": {
+      "type": "object",
+      "properties": {
+        "oneWay": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "twoWay": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "minIndoorInnerRadius": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "minSiteInnerRadius": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "sweepClearance": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "sweepWallClearance": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        },
+        "internalCurbFillets": {
+          "type": "object",
+          "properties": {
+            "scene": {
+              "type": "string",
+              "const": "outdoor"
+            },
+            "trialRadii": {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/__schema7"
+              }
+            },
+            "scope": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string"
+            },
+            "refs": {
+              "$ref": "#/$defs/__schema3"
+            }
+          },
+          "required": [
+            "scene",
+            "trialRadii",
+            "scope",
+            "method",
+            "refs"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "oneWay",
+        "twoWay",
+        "minIndoorInnerRadius",
+        "minSiteInnerRadius",
+        "sweepClearance",
+        "sweepWallClearance",
+        "refs",
+        "internalCurbFillets"
+      ],
+      "additionalProperties": false
+    },
+    "gates": {
+      "type": "object",
+      "properties": {
+        "publicOutdoor": {
+          "$ref": "#/$defs/__schema9"
+        },
+        "garage": {
+          "$ref": "#/$defs/__schema9"
+        },
+        "siteSmall": {
+          "$ref": "#/$defs/__schema9"
+        },
+        "siteHeavy": {
+          "$ref": "#/$defs/__schema9"
+        }
+      },
+      "required": [
+        "publicOutdoor",
+        "garage",
+        "siteSmall",
+        "siteHeavy"
+      ],
+      "additionalProperties": false
+    },
+    "ramp": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/__schema6"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "straightOneWay": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "straightTwoWay": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "curvedOneWay": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "curvedTwoWay": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "maxStraightSlope": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "maxCurvedSlope": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "minThresholdSlope": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "straightBufferLength": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "curvedBufferLength": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "curvedBufferRadius": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "straightBufferSlopeFactor": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1
+          },
+          "minCurvedInnerRadius": {
+            "type": "object",
+            "properties": {
+              "upTo90": {
+                "$ref": "#/$defs/__schema7"
+              },
+              "under180": {
+                "$ref": "#/$defs/__schema7"
+              },
+              "atLeast180": {
+                "$ref": "#/$defs/__schema7"
+              }
+            },
+            "required": [
+              "upTo90",
+              "under180",
+              "atLeast180"
+            ],
+            "additionalProperties": false
+          },
+          "refs": {
+            "$ref": "#/$defs/__schema3"
+          }
+        },
+        "required": [
+          "straightOneWay",
+          "straightTwoWay",
+          "curvedOneWay",
+          "curvedTwoWay",
+          "maxStraightSlope",
+          "maxCurvedSlope",
+          "minThresholdSlope",
+          "straightBufferLength",
+          "curvedBufferLength",
+          "curvedBufferRadius",
+          "straightBufferSlopeFactor",
+          "refs"
+        ],
+        "additionalProperties": false
+      },
+      "required": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ]
+    },
+    "slopes": {
+      "type": "object",
+      "properties": {
+        "outdoor": {
+          "$ref": "#/$defs/__schema10"
+        },
+        "garageDrainage": {
+          "$ref": "#/$defs/__schema10"
+        },
+        "accessible": {
+          "$ref": "#/$defs/__schema10"
+        },
+        "garagePlaza": {
+          "$ref": "#/$defs/__schema10"
+        }
+      },
+      "required": [
+        "outdoor",
+        "garageDrainage",
+        "accessible",
+        "garagePlaza"
+      ],
+      "additionalProperties": false
+    },
+    "accessibility": {
+      "type": "object",
+      "properties": {
+        "minimum": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "threshold": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "civicRatio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "sideAisleWidth": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "maxSlope": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "dropOffWidth": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "dropOffLength": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "minimum",
+        "threshold",
+        "ratio",
+        "civicRatio",
+        "sideAisleWidth",
+        "maxSlope",
+        "dropOffWidth",
+        "dropOffLength",
+        "refs"
+      ],
+      "additionalProperties": false
+    },
+    "greenery": {
+      "type": "object",
+      "properties": {
+        "minWidth": {
+          "type": "number",
+          "minimum": 0
+        },
+        "defaultWidth": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "treeCanopyRecommended": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "perimeterBelt": {
+          "type": "object",
+          "properties": {
+            "scene": {
+              "type": "string",
+              "const": "outdoor"
+            },
+            "method": {
+              "type": "string"
+            },
+            "drawingLayer": {
+              "type": "string",
+              "const": "GREEN_BELT"
+            }
+          },
+          "required": [
+            "scene",
+            "method",
+            "drawingLayer"
+          ],
+          "additionalProperties": false
+        },
+        "treeClearHeight": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/__schema6"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "required": [
+            "micro",
+            "small",
+            "light",
+            "mediumBus",
+            "mediumTruck",
+            "largeBus",
+            "largeTruck"
+          ]
+        },
+        "forms": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "suggestedWidth": {
+                "$ref": "#/$defs/__schema7"
+              },
+              "suggestedLength": {
+                "$ref": "#/$defs/__schema7"
+              },
+              "refs": {
+                "$ref": "#/$defs/__schema3"
+              }
+            },
+            "required": [
+              "id",
+              "suggestedWidth",
+              "refs"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "minWidth",
+        "defaultWidth",
+        "treeCanopyRecommended",
+        "perimeterBelt",
+        "treeClearHeight",
+        "forms",
+        "refs"
+      ],
+      "additionalProperties": false
+    },
+    "shanghaiSlopes": {
+      "type": "object",
+      "properties": {
+        "outdoor": {
+          "$ref": "#/$defs/__schema10"
+        },
+        "indoor": {
+          "$ref": "#/$defs/__schema10"
+        }
+      },
+      "required": [
+        "outdoor",
+        "indoor"
+      ],
+      "additionalProperties": false
+    },
+    "beijingAttachedGreenery": {
+      "type": "object",
+      "properties": {
+        "separatingStripWidthStrictlyAbove": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "separatingStripWidthStrictlyAbove",
+        "refs"
+      ],
+      "additionalProperties": false
+    },
+    "parkPlantingPit": {
+      "type": "object",
+      "properties": {
+        "widthStrictlyAbove": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "shadedRatioRecommended": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "widthStrictlyAbove",
+        "shadedRatioRecommended",
+        "refs"
+      ],
+      "additionalProperties": false
+    },
+    "turnarounds": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "names": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/__schema11"
+            }
+          },
+          "width": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "length": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "appliesBeyondLength": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "reversing": {
+            "type": "boolean"
+          },
+          "method": {
+            "type": "string",
+            "enum": [
+              "sweptPath",
+              "fireGuideline"
+            ]
+          },
+          "refs": {
+            "$ref": "#/$defs/__schema3"
+          }
+        },
+        "required": [
+          "id",
+          "names",
+          "reversing",
+          "method",
+          "refs"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "chargingFacility": {
+      "type": "object",
+      "properties": {
+        "vehicleClearance": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "operatingDepth": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "operatingDepthKind": {
+          "$ref": "#/$defs/__schema5"
+        },
+        "installation": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "end",
+              "side",
+              "wall",
+              "floor"
+            ]
+          }
+        },
+        "recommendedFastKw": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "indoorMaxBasement": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "exclusiveMaximum": 0
+        },
+        "indoorFireUnitMaxArea": {
+          "type": "object",
+          "properties": {
+            "singleLevel": {
+              "$ref": "#/$defs/__schema7"
+            },
+            "multiLevel": {
+              "$ref": "#/$defs/__schema7"
+            },
+            "undergroundOrHighRise": {
+              "$ref": "#/$defs/__schema7"
+            }
+          },
+          "required": [
+            "singleLevel",
+            "multiLevel",
+            "undergroundOrHighRise"
+          ],
+          "additionalProperties": false
+        },
+        "recommendedTechnology": {
+          "type": "object",
+          "properties": {
+            "homeAndWork": {
+              "type": "string",
+              "const": "AC"
+            },
+            "publicShortStay": {
+              "type": "string",
+              "const": "DC"
+            }
+          },
+          "required": [
+            "homeAndWork",
+            "publicShortStay"
+          ],
+          "additionalProperties": false
+        },
+        "retrofitPlanning": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "vehicleClearance",
+        "operatingDepth",
+        "operatingDepthKind",
+        "installation",
+        "indoorMaxBasement",
+        "indoorFireUnitMaxArea",
+        "recommendedTechnology",
+        "retrofitPlanning",
+        "refs"
+      ],
+      "additionalProperties": false
+    },
+    "chargingPolicies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "places": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/__schema1"
+            }
+          },
+          "scenes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/__schema2"
+            }
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "new",
+                "retrofit",
+                "existing"
+              ]
+            }
+          },
+          "uses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/__schema12"
+            }
+          },
+          "housing": {
+            "type": "string",
+            "enum": [
+              "commercial",
+              "saleSubsidized",
+              "otherSubsidized"
+            ]
+          },
+          "directBuild": {
+            "type": "boolean"
+          },
+          "regionClass": {
+            "anyOf": [
+              {
+                "type": "number",
+                "const": 1
+              },
+              {
+                "type": "number",
+                "const": 2
+              },
+              {
+                "type": "number",
+                "const": 3
+              }
+            ]
+          },
+          "largePublicBuilding": {
+            "type": "boolean"
+          },
+          "metric": {
+            "type": "string",
+            "enum": [
+              "coverage",
+              "installed",
+              "directBuild",
+              "functional",
+              "fast",
+              "electricalCapacity",
+              "meterBox",
+              "dedicated"
+            ]
+          },
+          "fraction": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "denominator": {
+            "type": "string",
+            "enum": [
+              "total",
+              "fixedResidential",
+              "aboveB3",
+              "activeCharging",
+              "smallPassenger",
+              "visitorOutdoor",
+              "nonCivilDefense",
+              "civilDefense"
+            ]
+          },
+          "rounding": {
+            "type": "string",
+            "enum": [
+              "up",
+              "beijingSuggested"
+            ]
+          },
+          "maximumFraction": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1
+          },
+          "alternativeCountCap": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "powerFactorKw": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "minimumPerBayKw": {
+            "$ref": "#/$defs/__schema7"
+          },
+          "notes": {
+            "type": "string"
+          },
+          "refs": {
+            "$ref": "#/$defs/__schema3"
+          }
+        },
+        "required": [
+          "id",
+          "metric",
+          "fraction",
+          "denominator",
+          "rounding",
+          "refs"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "engineeringReview": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/__schema13"
+      }
+    }
+  },
+  "required": [
+    "$schema",
+    "schemaVersion",
+    "rulesetVersion",
+    "asOf",
+    "units",
+    "sources",
+    "scenarios",
+    "vehicles",
+    "layouts",
+    "aisle",
+    "gates",
+    "ramp",
+    "slopes",
+    "accessibility",
+    "greenery",
+    "shanghaiSlopes",
+    "beijingAttachedGreenery",
+    "parkPlantingPit",
+    "turnarounds",
+    "chargingFacility",
+    "chargingPolicies",
+    "engineeringReview"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "__schema0": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "__schema1": {
+      "type": "string",
+      "enum": [
+        "beijing",
+        "shanghai",
+        "shenzhen",
+        "hangzhou",
+        "nanjing"
+      ]
+    },
+    "__schema2": {
+      "type": "string",
+      "enum": [
+        "outdoor",
+        "indoor",
+        "underground"
+      ]
+    },
+    "__schema3": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/__schema4"
+      }
+    },
+    "__schema4": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "clause": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/__schema5"
+        }
+      },
+      "required": [
+        "source",
+        "clause",
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "__schema5": {
+      "type": "string",
+      "enum": [
+        "minimum",
+        "maximum",
+        "recommendation",
+        "derived",
+        "example",
+        "definition",
+        "requirement"
+      ]
+    },
+    "__schema6": {
+      "type": "string",
+      "enum": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ]
+    },
+    "__schema7": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "__schema8": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "angle": {
+          "anyOf": [
+            {
+              "type": "number",
+              "const": 0
+            },
+            {
+              "type": "number",
+              "const": 30
+            },
+            {
+              "type": "number",
+              "const": 45
+            },
+            {
+              "type": "number",
+              "const": 60
+            },
+            {
+              "type": "number",
+              "const": 90
+            }
+          ]
+        },
+        "loading": {
+          "type": "string",
+          "enum": [
+            "single",
+            "double",
+            "staggered",
+            "herringbone",
+            "through"
+          ]
+        },
+        "entry": {
+          "type": "string",
+          "enum": [
+            "forward",
+            "reverse",
+            "through"
+          ]
+        },
+        "oneWay": {
+          "type": "boolean"
+        },
+        "positioning": {
+          "type": "string",
+          "enum": [
+            "rows",
+            "columns",
+            "edge",
+            "zoned",
+            "existing"
+          ]
+        },
+        "vehicleClasses": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema6"
+          }
+        },
+        "requiredInputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "smallCar": {
+          "type": "object",
+          "properties": {
+            "pitch": {
+              "$ref": "#/$defs/__schema7"
+            },
+            "depthAdjacent": {
+              "$ref": "#/$defs/__schema7"
+            },
+            "depthWall": {
+              "$ref": "#/$defs/__schema7"
+            },
+            "aisleWidth": {
+              "$ref": "#/$defs/__schema7"
+            }
+          },
+          "required": [
+            "pitch",
+            "depthAdjacent",
+            "depthWall",
+            "aisleWidth"
+          ],
+          "additionalProperties": false
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "angle",
+        "loading",
+        "entry",
+        "oneWay",
+        "positioning",
+        "vehicleClasses",
+        "requiredInputs",
+        "refs"
+      ],
+      "additionalProperties": false
+    },
+    "__schema9": {
+      "type": "object",
+      "properties": {
+        "oneWay": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "twoWay": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "recommendedSeparation": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "minimumCount": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "singleGateBelow": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "oneWay",
+        "twoWay",
+        "refs"
+      ],
+      "additionalProperties": false
+    },
+    "__schema10": {
+      "type": "object",
+      "properties": {
+        "min": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max": {
+          "$ref": "#/$defs/__schema7"
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "min",
+        "refs"
+      ],
+      "additionalProperties": false
+    },
+    "__schema11": {
+      "type": "string"
+    },
+    "__schema12": {
+      "type": "string",
+      "enum": [
+        "public",
+        "residential",
+        "office",
+        "school",
+        "hospital",
+        "commercial",
+        "cultural",
+        "sports",
+        "transport",
+        "fleet",
+        "park",
+        "highwayService",
+        "residentialVisitor",
+        "plaza",
+        "roadside"
+      ]
+    },
+    "__schema13": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$"
+        },
+        "title": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "check": {
+          "type": "string"
+        },
+        "strength": {
+          "type": "string",
+          "enum": [
+            "mandatoryCode",
+            "standardRequirement",
+            "recommendation",
+            "designReview"
+          ]
+        },
+        "scenes": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema2"
+          }
+        },
+        "uses": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema12"
+          }
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "metric": {
+                "type": "string"
+              },
+              "op": {
+                "type": "string",
+                "enum": [
+                  "gt",
+                  "gte",
+                  "lt",
+                  "lte"
+                ]
+              },
+              "value": {
+                "type": "number",
+                "minimum": 0
+              },
+              "unit": {
+                "type": "string",
+                "enum": [
+                  "m",
+                  "%",
+                  "fraction",
+                  "spaces"
+                ]
+              },
+              "when": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "metric",
+              "op",
+              "value",
+              "unit",
+              "when"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "inputs": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/__schema14"
+          }
+        },
+        "refs": {
+          "$ref": "#/$defs/__schema3"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "scope",
+        "check",
+        "strength",
+        "inputs",
+        "refs"
+      ],
+      "additionalProperties": false
+    },
+    "__schema14": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

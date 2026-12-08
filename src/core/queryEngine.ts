@@ -4,6 +4,7 @@ import { inPlatformTask } from "../platform/taskScope.js";
 import { createTaskScratch, inTaskScratch, type TaskScratch } from "../utils/toolTemp.js";
 import { closePresentationReviews, idlePresentationReviews } from "../services/powerpoint/review.js";
 import { mentionsPresentation, presentationTools } from "../context/powerpoint.js";
+import type { LiveTurnInput } from "./liveTurn.js";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
 import {
   query,
@@ -32,7 +33,7 @@ import { fileHistoryMakeSnapshot } from "../session/fileHistory.js";
 import { getToolsApiParams } from "../tools/index.js";
 import { buildUserMessageContent } from "./attachImages.js";
 import { prepareOfficialImageReferences } from "../services/vision/officialImageReferences.js";
-import { effectiveModelHandle, envMain } from "../services/localModelServices.js";
+import { effectiveModelHandle, envDeepSeek, envMain } from "../services/localModelServices.js";
 import { readServiceConfiguration } from "../platform/serviceState.js";
 import { toolToApiParam, type ToolContext } from "../tools/Tool.js";
 import type { Usage } from "../types/message.js";
@@ -236,10 +237,11 @@ export class QueryEngine {
   }
 
   /** Switch the active model for this session after the caller validates a profile. */
-  selectSessionModel(model: string): void {
+  selectSessionModel(model: string, applyToCurrentTurn = false): void {
     const handle = model.trim();
     if (!handle) throw new Error("Model handle is required");
     this.sessionModelOverride = handle;
+    if (applyToCurrentTurn) this.turnModelOverride = null;
     resetAutoCompactFailures(this.autoCompactState);
   }
 
@@ -346,8 +348,8 @@ export class QueryEngine {
     this.toolContext.sessionInstructions = instructions;
   }
 
-  submitMessage(input: string, queueMs = 0): AsyncGenerator<QueryEngineEvent, { handled: boolean; reason?: LoopTerminationReason }> {
-    const run = inPlatformTask(this.toolContext.sessionId, this.submitMessageInTask(input));
+  submitMessage(input: string, queueMs = 0, liveTurn?: LiveTurnInput): AsyncGenerator<QueryEngineEvent, { handled: boolean; reason?: LoopTerminationReason }> {
+    const run = inPlatformTask(this.toolContext.sessionId, this.submitMessageInTask(input, liveTurn));
     if (!isTimedTurn(input)) return run;
     this.timings = { queueMs, modelMs: 0, toolsMs: 0, summaryMs: 0 };
     return withTurnTimings(this.timings, run);
@@ -355,6 +357,7 @@ export class QueryEngine {
 
   private async *submitMessageInTask(
     input: string,
+    liveTurn?: LiveTurnInput,
   ): AsyncGenerator<QueryEngineEvent, { handled: boolean; reason?: LoopTerminationReason }> {
     await requirePlatformScope(0);
     const trimmed = input.trim();
@@ -393,7 +396,7 @@ export class QueryEngine {
         };
         this.messages = [...this.messages, markerMessage];
         yield { type: "messages_updated", messages: [...this.messages] };
-        return yield* this.submitInternal(promptExpansion.bodyText, trimmed);
+        return yield* this.submitInternal(promptExpansion.bodyText, trimmed, liveTurn);
       }
 
       // Stage 23: user-defined slash command (`/review [args]`). Resolved
@@ -412,7 +415,7 @@ export class QueryEngine {
         };
         this.messages = [...this.messages, markerMessage];
         yield { type: "messages_updated", messages: [...this.messages] };
-        return yield* this.submitInternal(userExpansion.bodyText, trimmed);
+        return yield* this.submitInternal(userExpansion.bodyText, trimmed, liveTurn);
       }
 
       // User-invoked skill: `/skill-name [args]`. Resolve the skill against
@@ -458,12 +461,12 @@ export class QueryEngine {
         };
         this.messages = [...this.messages, markerMessage];
         yield { type: "messages_updated", messages: [...this.messages] };
-        return yield* this.submitInternal(skillExpansion.bodyText, trimmed);
+        return yield* this.submitInternal(skillExpansion.bodyText, trimmed, liveTurn);
       }
       return yield* this.handleCommand(trimmed);
     }
 
-    return yield* this.submitInternal(trimmed, trimmed);
+    return yield* this.submitInternal(trimmed, trimmed, liveTurn);
   }
 
   /**
@@ -586,30 +589,31 @@ export class QueryEngine {
   private async *submitInternal(
     trimmed: string,
     rawDirectUserText?: string,
+    liveTurn?: LiveTurnInput,
   ): AsyncGenerator<QueryEngineEvent, { handled: boolean; reason?: LoopTerminationReason }> {
     if (this.toolContext.abortSignal?.aborted) return { handled: true, reason: "aborted" };
     // Stop must cover the whole turn, including pre-model hooks and backups.
     const abortController = new AbortController();
     this.abortController = abortController;
-    const abortSignal = this.toolContext.abortSignal
-      ? AbortSignal.any([abortController.signal, this.toolContext.abortSignal])
-      : abortController.signal;
+    const signals = [abortController.signal, this.toolContext.abortSignal, liveTurn?.stopSignal].filter((signal): signal is AbortSignal => !!signal);
+    const abortSignal = signals.length === 1 ? abortController.signal : AbortSignal.any(signals);
     let work = this.retainedWork;
     this.retainedWork = undefined;
     try {
+      abortSignal.throwIfAborted();
       if (!work) {
         try {
           work = { scratch: await createTaskScratch(this.toolContext.cwd), exports: new Set<string>() };
         } catch {
           abortSignal.throwIfAborted();
           yield { type: "notice", tone: "info", title: "过程文件清理不可用", body: "未能创建任务专用临时目录，本轮将继续执行。" };
-          const { handled, reason } = yield* this.runModelTurn(trimmed, rawDirectUserText, abortSignal, new Set());
+          const { handled, reason } = yield* this.runModelTurn(trimmed, rawDirectUserText, abortSignal, new Set(), liveTurn);
           return { handled, reason };
         }
       }
       abortSignal.throwIfAborted();
       const { deliveredText, ...outcome } = yield* inTaskScratch(work.scratch,
-        this.runModelTurn(trimmed, rawDirectUserText, abortSignal, work.exports));
+        this.runModelTurn(trimmed, rawDirectUserText, abortSignal, work.exports, liveTurn));
       if (outcome.reason === "completed" && deliveredText !== undefined && (deliveredText.length > 0 || work.exports.size > 0) &&
           !abortSignal.aborted && !work.scratch.inUse &&
           !pendingNotificationCount(notificationScopeForContext(this.toolContext))) {
@@ -640,6 +644,7 @@ export class QueryEngine {
 
   private async *runModelTurn(
     trimmed: string, rawDirectUserText: string | undefined, abortSignal: AbortSignal, exportedFiles: Set<string>,
+    liveTurn?: LiveTurnInput,
   ): AsyncGenerator<QueryEngineEvent, { handled: boolean; reason?: LoopTerminationReason; deliveredText?: string }> {
     const turnExecutionContext: ToolContext = { ...this.toolContext, executionScope: this.toolContext.executionScope ?? {
       turnId: randomUUID(), step: 0, agentSessionId: this.toolContext.sessionId,
@@ -746,7 +751,7 @@ export class QueryEngine {
       }
       const presentationTask = mentionsPresentation(promptToSubmit) || mentionsPresentation(this.messages);
       const activeContextWindow = await this.getActiveContextWindow();
-      const previewSystemParts = await buildSystemPrompt({
+      const turnSystemOptions = {
         cwd: this.toolContext.cwd,
         userQuery: promptToSubmit,
         presentationTask,
@@ -754,8 +759,8 @@ export class QueryEngine {
         additionalInstructions: this.toolContext.sessionInstructions,
         agentTeamsAllowed: this.toolContext.agentTeamsAllowed,
         applicationProtection: this.toolContext.applicationProtection,
-        contextWindow: activeContextWindow,
-      });
+      };
+      const previewSystemParts = await buildSystemPrompt({ ...turnSystemOptions, contextWindow: activeContextWindow });
       const previewSystemPrompt = renderSystemPrompt(previewSystemParts);
       const visibleTools = presentationTools(this.getActiveTools(), this.toolContext.scopedTools !== undefined || presentationTask);
       const onDemandTools = deferMcpToolDefinitions(visibleTools, this.messages);
@@ -902,7 +907,8 @@ export class QueryEngine {
           // for this turn only. Explicit `/model` or command-level overrides
           // remain authoritative. The vision model extracts evidence; native
           // tools and Jev still own validation and execution.
-          if (this.getActiveModel() !== envMain && !this.getActiveModel().startsWith("ccagent:") && !this.sessionModelOverride && !this.turnModelOverride) {
+          const activeModel = this.getActiveModel();
+          if (activeModel !== envMain && activeModel !== envDeepSeek && !activeModel.startsWith("ccagent:") && !this.sessionModelOverride && !this.turnModelOverride) {
             const visionModel = await resolveModelRole(
               ["image", "multimodal", "vision"],
               this.toolContext.cwd,
@@ -933,13 +939,19 @@ export class QueryEngine {
         yield { type: "messages_updated", messages: [...this.messages] };
       }
       abortSignal.throwIfAborted();
-      const configuration = this.getActiveModel().startsWith("ccagent:") ? await readServiceConfiguration() : null;
-      const officialRoute = configuration?.routes.find(route => "ccagent:" + route.id === this.getActiveModel());
-      const activeProfile = officialRoute?.upstreamModel ? undefined
-        : await resolveProfile(this.getActiveModel(), this.toolContext.cwd).catch(() => undefined);
-      const conversationMainModel = officialRoute?.upstreamModel || activeProfile?.officialUpstreamModel || activeProfile?.model;
-      const systemParts = [...previewSystemParts, formatMainModelIdentity(conversationMainModel)];
-      const systemPrompt = renderSystemPrompt(systemParts);
+      const configureModel = async (model: string) => {
+        const configuration = model.startsWith("ccagent:") ? await readServiceConfiguration() : null;
+        const officialRoute = configuration?.routes.find(route => "ccagent:" + route.id === model);
+        const profile = await resolveProfile(model, this.toolContext.cwd).catch(() => undefined);
+        const conversationMainModel = officialRoute?.upstreamModel || profile?.officialUpstreamModel || profile?.model;
+        const contextWindow = getContextWindowForModel(profile?.model ?? model, profile?.contextWindow);
+        const parts = contextWindow === activeContextWindow ? previewSystemParts
+          : await buildSystemPrompt({ ...turnSystemOptions, contextWindow });
+        return { contextWindow, conversationMainModel, officialVisionOnly: officialRoute?.limits.maxImages === 0,
+          systemPrompt: renderSystemPrompt([...parts, formatMainModelIdentity(conversationMainModel)]) };
+      };
+      const model = this.getActiveModel();
+      const { contextWindow, conversationMainModel, officialVisionOnly, systemPrompt } = await configureModel(model);
       const deliverFile = turnExecutionContext.onModelExport;
       const enrichedToolContext: ToolContext = {
         ...turnExecutionContext,
@@ -948,7 +960,7 @@ export class QueryEngine {
           exportedFiles.add(filePath);
         } }),
         abortSignal,
-        officialVisionOnly: officialRoute?.limits.maxImages === 0,
+        officialVisionOnly,
         conversationMainModel,
         setPermissionMode: (mode: string) => this.setPermissionMode(mode as PermissionMode),
         getPermissionMode: () => this.currentPermissionMode,
@@ -960,7 +972,7 @@ export class QueryEngine {
         permissionSettings: this.permissionSettings,
         sessionPermissionRules: this.sessionPermissionRules,
         onPermissionRequest: this.onPermissionRequest,
-        defaultModel: this.getActiveModel(),
+        defaultModel: model,
         // Stage 26: the active turn id, so the loop can back up files
         // (fileHistoryTrackEdit) before Edit/Write run.
         messageId: this.currentMessageId ?? undefined,
@@ -994,8 +1006,25 @@ export class QueryEngine {
         ...(rawDirectUserText ? { directUserTurnText: rawDirectUserText } : {}),
         systemPrompt,
         getTools: () => this.getActiveTools(),
-        model: this.getActiveModel(),
-        contextWindow: activeContextWindow,
+        model,
+        contextWindow,
+        ...(liveTurn ? { liveTurn: {
+          input: liveTurn,
+          getModel: () => this.getActiveModel(),
+          configureModel,
+          preparePrompt: async (prompt: string) => {
+            const outcome = await runUserPromptSubmitHooks({ prompt, cwd: this.toolContext.cwd, signal: abortSignal });
+            abortSignal.throwIfAborted();
+            if (outcome.blockingError) return { notices: [{ message: `追加消息被 UserPromptSubmit 钩子阻止：${outcome.blockingError}`, isError: true }] };
+            const text = outcome.additionalContext ? `[user-context]\n${outcome.additionalContext}\n\n${prompt}` : prompt;
+            const built = await buildUserMessageContent(text, this.toolContext.cwd);
+            abortSignal.throwIfAborted();
+            return { message: { role: "user" as const, content: built.content as MessageParam["content"] }, notices: [
+              ...built.errors.map(message => ({ message, isError: true })),
+              ...(outcome.systemMessage ? [{ message: `[UserPromptSubmit hook] ${outcome.systemMessage}` }] : []),
+            ] };
+          },
+        } } : {}),
         abortSignal,
         toolContext: enrichedToolContext,
         permissionMode: this.currentPermissionMode,
@@ -1021,7 +1050,7 @@ export class QueryEngine {
           this.usageAnchorIndex = value.lastCallUsageAnchorIndex;
           this.lastCallSystemPromptTokens = value.lastCallSystemPromptTokens;
           this.lastCallToolDefinitionTokens = value.lastCallToolDefinitionTokens;
-          this.lastCallModel = this.getActiveModel();
+          this.lastCallModel = value.lastCallModel;
           yield { type: "messages_updated", messages: [...this.messages] };
           yield {
             type: "usage_updated",
@@ -1044,6 +1073,7 @@ export class QueryEngine {
           continue;
         }
 
+        if (value.type === "user_steering") this.messages = [...this.messages, value.message];
         yield value;
 
         switch (value.type) {
@@ -1056,11 +1086,15 @@ export class QueryEngine {
             this.messages = [...this.messages, value.message];
             yield { type: "messages_updated", messages: [...this.messages] };
             break;
+          case "user_steering":
+            yield { type: "messages_updated", messages: [...this.messages] };
+            break;
           default:
             break;
         }
       }
     } finally {
+      if (liveTurn) liveTurn.accepting = false;
       if (!loopStarted) await recordExecution(turnExecutionContext, { phase: "turn_end",
         status: abortSignal.aborted ? "aborted" : "stopped_before_request", durationMs: Date.now() - turnPreparingAt, timings: currentTurnTimings() });
     }

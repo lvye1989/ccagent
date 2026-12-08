@@ -37,6 +37,8 @@ export interface UserQuestion {
 
 export interface UserQuestionRequest {
   questions: UserQuestion[];
+  /** CAD uses the same interaction queue with a typed, canvas-aware inline form. */
+  parking?: import("../cad/parking_mode/questions.js").ParkingQuestionCardRequest;
 }
 
 export interface UserQuestionResponse {
@@ -53,6 +55,9 @@ export interface UserQuestionResponse {
 export interface ToolContext {
   /** Current working directory */
   cwd: string;
+  controlCadcraft?: (operation: import("./cadcraftTools.js").CadcraftOperation, turnId?: string, signal?: AbortSignal) => Promise<unknown>;
+  /** Most recent parking card result from this chat's tool history. */
+  getParkingConfirmation?: () => import("../cad/parking_mode/protocol.js").ParkingOptions | undefined;
   /** Entrypoint-owned durable audit writer, inherited by child agents. */
   recordExecutionEvent?: ExecutionRecorder;
   /** Current turn/request identity, refreshed by the shared agent loop. */

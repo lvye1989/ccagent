@@ -16,13 +16,12 @@ import {
   completeBashProgress,
   startBashProgress,
 } from "../state/bashProgressStore.js";
-import { readMergedEnv } from "../utils/settings.js";
 import {
   BoundedTextBuffer,
   terminateProcessTree,
   validateCommandTimeout,
 } from "../utils/subprocess.js";
-import { prepareToolTempEnvironment } from "../utils/toolTemp.js";
+import { prepareShellEnvironment } from "../utils/shellEnvironment.js";
 
 interface BashInput {
   command: string;
@@ -180,21 +179,9 @@ export const bashTool: Tool = {
     const progressId = context.toolUseId;
     if (progressId) startBashProgress(progressId, timeoutMs);
 
-    // Inject the merged `env` setting (trusted sources only) on top of the
-    // process environment. Lets users/projects export vars (PATH additions,
-    // tokens, etc.) into every command without a wrapper script. Untrusted
-    // project/local env is dropped by readMergedEnv's trust gate. A bad read
-    // must not block execution, so we degrade to the bare process env.
-    let settingsEnv: Record<string, string> = {};
+    let environment: NodeJS.ProcessEnv;
     try {
-      settingsEnv = await readMergedEnv(context.cwd);
-    } catch {
-      settingsEnv = {};
-    }
-
-    let toolTempEnv: Record<string, string>;
-    try {
-      toolTempEnv = await prepareToolTempEnvironment();
+      environment = await prepareShellEnvironment(context.cwd);
     } catch (error) {
       if (progressId) completeBashProgress(progressId);
       return {
@@ -206,7 +193,7 @@ export const bashTool: Tool = {
     return await new Promise<ToolResult>((resolve) => {
       const child = spawn(resolveBashExecutable(), ["-lc", executedCommand], {
         cwd: context.cwd,
-        env: { ...process.env, ...settingsEnv, ...toolTempEnv },
+        env: environment,
         windowsHide: true,
       });
 

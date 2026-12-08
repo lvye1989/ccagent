@@ -85,13 +85,15 @@ export interface FileHistorySnapshotRecord {
 
 export type TranscriptEntry =
   | { type: "session_meta"; sessionId: string; cwd: string; startedAt: string; model: string }
-  | { type: "message"; timestamp: string; role: "user" | "assistant"; message: MessageParam; messageId?: string; executionScope?: ExecutionScope }
+  | { type: "message"; timestamp: string; role: "user" | "assistant"; message: MessageParam; messageId?: string; executionScope?: ExecutionScope; steeringId?: string }
+  | { type: "steering_queue"; timestamp: string; prompt: { id: string; text: string } }
+  | { type: "steering_consumed"; timestamp: string; ids: string[] }
   | { type: "tool_event"; timestamp: string; name: string; phase: "start" | "done"; resultLength?: number; isError?: boolean }
   | { type: "usage"; timestamp: string; turn: Usage; total: Usage }
   | { type: "model_change"; timestamp: string; model: string }
   | { type: "system"; timestamp: string; level: "info" | "error"; message: string }
   | { type: "compaction"; timestamp: string; trigger: "auto" | "manual" }
-  | { type: "compaction_snapshot"; timestamp: string; trigger: "auto" | "manual"; messages: MessageParam[]; checksum: string }
+  | { type: "compaction_snapshot"; timestamp: string; trigger: "auto" | "manual"; messages: MessageParam[]; checksum: string; steeringIndexes?: number[] }
   | { type: "execution"; event: ExecutionEvent }
   | { type: "file_history_snapshot"; timestamp: string; snapshot: FileHistorySnapshotRecord };
 
@@ -99,6 +101,8 @@ export interface RestoredSession {
   summary: SessionSummary;
   lastTurn: TurnOutcome;
   messages: MessageParam[];
+  steeringMessages: WeakSet<MessageParam>;
+  draftSteering: Array<{ id: string; text: string }>;
   /** Reconstructed file-history snapshots (chronological), if any. */
   fileHistorySnapshots: FileHistorySnapshotRecord[];
   /** Tools with no durable result are shown as unknown; they are never replayed. */
@@ -140,8 +144,11 @@ function parseJsonLine(line: string): TranscriptEntry | null {
       if (typeof parsed.timestamp === "string" && (parsed.trigger === "auto" || parsed.trigger === "manual")
         && Array.isArray(parsed.messages) && parsed.messages.every(isMessageParam)
         && parsed.checksum === executionHash(parsed.messages)) {
+        const messages = parsed.messages;
+        const steeringIndexes = Array.isArray(parsed.steeringIndexes) ? parsed.steeringIndexes.filter((index): index is number =>
+          typeof index === "number" && Number.isSafeInteger(index) && index >= 0 && messages[index]?.role === "user") : [];
         return { type: "compaction_snapshot", timestamp: parsed.timestamp, trigger: parsed.trigger,
-          messages: parsed.messages, checksum: parsed.checksum as string };
+          messages, checksum: parsed.checksum as string, ...(steeringIndexes.length ? { steeringIndexes } : {}) };
       }
       return null;
     }
@@ -179,10 +186,22 @@ function parseJsonLine(line: string): TranscriptEntry | null {
           // (file history) have no per-message id. Snapshots bind to this
           // id, so resume relies on it being preserved when present.
           ...(typeof parsed.messageId === "string" ? { messageId: parsed.messageId } : {}),
+          ...(typeof parsed.steeringId === "string" ? { steeringId: parsed.steeringId } : {}),
           ...(parsed.executionScope && typeof (parsed.executionScope as ExecutionScope).turnId === "string" ? { executionScope: parsed.executionScope as ExecutionScope } : {}),
         };
       }
       return null;
+    }
+
+    if (parsed.type === "steering_queue") {
+      const prompt = parsed.prompt as { id?: unknown; text?: unknown } | undefined;
+      return typeof parsed.timestamp === "string" && typeof prompt?.id === "string" && typeof prompt.text === "string"
+        ? { type: "steering_queue", timestamp: parsed.timestamp, prompt: { id: prompt.id, text: prompt.text } } : null;
+    }
+
+    if (parsed.type === "steering_consumed") {
+      return typeof parsed.timestamp === "string" && Array.isArray(parsed.ids) && parsed.ids.every((id: unknown) => typeof id === "string")
+        ? { type: "steering_consumed", timestamp: parsed.timestamp, ids: parsed.ids as string[] } : null;
     }
 
     if (parsed.type === "tool_event") {
@@ -291,7 +310,7 @@ function getLastUpdatedAt(entries: TranscriptEntry[], fallback: string): string 
  * `/resume` picker (mirrors source's per-session firstPrompt). XML command/skill
  * markers are stripped so a `/foo` invocation shows its text, not raw tags.
  */
-function extractFirstPrompt(messages: MessageParam[]): string {
+export function extractFirstPrompt(messages: MessageParam[]): string {
   const firstUser = messages.find((m) => m.role === "user");
   if (!firstUser) return "";
   const content = firstUser.content;
@@ -667,13 +686,26 @@ export async function restoreSession(cwd: string, sessionId?: string): Promise<R
 
   let messages: MessageParam[] = [];
   let messageScopes: Array<ExecutionScope | undefined> = [];
+  const steeringMessages = new WeakSet<MessageParam>();
+  const queuedSteering: RestoredSession["draftSteering"] = [];
+  const consumedSteering = new Set<string>();
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index]!;
-    if (entry.type === "compaction_snapshot") { messages = [...entry.messages]; messageScopes = entry.messages.map(() => undefined); }
+    if (entry.type === "compaction_snapshot") {
+      messages = [...entry.messages]; messageScopes = entry.messages.map(() => undefined);
+      for (const index of entry.steeringIndexes ?? []) steeringMessages.add(messages[index]!);
+    }
     // Legacy journals used multi-line checkpoints. A marker without any
     // complete following message is not a committed replacement history.
     else if (entry.type === "compaction" && entries[index + 1]?.type === "message") { messages = []; messageScopes = []; }
-    else if (entry.type === "message") { messages.push(entry.message); messageScopes.push(entry.executionScope); }
+    else if (entry.type === "message") {
+      messages.push(entry.message); messageScopes.push(entry.executionScope);
+      if (entry.steeringId) {
+        steeringMessages.add(entry.message);
+        consumedSteering.add(entry.steeringId);
+      }
+    } else if (entry.type === "steering_queue") queuedSteering.push(entry.prompt);
+    else if (entry.type === "steering_consumed") for (const id of entry.ids) consumedSteering.add(id);
   }
   const executionEvents = entries.filter((entry): entry is Extract<TranscriptEntry, { type: "execution" }> => entry.type === "execution").map(entry => entry.event);
   const recovered = recoverToolResults(messages, executionEvents, meta.sessionId, messageScopes);
@@ -698,7 +730,7 @@ export async function restoreSession(cwd: string, sessionId?: string): Promise<R
       fhMap.set(entry.snapshot.messageId, entry.snapshot);
     } else if (entry.type === "execution") {
       lastTurn = projectTurnEvent(lastTurn, entry.event, meta.sessionId);
-    } else if (entry.type === "message" && entry.role === "user" && typeof entry.message.content === "string") {
+    } else if (entry.type === "message" && entry.role === "user" && !entry.steeringId && typeof entry.message.content === "string") {
       // A crash can land between saving the user's next prompt and starting its engine turn.
       if (entry.executionScope?.agentSessionId === meta.sessionId && entry.executionScope.step === 0) {
         lastTurn = { turnId: entry.executionScope.turnId, reason: "incomplete" };
@@ -721,6 +753,8 @@ export async function restoreSession(cwd: string, sessionId?: string): Promise<R
       firstPrompt: extractFirstPrompt(messages),
     },
     messages,
+    steeringMessages,
+    draftSteering: queuedSteering.filter(prompt => !consumedSteering.has(prompt.id)),
     fileHistorySnapshots: [...fhMap.values()],
     unknownToolIds: [...new Set([...recovered.unknownToolIds, ...executionEvents.reduce(foldUnresolvedExecutions, [] as UnresolvedToolExecution[]).map(item => item.toolUseId)])],
   };
@@ -731,14 +765,16 @@ export async function appendCompactionSnapshot(
   sessionId: string,
   trigger: "auto" | "manual",
   messages: MessageParam[],
+  steeringMessages?: WeakSet<MessageParam>,
 ): Promise<void> {
   if (!persistenceEnabled) return;
   const paths = await getSessionPaths(cwd, sessionId);
   await ensureSessionDir(paths);
   // A checkpoint is one checksummed record. A torn write cannot publish its
   // boundary separately from its messages and hide the previous history.
+  const steeringIndexes = steeringMessages ? messages.flatMap((message, index) => steeringMessages.has(message) ? [index] : []) : [];
   await appendJournalEntries(paths, [{ type: "compaction_snapshot", timestamp: new Date().toISOString(),
-    trigger, messages, checksum: executionHash(messages) }]);
+    trigger, messages, checksum: executionHash(messages), ...(steeringIndexes.length ? { steeringIndexes } : {}) }]);
 }
 
 /**
@@ -815,6 +851,26 @@ export async function applySessionRetentionPolicy(cwd: string): Promise<{ period
 
 export async function listProjectSessions(cwd: string, limit = MAX_SESSIONS): Promise<SessionSummary[]> {
   const projectDir = (await getSessionPaths(cwd, "placeholder")).projectDir;
+  return listSessionsInDirectory(projectDir, limit);
+}
+
+export async function listAccountProjectSessions(accountDirectory: string): Promise<SessionSummary[]> {
+  const projectsRoot = path.join(accountDirectory, "projects");
+  const entries = await fs.readdir(projectsRoot, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const directories = entries.filter(entry => entry.isDirectory() && /-[a-f0-9]{16}$/.test(entry.name));
+  const sessions: SessionSummary[] = [];
+  for (let offset = 0; offset < directories.length; offset += 4) {
+    const results = await Promise.allSettled(directories.slice(offset, offset + 4).map(entry =>
+      listSessionsInDirectory(path.join(projectsRoot, entry.name), Infinity)));
+    for (const result of results) if (result.status === "fulfilled") sessions.push(...result.value);
+  }
+  return sessions;
+}
+
+async function listSessionsInDirectory(projectDir: string, limit: number): Promise<SessionSummary[]> {
   let entries: Dirent[];
 
   try {

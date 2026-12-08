@@ -19,6 +19,10 @@ const nodeChecksums = {
 };
 const architecture = process.arch;
 const policy = await releasePolicy(process.argv.slice(2), process.env);
+const releaseSubdir = process.argv.find(arg => arg.startsWith('--output-subdir='))?.slice('--output-subdir='.length);
+if (releaseSubdir !== undefined && (!policy.development || !/^[a-z0-9][a-z0-9-]{0,39}$/i.test(releaseSubdir))) {
+  throw new Error('--output-subdir requires a simple directory name and a development build');
+}
 if (process.platform !== 'win32' || !Object.hasOwn(nodeChecksums, architecture)) throw new Error('Desktop builds require native Windows x64 or ARM64.');
 if (!policy.development && architecture !== 'x64') throw new Error('The signed update manifest currently supports Windows x64. Use --unsigned-development for a local ARM64 installer.');
 const nodeSha256 = nodeChecksums[architecture];
@@ -70,9 +74,14 @@ if (!await fs.stat(path.join(nodeFolder, 'node.exe')).catch(() => null)) {
 }
 await resetStage(stage); await resetStage(backend);
 // Use the npm package's explicit resource list, never recursively copy the repo.
-const payload = ['plugin-api.mjs', 'dist/ccagent.js', 'dist/charts.js', ...pkg.files.filter(name => name.startsWith('web/') || name.startsWith('rhino/')), 'LICENSE', '.env.example'];
+const payload = ['plugin-api.mjs', 'dist/ccagent.js', 'dist/charts.js', 'dist/gis-ol.js', 'dist/gis-ol.css', 'dist/parking-worker.js', ...pkg.files.filter(name => /^(?:web|rhino|depthmapx|src\/cad\/parking_mode)\//.test(name)), 'LICENSE', '.env.example'];
 for (const relative of payload) await copy(relative);
 await fs.cp(path.join(root, 'dist', 'whiteboard'), path.join(backend, 'dist', 'whiteboard'), { recursive: true });
+await fs.access(path.join(root, 'dist', 'cadcraft', 'native', architecture, 'cadcraft-cli.exe'));
+await fs.cp(path.join(root, 'dist', 'cadcraft'), path.join(backend, 'dist', 'cadcraft'), { recursive: true });
+for (const entry of await fs.readdir(path.join(backend, 'dist', 'cadcraft'), { recursive: true, withFileTypes: true })) {
+  if (entry.isFile()) payload.push(path.relative(backend, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'));
+}
 await fs.cp(nodeFolder, path.join(backend, 'runtime'), { recursive: true, filter: source => !['install_tools.bat', 'node_etw_provider.man'].includes(path.basename(source)) });
 const runtime = JSON.parse(execFileSync(path.join(backend, 'runtime', 'node.exe'),
   ['-p', 'JSON.stringify({version:process.versions.node,architecture:process.arch})'], { windowsHide: true, encoding: 'utf8' }));
@@ -116,7 +125,7 @@ const artifactName = policy.development && architecture === 'arm64'
 const artifacts = await build({ projectDir: stage, targets: Platform.WINDOWS.createTarget(process.argv.includes('--dir') ? ['dir'] : ['nsis'], Arch[architecture]), config: {
   appId: 'pro.ccagent.desktop', productName: 'CCAGENT', copyright: 'CCAGENT contributors · MIT',
   forceCodeSigning: !policy.development,
-  directories: { output: path.join(output, 'release'), buildResources: assets },
+  directories: { output: path.join(output, 'release', releaseSubdir || ''), buildResources: assets },
   asar: true, npmRebuild: false, compression: 'normal', electronVersion: pkg.devDependencies.electron,
   asarUnpack: ['desktop/verified-installer.ps1'],
   electronFuses: { runAsNode: false, enableNodeOptionsEnvironmentVariable: false, enableNodeCliInspectArguments: false, enableEmbeddedAsarIntegrityValidation: true, onlyLoadAppFromAsar: true },

@@ -24,6 +24,9 @@
   <link rel="stylesheet" href="/whiteboard.css">
   <link rel="stylesheet" href="/whiteboard-ai.css">
   <link rel="stylesheet" href="/whiteboard-design.css">
+  <link rel="stylesheet" href="/cadcraft.css">
+  <link rel="stylesheet" href="/gis-ol.css">
+  <link rel="stylesheet" href="/gis.css">
   <script src="/app.js" type="module"></script>
   <script src="/account-menu.js" type="module"></script>
 </head>
@@ -41,6 +44,7 @@
       <button class="rail-button" data-view="whiteboard" title="画布 · Excalidraw" aria-label="画布 Excalidraw"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m7 16 1-4 7-7 4 4-7 7-5 1zM13 7l4 4"/></svg></button>
       <button class="rail-button" data-view="plugins" title="Plugins" aria-label="Plugins"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 3v4m8-4v4M6 7h12v5a6 6 0 0 1-12 0V7zM12 18v3"/></svg></button>
       <div class="rail-divider"></div>
+      <button class="rail-button cadcraft-rail" id="cadcraft-entry" type="button" title="CAD" aria-label="打开 CAD 工作台" aria-controls="cadcraft-view" aria-pressed="false"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20 20 3v17H3Z"/><path d="M11 17h6v-6M7 16l2 2m1-5 2 2m1-5 2 2"/></svg><span>CAD</span></button>
       <button class="rail-button" data-view="settings" title="设置" aria-label="设置"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h7m4 0h5M4 17h3m4 0h9"/><circle cx="13" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
       <button class="rail-button" data-view="changes" title="代码更改" aria-label="代码更改"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10m12-9v2a5 5 0 0 1-5 5H6"/></svg></button>
       <button class="rail-button" data-view="about" title="关于工作区" aria-label="关于工作区"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></svg></button>
@@ -58,10 +62,8 @@
       <button class="cloudtv-entry" id="cloudtv-entry" type="button" aria-controls="cloudtv-view"><img class="cloudtv-mark" src="/cloudtv-logo.jpg" alt=""><span><strong>cloudTV</strong><small>cjai.pro</small></span><span class="cloudtv-entry-arrow" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 17 17 7M7 7h10v10"/></svg></span></button>
       <button class="cloudtv-entry energy-entry" id="energy-entry" type="button" aria-controls="energy-view"><span class="energy-entry-mark" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" focusable="false"><path d="m13 2-8 12h6l-1 8 9-12h-6z"/></svg></span><strong>彩云间合同能源管理</strong></button>
       <a class="cloudtv-entry city-renewal-entry" id="city-renewal-entry" href="https://cloud.cjai.pro/" title="打开彩云间城市更新主页" aria-label="彩云间城市更新（在新标签页打开）" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"><img class="cloudtv-mark" src="/caiyunjian-logo.jpg" alt=""><span><strong>彩云间城市更新</strong><small>cloud.cjai.pro</small></span><span class="cloudtv-entry-arrow" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 17 17 7M7 7h10v10"/></svg></span></a>
-      <div class="section-heading"><span>项目</span></div>
-      <button class="workspace-project" id="workspace-project"><span class="sidebar-item-mark" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zM3 8h18"/></svg></span><span id="workspace-project-name">当前工作区</span></button>
-      <div class="section-heading recent-heading"><span>最近</span><span id="task-count"></span></div>
-      <div id="recent-list" class="recent-list"><div class="sidebar-empty">正在载入任务…</div></div>
+      <div class="section-heading sidebar-project-heading"><span>项目</span><span id="task-count"></span><button type="button" id="workspace-project" class="sidebar-project-open" title="选择工作文件夹" aria-label="选择工作文件夹"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></button></div>
+      <div id="recent-list" class="recent-list" role="region" aria-label="项目聊天"><div class="sidebar-empty">正在载入项目…</div></div>
       <div class="sidebar-bottom">
         <span class="status-dot"></span><span>本地运行</span><span id="version-label"></span><span id="workspace-path" class="sr-only"></span><span id="workspace-name" class="sr-only"></span>
       </div>
@@ -134,6 +136,8 @@
                 <span id="thread-status-label"></span>
                 <span id="thread-status-detail" class="thread-status-detail" hidden></span>
                 <button id="thread-continue" type="button" hidden>继续上次任务</button>
+                <button id="thread-interaction" type="button" hidden>查看待处理请求</button>
+                <button id="thread-steering-drafts" type="button" hidden>编辑待重发的补充要求</button>
               </div>
               <form class="composer thread-composer" id="thread-form">
                 <label class="sr-only" for="thread-input">继续对话</label><textarea id="thread-input" placeholder="继续提问或补充要求…" rows="2"></textarea>
@@ -159,6 +163,374 @@
         <section class="page-view hidden" id="visualization-view" aria-label="数据可视化"><div class="viz-page" id="visualization-root"></div></section>
         <section class="energy-view hidden" id="energy-view" aria-label="彩云间合同能源管理"></section>
         <section class="whiteboard-view hidden" id="whiteboard-view" aria-label="画布 Excalidraw"></section>
+        <section class="cadcraft-view hidden" id="cadcraft-view" aria-label="CAD 工作台">
+          <header class="cadcraft-toolbar">
+            <strong>CADCraft</strong>
+            <button type="button" id="cadcraft-new" class="mini-button">新建图纸</button>
+            <button type="button" id="cadcraft-local" class="mini-button">选择图纸</button>
+            <input type="file" id="cadcraft-file" accept=".dxf,.dwg" hidden>
+            <button type="button" id="cadcraft-save" class="mini-button">另存 DXF</button>
+            <button type="button" id="cadcraft-space-syntax" class="mini-button cadcraft-syntax-trigger" aria-controls="cadcraft-syntax-panel" aria-expanded="false" disabled>空间句法</button>
+            <button type="button" id="cadcraft-parking" class="mini-button cadcraft-parking-trigger" aria-controls="cadcraft-parking-panel" aria-expanded="false" disabled>停车排布</button>
+            <button type="button" id="cadcraft-gis" class="mini-button cadcraft-gis-trigger" aria-controls="gis-view" aria-pressed="false" title="打开 GIS 平台">GIS</button>
+            <button type="button" id="cadcraft-hide" class="icon-button" aria-label="收起 CAD 画布" title="收起 CAD 画布">×</button>
+          </header>
+          <form class="cadcraft-open-form" id="cadcraft-open-form">
+            <input id="cadcraft-path" aria-label="工作区图纸相对路径" placeholder="工作区内的 DXF 或 DWG 相对路径" autocapitalize="off" spellcheck="false" required>
+            <button class="mini-button" type="submit">打开</button>
+          </form>
+          <form class="cadcraft-open-form hidden" id="cadcraft-save-form">
+            <input id="cadcraft-save-path" aria-label="DXF 输出相对路径" placeholder="输出到工作区，例如 平面图-修改版.dxf" autocapitalize="off" spellcheck="false" required>
+            <button class="mini-button" type="submit">保存副本</button>
+          </form>
+          <p id="cadcraft-status" class="cadcraft-status" role="status" aria-live="polite"></p>
+          <div class="cadcraft-surfaces">
+            <div class="cadcraft-work-area" id="cadcraft-work-area">
+              <div id="cadcraft-stage" class="cadcraft-stage">
+                <canvas id="cadcraft-syntax-overlay" class="cadcraft-syntax-overlay" aria-hidden="true" hidden></canvas>
+                <canvas id="cadcraft-parking-overlay" class="cadcraft-parking-overlay" aria-hidden="true" hidden></canvas>
+                <canvas id="cadcraft-parking-gate-canvas" class="cadcraft-parking-gate-canvas" tabindex="-1" aria-label="在图纸边界上点选出入口中心" hidden></canvas>
+                <div id="cadcraft-parking-gate-notice" class="cadcraft-parking-gate-notice" hidden>
+                  <span id="cadcraft-parking-gate-status" role="status" aria-live="polite"></span>
+                  <button id="cadcraft-parking-gate-cancel" type="button" class="mini-button" title="也可按 Esc 取消">取消点选</button>
+                </div>
+              </div>
+              <aside id="cadcraft-syntax-panel" class="cadcraft-syntax-panel" aria-label="空间句法分析" hidden>
+                <header class="cadcraft-syntax-header">
+                  <h2>空间句法</h2>
+                  <button type="button" id="cadcraft-syntax-close" class="icon-button" aria-label="收起空间句法面板">×</button>
+                </header>
+                <form id="cadcraft-syntax-form" class="cadcraft-syntax-form">
+                  <div class="cadcraft-syntax-method">
+                    <div class="cadcraft-syntax-method-heading">
+                      <label for="cadcraft-syntax-mode">分析方式</label>
+                      <button class="mini-button cadcraft-syntax-help-toggle" id="cadcraft-syntax-help" type="button" aria-controls="cadcraft-syntax-guide" aria-expanded="false">帮助</button>
+                    </div>
+                    <select id="cadcraft-syntax-mode">
+                      <option value="segments">城市路网 · 角度线段</option>
+                      <option value="visibility">建筑平面 · 可视图</option>
+                      <option value="axial">轴线分析</option>
+                      <option value="convex">凸空间分析</option>
+                      <option value="isovist">单点视域分析</option>
+                    </select>
+                  </div>
+                  <section id="cadcraft-syntax-guide" class="cadcraft-syntax-guide" aria-label="空间句法分析方法与提示词" hidden></section>
+                  <div id="cadcraft-syntax-segments-fields" class="cadcraft-syntax-fields">
+                    <label><span id="cadcraft-syntax-source-label">道路中心线</span><select id="cadcraft-syntax-source"><option value="layer">按图层</option><option value="selected">使用所选图元</option><option value="all">所有线图元</option></select></label>
+                    <label id="cadcraft-syntax-layer-field">图层<select id="cadcraft-syntax-layer"></select></label>
+                    <label id="cadcraft-syntax-axial-layer-field" hidden>轴线图层<select id="cadcraft-syntax-axial-layer"></select></label>
+                    <div id="cadcraft-syntax-radii-fields" class="cadcraft-syntax-fields">
+                      <label>网络半径（米）<input id="cadcraft-syntax-radii" type="text" value="800, 2000" aria-describedby="cadcraft-syntax-radii-hint" autocomplete="off" spellcheck="false" maxlength="120"></label>
+                      <small id="cadcraft-syntax-radii-hint">多个半径用逗号分隔，输入「全局」计算完整路网。</small>
+                    </div>
+                    <div id="cadcraft-syntax-axial-fields" class="cadcraft-syntax-fields" hidden>
+                      <small>每条轴线用一条直线表示。相交的轴线形成相邻关系。</small>
+                      <label>轴线起点（可选）<input id="cadcraft-syntax-axial-seed" type="text" placeholder="图纸坐标 x, y，落在一条轴线上" autocomplete="off" spellcheck="false" maxlength="96"></label>
+                    </div>
+                  </div>
+                  <div id="cadcraft-syntax-convex-fields" class="cadcraft-syntax-fields" hidden>
+                    <label>凸空间图层<select id="cadcraft-syntax-convex-layer"></select></label>
+                    <small>每个空间用一条闭合凸多段线表示，例如房间、院落或广场分区。</small>
+                    <label>空间连接方式<select id="cadcraft-syntax-connection-mode"><option value="shared">沿公共边连接</option><option value="portals">按指定门洞连接</option></select></label>
+                    <label id="cadcraft-syntax-portals-field" hidden>门洞坐标<textarea id="cadcraft-syntax-portals" rows="3" placeholder="每行一对 x, y，落在两个空间的边界上" spellcheck="false" maxlength="8000"></textarea></label>
+                    <label>起点（可选）<input id="cadcraft-syntax-convex-seed" type="text" placeholder="图纸坐标 x, y，落在空间内部" autocomplete="off" spellcheck="false" maxlength="96"></label>
+                  </div>
+                  <div id="cadcraft-syntax-visibility-fields" class="cadcraft-syntax-fields" hidden>
+                    <label>分析边界图层<select id="cadcraft-syntax-boundary"></select></label>
+                    <label>视线遮挡图层<select id="cadcraft-syntax-obstacles" multiple size="3" aria-describedby="cadcraft-syntax-visibility-hint"></select></label>
+                    <small id="cadcraft-syntax-visibility-hint">边界图层需包含闭合轮廓。墙体等遮挡线应留出门洞。</small>
+                    <label id="cadcraft-syntax-grid-field">网格间距（米）<input id="cadcraft-syntax-grid" type="number" min="0.000001" step="any" value="0.5"></label>
+                    <label><span id="cadcraft-syntax-seed-label">视深起点（图纸坐标，可选）</span><input id="cadcraft-syntax-seed" type="text" placeholder="x, y" autocomplete="off" spellcheck="false" maxlength="96"></label>
+                    <label id="cadcraft-syntax-max-distance-field" hidden>最大视距（米，可选）<input id="cadcraft-syntax-max-distance" type="number" min="0.000001" step="any" placeholder="按图纸边界计算"></label>
+                  </div>
+                  <label>单位（米／图纸单位）<input id="cadcraft-syntax-units" type="number" min="0.000000001" step="any" aria-describedby="cadcraft-syntax-units-hint"></label>
+                  <small id="cadcraft-syntax-units-hint" class="cadcraft-syntax-hint"></small>
+                  <details id="cadcraft-syntax-advanced">
+                    <summary>拓扑与范围</summary>
+                    <div class="cadcraft-syntax-fields">
+                      <label>连接容差（米）<input id="cadcraft-syntax-tolerance" type="number" min="0" step="any" placeholder="采用默认值"></label>
+                      <label id="cadcraft-syntax-bounds-field">分析范围（可选）<textarea id="cadcraft-syntax-bounds" rows="2" placeholder="每行输入一对 x, y 角点坐标" spellcheck="false" maxlength="200"></textarea></label>
+                      <label id="cadcraft-syntax-unlinks-field">跨层交叉（图纸坐标）<textarea id="cadcraft-syntax-unlinks" rows="2" placeholder="每行一处 x, y，例如高架跨越地面道路的位置" spellcheck="false" maxlength="8000"></textarea></label>
+                    </div>
+                  </details>
+                  <div class="cadcraft-syntax-actions">
+                    <button class="mini-button cadcraft-syntax-run" id="cadcraft-syntax-run" type="submit">开始分析</button>
+                    <button class="mini-button" id="cadcraft-syntax-review" type="button">检查路网</button>
+                    <button class="mini-button" id="cadcraft-syntax-refresh" type="button">刷新图层</button>
+                    <button class="mini-button" id="cadcraft-syntax-cancel" type="button" hidden>取消分析</button>
+                  </div>
+                </form>
+                <p id="cadcraft-syntax-status" class="cadcraft-syntax-status" role="status" aria-live="polite"></p>
+                <div id="cadcraft-syntax-result" class="cadcraft-syntax-result" hidden>
+                  <div id="cadcraft-syntax-values" class="cadcraft-syntax-fields">
+                    <div class="cadcraft-syntax-result-selects">
+                      <label id="cadcraft-syntax-result-radius-field">半径<select id="cadcraft-syntax-result-radius"></select></label>
+                      <label>指标<select id="cadcraft-syntax-metric"></select></label>
+                    </div>
+                    <label class="cadcraft-syntax-check"><input id="cadcraft-syntax-colors" type="checkbox" checked>在图纸上着色</label>
+                    <div class="cadcraft-syntax-legend" aria-label="颜色图例"><div id="cadcraft-syntax-colorscale"></div><span id="cadcraft-syntax-legend-min"></span><span id="cadcraft-syntax-legend-max"></span></div>
+                    <div id="cadcraft-syntax-ranking" class="cadcraft-syntax-ranking"></div>
+                  </div>
+                  <div id="cadcraft-syntax-isovist-values" class="cadcraft-syntax-fields" hidden>
+                    <label class="cadcraft-syntax-check"><input id="cadcraft-syntax-isovist-show" type="checkbox" checked>显示可见范围</label>
+                    <dl id="cadcraft-syntax-isovist-measures" class="cadcraft-syntax-measures"></dl>
+                    <button class="mini-button" id="cadcraft-syntax-isovist-locate" type="button">定位观察点</button>
+                  </div>
+                  <div id="cadcraft-syntax-diagnostics" class="cadcraft-syntax-diagnostics" hidden>
+                    <label id="cadcraft-syntax-markers-field" class="cadcraft-syntax-check"><input id="cadcraft-syntax-markers" type="checkbox" checked>显示拓扑标记</label>
+                    <p id="cadcraft-syntax-topology"></p>
+                    <label id="cadcraft-syntax-mark-kind-field">定位类型<select id="cadcraft-syntax-mark-kind"></select></label>
+                    <label id="cadcraft-syntax-mark-point-field">定位位置<select id="cadcraft-syntax-mark-point"></select></label>
+                    <button class="mini-button" id="cadcraft-syntax-add-unlink" type="button" hidden>标记此处为跨层交叉</button>
+                  </div>
+                  <details id="cadcraft-syntax-export">
+                    <summary>导出结果</summary>
+                    <div class="cadcraft-syntax-fields">
+                      <button class="mini-button" id="cadcraft-syntax-csv" type="button">下载 CSV</button>
+                      <label>结果 DXF 路径<input id="cadcraft-syntax-dxf-path" type="text" placeholder="工作区相对路径，例如 路网分析.dxf" autocapitalize="off" autocomplete="off" spellcheck="false" maxlength="1024"></label>
+                      <button class="mini-button" id="cadcraft-syntax-dxf" type="button">另存带结果图层的 DXF</button>
+                    </div>
+                  </details>
+                </div>
+              </aside>
+              <aside id="cadcraft-parking-panel" class="cadcraft-parking-panel" aria-label="停车排布" hidden>
+                <header class="cadcraft-parking-header">
+                  <h2>停车排布</h2>
+                  <button class="icon-button" id="cadcraft-parking-close" type="button" aria-label="收起停车排布">×</button>
+                </header>
+                <form class="cadcraft-parking-form" id="cadcraft-parking-form">
+                  <div class="cadcraft-parking-pair">
+                    <label>场景<select id="cadcraft-parking-scene" required><option value="">选择场景</option><option value="outdoor">室外地面</option><option value="indoor">地上室内</option><option value="underground">单层地下</option></select></label>
+                    <label>项目类型<select id="cadcraft-parking-project"><option value="new">新建</option><option value="retrofit">既有改造</option><option value="existing">既有场地</option></select></label>
+                  </div>
+                  <div class="cadcraft-parking-pair">
+                    <label>项目城市<input id="cadcraft-parking-city" type="text" placeholder="全国通用" list="cadcraft-parking-cities" maxlength="60" autocomplete="off"></label>
+                    <datalist id="cadcraft-parking-cities"><option value="北京"><option value="上海"><option value="深圳"><option value="杭州"><option value="南京"></datalist>
+                    <label>使用性质<select id="cadcraft-parking-use" required><option value="">选择用途</option><option value="public">公共停车场</option><option value="residential">住宅配建</option><option value="office">办公</option><option value="school">学校</option><option value="hospital">医院</option><option value="commercial">商业</option><option value="cultural">文化设施</option><option value="sports">体育设施</option><option value="transport">交通枢纽</option><option value="fleet">车队或专用场站</option><option value="park">公园</option></select></label>
+                  </div>
+                  <label id="cadcraft-parking-region-field" hidden>上海公共停车分区<select id="cadcraft-parking-region"><option value="">选取分区</option><option value="1">一类地区</option><option value="2">二类地区</option><option value="3">三类地区</option></select></label>
+                  <div id="cadcraft-parking-beijing-fields" class="cadcraft-parking-pair" hidden>
+                    <label>北京住宅类型<select id="cadcraft-parking-housing"><option value="">选择类型</option><option value="commercial">商品房</option><option value="saleSubsidized">销售类保障房</option><option value="otherSubsidized">其他保障房</option></select></label>
+                    <label>充电设施直接建设<select id="cadcraft-parking-direct-build"><option value="">选择方式</option><option value="yes">直接建设</option><option value="no">预留条件</option></select></label>
+                  </div>
+                  <label id="cadcraft-parking-large-public-field" hidden>大型公共建筑配建<select id="cadcraft-parking-large-public"><option value="">未指定</option><option value="yes">是</option><option value="no">否</option></select></label>
+                  <details id="cadcraft-parking-site" open>
+                    <summary>场地边界和出入口</summary>
+                    <div class="cadcraft-parking-fields">
+                      <label>边界图层<select id="cadcraft-parking-boundary"></select></label>
+                      <div class="cadcraft-parking-pair">
+                        <label>出入口图层<select id="cadcraft-parking-entrance-layer"></select></label>
+                        <label>图层通行方向<select id="cadcraft-parking-entrance-direction"><option value="both">双向</option><option value="entry">仅进</option><option value="exit">仅出</option></select></label>
+                      </div>
+                      <div class="cadcraft-parking-gate-fields">
+                        <div class="cadcraft-parking-pair">
+                          <label>点选数量<input id="cadcraft-parking-gate-count" type="number" inputmode="numeric" min="1" max="24" step="1" value="1"></label>
+                          <label>开口净宽（米）<input id="cadcraft-parking-gate-width" type="number" inputmode="decimal" min="0.001" max="1000" step="any" value="7"></label>
+                          <label id="cadcraft-parking-curb-field">出入口路缘圆角（米）<input id="cadcraft-parking-curb-radius" type="number" inputmode="decimal" min="0.001" max="1000" step="any" placeholder="按场地试配"></label>
+                          <label id="cadcraft-parking-internal-curb-field">内部路口和尽端圆角（米）<input id="cadcraft-parking-internal-curb-radius" type="number" inputmode="decimal" min="0.001" max="1000" step="any" placeholder="按可用空间试配"></label>
+                        </div>
+                        <label>点选通行方向<select id="cadcraft-parking-gate-role"><option value="both">双向</option><option value="entry">仅进</option><option value="exit">仅出</option></select></label>
+                        <button id="cadcraft-parking-gate-pick" type="button" class="mini-button cadcraft-parking-reload">在图纸上点选中心</button>
+                      </div>
+                      <label>中心点坐标、开口净宽（米）、通行方向<textarea id="cadcraft-parking-entrances" rows="2" spellcheck="false" maxlength="6000" aria-describedby="cadcraft-parking-entrance-hint" placeholder="100,50  6 m  仅进"></textarea></label>
+                      <small id="cadcraft-parking-entrance-hint">每个口在边界上单击一次，或按图纸坐标每行输入一处。方向可填「仅进」「仅出」或「双向」。</small>
+                      <label>单位（米／图纸单位）<input id="cadcraft-parking-units" type="number" min="0.000000001" step="any" aria-describedby="cadcraft-parking-unit-hint"></label>
+                      <small id="cadcraft-parking-unit-hint"></small>
+                      <button id="cadcraft-parking-reload" type="button" class="mini-button cadcraft-parking-reload">刷新图层</button>
+                    </div>
+                  </details>
+                  <details id="cadcraft-parking-constraints">
+                    <summary>柱网、禁布区和保留车位</summary>
+                    <div class="cadcraft-parking-fields">
+                      <div class="cadcraft-parking-pair">
+                        <label>柱轮廓图层<select id="cadcraft-parking-columns"></select></label>
+                        <label>柱网轴线图层<select id="cadcraft-parking-grid"></select></label>
+                      </div>
+                      <label>禁布区图层<select id="cadcraft-parking-obstacles" multiple size="3"></select></label>
+                      <label>专用车辆扫掠范围图层<select id="cadcraft-parking-protected-lane"></select></label>
+                      <label>专用车辆泊位图层<select id="cadcraft-parking-special-stall"></select></label>
+                      <label>专用车辆名称<input id="cadcraft-parking-special-vehicle" type="text" maxlength="50" placeholder="例如半挂车、铰接公交"></label>
+                      <label>保留车位图层<select id="cadcraft-parking-fixed-layer"></select></label>
+                      <label>保留车位图元句柄<input id="cadcraft-parking-fixed-handles" type="text" placeholder="多个句柄以空格分隔" maxlength="6000" autocapitalize="off" spellcheck="false"></label>
+                      <button id="cadcraft-parking-lock-selection" type="button" class="mini-button cadcraft-parking-reload">锁定当前所选图元</button>
+                      <label>已确认的保留车位属性（可选）<textarea id="cadcraft-parking-fixed-tags" rows="2" placeholder="每行填写句柄和属性，如 1A 小型车 无障碍 快充" spellcheck="false" maxlength="6000"></textarea></label>
+                      <label>保留绿地轮廓图层<select id="cadcraft-parking-green-layer"></select></label>
+                      <label>树冠投影图层<select id="cadcraft-parking-canopy-layer"></select></label>
+                    </div>
+                  </details>
+                  <details id="cadcraft-parking-elevation" hidden>
+                    <summary>坡度、坡道与楼层</summary>
+                    <div class="cadcraft-parking-fields">
+                      <label id="cadcraft-parking-slope-field">场地坡度（%）<input id="cadcraft-parking-slope" type="number" step="any" min="0" max="100"></label>
+                      <div id="cadcraft-parking-underground-fields" class="cadcraft-parking-fields" hidden>
+                        <div class="cadcraft-parking-pair">
+                          <label>地下楼层<input id="cadcraft-parking-floor" type="number" step="1" max="-1" placeholder="B1 填 -1"></label>
+                          <label>坡道中心线图层<select id="cadcraft-parking-ramp-layer"></select></label>
+                        </div>
+                        <div class="cadcraft-parking-pair">
+                          <label>坡道形式<select id="cadcraft-parking-ramp-shape"><option value="straight">直线</option><option value="curved">曲线</option></select></label>
+                          <label>通行方式<select id="cadcraft-parking-ramp-direction"><option value="one">单向</option><option value="two">双向</option></select></label>
+                          <label>纵坡（%）<input id="cadcraft-parking-ramp-slope" type="number" step="any" min="0" max="100"></label>
+                          <label>净宽（米）<input id="cadcraft-parking-ramp-width" type="number" step="any" min="0.001"></label>
+                          <label id="cadcraft-parking-ramp-radius-field" hidden>内缘半径（米）<input id="cadcraft-parking-ramp-radius" type="number" step="any" min="0.001"></label>
+                          <label>车库及坡道最小净高（米）<input id="cadcraft-parking-ramp-height" type="number" step="any" min="0.001"></label>
+                          <label>缓坡段（米）<input id="cadcraft-parking-ramp-buffer" type="number" step="any" min="0.001"></label>
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+                  <details id="cadcraft-parking-demand">
+                    <summary>车型、专项车位与绿化</summary>
+                    <div class="cadcraft-parking-fields">
+                      <label>车位总量（含保留车位）<input id="cadcraft-parking-total" type="number" min="1" step="1" placeholder="留空按容量排布"></label>
+                      <fieldset id="cadcraft-parking-vehicle-counts" class="cadcraft-parking-pair cadcraft-parking-vehicles"><legend>各车型目标数量</legend></fieldset>
+                      <div class="cadcraft-parking-pair">
+                        <label>无障碍位<input id="cadcraft-parking-accessible" type="number" min="0" step="1" placeholder="按适用规则"></label>
+                        <label>实装充电位<input id="cadcraft-parking-ev-installed" type="number" min="0" step="1" placeholder="按适用规则"></label>
+                        <label>具备或预留充电位<input id="cadcraft-parking-ev-ready" type="number" min="0" step="1" placeholder="含实装车位"></label>
+                        <label>快充位<input id="cadcraft-parking-ev-fast" type="number" min="0" step="1" placeholder="按适用规则"></label>
+                      </div>
+                      <label>无障碍目的地坐标<input id="cadcraft-parking-accessible-anchor" type="text" placeholder="人行出入口或电梯 x, y" maxlength="100" spellcheck="false"></label>
+                      <label>充电优先区坐标<input id="cadcraft-parking-ev-anchor" type="text" placeholder="配电接入点 x, y" maxlength="100" spellcheck="false"></label>
+                      <details>
+                        <summary>充电设备尺寸</summary>
+                        <div class="cadcraft-parking-pair">
+                          <label>设备宽（米）<input id="cadcraft-parking-charger-width" type="number" min="0.001" step="any"></label>
+                          <label>设备深（米）<input id="cadcraft-parking-charger-depth" type="number" min="0.001" step="any"></label>
+                          <label>操作净深（米）<input id="cadcraft-parking-charger-clearance" type="number" min="0.001" step="any"></label>
+                        </div>
+                      </details>
+                      <label id="cadcraft-parking-green-field" class="cadcraft-parking-check" hidden><input id="cadcraft-parking-green" type="checkbox">沿用地边界布置绿带，出入口留空</label>
+                      <div id="cadcraft-parking-green-size" class="cadcraft-parking-pair" hidden>
+                        <label>边界向内偏移（米）<input id="cadcraft-parking-green-width" type="number" min="0.001" max="1000" step="any" placeholder="默认 3"></label>
+                        <label>绿化目标（㎡）<input id="cadcraft-parking-green-area" type="number" min="0" step="any"></label>
+                      </div>
+                      <label>优先目标<select id="cadcraft-parking-preference"><option value="balanced">平衡车位、绿化和通行</option><option value="capacity">容量优先</option><option value="greenery">绿化优先</option><option value="circulation">行车距离优先</option><option value="internal-curbs">内部圆角完整优先</option></select></label>
+                      <label>限定排布方式（可选）<select id="cadcraft-parking-layouts" multiple size="4" aria-describedby="cadcraft-parking-layout-hint"></select></label>
+                      <small id="cadcraft-parking-layout-hint">保持未选时自动比较适用排法。</small>
+                    </div>
+                  </details>
+                  <div class="cadcraft-parking-actions">
+                    <button id="cadcraft-parking-preview" class="mini-button cadcraft-parking-primary" type="submit">生成预览</button>
+                  </div>
+                </form>
+                <div class="cadcraft-parking-progress">
+                  <p id="cadcraft-parking-status" role="status" aria-live="polite"></p>
+                  <button class="mini-button" id="cadcraft-parking-cancel" type="button" hidden>取消计算</button>
+                </div>
+                <section id="cadcraft-parking-result" class="cadcraft-parking-result" aria-label="排布方案" hidden>
+                  <p id="cadcraft-parking-recommendation" class="cadcraft-parking-recommendation"></p>
+                  <div class="cadcraft-parking-compare" id="cadcraft-parking-compare" aria-label="比较排布方案" role="group"></div>
+                  <dl id="cadcraft-parking-metrics" class="cadcraft-parking-metrics"></dl>
+                  <ul id="cadcraft-parking-legend" class="cadcraft-parking-legend" aria-label="预览图例"></ul>
+                  <ul id="cadcraft-parking-diagnostics" class="cadcraft-parking-diagnostics"></ul>
+                  <details id="cadcraft-parking-review" hidden>
+                    <summary>工程复核与待补资料</summary>
+                    <ul id="cadcraft-parking-review-items"></ul>
+                  </details>
+                  <details id="cadcraft-parking-rules" hidden>
+                    <summary id="cadcraft-parking-rule-heading">采用的规则</summary>
+                    <ul id="cadcraft-parking-sources"></ul>
+                  </details>
+                  <label id="cadcraft-parking-overlay-setting" class="cadcraft-parking-check"><input id="cadcraft-parking-overlay-enabled" type="checkbox" checked>在图纸上显示预览</label>
+                  <div class="cadcraft-parking-actions">
+                    <button id="cadcraft-parking-apply" type="button" class="mini-button cadcraft-parking-primary" hidden>应用所选方案</button>
+                    <button id="cadcraft-parking-discard" type="button" class="mini-button" hidden>取消方案预览</button>
+                  </div>
+                </section>
+              </aside>
+            </div>
+            <section class="gis-view hidden" id="gis-view" aria-label="GIS 平台">
+              <header class="gis-toolbar">
+                <div class="gis-title"><h1>GIS 平台</h1><span id="gis-location">WGS 84</span></div>
+                <div class="gis-toolbar-actions">
+                  <button class="mini-button" id="gis-demo" type="button">加载什刹海示例</button>
+                  <button class="mini-button" id="gis-load-cad" type="button">读取当前 CAD</button>
+                  <button class="mini-button" id="gis-load-syntax" type="button" disabled>叠加空间句法</button>
+                </div>
+              </header>
+              <div class="gis-workbench">
+                <div class="gis-map-shell">
+                  <div class="gis-map-tools" aria-label="地图工具">
+                    <button class="mini-button" type="button" id="gis-fit">定位图层</button>
+                    <button class="mini-button" type="button" data-gis-tool="line" aria-pressed="false">画线</button>
+                    <button class="mini-button" type="button" data-gis-tool="polygon" aria-pressed="false">画面</button>
+                    <button class="mini-button" type="button" data-gis-tool="modify" aria-pressed="false">编辑图形</button>
+                    <button class="mini-button" type="button" data-gis-tool="poi" aria-pressed="false">框选 POI</button>
+                  </div>
+                  <div id="gis-map" class="gis-map" tabindex="0" aria-label="街区地图"></div>
+                  <p id="gis-mode-hint" class="gis-mode-hint" hidden></p>
+                  <p id="gis-tile-status" class="gis-tile-status" hidden></p>
+                </div>
+                <aside class="gis-panel" aria-label="地图图层和查询">
+                  <section class="gis-panel-section" aria-labelledby="gis-layers-heading">
+                    <h2 id="gis-layers-heading">地图图层</h2>
+                    <label class="gis-field" for="gis-basemap">底图<select id="gis-basemap"><option value="osm">OpenStreetMap</option><option value="amap">高德地图</option><option value="none">关闭底图</option></select></label>
+                    <div id="gis-amap-options" class="gis-amap-options" hidden>
+                      <p id="gis-amap-status" class="gis-layer-note" role="status"></p>
+                      <button id="gis-amap-retry" class="mini-button" type="button" hidden>重新加载</button>
+                      <details id="gis-amap-credentials">
+                        <summary>配置高德地图</summary>
+                        <form id="gis-amap-form" class="gis-amap-form" autocomplete="off">
+                          <label class="gis-field" for="gis-amap-key">Web 端（JS API）Key<input id="gis-amap-key" type="text" maxlength="128" spellcheck="false" required></label>
+                          <label class="gis-field" for="gis-amap-secret">安全密钥<input id="gis-amap-secret" type="password" maxlength="128" autocomplete="new-password" required></label>
+                          <button id="gis-amap-save" class="mini-button gis-primary" type="submit">保存并加载</button>
+                        </form>
+                      </details>
+                    </div>
+                    <ul id="gis-layer-list" class="gis-layer-list"></ul>
+                    <div id="gis-syntax-options" class="gis-syntax-options" hidden>
+                      <label class="gis-field" for="gis-syntax-metric">指标<select id="gis-syntax-metric"></select></label>
+                      <label class="gis-field" for="gis-syntax-radius">半径<select id="gis-syntax-radius"></select></label>
+                      <p id="gis-syntax-legend" class="gis-layer-note"></p>
+                    </div>
+                    <div id="gis-sketch-actions" class="gis-panel-actions" hidden>
+                      <button class="mini-button" id="gis-download-sketch" type="button">导出绘制图层 GeoJSON</button>
+                      <button class="mini-button" id="gis-download-dxf" type="button" disabled>下载 CAD DXF</button>
+                      <button class="mini-button" id="gis-clear-sketch" type="button">清空草图</button>
+                    </div>
+                  </section>
+                  <section class="gis-panel-section" aria-labelledby="gis-calibration-heading">
+                    <h2 id="gis-calibration-heading">CAD 配准</h2>
+                    <p id="gis-drawing-name" class="gis-layer-note">请先读取当前 CAD，或加载示例。</p>
+                    <form id="gis-calibration" class="gis-calibration">
+                      <fieldset id="gis-control-fields" disabled>
+                        <legend class="sr-only">控制点坐标</legend>
+                        <p id="gis-control-help" class="gis-layer-note">填写两个 CAD 坐标及其对应的 WGS 84 经纬度。</p>
+                        <div class="gis-control-pair">
+                          <h3>控制点 A</h3>
+                          <label class="gis-field" for="gis-cad-a">CAD X, Y<input id="gis-cad-a" type="text" placeholder="0, 0" maxlength="90" required></label>
+                          <label class="gis-field" for="gis-map-a">经度, 纬度<input id="gis-map-a" type="text" placeholder="116.39, 39.94" maxlength="90" required></label>
+                          <button class="mini-button" id="gis-pick-a" type="button" aria-pressed="false">从地图选 A</button>
+                        </div>
+                        <div class="gis-control-pair">
+                          <h3>控制点 B</h3>
+                          <label class="gis-field" for="gis-cad-b">CAD X, Y<input id="gis-cad-b" type="text" placeholder="100, 0" maxlength="90" required></label>
+                          <label class="gis-field" for="gis-map-b">经度, 纬度<input id="gis-map-b" type="text" placeholder="116.391, 39.94" maxlength="90" required></label>
+                          <button class="mini-button" id="gis-pick-b" type="button" aria-pressed="false">从地图选 B</button>
+                        </div>
+                        <label class="gis-field" for="gis-calibration-mode">比例<select id="gis-calibration-mode"><option value="locked">锁定图纸单位</option><option value="fit">按控制点拟合</option></select></label>
+                        <label class="gis-field" for="gis-meters-unit">每图纸单位对应米数<input id="gis-meters-unit" type="number" min="0" step="any" placeholder="米填 1，毫米填 0.001"></label>
+                        <button class="mini-button gis-primary" type="submit" id="gis-apply-calibration">对齐 CAD 图层</button>
+                      </fieldset>
+                    </form>
+                    <output id="gis-calibration-result" class="gis-calibration-result"></output>
+                  </section>
+                  <section class="gis-panel-section" aria-labelledby="gis-poi-heading">
+                    <h2 id="gis-poi-heading">框选查询</h2>
+                    <p class="gis-layer-note" id="gis-poi-summary">点击「框选 POI」，在地图拖出一个街区范围。</p>
+                    <div class="gis-panel-actions">
+                      <button class="mini-button" id="gis-query-view" type="button">查询当前视野</button>
+                      <button class="mini-button" id="gis-clear-poi" type="button" hidden>清除查询</button>
+                    </div>
+                    <ul id="gis-poi-results" class="gis-poi-results"></ul>
+                  </section>
+                </aside>
+              </div>
+              <p id="gis-status" class="gis-status" role="status" aria-live="polite"></p>
+            </section>
+          </div>
+        </section>
         <section class="page-view hidden" id="about-view"><div class="page-content"><div class="page-eyebrow">CCAGENT WEB</div><h1>关于工作区</h1><p>Web 界面与命令行使用同一个 CCAGENT 任务引擎和会话存储。</p><div class="info-grid"><div class="info-card"><span>项目路径</span><strong id="about-workspace">—</strong></div><div class="info-card"><span>当前模型</span><strong id="about-model">—</strong></div><div class="info-card"><span>版本</span><strong id="about-version">—</strong></div><div class="info-card"><span>访问方式</span><strong>仅本机 · 127.0.0.1</strong></div></div></div></section>
         <section class="page-view hidden" id="library-view" aria-label="资料空间"><div class="library-page"><div class="library-head"><div><div class="page-eyebrow">WORKSPACE LIBRARY</div><h1>资料空间</h1><p>查找当前工作文件夹中的文档与成果文件</p></div><button type="button" id="library-refresh" class="library-refresh">刷新</button></div><label class="library-search"><span class="sr-only">搜索文档名称或文本内容</span><input id="library-query" type="search" placeholder="搜索文档名称或文本内容"></label><div class="library-filters" id="library-filters"><button type="button" class="selected" data-kind="all">全部</button><button type="button" data-kind="文档">文档</button><button type="button" data-kind="PDF">PDF</button><button type="button" data-kind="Word">Word</button><button type="button" data-kind="演示">演示</button><button type="button" data-kind="表格">表格</button><button type="button" data-kind="图片">图片</button></div><div class="library-columns"><div><div class="library-list-head"><span>名称</span><span>类型</span><span>最近修改</span></div><div id="library-list" class="library-list"></div></div><aside id="library-preview" class="library-preview"><div class="library-preview-empty">选择文档查看详情</div></aside></div></div></section>
         <section class="page-view hidden" id="memory-view" aria-label="记忆管理"><div class="library-page"><div class="library-head"><div><div class="page-eyebrow">PROJECT MEMORY</div><h1>记忆管理</h1><p>回看当前项目的聊天，决定保留或删除</p></div><button type="button" id="memory-refresh" class="library-refresh">刷新</button></div><label class="library-search"><span class="sr-only">搜索聊天记录</span><input id="memory-query" type="search" placeholder="搜索聊天记录"></label><div class="library-columns memory-columns"><div><h2 class="memory-section-title">聊天记录</h2><div id="memory-session-list" class="memory-session-list"></div><h2 class="memory-section-title">项目记忆</h2><div id="memory-file-list" class="memory-file-list"></div></div><aside id="memory-detail" class="library-preview"><div class="library-preview-empty">选择聊天记录查看内容</div></aside></div></div></section>
@@ -194,7 +566,7 @@
     <div class="modal-icon">?</div><div class="modal-eyebrow" id="interaction-eyebrow">需要确认</div><h2 id="interaction-title">确认操作</h2><p id="interaction-summary"></p><pre id="interaction-detail" class="interaction-detail"></pre><div id="question-options" class="question-options hidden"></div>
     <label class="interaction-permission">任务权限<select id="interaction-mode-select"></select></label>
     <p id="interaction-mode-error" role="alert" hidden></p>
-    <div class="modal-actions"><button id="interaction-deny" class="secondary-button">拒绝</button><button id="interaction-allow" class="primary-button">允许一次</button></div>
+    <div class="modal-actions"><button id="interaction-return" type="button" class="secondary-button">返回对话</button><button id="interaction-deny" class="secondary-button">拒绝</button><button id="interaction-allow" class="primary-button">允许一次</button></div>
   </div></div>
   <div id="plugin-dialog-overlay" class="modal-backdrop hidden" role="presentation"><div class="plugin-dialog" role="dialog" aria-modal="true" aria-labelledby="plugin-dialog-title"><div class="plugin-dialog-top"><div><span class="plugin-dialog-eyebrow" id="plugin-dialog-eyebrow">PLUGIN</span><h2 id="plugin-dialog-title">插件</h2></div><button class="icon-button" id="plugin-dialog-close" aria-label="关闭">×</button></div><div id="plugin-dialog-body" class="plugin-dialog-body"></div><div id="plugin-dialog-actions" class="plugin-dialog-actions"></div></div></div>
   <div id="voice-overlay" class="voice-backdrop hidden" role="presentation"><div class="voice-dialog" role="dialog" aria-modal="true" aria-labelledby="voice-title"><button type="button" id="voice-close" class="voice-close" aria-label="关闭语音对话">×</button><div id="voice-orb" class="voice-orb" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div><h2 id="voice-title">语音对话</h2><p id="voice-status" role="status">准备麦克风…</p><div id="voice-caption" class="voice-caption" aria-live="polite">说出你的问题，CCAGENT 会回答并朗读。</div><button type="button" id="voice-stop" class="voice-stop">结束语音对话</button></div></div>

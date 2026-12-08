@@ -26,7 +26,7 @@ import { getPlatformHome } from "../platform/account.js";
 import { discoverOllamaModels, normalizeOllamaBaseURL } from "../services/ollama.js";
 import { discoverLlamaCppModels, normalizeLlamaCppBaseURL } from "../services/localModelDiscovery.js";
 import { isLocalGatewayModel, readLocalGatewayModel } from "../services/localGateway.js";
-import { effectiveModelHandle, envMain, envVision, localModelRuntime, localServicesView, saveLocalServices } from "../services/localModelServices.js";
+import { effectiveModelHandle, envVision, localModelRuntime, localServicesView, saveLocalServices } from "../services/localModelServices.js";
 
 export interface TeamRole { name: string; prompt: string; agentType: string }
 export interface TeamPreset { id: string; name: string; description: string; enabled: boolean; roles: TeamRole[] }
@@ -206,8 +206,9 @@ async function modelsView(context: CustomizationContext) {
   return { defaultModel: context.defaultModel, models: [...Object.values(profiles).map((p) => {
     const gateway = isLocalGatewayModel(p.id);
     return { id: p.id, displayName: p.displayName, protocol: p.protocol, provider: p.provider, localModel: Boolean(p.provider), model: p.model, baseURL: publicUrl(p.baseURL), hasKey: Boolean(p.apiKey || p.platformService),
-      managedByPlatform: Boolean(p.platformService), managedByEnvironment: p.id === envMain || p.id === envVision, managedByGateway: gateway,
-      mainModelSelectable: p.id !== envVision && (!localMain || p.id === envMain || gateway), maxTokens: p.maxTokens, contextWindow: p.contextWindow, editable: !p.platformService && !gateway && Object.hasOwn(own, p.id) };
+      managedByPlatform: Boolean(p.platformService), managedByEnvironment: Boolean(p.environmentModel), managedByGateway: gateway,
+      mainModelSelectable: p.id !== envVision && (!localMain || p.environmentModel === true || gateway), maxTokens: p.maxTokens, contextWindow: p.contextWindow,
+      editable: !p.platformService && !p.environmentModel && !gateway && Object.hasOwn(own, p.id) };
   }),
     ...Object.entries(own).filter(([id, value]) => !id.startsWith("ccagent:") && !profiles[id] && value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).disabled === true).map(([id, value]) => {
       const raw = object(value);

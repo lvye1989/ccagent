@@ -1,12 +1,11 @@
 import { spawn } from "node:child_process";
 import type { Tool, ToolContext, ToolResult } from "./Tool.js";
-import { readMergedEnv } from "../utils/settings.js";
 import {
   BoundedTextBuffer,
   terminateProcessTree,
   validateCommandTimeout,
 } from "../utils/subprocess.js";
-import { prepareToolTempEnvironment } from "../utils/toolTemp.js";
+import { prepareShellEnvironment } from "../utils/shellEnvironment.js";
 import { buildSandboxProfile, loadSandboxSettings, runDockerSandboxCommand } from "../sandbox/index.js";
 
 /**
@@ -73,16 +72,9 @@ export const powerShellTool: Tool = {
       return { content: "Sandbox settings or setup failed. PowerShell was not run; there is no host fallback.", isError: true };
     }
 
-    let settingsEnv: Record<string, string> = {};
+    let environment: NodeJS.ProcessEnv;
     try {
-      settingsEnv = await readMergedEnv(context.cwd);
-    } catch {
-      settingsEnv = {};
-    }
-
-    let toolTempEnv: Record<string, string>;
-    try {
-      toolTempEnv = await prepareToolTempEnvironment();
+      environment = await prepareShellEnvironment(context.cwd);
     } catch (error) {
       return {
         content: `Failed to prepare CCAGENT temporary directory: ${error instanceof Error ? error.message : String(error)}`,
@@ -91,13 +83,14 @@ export const powerShellTool: Tool = {
     }
 
     const exe = resolveExecutable();
+    const script = "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + input.command;
     return await new Promise<ToolResult>((resolve) => {
       const child = spawn(
         exe,
-        ["-NoProfile", "-NonInteractive", "-Command", input.command],
+        ["-NoProfile", "-NonInteractive", "-Command", script],
         {
           cwd: context.cwd,
-          env: { ...process.env, ...settingsEnv, ...toolTempEnv },
+          env: environment,
           windowsHide: true,
         },
       );

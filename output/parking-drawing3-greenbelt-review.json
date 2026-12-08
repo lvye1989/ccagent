@@ -1,0 +1,3198 @@
+{
+  "sourceDocument": "parking-drawing3-boundary.dxf",
+  "boundaryHandle": "100",
+  "drawingUnits": "metres",
+  "siteAreaM2": 4774.242428325444,
+  "ruleset": "CN-2026.12.09.1",
+  "jurisdiction": "national",
+  "scene": "outdoor",
+  "project": "new",
+  "use": "public",
+  "targets": {
+    "smallStalls": 100,
+    "evReady": 10,
+    "priority": "internal-curbs"
+  },
+  "greenery": true,
+  "internalCurbRadiusMode": "automatic",
+  "internalCurbRule": {
+    "scene": "outdoor",
+    "trialRadii": [
+      3,
+      2,
+      1.5,
+      1
+    ],
+    "scope": "室外停车场内部车道交接处、停车排端及车道尽端的路面边缘圆角",
+    "method": "两侧直边与圆弧相切。自动试配须保留通行净宽、车辆扫掠、车位和保留区。项目指定半径时按指定值校验候选。",
+    "refs": [
+      {
+        "source": "geometry",
+        "clause": "停车模式场内路缘拟合参数，项目可另行指定",
+        "kind": "example"
+      }
+    ]
+  },
+  "drawingExports": {
+    "recommended": "parking-drawing3-greenbelt.dxf",
+    "alternatives": "parking-drawing3-greenbelt-alternatives.dxf",
+    "preview": "parking-drawing3-greenbelt.png"
+  },
+  "entrances": [
+    {
+      "id": "gate-1",
+      "direction": "entry",
+      "start": [
+        9794.905456894365,
+        10166.485655459886
+      ],
+      "end": [
+        9789.078423151655,
+        10167.91592737855
+      ],
+      "clearWidthM": 5.999999999999193
+    },
+    {
+      "id": "gate-2",
+      "direction": "exit",
+      "start": [
+        9799.842321466618,
+        10087.003626132044
+      ],
+      "end": [
+        9805.114444701625,
+        10084.13923848459
+      ],
+      "clearWidthM": 5.9999999999989715
+    }
+  ],
+  "recommended": "plan-62",
+  "candidates": [
+    {
+      "id": "plan-62",
+      "comparisonLayer": "ALT_01_59",
+      "metrics": {
+        "total": 59,
+        "newStalls": 59,
+        "retained": 0,
+        "vehicles": {
+          "small": 59
+        },
+        "accessible": 1,
+        "chargingInstalled": 0,
+        "chargingReady": 10,
+        "chargingFast": 0,
+        "chargingDirectBuild": 0,
+        "greenArea": 756.397567,
+        "driveLength": 198.19368630244512,
+        "minimumAisle": 6,
+        "connectedStalls": 59,
+        "shortfall": {
+          "small": 41,
+          "total": 41
+        }
+      },
+      "layoutCounts": {
+        "perpendicular-double": 55,
+        "angled-60-herringbone": 3,
+        "edge-infill": 1
+      },
+      "plantingBeds": {
+        "perimeter": 2
+      },
+      "gateCurbReturns": [
+        {
+          "id": "gate-1-curb",
+          "radiiM": [
+            5.5
+          ]
+        },
+        {
+          "id": "gate-2-curb",
+          "radiiM": [
+            5.5
+          ]
+        }
+      ],
+      "interiorFillets": {
+        "junctions": 12,
+        "ends": 6,
+        "unresolved": 0,
+        "reviews": [],
+        "arcs": 38,
+        "radii": [
+          1,
+          1.5,
+          2,
+          3
+        ]
+      },
+      "internalCurbGeometry": [
+        {
+          "feature": "internal-curb-end-1",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9787.812530923786,
+                10112.245919712703
+              ],
+              "radiusM": 3,
+              "startDeg": 234.7790703385986,
+              "endDeg": 286.3636506174902
+            },
+            {
+              "center": [
+                9784.352146281033,
+                10107.344314044742
+              ],
+              "radiusM": 3,
+              "startDeg": 54.779070338598615,
+              "endDeg": 106.36365061749018
+            },
+            {
+              "center": [
+                9783.87239982927,
+                10107.20344764697
+              ],
+              "radiusM": 3,
+              "startDeg": 106.36365061749018,
+              "endDeg": 196.36365061749018
+            },
+            {
+              "center": [
+                9785.146378859423,
+                10102.86467751435
+              ],
+              "radiusM": 3,
+              "startDeg": 196.36365061749018,
+              "endDeg": 286.3636506174902
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-2",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9821.598631631041,
+                10113.566804281993
+              ],
+              "radiusM": 3,
+              "startDeg": 286.3600295564743,
+              "endDeg": 16.360029556474217
+            },
+            {
+              "center": [
+                9820.32510040926,
+                10117.905063562515
+              ],
+              "radiusM": 3,
+              "startDeg": 16.360029556474217,
+              "endDeg": 106.36002955647427
+            },
+            {
+              "center": [
+                9819.845345055777,
+                10117.764227484731
+              ],
+              "radiusM": 3,
+              "startDeg": 106.36002955647427,
+              "endDeg": 157.9370980267065
+            },
+            {
+              "center": [
+                9814.284712843708,
+                10120.017973123016
+              ],
+              "radiusM": 3,
+              "startDeg": 286.3600295564743,
+              "endDeg": 337.93709802670645
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-3",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9832.326625607848,
+                10136.361960112465
+              ],
+              "radiusM": 3,
+              "startDeg": 286.36169555424016,
+              "endDeg": 16.361695554240157
+            },
+            {
+              "center": [
+                9831.053008917206,
+                10140.700043817484
+              ],
+              "radiusM": 3,
+              "startDeg": 16.361695554240043,
+              "endDeg": 106.36169555424004
+            },
+            {
+              "center": [
+                9830.573257659038,
+                10140.559193789844
+              ],
+              "radiusM": 3,
+              "startDeg": 106.36169555424004,
+              "endDeg": 157.93700402484762
+            },
+            {
+              "center": [
+                9825.012629144565,
+                10142.812948551133
+              ],
+              "radiusM": 3,
+              "startDeg": 286.36169555424,
+              "endDeg": 337.93700402484757
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-4",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9814.58086094267,
+                10144.544942691522
+              ],
+              "radiusM": 3,
+              "startDeg": 54.77914495073247,
+              "endDeg": 106.36232188432655
+            },
+            {
+              "center": [
+                9818.041239202415,
+                10149.446552865687
+              ],
+              "radiusM": 3,
+              "startDeg": 234.7791449507325,
+              "endDeg": 286.36232188432655
+            },
+            {
+              "center": [
+                9818.520988920849,
+                10149.587408137731
+              ],
+              "radiusM": 3,
+              "startDeg": 286.3623218843265,
+              "endDeg": 16.36232188432649
+            },
+            {
+              "center": [
+                9817.247481264722,
+                10153.924945033485
+              ],
+              "radiusM": 3,
+              "startDeg": 16.362321884326548,
+              "endDeg": 106.3596622031015
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-5",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9775.050824988388,
+                10141.538129581484
+              ],
+              "radiusM": 3,
+              "startDeg": 106.35947512273844,
+              "endDeg": 196.35947512273844
+            },
+            {
+              "center": [
+                9776.324327764081,
+                10137.199811872704
+              ],
+              "radiusM": 3,
+              "startDeg": 196.35947512273842,
+              "endDeg": 286.35947512273844
+            },
+            {
+              "center": [
+                9776.804084480369,
+                10137.340643308034
+              ],
+              "radiusM": 3,
+              "startDeg": 286.35947512273844,
+              "endDeg": 337.9371292952412
+            },
+            {
+              "center": [
+                9782.364717922394,
+                10135.086900704402
+              ],
+              "radiusM": 3,
+              "startDeg": 106.35947512273844,
+              "endDeg": 157.93712929524122
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-6",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9772.601828431702,
+                10121.173040384316
+              ],
+              "radiusM": 3,
+              "startDeg": 106.36042874064884,
+              "endDeg": 196.36042874064879
+            },
+            {
+              "center": [
+                9773.875380133453,
+                10116.83482317196
+              ],
+              "radiusM": 3,
+              "startDeg": 196.3604287406488,
+              "endDeg": 286.3604287406488
+            },
+            {
+              "center": [
+                9774.355134505708,
+                10116.975662592233
+              ],
+              "radiusM": 3,
+              "startDeg": 286.36042874064884,
+              "endDeg": 337.9370755092732
+            },
+            {
+              "center": [
+                9779.915765832047,
+                10114.7219147686
+              ],
+              "radiusM": 3,
+              "startDeg": 106.36042874064884,
+              "endDeg": 157.9370755092732
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-7",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9794.978226097526,
+                10120.18593619973
+              ],
+              "radiusM": 2,
+              "startDeg": 16.362094242214994,
+              "endDeg": 106.36042874064884
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-8",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9796.837371687878,
+                10113.853637301974
+              ],
+              "radiusM": 2,
+              "startDeg": 286.3636506174902,
+              "endDeg": 16.362094242214994
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-9",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9799.610261343378,
+                10100.858357356748
+              ],
+              "radiusM": 3,
+              "startDeg": 16.359520914903328,
+              "endDeg": 106.36365061749018
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-10",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9811.124227160533,
+                10104.238770711832
+              ],
+              "radiusM": 3,
+              "startDeg": 106.36002955647413,
+              "endDeg": 196.36003606937678
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-11",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9807.110125661742,
+                10117.91181482569
+              ],
+              "radiusM": 3,
+              "startDeg": 196.36209424221505,
+              "endDeg": 286.3600295564742
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-12",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9805.814423605007,
+                10122.325010192566
+              ],
+              "radiusM": 3,
+              "startDeg": 106.36169555424007,
+              "endDeg": 196.36209424221505
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-13",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9801.800526679797,
+                10135.998114367596
+              ],
+              "radiusM": 3,
+              "startDeg": 196.35832152688494,
+              "endDeg": 286.36169555424004
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-14",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9800.34903471432,
+                10140.943138888144
+              ],
+              "radiusM": 3,
+              "startDeg": 164.37507398680242,
+              "endDeg": 196.35832152688494
+            },
+            {
+              "center": [
+                9798.545904665463,
+                10141.921474494933
+              ],
+              "radiusM": 1,
+              "startDeg": 106.36232188432655,
+              "endDeg": 164.37507398680236
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-15",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9795.135498764479,
+                10151.602730665967
+              ],
+              "radiusM": 1,
+              "startDeg": 196.36532729351845,
+              "endDeg": 286.3596622031016
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-16",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9786.838449558614,
+                10149.688235571928
+              ],
+              "radiusM": 1.5,
+              "startDeg": 286.35947512273844,
+              "endDeg": 16.365811718925215
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-17",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9789.697961772174,
+                10138.80284921846
+              ],
+              "radiusM": 1.5,
+              "startDeg": 48.343186419328845,
+              "endDeg": 106.35947512273844
+            },
+            {
+              "center": [
+                9788.835043209612,
+                10137.562858140509
+              ],
+              "radiusM": 3,
+              "startDeg": 16.358321526884936,
+              "endDeg": 48.343186419328845
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-18",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9792.768831741767,
+                10131.262180441738
+              ],
+              "radiusM": 1,
+              "startDeg": 286.3604287406488,
+              "endDeg": 16.358321526884936
+            }
+          ]
+        }
+      ],
+      "diagnostics": [
+        {
+          "code": "accessible_anchor_review",
+          "message": "已按入口规划无障碍步行连接，请核对实际无障碍出入口或电梯厅位置。",
+          "severity": "warning"
+        },
+        {
+          "code": "total_shortfall_preview",
+          "message": "目标 100 位，本方案 59 位，少 41 位。",
+          "severity": "warning"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-1"
+          ],
+          "message": "gate-1 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-2"
+          ],
+          "message": "gate-2 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "external_curb_alignment",
+          "severity": "warning",
+          "message": "路缘圆角为场内方案；接入道路的实测缘石、行车方向、出入口视距和场外车辆扫掠需补充校核。"
+        }
+      ]
+    },
+    {
+      "id": "plan-63",
+      "comparisonLayer": "ALT_02_71",
+      "metrics": {
+        "total": 71,
+        "newStalls": 71,
+        "retained": 0,
+        "vehicles": {
+          "small": 71
+        },
+        "accessible": 1,
+        "chargingInstalled": 0,
+        "chargingReady": 10,
+        "chargingFast": 0,
+        "chargingDirectBuild": 0,
+        "greenArea": 756.397567,
+        "driveLength": 203.45270461899736,
+        "minimumAisle": 6,
+        "connectedStalls": 71,
+        "shortfall": {
+          "small": 29,
+          "total": 29
+        }
+      },
+      "layoutCounts": {
+        "perpendicular-double": 68,
+        "angled-60-herringbone": 3
+      },
+      "plantingBeds": {
+        "perimeter": 2
+      },
+      "gateCurbReturns": [
+        {
+          "id": "gate-1-curb",
+          "radiiM": [
+            5.5
+          ]
+        },
+        {
+          "id": "gate-2-curb",
+          "radiiM": [
+            5.5
+          ]
+        }
+      ],
+      "interiorFillets": {
+        "junctions": 12,
+        "ends": 5,
+        "unresolved": 1,
+        "reviews": [
+          {
+            "role": "end",
+            "point": [
+              9784.121057757344,
+              10106.7591251212
+            ]
+          }
+        ],
+        "arcs": 50,
+        "radii": [
+          1,
+          1.5,
+          2,
+          3
+        ]
+      },
+      "internalCurbGeometry": [
+        {
+          "feature": "internal-curb-end-1",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9781.383853532916,
+                10102.480041573439
+              ],
+              "radiusM": 1.5,
+              "startDeg": 9.410174743024811,
+              "endDeg": 28.535236124095718
+            },
+            {
+              "center": [
+                9784.34348295944,
+                10102.970545047076
+              ],
+              "radiusM": 1.5,
+              "startDeg": 189.41017474302478,
+              "endDeg": 275.472950957844
+            },
+            {
+              "center": [
+                9784.629610420769,
+                10099.984221039895
+              ],
+              "radiusM": 1.5,
+              "startDeg": 76.34788957677307,
+              "endDeg": 95.47295095784398
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-2",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9818.87713380075,
+                10109.133437255317
+              ],
+              "radiusM": 2,
+              "startDeg": 87.20409293178471,
+              "endDeg": 106.36182632144846
+            },
+            {
+              "center": [
+                9819.072247480026,
+                10113.128675752849
+              ],
+              "radiusM": 2,
+              "startDeg": 267.2040929317847,
+              "endDeg": 286.36182632144846
+            },
+            {
+              "center": [
+                9823.118400272579,
+                10114.316594565265
+              ],
+              "radiusM": 2,
+              "startDeg": 286.36182632144846,
+              "endDeg": 16.36182632144846
+            },
+            {
+              "center": [
+                9821.324688803707,
+                10120.426128813693
+              ],
+              "radiusM": 2,
+              "startDeg": 16.361826321448405,
+              "endDeg": 106.36073708370492
+            },
+            {
+              "center": [
+                9819.631246293446,
+                10119.928982306601
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36073708370492,
+              "endDeg": 176.58209693057893
+            },
+            {
+              "center": [
+                9815.638361301937,
+                10120.167455459348
+              ],
+              "radiusM": 2,
+              "startDeg": 286.36073708370486,
+              "endDeg": 356.5820969305789
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-3",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9829.038255247537,
+                10131.501180138886
+              ],
+              "radiusM": 1.5,
+              "startDeg": 84.20784434921052,
+              "endDeg": 106.36073432790562
+            },
+            {
+              "center": [
+                9829.341015509724,
+                10134.485863744168
+              ],
+              "radiusM": 1.5,
+              "startDeg": 264.2078443492104,
+              "endDeg": 286.3607343279055
+            },
+            {
+              "center": [
+                9834.040891711487,
+                10135.865613341519
+              ],
+              "radiusM": 1.5,
+              "startDeg": 286.3607343279059,
+              "endDeg": 16.360734327905902
+            },
+            {
+              "center": [
+                9831.96560219208,
+                10142.934724898249
+              ],
+              "radiusM": 1.5,
+              "startDeg": 16.360734327905902,
+              "endDeg": 106.3607343279059
+            },
+            {
+              "center": [
+                9829.038302193328,
+                10142.075353114566
+              ],
+              "radiusM": 1.5,
+              "startDeg": 106.36073432790562,
+              "endDeg": 189.5873131624757
+            },
+            {
+              "center": [
+                9826.08020337328,
+                10141.575701865366
+              ],
+              "radiusM": 1.5,
+              "startDeg": 286.3607343279056,
+              "endDeg": 9.587313162475766
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-4",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9815.3722569371,
+                10146.353180634895
+              ],
+              "radiusM": 1.5,
+              "startDeg": 23.13897931870366,
+              "endDeg": 106.36080158802991
+            },
+            {
+              "center": [
+                9818.130920049181,
+                10147.532069024031
+              ],
+              "radiusM": 1.5,
+              "startDeg": 203.13897931870363,
+              "endDeg": 286.36080158802986
+            },
+            {
+              "center": [
+                9821.057965767332,
+                10148.391369890413
+              ],
+              "radiusM": 1.5,
+              "startDeg": 286.36080158802986,
+              "endDeg": 16.360801588029915
+            },
+            {
+              "center": [
+                9818.982793710495,
+                10155.460050629648
+              ],
+              "radiusM": 1.5,
+              "startDeg": 16.360801588029858,
+              "endDeg": 106.36080158802986
+            },
+            {
+              "center": [
+                9814.283477834448,
+                10154.080459535926
+              ],
+              "radiusM": 1.5,
+              "startDeg": 106.36080158802991,
+              "endDeg": 128.51787165736818
+            },
+            {
+              "center": [
+                9812.415201683716,
+                10156.427701369357
+              ],
+              "radiusM": 1.5,
+              "startDeg": 286.36080158802986,
+              "endDeg": 308.5178716573681
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-5",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9778.402344844948,
+                10146.963450627969
+              ],
+              "radiusM": 2,
+              "startDeg": 267.20511931844453,
+              "endDeg": 286.36122843863353
+            },
+            {
+              "center": [
+                9778.207302735713,
+                10142.968208635844
+              ],
+              "radiusM": 2,
+              "startDeg": 87.20511931844453,
+              "endDeg": 106.36122843863353
+            },
+            {
+              "center": [
+                9774.161385662697,
+                10141.780404887088
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36122843863353,
+              "endDeg": 196.3612284386336
+            },
+            {
+              "center": [
+                9775.955040511146,
+                10135.670827625674
+              ],
+              "radiusM": 2,
+              "startDeg": 196.36122843863353,
+              "endDeg": 286.36122843863353
+            },
+            {
+              "center": [
+                9777.648229437193,
+                10136.167915459511
+              ],
+              "radiusM": 2,
+              "startDeg": 286.36122843863353,
+              "endDeg": 356.5819400839568
+            },
+            {
+              "center": [
+                9781.64111377587,
+                10135.929431376282
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36122843863353,
+              "endDeg": 176.58194008395685
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-6",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9776.183356340865,
+                10127.448454002912
+              ],
+              "radiusM": 2,
+              "startDeg": 267.2180090268359,
+              "endDeg": 286.36088520585486
+            },
+            {
+              "center": [
+                9775.989213037565,
+                10123.453168233686
+              ],
+              "radiusM": 2,
+              "startDeg": 87.21800902683589,
+              "endDeg": 106.3608852058548
+            },
+            {
+              "center": [
+                9771.943418397577,
+                10122.265426754313
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36088520585486,
+              "endDeg": 196.36088520585486
+            },
+            {
+              "center": [
+                9773.737039008904,
+                10116.155830700372
+              ],
+              "radiusM": 2,
+              "startDeg": 196.36088520585483,
+              "endDeg": 286.36088520585486
+            },
+            {
+              "center": [
+                9775.430217485236,
+                10116.652904449109
+              ],
+              "radiusM": 2,
+              "startDeg": 286.3608852058548,
+              "endDeg": 356.5820496487307
+            },
+            {
+              "center": [
+                9779.42310227995,
+                10116.414428001339
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36088520585486,
+              "endDeg": 176.58204964873073
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-7",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9794.76354630733,
+                10120.9179886871
+              ],
+              "radiusM": 2,
+              "startDeg": 16.362387123480232,
+              "endDeg": 106.36088520585486
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-8",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9796.622912944129,
+                10114.58505666488
+              ],
+              "radiusM": 2,
+              "startDeg": 286.3607870524604,
+              "endDeg": 16.362387123480232
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-9",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9799.792160689847,
+                10104.572625999044
+              ],
+              "radiusM": 1,
+              "startDeg": 48.34751812141974,
+              "endDeg": 106.35975459007045
+            },
+            {
+              "center": [
+                9799.133980815106,
+                10102.481367755434
+              ],
+              "radiusM": 3,
+              "startDeg": 16.3586585812954,
+              "endDeg": 48.34751812141974
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-10",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9810.648080701538,
+                10105.861303319642
+              ],
+              "radiusM": 3,
+              "startDeg": 164.3750739868023,
+              "endDeg": 196.35911007460538
+            },
+            {
+              "center": [
+                9809.370828150531,
+                10106.863563995752
+              ],
+              "radiusM": 1.5,
+              "startDeg": 106.36182632144835,
+              "endDeg": 164.37507398680236
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-11",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9806.29918936943,
+                10117.425740475084
+              ],
+              "radiusM": 2,
+              "startDeg": 254.37331854521182,
+              "endDeg": 286.36073708370486
+            },
+            {
+              "center": [
+                9806.2030124009,
+                10117.452641852533
+              ],
+              "radiusM": 2,
+              "startDeg": 196.36238712348023,
+              "endDeg": 254.37331854521182
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-12",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9805.549460140317,
+                10123.228345106883
+              ],
+              "radiusM": 3,
+              "startDeg": 164.37959542526457,
+              "endDeg": 196.36238712348026
+            },
+            {
+              "center": [
+                9804.679019730234,
+                10123.828902585376
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36073432790562,
+              "endDeg": 164.3795954252646
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-13",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9801.11920849386,
+                10134.768966544965
+              ],
+              "radiusM": 2,
+              "startDeg": 196.3593497811333,
+              "endDeg": 286.3607343279056
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-14",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9799.260173512903,
+                10141.10201097695
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36080158802989,
+              "endDeg": 196.3593497811333
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-15",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9796.021038502966,
+                10152.135922757927
+              ],
+              "radiusM": 2,
+              "startDeg": 196.36434270863654,
+              "endDeg": 286.36080158802986
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-16",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9786.425680077544,
+                10149.318948156671
+              ],
+              "radiusM": 2,
+              "startDeg": 286.36122843863353,
+              "endDeg": 16.364918169880923
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-17",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9789.469860823325,
+                10138.74890366954
+              ],
+              "radiusM": 1.5,
+              "startDeg": 48.347518121419796,
+              "endDeg": 106.36122843863353
+            },
+            {
+              "center": [
+                9789.815809742578,
+                10137.772014548244
+              ],
+              "radiusM": 2,
+              "startDeg": 16.359349781133233,
+              "endDeg": 48.347518121419796
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-18",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9790.283040550952,
+                10132.629961871267
+              ],
+              "radiusM": 3,
+              "startDeg": 286.3608852058548,
+              "endDeg": 16.359349781133233
+            }
+          ]
+        }
+      ],
+      "diagnostics": [
+        {
+          "code": "accessible_anchor_review",
+          "message": "已按入口规划无障碍步行连接，请核对实际无障碍出入口或电梯厅位置。",
+          "severity": "warning"
+        },
+        {
+          "code": "total_shortfall_preview",
+          "message": "目标 100 位，本方案 71 位，少 29 位。",
+          "severity": "warning"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-1"
+          ],
+          "message": "gate-1 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-2"
+          ],
+          "message": "gate-2 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "external_curb_alignment",
+          "severity": "warning",
+          "message": "路缘圆角为场内方案；接入道路的实测缘石、行车方向、出入口视距和场外车辆扫掠需补充校核。"
+        },
+        {
+          "code": "internal_curb_review",
+          "severity": "warning",
+          "message": "有 1 处内部转角受可用空间限制，已保留校验过的通行轮廓，需复核。"
+        }
+      ]
+    },
+    {
+      "id": "plan-45",
+      "comparisonLayer": "ALT_03_71",
+      "metrics": {
+        "total": 71,
+        "newStalls": 71,
+        "retained": 0,
+        "vehicles": {
+          "small": 71
+        },
+        "accessible": 1,
+        "chargingInstalled": 0,
+        "chargingReady": 10,
+        "chargingFast": 0,
+        "chargingDirectBuild": 0,
+        "greenArea": 756.397567,
+        "driveLength": 203.36067750687837,
+        "minimumAisle": 6,
+        "connectedStalls": 71,
+        "shortfall": {
+          "small": 29,
+          "total": 29
+        }
+      },
+      "layoutCounts": {
+        "perpendicular-double": 63,
+        "angled-60-herringbone": 4,
+        "edge-infill": 4
+      },
+      "plantingBeds": {
+        "perimeter": 2
+      },
+      "gateCurbReturns": [
+        {
+          "id": "gate-1-curb",
+          "radiiM": [
+            4
+          ]
+        },
+        {
+          "id": "gate-2-curb",
+          "radiiM": [
+            5.5
+          ]
+        }
+      ],
+      "interiorFillets": {
+        "junctions": 3,
+        "ends": 4,
+        "unresolved": 11,
+        "reviews": [
+          {
+            "role": "end",
+            "point": [
+              9784.919678843178,
+              10106.325140300152
+            ]
+          },
+          {
+            "role": "end",
+            "point": [
+              9819.820499846905,
+              10116.571269296599
+            ]
+          },
+          {
+            "role": "junction",
+            "point": [
+              9795.98831763767,
+              10121.670953013667
+            ]
+          },
+          {
+            "role": "junction",
+            "point": [
+              9798.428394554987,
+              10112.85395289527
+            ]
+          },
+          {
+            "role": "junction",
+            "point": [
+              9801.086887686171,
+              10104.303911405661
+            ]
+          },
+          {
+            "role": "junction",
+            "point": [
+              9808.019796826806,
+              10106.33931667519
+            ]
+          },
+          {
+            "role": "junction",
+            "point": [
+              9805.64801250641,
+              10115.264902294271
+            ]
+          },
+          {
+            "role": "junction",
+            "point": [
+              9800.549289871911,
+              10132.63207793451
+            ]
+          },
+          {
+            "role": "junction",
+            "point": [
+              9797.986647703645,
+              10141.361029753287
+            ]
+          },
+          {
+            "role": "junction",
+            "point": [
+              9795.437628895705,
+              10149.703649775198
+            ]
+          },
+          {
+            "role": "junction",
+            "point": [
+              9793.329710034175,
+              10130.221307573138
+            ]
+          }
+        ],
+        "arcs": 43,
+        "radii": [
+          1,
+          1.5,
+          2,
+          3
+        ]
+      },
+      "internalCurbGeometry": [
+        {
+          "feature": "internal-curb-end-1",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9782.182853532915,
+                10102.04604157344
+              ],
+              "radiusM": 1.5,
+              "startDeg": 9.410174743024754,
+              "endDeg": 28.535236124095718
+            },
+            {
+              "center": [
+                9785.14248295944,
+                10102.536545047076
+              ],
+              "radiusM": 1.5,
+              "startDeg": 189.41017474302475,
+              "endDeg": 275.47295095784403
+            },
+            {
+              "center": [
+                9785.428610420768,
+                10099.550221039894
+              ],
+              "radiusM": 1.5,
+              "startDeg": 76.34788957677307,
+              "endDeg": 95.47295095784403
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-2",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9819.115045870629,
+                10109.215462602308
+              ],
+              "radiusM": 2,
+              "startDeg": 66.22734449626137,
+              "endDeg": 86.2655481220329
+            },
+            {
+              "center": [
+                9820.727480208809,
+                10112.876071227258
+              ],
+              "radiusM": 2,
+              "startDeg": 246.22734449626137,
+              "endDeg": 336.3992608122331
+            },
+            {
+              "center": [
+                9824.392910466724,
+                10111.274627808227
+              ],
+              "radiusM": 2,
+              "startDeg": 136.3610571864616,
+              "endDeg": 156.39926081223302
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-3",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9828.814054079998,
+                10130.245413851728
+              ],
+              "radiusM": 2,
+              "startDeg": 87.25011845606451,
+              "endDeg": 106.35944610996671
+            },
+            {
+              "center": [
+                9829.005958333813,
+                10134.240807794427
+              ],
+              "radiusM": 2,
+              "startDeg": 267.25011845606446,
+              "endDeg": 286.35944610996665
+            },
+            {
+              "center": [
+                9833.054902969805,
+                10135.429363570554
+              ],
+              "radiusM": 2,
+              "startDeg": 286.3594461099665,
+              "endDeg": 16.359446109966484
+            },
+            {
+              "center": [
+                9831.261611800766,
+                10141.538405153198
+              ],
+              "radiusM": 2,
+              "startDeg": 16.359446109966655,
+              "endDeg": 106.36126056383966
+            },
+            {
+              "center": [
+                9829.567167138983,
+                10141.040947627458
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36126056383966,
+              "endDeg": 176.5673235808498
+            },
+            {
+              "center": [
+                9825.574343768976,
+                10141.280450312084
+              ],
+              "radiusM": 2,
+              "startDeg": 286.36126056383966,
+              "endDeg": 356.56732358084975
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-4",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9816.754084527971,
+                10145.569422789902
+              ],
+              "radiusM": 2,
+              "startDeg": 36.147633228389,
+              "endDeg": 106.36035518749583
+            },
+            {
+              "center": [
+                9819.984083617615,
+                10147.928894315668
+              ],
+              "radiusM": 2,
+              "startDeg": 216.14763322838903,
+              "endDeg": 286.3603551874958
+            },
+            {
+              "center": [
+                9821.677449635052,
+                10148.426006107047
+              ],
+              "radiusM": 2,
+              "startDeg": 286.3603551874958,
+              "endDeg": 16.360355187495827
+            },
+            {
+              "center": [
+                9819.88392722912,
+                10154.535476746018
+              ],
+              "radiusM": 2,
+              "startDeg": 16.360355187495884,
+              "endDeg": 106.3610555675304
+            },
+            {
+              "center": [
+                9815.838227165546,
+                10153.347749965707
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36105556753046,
+              "endDeg": 125.5187351722754
+            },
+            {
+              "center": [
+                9813.514350634929,
+                10156.603452327787
+              ],
+              "radiusM": 2,
+              "startDeg": 286.3610555675304,
+              "endDeg": 305.51873517227534
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-5",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9778.201364633647,
+                10146.23645643744
+              ],
+              "radiusM": 2,
+              "startDeg": 267.20613372769355,
+              "endDeg": 286.36063760926913
+            },
+            {
+              "center": [
+                9778.006393259328,
+                10142.241210992766
+              ],
+              "radiusM": 2,
+              "startDeg": 87.20613372769355,
+              "endDeg": 106.36063760926913
+            },
+            {
+              "center": [
+                9773.960171735249,
+                10141.053363183379
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36063760926913,
+              "endDeg": 196.36063760926913
+            },
+            {
+              "center": [
+                9775.753850248262,
+                10134.943472211415
+              ],
+              "radiusM": 2,
+              "startDeg": 196.3606376092691,
+              "endDeg": 286.361810583263
+            },
+            {
+              "center": [
+                9777.448249708483,
+                10135.440934134444
+              ],
+              "radiusM": 2,
+              "startDeg": 286.361810583263,
+              "endDeg": 356.58175424888225
+            },
+            {
+              "center": [
+                9781.44113327363,
+                10135.20243710056
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36181058326304,
+              "endDeg": 176.58175424888225
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-end-6",
+          "role": "end",
+          "arcs": [
+            {
+              "center": [
+                9776.183368249187,
+                10126.78045749885
+              ],
+              "radiusM": 2,
+              "startDeg": 267.2605779971369,
+              "endDeg": 286.360529660621
+            },
+            {
+              "center": [
+                9775.992193371434,
+                10122.785028589944
+              ],
+              "radiusM": 2,
+              "startDeg": 87.26057799713692,
+              "endDeg": 106.36052966062101
+            },
+            {
+              "center": [
+                9771.943452307074,
+                10121.596449405492
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36052966062101,
+              "endDeg": 196.36052966062107
+            },
+            {
+              "center": [
+                9773.736774368226,
+                10115.487730049155
+              ],
+              "radiusM": 2,
+              "startDeg": 196.36052966062098,
+              "endDeg": 286.36312570402913
+            },
+            {
+              "center": [
+                9775.430356440265,
+                10115.984994217755
+              ],
+              "radiusM": 2,
+              "startDeg": 286.3631257040292,
+              "endDeg": 356.5667280663896
+            },
+            {
+              "center": [
+                9779.42317732074,
+                10115.745450032982
+              ],
+              "radiusM": 2,
+              "startDeg": 106.36312570402913,
+              "endDeg": 176.5667280663896
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-7",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9794.87356319099,
+                10121.324157462863
+              ],
+              "radiusM": 1,
+              "startDeg": 48.34751812141974,
+              "endDeg": 106.36312570402913
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-8",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9796.166679509482,
+                10114.825136273952
+              ],
+              "radiusM": 3,
+              "startDeg": 286.36127936302523,
+              "endDeg": 318.34751812141974
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-9",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9799.47174895901,
+                10101.725450148166
+              ],
+              "radiusM": 3,
+              "startDeg": 48.343186419328845,
+              "endDeg": 106.3586880166041
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-10",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9810.77231749738,
+                10105.042875737834
+              ],
+              "radiusM": 3,
+              "startDeg": 106.36185617299878,
+              "endDeg": 164.37331854521176
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-11",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9806.482002660767,
+                10116.290272545886
+              ],
+              "radiusM": 1.5,
+              "startDeg": 254.3813502330425,
+              "endDeg": 286.36185617299884
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-12",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9804.539578641938,
+                10123.119713060987
+              ],
+              "radiusM": 2,
+              "startDeg": 106.35944610996663,
+              "endDeg": 196.36238712348023
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-13",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9801.383389540128,
+                10133.657332607521
+              ],
+              "radiusM": 1.5,
+              "startDeg": 254.37959542526454,
+              "endDeg": 286.36126056383966
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-14",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9798.551137659191,
+                10139.966386087652
+              ],
+              "radiusM": 1,
+              "startDeg": 164.37959542526457,
+              "endDeg": 196.36238712348026
+            },
+            {
+              "center": [
+                9799.842542518489,
+                10140.871483457939
+              ],
+              "radiusM": 2,
+              "startDeg": 138.34318641932873,
+              "endDeg": 164.3795954252646
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-15",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9796.275019061504,
+                10152.584574645894
+              ],
+              "radiusM": 3,
+              "startDeg": 254.3813502330426,
+              "endDeg": 286.36105556753034
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-16",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9786.605992576498,
+                10148.70380006438
+              ],
+              "radiusM": 2,
+              "startDeg": 286.36063760926913,
+              "endDeg": 16.362346068856425
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-17",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9789.845569056972,
+                10137.669911202684
+              ],
+              "radiusM": 2,
+              "startDeg": 16.36238712348029,
+              "endDeg": 106.36181058326304
+            }
+          ]
+        },
+        {
+          "feature": "internal-curb-junction-18",
+          "role": "junction",
+          "arcs": [
+            {
+              "center": [
+                9791.067767674054,
+                10132.192235393082
+              ],
+              "radiusM": 3,
+              "startDeg": 286.36052966062095,
+              "endDeg": 318.3475181214197
+            }
+          ]
+        }
+      ],
+      "diagnostics": [
+        {
+          "code": "accessible_anchor_review",
+          "message": "已按入口规划无障碍步行连接，请核对实际无障碍出入口或电梯厅位置。",
+          "severity": "warning"
+        },
+        {
+          "code": "total_shortfall_preview",
+          "message": "目标 100 位，本方案 71 位，少 29 位。",
+          "severity": "warning"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-1"
+          ],
+          "message": "gate-1 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-2"
+          ],
+          "message": "gate-2 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "external_curb_alignment",
+          "severity": "warning",
+          "message": "路缘圆角为场内方案；接入道路的实测缘石、行车方向、出入口视距和场外车辆扫掠需补充校核。"
+        },
+        {
+          "code": "internal_curb_review",
+          "severity": "warning",
+          "message": "有 11 处内部转角受可用空间限制，已保留校验过的通行轮廓，需复核。"
+        }
+      ]
+    }
+  ],
+  "review": [
+    {
+      "id": "public-street-access",
+      "title": "出入口接驳与视距",
+      "scope": "与城市道路相接的地面公共机动车停车场",
+      "check": "叠合道路边线、过街设施、公交站、桥隧和铁路道口，核对开口位置、切点及视距三角形。一个开口的例外情形仍要求能够双向通行。",
+      "strength": "standardRequirement",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public",
+        "park"
+      ],
+      "inputs": [
+        {
+          "id": "gateOpenings",
+          "label": "开口端点和通行方向"
+        },
+        {
+          "id": "streetSurvey",
+          "label": "相邻道路测绘与公共交通设施"
+        },
+        {
+          "id": "sightSurvey",
+          "label": "视距三角形及遮挡物测绘"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj37",
+          "clause": "11.2.5 第3～6款",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "streetSurvey",
+          "label": "相邻道路测绘与公共交通设施"
+        },
+        {
+          "id": "sightSurvey",
+          "label": "视距三角形及遮挡物测绘"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "curb-return",
+      "title": "出入口缘石圆弧与车辆扫掠",
+      "scope": "场地与外部道路的接驳口；内部车库通道另按设计车型和缝隙核验。",
+      "check": "以实测路缘、接入角和来去方向确定两侧切点、净宽及圆弧，再模拟设计车辆驶入和驶出。车库基地的道路转弯半径推荐值有特定适用范围；公共地面场只有场内几何时，应保留外部接驳待核。",
+      "strength": "designReview",
+      "inputs": [
+        {
+          "id": "gateOpenings",
+          "label": "开口端点和通行方向"
+        },
+        {
+          "id": "streetSurvey",
+          "label": "外部道路两侧缘石线及接入方向"
+        },
+        {
+          "id": "vehicleTemplate",
+          "label": "设计车型及车辆尺寸"
+        },
+        {
+          "id": "gateSweeps",
+          "label": "含场外来去路径的车辆扫掠图"
+        }
+      ],
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "3.1.6 第6款、3.2.6（车库基地）",
+          "kind": "recommendation"
+        },
+        {
+          "source": "cjj37",
+          "clause": "11.2.5 第1、3、6款（公共停车场）",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "streetSurvey",
+          "label": "外部道路两侧缘石线及接入方向"
+        },
+        {
+          "id": "gateSweeps",
+          "label": "含场外来去路径的车辆扫掠图"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "public-parking-groups",
+      "title": "分区车位数与组间通道",
+      "scope": "地面公共机动车停车场，含混合角度组合",
+      "check": "按通道实际分隔划分车位组，逐组统计泊位。两组间缺少通道时单独预留防火通道，并保留辅助设施及车辆进出所需空间。",
+      "strength": "standardRequirement",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public",
+        "park"
+      ],
+      "limits": [
+        {
+          "metric": "spacesPerGroup",
+          "op": "lte",
+          "value": 50,
+          "unit": "spaces",
+          "when": "一个停车组"
+        },
+        {
+          "metric": "groupFirePassage",
+          "op": "gte",
+          "value": 6,
+          "unit": "m",
+          "when": "各组之间无通道"
+        }
+      ],
+      "inputs": [
+        {
+          "id": "parkingRows",
+          "label": "车位行列与泊位轮廓"
+        },
+        {
+          "id": "circulation",
+          "label": "连续车道及净宽"
+        },
+        {
+          "id": "parkingGroups",
+          "label": "按通道划分的车位组及边界"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj37",
+          "clause": "11.2.3、11.2.5 第1、2款",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "parkingGroups",
+          "label": "按通道划分的车位组及边界"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "accessible-route",
+      "title": "无障碍泊位和连续通行",
+      "scope": "设有无障碍机动车泊位的项目",
+      "check": "从泊位侧面轮椅通道连续到达无障碍入口，核验实际标高、选位距离、泊位地面标志和引导标识。数量按总位数和使用场所核算。",
+      "strength": "mandatoryCode",
+      "limits": [
+        {
+          "metric": "wheelchairSideAisle",
+          "op": "gte",
+          "value": 1.2,
+          "unit": "m",
+          "when": "无障碍车位一侧轮椅通道净宽"
+        },
+        {
+          "metric": "accessibleStallSlope",
+          "op": "lte",
+          "value": 2,
+          "unit": "%",
+          "when": "无障碍泊位局部地面坡度"
+        }
+      ],
+      "inputs": [
+        {
+          "id": "accessibleAnchor",
+          "label": "无障碍入口或电梯厅"
+        },
+        {
+          "id": "localAccessibleLevels",
+          "label": "泊位和步行线路标高及高差处理"
+        },
+        {
+          "id": "accessibleMarkings",
+          "label": "轮椅通道、地面标志及引导标识"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb55019",
+          "clause": "2.9.1～2.9.5",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "accessibleAnchor",
+          "label": "无障碍入口或电梯厅"
+        },
+        {
+          "id": "localAccessibleLevels",
+          "label": "泊位和步行线路标高及高差处理"
+        },
+        {
+          "id": "accessibleMarkings",
+          "label": "轮椅通道、地面标志及引导标识"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "stormwater-outfall",
+      "title": "场地竖向与雨水出口",
+      "scope": "城镇建设用地的竖向、径流控制及源头减排设施",
+      "check": "根据标高及汇水分区确认雨水可进入相应设施，核算设计降雨、接入条件与安全溢流。绿岛设计为下凹滞蓄设施时须有进水及溢流路径。",
+      "strength": "mandatoryCode",
+      "scenes": [
+        "outdoor"
+      ],
+      "inputs": [
+        {
+          "id": "spotLevels",
+          "label": "场地、道路和建筑控制标高"
+        },
+        {
+          "id": "drainageOutfall",
+          "label": "雨水口、管网接点及溢流出口标高"
+        },
+        {
+          "id": "designRain",
+          "label": "项目设计降雨及径流控制目标"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb55027",
+          "clause": "3.2.2～3.2.4",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "spotLevels",
+          "label": "场地、道路和建筑控制标高"
+        },
+        {
+          "id": "drainageOutfall",
+          "label": "雨水口、管网接点及溢流出口标高"
+        },
+        {
+          "id": "designRain",
+          "label": "项目设计降雨及径流控制目标"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "public-parking-grade",
+      "title": "室外停车场排水坡度",
+      "scope": "全国地面公共机动车停车场；适用地方规则见 slope 字段",
+      "check": "分区核验场坪坡向、局部低点和公共道路接坡，结合项目竖向选用设计坡度。无障碍泊位单独按局部坡度复核。",
+      "strength": "recommendation",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public",
+        "park"
+      ],
+      "limits": [
+        {
+          "metric": "publicLotSlope",
+          "op": "gte",
+          "value": 0.3,
+          "unit": "%",
+          "when": "全国公共停车场推荐坡度下限"
+        },
+        {
+          "metric": "publicLotSlope",
+          "op": "lte",
+          "value": 3,
+          "unit": "%",
+          "when": "全国公共停车场推荐坡度上限"
+        }
+      ],
+      "inputs": [
+        {
+          "id": "siteSlopePercent",
+          "label": "场坪设计坡度"
+        },
+        {
+          "id": "spotLevels",
+          "label": "场地控制标高和坡向"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj37",
+          "clause": "11.2.5 第7款",
+          "kind": "recommendation"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "siteSlopePercent",
+          "label": "场坪设计坡度"
+        },
+        {
+          "id": "spotLevels",
+          "label": "场地控制标高和坡向"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "social-lot-planting",
+      "title": "周界、场内绿带与乔木净空",
+      "scope": "社会停车场的新建、改建和扩建绿化设计",
+      "check": "规划周边及场内乔木，校核成熟树木枝下净高、开口视线、人车通行和照明。树种、根系和管线条件确定后细化种植位置。",
+      "strength": "standardRequirement",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public"
+      ],
+      "inputs": [
+        {
+          "id": "plantingPlan",
+          "label": "种植定位、树种及枝下高度"
+        },
+        {
+          "id": "sightSurvey",
+          "label": "进出口及交叉点视距"
+        },
+        {
+          "id": "utilities",
+          "label": "地上地下管线与灯位"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj75",
+          "clause": "5.2.1～5.2.3、第7章",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "plantingPlan",
+          "label": "种植定位、树种及枝下高度"
+        },
+        {
+          "id": "sightSurvey",
+          "label": "进出口及交叉点视距"
+        },
+        {
+          "id": "utilities",
+          "label": "地上地下管线与灯位"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "social-lot-cover",
+      "title": "绿化投影覆盖率",
+      "scope": "社会停车场绿化设计，采用绿化覆盖面积口径",
+      "check": "以场界裁剪并合并植物投影后计算覆盖率，单独列出绿带用地面积；仅有绿带轮廓时，覆盖率待提供种植投影。",
+      "strength": "recommendation",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public"
+      ],
+      "limits": [
+        {
+          "metric": "greenCover",
+          "op": "gt",
+          "value": 0.3,
+          "unit": "fraction",
+          "when": "社会停车场绿化覆盖率推荐值"
+        }
+      ],
+      "inputs": [
+        {
+          "id": "treeCanopy",
+          "label": "经确认的植物覆盖投影"
+        },
+        {
+          "id": "plantingPlan",
+          "label": "种植定位、树种及成长条件"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj75",
+          "clause": "5.2.2 及条文说明",
+          "kind": "recommendation"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "treeCanopy",
+          "label": "经确认的植物覆盖投影"
+        },
+        {
+          "id": "plantingPlan",
+          "label": "种植定位、树种及成长条件"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "fire-access",
+      "title": "消防车道与救援场地",
+      "scope": "建筑消防总平面涉及的消防车道或兼作消防车道的道路，须先确定适用范围",
+      "check": "对照消防总图和满载消防车型核验净宽、净高、弯道、坡度、承载及回车条件，保留作业场地、构筑物和上空净空。",
+      "strength": "mandatoryCode",
+      "inputs": [
+        {
+          "id": "fireBrief",
+          "label": "消防总图、适用范围和设计消防车型"
+        },
+        {
+          "id": "protectedCirculation",
+          "label": "消防通行及作业保护范围"
+        },
+        {
+          "id": "fireAccessSection",
+          "label": "净空、坡度和路面承载资料"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb55037",
+          "clause": "3.4.1～3.4.5",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "fireBrief",
+          "label": "消防总图、适用范围和设计消防车型"
+        },
+        {
+          "id": "protectedCirculation",
+          "label": "消防通行及作业保护范围"
+        },
+        {
+          "id": "fireAccessSection",
+          "label": "净空、坡度和路面承载资料"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "charging-supply",
+      "title": "充电预留或实装条件",
+      "scope": "拟设置或预留分散充电设施的配套车位，按适用城市、项目和车位分母核定配比",
+      "check": "分别列出预留、实装和快充。预留核对电源容量、管线路由及接入位置；实装另核设备位置和防撞保护，空间及安全措施随设备选型复核。",
+      "strength": "standardRequirement",
+      "inputs": [
+        {
+          "id": "evAnchor",
+          "label": "配电接入点或分区"
+        },
+        {
+          "id": "electricalCapacity",
+          "label": "可用容量与负荷计算"
+        },
+        {
+          "id": "evConduits",
+          "label": "电缆管线路由和预留条件"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb51313",
+          "clause": "3.0.4、4.0.8、第5章",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "evAnchor",
+          "label": "配电接入点或分区"
+        },
+        {
+          "id": "electricalCapacity",
+          "label": "可用容量与负荷计算"
+        },
+        {
+          "id": "evConduits",
+          "label": "电缆管线路由和预留条件"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "traffic-markings",
+      "title": "交通组织与导向标线",
+      "scope": "允许社会车辆通行的公共停车场及其进出通道",
+      "check": "结合交通流与人行过街位置，核验停车线、导向箭头及适用的停让标线、材质和颜色。开口方向与场内行车指引应一致。",
+      "strength": "mandatoryCode",
+      "uses": [
+        "public"
+      ],
+      "inputs": [
+        {
+          "id": "circulation",
+          "label": "车道及允许行驶方向"
+        },
+        {
+          "id": "pedestrianCrossings",
+          "label": "人行通道及过街位置"
+        },
+        {
+          "id": "markingPlan",
+          "label": "标线定位、尺寸和材料表"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb5768markings",
+          "clause": "道路交通标线设置与制作，按项目所需标线类型核验",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "pedestrianCrossings",
+          "label": "人行通道及过街位置"
+        },
+        {
+          "id": "markingPlan",
+          "label": "标线定位、尺寸和材料表"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "public-lot-lighting",
+      "title": "夜间照明与出入口明暗过渡",
+      "scope": "室外公共停车场的功能照明",
+      "check": "按实际交通量校核维持照度和均匀度，加强开口处照明并与外部道路衔接，校核灯杆、树冠、停放车辆和行人的遮挡关系。",
+      "strength": "standardRequirement",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public",
+        "park"
+      ],
+      "inputs": [
+        {
+          "id": "trafficVolume",
+          "label": "使用时段及交通量等级"
+        },
+        {
+          "id": "lightingPlan",
+          "label": "灯位、配光和照度计算"
+        },
+        {
+          "id": "streetSurvey",
+          "label": "相邻道路及衔接照明条件"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj45",
+          "clause": "5.2.10 第1、2款及表5.2.10",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "trafficVolume",
+          "label": "使用时段及交通量等级"
+        },
+        {
+          "id": "lightingPlan",
+          "label": "灯位、配光和照度计算"
+        },
+        {
+          "id": "streetSurvey",
+          "label": "相邻道路及衔接照明条件"
+        }
+      ],
+      "status": "needs_input"
+    }
+  ],
+  "sources": {
+    "cjj37": {
+      "name": "城市道路工程设计规范 CJJ 37-2012（2016年版）",
+      "jurisdiction": "national",
+      "url": "https://gf.cabr-fire.com/m/article-47382.htm",
+      "starts": "2016-06-28",
+      "notes": "本目录采用第11.2节地面公共停车场条款。2016年局部修订公告见 https://www.mohurd.gov.cn/gongkai/zc/wjk/art/2016/art_17339_228082.html"
+    },
+    "jgj100": {
+      "name": "车库建筑设计规范 JGJ 100-2015",
+      "jurisdiction": "national",
+      "url": "https://jncc.jinan.gov.cn/cms_files/jcms1/web19/site/attach/0/ae49086858f94404be221c77b7b5c17b.pdf?fileName=ae49086858f94404be221c77b7b5c17b.pdf",
+      "starts": "2015-12-01",
+      "notes": "GB 55031-2022 实施后原 3.1.7、4.2.8 强制条文废止。本数据使用其余所列条款。"
+    },
+    "gb55019": {
+      "name": "建筑与市政工程无障碍通用规范 GB 55019-2021",
+      "jurisdiction": "national",
+      "url": "https://snamr.shaanxi.gov.cn/sy/ztzl/sbgxhxfpyjhx/bzcx/gjbz/202410/P020250320617603414157.pdf",
+      "starts": "2022-04-01"
+    },
+    "gb55027": {
+      "name": "城乡排水工程项目规范 GB 55027-2022",
+      "jurisdiction": "national",
+      "url": "https://snamr.shaanxi.gov.cn/sy/ztzl/sbgxhxfpyjhx/bzcx/gjbz/202410/P020250320617795958987.pdf#page=15",
+      "starts": "2022-10-01"
+    },
+    "cjj75": {
+      "name": "城市道路绿化设计标准 CJJ/T 75-2023",
+      "jurisdiction": "national",
+      "url": "https://gf.cabr-fire.com/article-66770.htm",
+      "starts": "2024-01-01"
+    },
+    "gb55037": {
+      "name": "建筑防火通用规范 GB 55037-2022",
+      "jurisdiction": "national",
+      "url": "https://www.mohurd.gov.cn/gongkai/zc/wjk/art/2024/art_17339_770016.html",
+      "starts": "2023-06-01"
+    },
+    "gb51313": {
+      "name": "电动汽车分散充电设施工程技术标准 GB/T 51313-2018",
+      "jurisdiction": "national",
+      "url": "https://ebook.chinabuilding.com.cn/zbooklib/book/detail/show?SiteID=1&bookID=110953",
+      "starts": "2019-03-01",
+      "notes": "结合住建部 2026 年提案答复核对防火适用条款。"
+    },
+    "gb5768markings": {
+      "name": "道路交通标志和标线 第3部分：道路交通标线 GB 5768.3-2025",
+      "jurisdiction": "national",
+      "url": "https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=A9BE85F3DDD0EC531B98C84B3312E240",
+      "starts": "2026-05-01",
+      "notes": "适用于公路、城市道路及允许社会车辆通行的场所，含公共停车场。"
+    },
+    "cjj45": {
+      "name": "城市道路照明设计标准 CJJ 45-2015",
+      "jurisdiction": "national",
+      "url": "https://cgj.sz.gov.cn/attachment/1/1096/1096280/2076186.pdf#page=31",
+      "starts": "2016-06-01"
+    },
+    "geometry": {
+      "name": "停车模式工程模板和规划模型",
+      "jurisdiction": "engineering",
+      "url": "https://jncc.jinan.gov.cn/cms_files/jcms1/web19/site/attach/0/ae49086858f94404be221c77b7b5c17b.pdf?fileName=ae49086858f94404be221c77b7b5c17b.pdf",
+      "notes": "轴距、轮距、悬长和生成模板为方案阶段代表模型或排布参数。依据第4.1.4条扫掠模型及条文说明中的车辆示例建立，请用项目车辆数据复核。"
+    }
+  },
+  "dxfVerification": {
+    "sourceBoundaryHandle": "100",
+    "drawingUnitCode": 6,
+    "entityCounts": {
+      "Arc": 40,
+      "Line": 243,
+      "Polyline": 3,
+      "Text": 59
+    },
+    "layers": [
+      "PK_571361221C02_ROAD",
+      "PK_571361221C02_LABEL",
+      "PK_571361221C02_STALL",
+      "PK_571361221C02_EV_READY",
+      "PK_571361221C02_ACCESS",
+      "PK_571361221C02_GREEN_BELT",
+      "PK_571361221C02_CURB",
+      "PK_571361221C02_MARK",
+      "PK_571361221C02_INT_CURB"
+    ],
+    "perimeterBelt": {
+      "widthM": 3,
+      "rawOffsetBandAreaM2": 792.3976,
+      "plottedBeltAreaM2": 756.3976,
+      "areaRemovedFromBandM2": 36,
+      "connectedBeltParts": 2,
+      "expectedAreaFromOffsetAndGatesM2": 756.3976,
+      "source": "closed GREEN_BELT CAD polylines",
+      "maximumAcceptedWidthErrorM": 0.004,
+      "edgeAudit": [
+        {
+          "edge": 1,
+          "transects": 36,
+          "minWidthM": 3,
+          "maxWidthM": 3
+        },
+        {
+          "edge": 2,
+          "transects": 45,
+          "minWidthM": 3,
+          "maxWidthM": 3
+        },
+        {
+          "edge": 3,
+          "transects": 140,
+          "minWidthM": 3,
+          "maxWidthM": 3
+        },
+        {
+          "edge": 4,
+          "transects": 78,
+          "minWidthM": 3,
+          "maxWidthM": 3
+        },
+        {
+          "edge": 5,
+          "transects": 51,
+          "minWidthM": 3,
+          "maxWidthM": 3
+        }
+      ],
+      "gateAudit": [
+        {
+          "id": "gate-1",
+          "role": "entry",
+          "confirmedWidthM": 6,
+          "footprintOverlapM2": 0,
+          "widths": [
+            {
+              "depthInwardM": 0.002,
+              "openFromMidpointM": [
+                -3,
+                3
+              ],
+              "unplantedWidthM": 6
+            },
+            {
+              "depthInwardM": 1.5,
+              "openFromMidpointM": [
+                -3,
+                3
+              ],
+              "unplantedWidthM": 6
+            },
+            {
+              "depthInwardM": 2.998,
+              "openFromMidpointM": [
+                -3,
+                3
+              ],
+              "unplantedWidthM": 6
+            }
+          ]
+        },
+        {
+          "id": "gate-2",
+          "role": "exit",
+          "confirmedWidthM": 6,
+          "footprintOverlapM2": 0,
+          "widths": [
+            {
+              "depthInwardM": 0.002,
+              "openFromMidpointM": [
+                -3,
+                3
+              ],
+              "unplantedWidthM": 6
+            },
+            {
+              "depthInwardM": 1.5,
+              "openFromMidpointM": [
+                -3,
+                3
+              ],
+              "unplantedWidthM": 6
+            },
+            {
+              "depthInwardM": 2.998,
+              "openFromMidpointM": [
+                -3,
+                3
+              ],
+              "unplantedWidthM": 6
+            }
+          ]
+        }
+      ],
+      "roadOverlapM2": 0,
+      "maximumPavementOverlapDepthBoundM": 0,
+      "stallOverlapM2": 0
+    },
+    "greenAreaM2": 756.3975672534526,
+    "nativeArcs": [
+      {
+        "featureId": "gate-1-curb",
+        "center": [
+          9798.240483859345,
+          10157.000266587205
+        ],
+        "radius": 5.5,
+        "expectedLayer": "_CURB",
+        "startAngle": 166.2091331026387,
+        "endAngle": 196.36532729351848
+      },
+      {
+        "featureId": "gate-2-curb",
+        "center": [
+          9798.444915372947,
+          10095.952380986362
+        ],
+        "radius": 5.5,
+        "expectedLayer": "_CURB",
+        "startAngle": 331.48440509006866,
+        "endAngle": 16.359520914903328
+      },
+      {
+        "featureId": "internal-curb-end-1",
+        "center": [
+          9787.812530923786,
+          10112.245919712703
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 234.7790703385986,
+        "endAngle": 286.3636506174902
+      },
+      {
+        "featureId": "internal-curb-end-1",
+        "center": [
+          9784.352146281033,
+          10107.344314044742
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 54.779070338598615,
+        "endAngle": 106.36365061749018
+      },
+      {
+        "featureId": "internal-curb-end-1",
+        "center": [
+          9783.87239982927,
+          10107.20344764697
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.36365061749018,
+        "endAngle": 196.36365061749018
+      },
+      {
+        "featureId": "internal-curb-end-1",
+        "center": [
+          9785.146378859423,
+          10102.86467751435
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 196.36365061749018,
+        "endAngle": 286.3636506174902
+      },
+      {
+        "featureId": "internal-curb-end-2",
+        "center": [
+          9821.598631631041,
+          10113.566804281993
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.3600295564743,
+        "endAngle": 16.360029556474217
+      },
+      {
+        "featureId": "internal-curb-end-2",
+        "center": [
+          9820.32510040926,
+          10117.905063562515
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 16.360029556474217,
+        "endAngle": 106.36002955647427
+      },
+      {
+        "featureId": "internal-curb-end-2",
+        "center": [
+          9819.845345055777,
+          10117.764227484731
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.36002955647427,
+        "endAngle": 157.9370980267065
+      },
+      {
+        "featureId": "internal-curb-end-2",
+        "center": [
+          9814.284712843708,
+          10120.017973123016
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.3600295564743,
+        "endAngle": 337.93709802670645
+      },
+      {
+        "featureId": "internal-curb-end-3",
+        "center": [
+          9832.326625607848,
+          10136.361960112465
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.36169555424016,
+        "endAngle": 16.361695554240157
+      },
+      {
+        "featureId": "internal-curb-end-3",
+        "center": [
+          9831.053008917206,
+          10140.700043817484
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 16.361695554240043,
+        "endAngle": 106.36169555424004
+      },
+      {
+        "featureId": "internal-curb-end-3",
+        "center": [
+          9830.573257659038,
+          10140.559193789844
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.36169555424004,
+        "endAngle": 157.93700402484762
+      },
+      {
+        "featureId": "internal-curb-end-3",
+        "center": [
+          9825.012629144565,
+          10142.812948551133
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.36169555424,
+        "endAngle": 337.93700402484757
+      },
+      {
+        "featureId": "internal-curb-end-4",
+        "center": [
+          9814.58086094267,
+          10144.544942691522
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 54.77914495073247,
+        "endAngle": 106.36232188432655
+      },
+      {
+        "featureId": "internal-curb-end-4",
+        "center": [
+          9818.041239202415,
+          10149.446552865687
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 234.7791449507325,
+        "endAngle": 286.36232188432655
+      },
+      {
+        "featureId": "internal-curb-end-4",
+        "center": [
+          9818.520988920849,
+          10149.587408137731
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.3623218843265,
+        "endAngle": 16.36232188432649
+      },
+      {
+        "featureId": "internal-curb-end-4",
+        "center": [
+          9817.247481264722,
+          10153.924945033485
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 16.362321884326548,
+        "endAngle": 106.3596622031015
+      },
+      {
+        "featureId": "internal-curb-end-5",
+        "center": [
+          9775.050824988388,
+          10141.538129581484
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.35947512273844,
+        "endAngle": 196.35947512273844
+      },
+      {
+        "featureId": "internal-curb-end-5",
+        "center": [
+          9776.324327764081,
+          10137.199811872704
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 196.35947512273842,
+        "endAngle": 286.35947512273844
+      },
+      {
+        "featureId": "internal-curb-end-5",
+        "center": [
+          9776.804084480369,
+          10137.340643308034
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.35947512273844,
+        "endAngle": 337.9371292952412
+      },
+      {
+        "featureId": "internal-curb-end-5",
+        "center": [
+          9782.364717922394,
+          10135.086900704402
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.35947512273844,
+        "endAngle": 157.93712929524122
+      },
+      {
+        "featureId": "internal-curb-end-6",
+        "center": [
+          9772.601828431702,
+          10121.173040384316
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.36042874064884,
+        "endAngle": 196.36042874064879
+      },
+      {
+        "featureId": "internal-curb-end-6",
+        "center": [
+          9773.875380133453,
+          10116.83482317196
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 196.3604287406488,
+        "endAngle": 286.3604287406488
+      },
+      {
+        "featureId": "internal-curb-end-6",
+        "center": [
+          9774.355134505708,
+          10116.975662592233
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.36042874064884,
+        "endAngle": 337.9370755092732
+      },
+      {
+        "featureId": "internal-curb-end-6",
+        "center": [
+          9779.915765832047,
+          10114.7219147686
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.36042874064884,
+        "endAngle": 157.9370755092732
+      },
+      {
+        "featureId": "internal-curb-junction-7",
+        "center": [
+          9794.978226097526,
+          10120.18593619973
+        ],
+        "radius": 2,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 16.362094242214994,
+        "endAngle": 106.36042874064884
+      },
+      {
+        "featureId": "internal-curb-junction-8",
+        "center": [
+          9796.837371687878,
+          10113.853637301974
+        ],
+        "radius": 2,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.3636506174902,
+        "endAngle": 16.362094242214994
+      },
+      {
+        "featureId": "internal-curb-junction-9",
+        "center": [
+          9799.610261343378,
+          10100.858357356748
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 16.359520914903328,
+        "endAngle": 106.36365061749018
+      },
+      {
+        "featureId": "internal-curb-junction-10",
+        "center": [
+          9811.124227160533,
+          10104.238770711832
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.36002955647413,
+        "endAngle": 196.36003606937678
+      },
+      {
+        "featureId": "internal-curb-junction-11",
+        "center": [
+          9807.110125661742,
+          10117.91181482569
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 196.36209424221505,
+        "endAngle": 286.3600295564742
+      },
+      {
+        "featureId": "internal-curb-junction-12",
+        "center": [
+          9805.814423605007,
+          10122.325010192566
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.36169555424007,
+        "endAngle": 196.36209424221505
+      },
+      {
+        "featureId": "internal-curb-junction-13",
+        "center": [
+          9801.800526679797,
+          10135.998114367596
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 196.35832152688494,
+        "endAngle": 286.36169555424004
+      },
+      {
+        "featureId": "internal-curb-junction-14",
+        "center": [
+          9800.34903471432,
+          10140.943138888144
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 164.37507398680242,
+        "endAngle": 196.35832152688494
+      },
+      {
+        "featureId": "internal-curb-junction-14",
+        "center": [
+          9798.545904665463,
+          10141.921474494933
+        ],
+        "radius": 1,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 106.36232188432655,
+        "endAngle": 164.37507398680236
+      },
+      {
+        "featureId": "internal-curb-junction-15",
+        "center": [
+          9795.135498764479,
+          10151.602730665967
+        ],
+        "radius": 1,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 196.36532729351845,
+        "endAngle": 286.3596622031016
+      },
+      {
+        "featureId": "internal-curb-junction-16",
+        "center": [
+          9786.838449558614,
+          10149.688235571928
+        ],
+        "radius": 1.5,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.35947512273844,
+        "endAngle": 16.365811718925215
+      },
+      {
+        "featureId": "internal-curb-junction-17",
+        "center": [
+          9789.697961772174,
+          10138.80284921846
+        ],
+        "radius": 1.5,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 48.343186419328845,
+        "endAngle": 106.35947512273844
+      },
+      {
+        "featureId": "internal-curb-junction-17",
+        "center": [
+          9788.835043209612,
+          10137.562858140509
+        ],
+        "radius": 3,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 16.358321526884936,
+        "endAngle": 48.343186419328845
+      },
+      {
+        "featureId": "internal-curb-junction-18",
+        "center": [
+          9792.768831741767,
+          10131.262180441738
+        ],
+        "radius": 1,
+        "expectedLayer": "_INT_CURB",
+        "startAngle": 286.3604287406488,
+        "endAngle": 16.358321526884936
+      }
+    ],
+    "worldCoordinates": true,
+    "internalCurbAudit": {
+      "checkedSamples": 3305,
+      "maximumSampleSpacingM": 0.04,
+      "geometricToleranceM": 0.01,
+      "maxPavementFillDeviationM": 0.0009866870034293844,
+      "tangentEndsVerified": 76
+    }
+  }
+}

@@ -11,7 +11,7 @@ import { handleCustomization } from "../entrypoint/webCustomization.js";
 import { loadProfiles, resolveProfile, resolveModelRole } from "../services/api/providers/profile.js";
 import { resolveVisionProfile } from "../services/vision/analyzeImage.js";
 import { createAdapter } from "../tools/webSearch/adapters.js";
-import { envMain, envVision, saveLocalServices, localServicesView, localModelRuntime, clearLocalModelRuntime } from "../services/localModelServices.js";
+import { envDeepSeek, envMain, envVision, saveLocalServices, localServicesView, localModelRuntime, clearLocalModelRuntime } from "../services/localModelServices.js";
 import { updateUserSettings } from "../utils/settings.js";
 import { getAnthropicClientForProfile, requestOutputTokens } from "../services/api/client.js";
 import { prepareRequest } from "../services/api/providers/providerStream.js";
@@ -75,6 +75,24 @@ try {
   assert.equal((await loadProfiles(cwd)).defaultModel, envMain);
   assert.deepEqual(await handleCustomization("model-test", "POST", { id: envMain }, context), { ok: true, reply: "OK" });
   assert.deepEqual(calls, [{ url: "/v1/chat/completions", model: "fixture-test", key: "Bearer local-fixture-secret" }]);
+  const primaryEnv = await readFile(file, "utf8");
+  await writeFile(file, primaryEnv + "\nDEEPSEEK_MODEL=deepseek-test\nDEEPSEEK_PROTOCOL=openai-responses\nDEEPSEEK_BASE_URL=" + base + "/v1\nDEEPSEEK_API_KEY=deepseek-fixture-secret");
+  await loadEnv();
+  const alternate = await resolveProfile(envDeepSeek, cwd);
+  assert.equal((await loadProfiles(cwd)).defaultModel, envMain);
+  assert.equal(alternate.model, "deepseek-test");
+  const alternateRequest = prepareRequest(alternate, { model: envDeepSeek, messages: [{ role: "user", content: "test" }] });
+  assert.equal(alternateRequest.url, base + "/v1/responses");
+  assert.equal(alternateRequest.headers.authorization, "Bearer deepseek-fixture-secret");
+  const alternateView = await handleCustomization("models", "GET", {}, { ...context, defaultModel: envMain }) as {
+    models: Array<{ id: string; mainModelSelectable: boolean; managedByEnvironment: boolean; editable: boolean }>;
+  };
+  assert(!JSON.stringify(alternateView).includes("deepseek-fixture-secret"));
+  const publicAlternate = alternateView.models.find(model => model.id === envDeepSeek);
+  assert(publicAlternate?.mainModelSelectable && publicAlternate.managedByEnvironment && !publicAlternate.editable);
+  await writeFile(file, primaryEnv + "\nDEEPSEEK_MODEL=deepseek-test");
+  await loadEnv();
+  await assert.rejects(resolveProfile(envDeepSeek, cwd), /不可用/);
   await writeFile(file, "CCAGENT_MAIN_PROTOCOL=ollama\nCCAGENT_MAIN_MODEL=qwen-local\nCCAGENT_MAIN_BASE_URL=" + base);
   await loadEnv();
   const ollama = await resolveProfile(envMain, cwd);
@@ -83,6 +101,8 @@ try {
   assert.equal((await localServicesView(cwd)).services.find(service => service.id === "decision")?.ready, false);
   await writeFile(file, "DEEPSEEK_MODEL=deepseek-test\nDEEPSEEK_API_KEY=deepseek-fixture-secret");
   await loadEnv(); assert.equal((await resolveProfile(envMain)).apiKey, "deepseek-fixture-secret");
+  assert(!Object.hasOwn((await loadProfiles(cwd)).profiles, envDeepSeek), "A primary DeepSeek is shown once.");
+  assert.equal((await resolveProfile(envDeepSeek)).id, envMain, "A previous alternate selection stays on DeepSeek.");
   await writeFile(file, ["ANTHROPIC_MODEL=test-messages", "ANTHROPIC_BASE_URL=" + base, "ANTHROPIC_AUTH_TOKEN=selected-bearer",
     "GEMINI_API_KEY=unrelated", "CCAGENT_MAIN_MAX_TOKENS=123", "CCAGENT_MAIN_CONTEXT_WINDOW=456"].join("\n"));
   await loadEnv();

@@ -11,6 +11,7 @@ import { localGatewayTicket } from "../services/localGateway.js";
 import { VERSION } from "../version.js";
 import { resolveWorkingFolder } from "./webWorkspaces.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { listAccountProjectSessions } from "../session/storage.js";
 
 const COOKIE = "ccagent.local_session";
 const publicAssets: Record<string, [string, string]> = {
@@ -26,6 +27,7 @@ type LocalClient = {
   workspace?: string; selecting: number; assetCheck?: VerifiedAccountCheck;
 };
 type ProjectStatus = { workspace: string; busy: boolean; activeSessionId: string | null; pending: "permission" | "question" | null };
+type ProjectChat = { sessionId: string; firstPrompt: string; updatedAt: string };
 
 function projectKey(workspace: string): string {
   const resolved = path.resolve(workspace);
@@ -86,12 +88,53 @@ async function projectStatuses(local: LocalClient, check: VerifiedAccountCheck):
   }));
 }
 
+async function readRememberedProjects(file: string): Promise<string[]> {
+  const saved: unknown = await readFile(file, "utf8").then(value => JSON.parse(value) as unknown).catch(() => []);
+  return Array.isArray(saved) ? saved.filter((value): value is string => typeof value === "string" && path.isAbsolute(value)) : [];
+}
+
+async function projectChats(local: LocalClient, check: VerifiedAccountCheck, current: string) {
+  const accountDirectory = accountHome(getPlatformHome(), check.session.user.id);
+  const openWorkers = [...local.workers.values()].filter(workerAlive);
+  const [remembered, stored, live] = await Promise.all([
+    readRememberedProjects(path.join(accountDirectory, "web-workspaces.json")),
+    listAccountProjectSessions(accountDirectory).catch(() => []),
+    Promise.all(openWorkers.map(async worker => ({ workspace: worker.workspace,
+      chats: await workerJson<ProjectChat[]>(worker, check, "/api/workspaces/live-chats").catch(() => []),
+    }))),
+  ]);
+  const groups = new Map<string, { workspace: string; chats: Map<string, ProjectChat> }>();
+  function group(workspace: string) {
+    const key = projectKey(workspace);
+    const existing = groups.get(key);
+    if (existing) return existing.chats;
+    const chats = new Map<string, ProjectChat>();
+    groups.set(key, { workspace, chats });
+    return chats;
+  }
+  for (const folder of [current, ...remembered, ...openWorkers.map(worker => worker.workspace)]) group(folder);
+  for (const { cwd, sessionId, firstPrompt, updatedAt } of stored) {
+    if (typeof cwd !== "string" || !path.isAbsolute(cwd)) continue;
+    group(cwd).set(sessionId, { sessionId, firstPrompt: typeof firstPrompt === "string" ? firstPrompt.slice(0, 80) : "", updatedAt });
+  }
+  for (const { workspace, chats } of live) {
+    const entries = group(workspace);
+    for (const chat of chats) {
+      const saved = entries.get(chat.sessionId);
+      if (!saved?.firstPrompt) entries.set(chat.sessionId, saved ? { ...saved, firstPrompt: chat.firstPrompt } : chat);
+    }
+  }
+  return [...groups.values()].map(({ workspace, chats }) => ({ workspace,
+    chats: [...chats.values()].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)),
+  }));
+}
+
 async function rememberProject(local: LocalClient, session: AccountSession, selected: string): Promise<void> {
   const file = path.join(accountHome(getPlatformHome(), session.user.id), "web-workspaces.json");
   await withFileTransaction(file, async () => {
-    const saved: unknown = await readFile(file, "utf8").then(value => { try { return JSON.parse(value) as unknown; } catch { return []; } }, () => []);
+    const saved = await readRememberedProjects(file);
     const folders = [selected, ...(local.workspace ? [local.workspace] : []), ...[...local.workers.values()].map(worker => worker.workspace),
-      ...(Array.isArray(saved) ? saved.filter((value): value is string => typeof value === "string" && path.isAbsolute(value)) : [])];
+      ...saved];
     const unique = new Map<string, string>();
     for (const folder of folders) if (!unique.has(projectKey(folder))) unique.set(projectKey(folder), folder);
     await writeJsonAtomically(file, [...unique.values()].slice(0, 20));
@@ -523,6 +566,11 @@ export async function runWebServer(args: string[]): Promise<void> {
         await rememberProject(local, session, selected).catch(() => {});
       }
       if (!unchanged()) throw new AccountError("账户状态正在改变，请重试。", "account_changed", 401);
+      if (req.method === "GET" && route === "/api/workspaces/chats") {
+        const projects = await projectChats(local, check, worker.workspace);
+        if (!unchanged()) throw new AccountError("账户状态正在改变，请重试。", "account_changed", 401);
+        return json(res, 200, { projects });
+      }
       if (req.method === "GET" && route === "/api/workspaces") {
         const [folders, statuses] = await Promise.all([workerJson<Record<string, unknown>>(worker, check, route), projectStatuses(local, check)]);
         if (!unchanged()) throw new AccountError("账户状态正在改变，请重试。", "account_changed", 401);

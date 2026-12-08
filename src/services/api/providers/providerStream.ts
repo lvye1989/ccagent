@@ -42,6 +42,7 @@ import type {
 } from "../../../types/message.js";
 import { writeStreamDebug } from "../../../utils/streamDebug.js";
 import { getPlatformGatewayClient } from "../../../platform/gatewayClient.js";
+import { platformRequest } from "../../../platform/transport.js";
 import {
   buildDefaultThinkingConfig,
   getSessionEffortLevel,
@@ -101,15 +102,16 @@ function toGeminiThinkingLevel(level: EffortLevel): string {
 /**
  * Resolve the reasoning-effort string to send to an OpenAI-protocol provider.
  * Precedence mirrors the Anthropic path: an explicit request/session effort
- * wins; otherwise `/think off` (disabled) maps to the lowest ("minimal") so
- * the toggle is observable, and the default (thinking on, no effort) sends
- * nothing so the server applies its own reasoning default.
+ * wins; otherwise `/think off` uses the model's disabled or lowest level.
+ * Leave the effort unset when the provider should apply its own default.
  */
-function resolveOpenAIReasoningEffort(params: StreamRequestParams): string | undefined {
+function resolveOpenAIReasoningEffort(profile: ModelProfile, params: StreamRequestParams): string | undefined {
+  const upstream = profile.officialUpstreamModel ?? profile.model;
+  const terra = profile.protocol === "openai-responses" && /^gpt-6\.1-terra(?:-\d{4}-\d{2}-\d{2})?$/i.test(upstream);
   const effort = params.effortLevel ?? getSessionEffortLevel();
-  if (effort) return toOpenAIReasoningEffort(effort);
+  if (effort) return terra ? effort : toOpenAIReasoningEffort(effort);
   const thinkingCfg = params.thinking ?? buildDefaultThinkingConfig();
-  if (thinkingCfg.type === "disabled") return "minimal";
+  if (thinkingCfg.type === "disabled") return terra ? "none" : "minimal";
   return undefined;
 }
 
@@ -233,8 +235,15 @@ export function prepareRequest(profile: ModelProfile, params: StreamRequestParam
   // Stage 34: request-side reasoning effort. Chat Completions takes a top-level
   // `reasoning_effort` string; the Responses API takes a nested `reasoning.effort`.
   // Source: doc/CURL_EXAMPLES.md §1–§2.
-  const reasoningEffort = resolveOpenAIReasoningEffort(params);
+  const reasoningEffort = resolveOpenAIReasoningEffort(profile, params);
   if (profile.protocol === "openai-responses") {
+    // These forms only send confirmed fields. Without an explicit opt-out,
+    // Responses may make optional geometry and engineering inputs mandatory.
+    if (Array.isArray(body.tools)) {
+      body.tools = body.tools.map(tool => tool.type === "function" &&
+        (tool.name === "CadCraftParkingPreview" || tool.name === "CadCraftParkingQuestions")
+        ? { ...tool, strict: false } : tool);
+    }
     // Rebuild `input[]` from the universal IR so multi-turn tool calls keep
     // their function_call / function_call_output pairing (llm-bridge drops it).
     body.input = universalToOpenAIResponsesInput(universal);
@@ -337,8 +346,13 @@ export async function* streamViaProvider(
     thinkingConfig: (prepared.body.generationConfig as Record<string, unknown> | undefined)?.thinkingConfig,
   });
 
+  const url = new URL(prepared.url);
+  const local = params.localRequestTimeoutMs && /^(localhost|127\.0\.0\.1|\[::1\])$/u.test(url.hostname);
   let response = profile.platformService ? await (await getPlatformGatewayClient()).call(profile.protocol === "openai-responses" ? "responses" : "chat/completions", prepared.body, {
     requestId: params.platformRequestId, signal: params.signal, onReceipt: params.onPlatformReceipt,
+  }) : local ? await platformRequest(url, {
+    method: "POST", headers: prepared.headers, body: Buffer.from(JSON.stringify(prepared.body)),
+    signal: params.signal, timeoutMs: params.localRequestTimeoutMs,
   }) : await fetch(prepared.url, {
     method: "POST",
     headers: prepared.headers,

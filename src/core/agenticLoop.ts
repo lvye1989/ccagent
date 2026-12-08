@@ -9,6 +9,7 @@ import { PlatformServiceError, type PlatformCallReceipt } from "../platform/gate
 import { APIError } from "@anthropic-ai/sdk";
 import { requirePlatformScope } from "../platform/account.js";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
+import { latestParkingConfirmation } from "../cad/parking_mode/questions.js";
 import {
   checkPermission,
   isPrivatePresentationReview,
@@ -29,6 +30,7 @@ import { DEFAULT_MAX_TOKENS, ESCALATED_MAX_TOKENS, MAX_OUTPUT_TOKENS_RECOVERY_LI
 import { DeepSeekStreamError } from "../services/api/providers/deepseekChat.js";
 import { canAdaptThinkingAfterLimit } from "../utils/thinking.js";
 import type { QuerySource } from "../services/api/withRetry.js";
+import type { LiveTurnInput, SteeringPrompt } from "./liveTurn.js";
 import { compactMessages } from "../context/compaction.js";
 import { findEnabledToolByName, getEnabledToolManifest, type EnabledToolManifest } from "../tools/index.js";
 import { truncateToolResult, type Tool, type ToolContext, type ToolResult } from "../tools/Tool.js";
@@ -172,8 +174,11 @@ export type AgenticLoopEvent =
        * cleanly instead of concatenating onto the truncated output.
        */
       type: "stream_restart";
-      reason: "max_tokens_escalation" | "output_limit_continuation" | "reactive_compact" | "presentation_review" | "presentation_expansion_fallback";
+      reason: "max_tokens_escalation" | "output_limit_continuation" | "reactive_compact" | "presentation_review" | "presentation_expansion_fallback" | "live_update";
     }
+  | { type: "user_steering"; prompt: SteeringPrompt; message: MessageParam }
+  | { type: "steering_rejected"; prompt: SteeringPrompt }
+  | { type: "steering_notice"; message: string; isError?: boolean }
   | {
       /**
        * Emitted right after the per-turn streaming API call resolves and
@@ -203,6 +208,7 @@ export interface AgenticLoopResult {
   lastCallUsageAnchorIndex: number;
   lastCallSystemPromptTokens?: number;
   lastCallToolDefinitionTokens?: number;
+  lastCallModel?: string;
   reason: LoopTerminationReason;
 }
 
@@ -217,6 +223,17 @@ export interface QueryParams {
   /** Dynamic tool list getter — called on each API iteration to reflect mode changes. */
   getTools?: () => Anthropic.Tool[];
   model: string;
+  liveTurn?: {
+    input: LiveTurnInput;
+    getModel: () => string;
+    configureModel: (model: string) => Promise<{
+      contextWindow: number;
+      systemPrompt: string;
+      conversationMainModel?: string;
+      officialVisionOnly: boolean;
+    }>;
+    preparePrompt: (prompt: string) => Promise<{ message?: MessageParam; notices: Array<{ message: string; isError?: boolean }> }>;
+  };
   /** Resolved profile window. When omitted the loop resolves it itself. */
   contextWindow?: number;
   /** The last completed request's usage covers history through this assistant. */
@@ -1395,6 +1412,9 @@ export async function* query(
       ? params.toolContext.executionScope.turnId : randomUUID(), step: 0, agentSessionId: params.toolContext.sessionId,
   } };
   const queryStartedAt = Date.now();
+  let model = params.model;
+  let systemInstructions = params.systemPrompt;
+  let directUserTurnText = params.directUserTurnText;
   let executionStatus: string = "interrupted";
   let activeRequestStartedAt: number | undefined;
   let activePlatformReceipt: { current?: PlatformCallReceipt } = {};
@@ -1424,21 +1444,25 @@ export async function* query(
   let lastCallUsageAnchorIndex = params.initialUsageAnchorIndex ?? -1;
   let lastCallSystemPromptTokens = params.initialSystemPromptTokens;
   let lastCallToolDefinitionTokens = params.initialToolDefinitionTokens;
-  const usageSnapshot = () => ({ lastCallUsage, lastCallUsageAnchorIndex, lastCallSystemPromptTokens, lastCallToolDefinitionTokens });
+  let lastCallModel = model;
+  const usageSnapshot = () => ({ lastCallUsage, lastCallUsageAnchorIndex, lastCallSystemPromptTokens, lastCallToolDefinitionTokens, lastCallModel });
   async function* dispatchTools(blocks: ContentBlock[]): AsyncGenerator<AgenticLoopEvent, ToolExecutionResult[]> {
     for (const block of blocks) {
       if (block.type === "tool_use") yield { type: "tool_use_ready", id: block.id, name: block.name, input: block.input };
     }
-    const { toolResultsMessage, executions, permissionRequests } = await runTools(blocks,
-      { ...executionContext, abortSignal: params.abortSignal }, {
+    const { toolResultsMessage, executions, permissionRequests } = await runTools(blocks, {
+      ...executionContext,
+      abortSignal: params.abortSignal,
+      ...(executionContext.controlCadcraft && { getParkingConfirmation: () => latestParkingConfirmation(state.messages) }),
+    }, {
         permissionMode: params.permissionMode,
         permissionSettings: params.permissionSettings,
         sessionPermissionRules: params.sessionPermissionRules,
         onPermissionRequest: params.onPermissionRequest,
         shouldAvoidPermissionPrompts: params.shouldAvoidPermissionPrompts,
         conversationMessages: state.messages,
-        directUserTurnText: params.directUserTurnText,
-        model: params.model,
+        directUserTurnText,
+        model,
       });
     for (const request of permissionRequests) yield { type: "permission_request", request };
     reviewingPresentation ||= mentionsPresentation(blocks) || mentionsPresentation(toolResultsMessage.content);
@@ -1478,15 +1502,8 @@ export async function* query(
   let hasAttemptedReactiveCompact = false;
   let consecutiveProactiveCompactFailures = 0;
   let skipInitialProactiveCompaction = params.initialCompactionFailed === true;
-  let activeContextWindow = params.contextWindow;
-  if (activeContextWindow === undefined) {
-    try {
-      const profile = await resolveProfile(params.model, params.toolContext.cwd);
-      activeContextWindow = getContextWindowForModel(profile.model, profile.contextWindow);
-    } catch {
-      activeContextWindow = getContextWindowForModel(params.model);
-    }
-  }
+  let activeContextWindow = params.contextWindow ?? await resolveProfile(model, params.toolContext.cwd)
+    .then(profile => getContextWindowForModel(profile.model, profile.contextWindow), () => getContextWindowForModel(model));
 
   try {
   while (state.turnCount < maxTurns) {
@@ -1497,6 +1514,39 @@ export async function* query(
     }
 
     const nextTurnCount = state.turnCount + 1;
+    const liveTurn = params.liveTurn;
+    const updateSignal = liveTurn?.input.signal;
+    if (liveTurn) {
+      for (const prompt of liveTurn.input.prompts) {
+        const prepared = await liveTurn.preparePrompt(prompt.text);
+        for (const notice of prepared.notices) yield { type: "steering_notice", ...notice };
+        liveTurn.input.completePrompt();
+        if (!prepared.message) {
+          yield { type: "steering_rejected", prompt };
+          continue;
+        }
+        state = { ...state, messages: [...state.messages, prepared.message] };
+        directUserTurnText = prompt.text;
+        reviewingPresentation ||= mentionsPresentation(prompt.text);
+        yield { type: "user_steering", prompt, message: prepared.message };
+      }
+      const selected = liveTurn.getModel();
+      if (selected !== model) {
+        const config = await liveTurn.configureModel(selected);
+        model = selected;
+        systemInstructions = config.systemPrompt;
+        activeContextWindow = config.contextWindow;
+        executionContext.defaultModel = selected;
+        executionContext.conversationMainModel = config.conversationMainModel;
+        executionContext.officialVisionOnly = config.officialVisionOnly;
+        maxOutputTokensOverride = undefined;
+        maxOutputTokensRecoveryCount = 0;
+        hasAttemptedReactiveCompact = false;
+        consecutiveProactiveCompactFailures = 0;
+        actAfterThinkingLimit = false;
+        invalidateUsageAnchor();
+      }
+    }
 
     if (params.prepareMessages) {
       try {
@@ -1513,7 +1563,7 @@ export async function* query(
         return { state, usage: totalUsage, ...usageSnapshot(), reason };
       }
     }
-    if (params.abortSignal?.aborted) continue;
+    if (params.abortSignal?.aborted || updateSignal?.aborted) continue;
 
     // Snapshot the schemas once: the budget and the request must describe the
     // same tools, including MCP connections/mode changes since the last call.
@@ -1527,11 +1577,11 @@ export async function* query(
         ? "Use the inspected source path and SHA to extend the matching deck with ComposePowerPoint. Group the new slides in one compact call when they fit. If the source or supported layouts cannot meet the request, briefly explain the limitation."
         : undefined;
     const baseSystemPrompt = presentationDefects.size || expansionPrompt ? [
-      params.systemPrompt,
+      systemInstructions,
       expansionPrompt,
       ...(presentationDefects.size ? ["The final PowerPoint review found blocking defects. Fix the reported pages in the linked presentation, " +
       "then deliver the corrected revision. Include output_path in a final review if the user requested an exported PDF."] : []),
-    ].filter(Boolean).join("\n\n") : params.systemPrompt;
+    ].filter(Boolean).join("\n\n") : systemInstructions;
     executionContext.mcpToolSearchCatalog = menu.tools?.some(tool => tool.name === MCP_TOOL_SEARCH)
       ? menu.tools.filter(tool => isMcpToolName(tool.name))
       : undefined;
@@ -1541,7 +1591,7 @@ export async function* query(
       const instruction = mcpDiscoveryInstruction(visible, state.messages);
       const prompt = instruction ? [baseSystemPrompt, instruction].filter(Boolean).join("\n\n") : baseSystemPrompt;
       const tools = params.toolContext.scopedTools === undefined
-        ? fitToolDefinitionsToContext(visible, prompt, params.model, activeContextWindow)
+        ? fitToolDefinitionsToContext(visible, prompt, model, activeContextWindow)
         : visible;
       return { tools, systemPrompt: prompt };
     };
@@ -1560,7 +1610,7 @@ export async function* query(
     });
     let warningState = calculateTokenWarningState(
       estimatedTokens,
-      params.model,
+      model,
       activeContextWindow,
     );
     let compactError: unknown;
@@ -1582,7 +1632,7 @@ export async function* query(
           signal: params.abortSignal,
           systemPrompt,
           toolDefinitions: currentTools,
-          model: params.model,
+          model,
           contextWindow: activeContextWindow,
           force: true,
           preservePendingUserMessage: true,
@@ -1605,7 +1655,7 @@ export async function* query(
           });
           warningState = calculateTokenWarningState(
             estimatedTokens,
-            params.model,
+            model,
             activeContextWindow,
           );
         }
@@ -1640,10 +1690,11 @@ export async function* query(
     }
 
     await requirePlatformScope(0);
+    if (params.abortSignal?.aborted || updateSignal?.aborted) continue;
     executionContext.executionScope = { ...executionContext.executionScope!, requestId: randomUUID(), step: nextTurnCount };
     activeRequestStartedAt = Date.now();
     activePlatformReceipt = {};
-    if (executionContext.recordExecutionEvent) await recordExecution(executionContext, { phase: "request_start", model: params.model,
+    if (executionContext.recordExecutionEvent) await recordExecution(executionContext, { phase: "request_start", model,
       contextHash: executionHash(state.messages), systemHash: executionHash(systemPrompt), toolsHash: executionHash(currentTools), messageCount: state.messages.length });
     const contextOutputLimit = Math.max(1,
       activeContextWindow - estimatedTokens - Math.min(1024, Math.ceil(activeContextWindow / 100)));
@@ -1652,10 +1703,10 @@ export async function* query(
       onPlatformReceipt: receipt => { activePlatformReceipt.current = receipt; },
       ...(actAfterThinkingLimit && canAdaptThinkingAfterLimit() ? { thinking: { type: "disabled" as const } } : {}),
       messages: [...state.messages],
-      model: params.model,
+      model,
       system: systemPrompt,
       tools: currentTools && currentTools.length > 0 ? currentTools : undefined,
-      signal: params.abortSignal,
+      signal: updateSignal && params.abortSignal ? AbortSignal.any([updateSignal, params.abortSignal]) : updateSignal ?? params.abortSignal,
       // Stage 27: silent 64K escalation override (undefined → default cap).
       ...(maxOutputTokensOverride !== undefined ? { maxTokens: maxOutputTokensOverride } : {}),
       contextOutputLimit,
@@ -1671,10 +1722,17 @@ export async function* query(
     let streamError: { error: Error; category?: string } | undefined;
 
     while (true) {
-      const { value, done } = await stream.next();
+      const part = await stream.next().catch(error => {
+        // A change can abort retry backoff before the stream emits an error event.
+        if (params.abortSignal?.aborted || updateSignal?.aborted) return null;
+        throw error;
+      });
+      if (!part) break;
+      const { value, done } = part;
       if (done) {
         const streamResult = value;
         if (!streamResult) {
+          if (params.abortSignal?.aborted || updateSignal?.aborted) break;
           yield { type: "turn_complete", reason: finish("model_error"), turnCount: nextTurnCount };
           return {
             state: { ...state, turnCount: nextTurnCount },
@@ -1685,6 +1743,7 @@ export async function* query(
         }
 
         lastCallUsage = { ...streamResult.usage };
+        lastCallModel = model;
         // The output is not covered by a history index until it is committed.
         lastCallUsageAnchorIndex = -1;
         lastCallSystemPromptTokens = systemPrompt ? estimateSystemPromptTokens(systemPrompt) : 0;
@@ -1732,7 +1791,11 @@ export async function* query(
           streamError = { error: value.error, category: value.category };
           break;
       }
-      if (streamError) break;
+      if (streamError || updateSignal?.aborted || params.abortSignal?.aborted) {
+        // Dispose of the provider iterator. A superseded call has no result to return.
+        await stream.return(undefined as never);
+        break;
+      }
     }
 
     const failure = streamError?.error;
@@ -1741,8 +1804,8 @@ export async function* query(
     const streamProtocolError = failure?.cause instanceof DeepSeekStreamError ? failure.cause : undefined;
     const failureCode = platformError?.code ?? streamProtocolError?.code;
     const httpStatus = platformError?.status ?? apiError?.status;
-    await recordExecution(executionContext, { phase: "request_end", model: params.model,
-      status: params.abortSignal?.aborted ? "aborted" : streamError ? "error" : stopReason === "max_tokens" ? "output_limit" : "response_complete",
+    await recordExecution(executionContext, { phase: "request_end", model,
+      status: params.abortSignal?.aborted ? "aborted" : updateSignal?.aborted ? "superseded" : streamError ? "error" : stopReason === "max_tokens" ? "output_limit" : "response_complete",
       billingStatus: activePlatformReceipt.current?.authoritative ? activePlatformReceipt.current.status : "unverified",
       ...(activePlatformReceipt.current ? { platformReceipt: activePlatformReceipt.current } : {}),
       durationMs: Date.now() - activeRequestStartedAt,
@@ -1755,6 +1818,10 @@ export async function* query(
 
     // ─── Stage 27: stream error handling (reactive compact) ──────────
     if (params.abortSignal?.aborted) continue;
+    if (updateSignal?.aborted) {
+      yield { type: "stream_restart", reason: "live_update" };
+      continue;
+    }
     if (streamError) {
       // Prompt-too-long → summarize the history once and retry the turn.
       // Guarded by hasAttemptedReactiveCompact so we never loop on it.
@@ -1769,7 +1836,7 @@ export async function* query(
             signal: params.abortSignal,
             systemPrompt,
             toolDefinitions: currentTools,
-            model: params.model,
+            model,
             contextWindow: activeContextWindow,
             force: true,
             preservePendingUserMessage: true,
@@ -1818,7 +1885,7 @@ export async function* query(
       actAfterThinkingLimit = thinkingOnly && canAdaptThinkingAfterLimit();
       if (!actAfterThinkingLimit && !discardedToolCalls && maxOutputTokensOverride === undefined && maxOutputTokensRecoveryCount === 0
         && contextOutputLimit > DEFAULT_MAX_TOKENS) {
-        const profile = await resolveProfile(params.model, params.toolContext.cwd).catch(() => undefined);
+        const profile = await resolveProfile(model, params.toolContext.cwd).catch(() => undefined);
         if (profile && !profile.platformService && profile.maxTokens === undefined) {
           maxOutputTokensOverride = ESCALATED_MAX_TOKENS;
           yield { type: "stream_restart", reason: "max_tokens_escalation" };
@@ -1944,6 +2011,7 @@ export async function* query(
     };
 
     if (stopReason !== "tool_use") {
+      if (params.liveTurn?.input.hasPrompts) continue;
       // ─── Stage 22: Stop hook ──────────────────────────────────────
       // Fire user-defined Stop hooks before the loop returns. A hook
       // can inject extra context that becomes a user message and
@@ -1990,6 +2058,8 @@ export async function* query(
         }
       }
 
+      if (params.abortSignal?.aborted || params.liveTurn?.input.hasPrompts) continue;
+      if (params.liveTurn) params.liveTurn.input.accepting = false;
       yield { type: "turn_complete", reason: finish("completed"), turnCount: state.turnCount };
       const deliveredText = isDelivery
         ? extractLastAssistantText(assistantContent) ?? "" : undefined;
@@ -2010,7 +2080,7 @@ export async function* query(
   };
   } finally {
     try {
-      if (activeRequestStartedAt !== undefined) await recordExecution(executionContext, { phase: "request_end", model: params.model,
+      if (activeRequestStartedAt !== undefined) await recordExecution(executionContext, { phase: "request_end", model,
         status: params.abortSignal?.aborted ? "aborted" : "interrupted", durationMs: Date.now() - activeRequestStartedAt,
         billingStatus: activePlatformReceipt.current?.authoritative ? activePlatformReceipt.current.status : "unverified",
         ...(activePlatformReceipt.current ? { platformReceipt: activePlatformReceipt.current } : {}) });

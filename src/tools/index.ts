@@ -65,6 +65,7 @@ import { rhinoActionTool, rhinoObserveTool, rhinoInspectTool } from "./rhinoTool
 import { rhinoSequenceTool } from "./rhinoSequence.js";
 import { mailTool } from "./mailTool.js";
 import { knowledgeSearchTool } from "./knowledgeSearchTool.js";
+import { cadcraftTools } from "./cadcraftTools.js";
 import type { PermissionMode } from "../permissions/permissions.js";
 
 const BUILTIN_TOOLS: Tool[] = [
@@ -91,6 +92,7 @@ const BUILTIN_TOOLS: Tool[] = [
   rhinoInspectTool,
   rhinoActionTool,
   rhinoSequenceTool,
+  ...cadcraftTools,
   mailTool,
   knowledgeSearchTool,
   markdownToPdfTool,

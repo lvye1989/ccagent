@@ -1,0 +1,2817 @@
+{
+  "$schema": "./standards.schema.json",
+  "schemaVersion": 1,
+  "rulesetVersion": "CN-2026.12.09.1",
+  "asOf": "2026-12-09",
+  "units": {
+    "distance": "m",
+    "area": "m²",
+    "slopes": "%",
+    "ratios": "fraction",
+    "power": "kW"
+  },
+  "sources": {
+    "jgj100": {
+      "name": "车库建筑设计规范 JGJ 100-2015",
+      "jurisdiction": "national",
+      "url": "https://jncc.jinan.gov.cn/cms_files/jcms1/web19/site/attach/0/ae49086858f94404be221c77b7b5c17b.pdf?fileName=ae49086858f94404be221c77b7b5c17b.pdf",
+      "starts": "2015-12-01",
+      "notes": "GB 55031-2022 实施后原 3.1.7、4.2.8 强制条文废止。本数据使用其余所列条款。"
+    },
+    "cjj37": {
+      "name": "城市道路工程设计规范 CJJ 37-2012（2016年版）",
+      "jurisdiction": "national",
+      "url": "https://gf.cabr-fire.com/m/article-47382.htm",
+      "starts": "2016-06-28",
+      "notes": "本目录采用第11.2节地面公共停车场条款。2016年局部修订公告见 https://www.mohurd.gov.cn/gongkai/zc/wjk/art/2016/art_17339_228082.html"
+    },
+    "cjj45": {
+      "name": "城市道路照明设计标准 CJJ 45-2015",
+      "jurisdiction": "national",
+      "url": "https://cgj.sz.gov.cn/attachment/1/1096/1096280/2076186.pdf#page=31",
+      "starts": "2016-06-01"
+    },
+    "cjj75": {
+      "name": "城市道路绿化设计标准 CJJ/T 75-2023",
+      "jurisdiction": "national",
+      "url": "https://gf.cabr-fire.com/article-66770.htm",
+      "starts": "2024-01-01"
+    },
+    "gb51192": {
+      "name": "公园设计规范 GB 51192-2016",
+      "jurisdiction": "national",
+      "url": "https://cgj.yzcity.gov.cn/ylj/0305/202001/4126189e9217489bb85de6f809a17308.shtml",
+      "starts": "2017-01-01"
+    },
+    "gb55019": {
+      "name": "建筑与市政工程无障碍通用规范 GB 55019-2021",
+      "jurisdiction": "national",
+      "url": "https://snamr.shaanxi.gov.cn/sy/ztzl/sbgxhxfpyjhx/bzcx/gjbz/202410/P020250320617603414157.pdf",
+      "starts": "2022-04-01"
+    },
+    "gb55037": {
+      "name": "建筑防火通用规范 GB 55037-2022",
+      "jurisdiction": "national",
+      "url": "https://www.mohurd.gov.cn/gongkai/zc/wjk/art/2024/art_17339_770016.html",
+      "starts": "2023-06-01"
+    },
+    "gb55027": {
+      "name": "城乡排水工程项目规范 GB 55027-2022",
+      "jurisdiction": "national",
+      "url": "https://snamr.shaanxi.gov.cn/sy/ztzl/sbgxhxfpyjhx/bzcx/gjbz/202410/P020250320617795958987.pdf#page=15",
+      "starts": "2022-10-01"
+    },
+    "gb5768markings": {
+      "name": "道路交通标志和标线 第3部分：道路交通标线 GB 5768.3-2025",
+      "jurisdiction": "national",
+      "url": "https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=A9BE85F3DDD0EC531B98C84B3312E240",
+      "starts": "2026-05-01",
+      "notes": "适用于公路、城市道路及允许社会车辆通行的场所，含公共停车场。"
+    },
+    "fireGuide": {
+      "name": "广州市建设工程消防设计审查技术指引（引用 GB 50016 第 7.1.9 条）",
+      "jurisdiction": "engineering",
+      "url": "https://zfcj.gz.gov.cn/attachment/7/7532/7532135/9434352.pdf#page=48",
+      "notes": "用于消防车型的尺寸参考，按适用通规及项目消防车型另行核验。"
+    },
+    "gb51313": {
+      "name": "电动汽车分散充电设施工程技术标准 GB/T 51313-2018",
+      "jurisdiction": "national",
+      "url": "https://ebook.chinabuilding.com.cn/zbooklib/book/detail/show?SiteID=1&bookID=110953",
+      "starts": "2019-03-01",
+      "notes": "结合住建部 2026 年提案答复核对防火适用条款。"
+    },
+    "ministryFireEV": {
+      "name": "住房城乡建设部 2026 年第 00163 号提案答复",
+      "jurisdiction": "national",
+      "url": "https://www.mohurd.gov.cn/gongkai/fdzdgknr/jyta/gkzhudongtian/art/2026/art_d0a15050731c4678b8435b3aafeab733.html",
+      "starts": "2026-07-29"
+    },
+    "gb50966": {
+      "name": "电动汽车充电站设计标准 GB/T 50966-2024",
+      "jurisdiction": "national",
+      "url": "https://xxgk.qinshui.gov.cn/xzf/qsnyj/fdzdgknr/gzdt/202508/P020250826331926464772.pdf",
+      "starts": "2025-05-01",
+      "notes": "适用于充电站的设计要求。"
+    },
+    "state2023": {
+      "name": "国办发〔2023〕19号 关于进一步构建高质量充电基础设施体系的指导意见",
+      "jurisdiction": "national",
+      "url": "https://app.www.gov.cn/govdata/gov/202306/19/504387/article.html",
+      "starts": "2023-06-08"
+    },
+    "beijing": {
+      "name": "电动汽车充电基础设施规划设计标准 DB11/T 1455-2025",
+      "jurisdiction": "beijing",
+      "url": "https://ghzrzyw.beijing.gov.cn/biaozhunguanli/bz/szjgdjt/202002/P020250822603081193522.pdf",
+      "starts": "2025-07-01"
+    },
+    "beijingGreenery": {
+      "name": "北京市城市附属绿地设计规范 DB11/T 1100-2023",
+      "jurisdiction": "beijing",
+      "url": "https://bzh.scjgj.beijing.gov.cn/bzh/apifile/file/2023/20230505/80e343b3-c712-418a-910c-3af209acdcf4.pdf#page=7",
+      "starts": "2023-07-01"
+    },
+    "shanghaiParking": {
+      "name": "上海市建筑工程交通设计及停车库（场）设置标准 DG/TJ08-7-2021",
+      "jurisdiction": "shanghai",
+      "url": "https://zjw.sh.gov.cn/jsgl/20220707/3ff64dd76a5642b1b809aa41ca66330b.html",
+      "starts": "2022-01-01",
+      "notes": "适用于标准车型新建、扩建项目；改建项目采用交通影响评价确认的范围。"
+    },
+    "shanghai": {
+      "name": "上海市公共停车场（库）充电设施建设管理办法",
+      "jurisdiction": "shanghai",
+      "url": "https://www.shanghai.gov.cn/gwk/search/content/352f94bfa17e47aa9b17da38e1458261",
+      "starts": "2023-04-01",
+      "expires": "2028-03-31"
+    },
+    "shenzhenPlanning": {
+      "name": "深圳市城市规划标准与准则（修订汇总版），第6章2023年修订",
+      "jurisdiction": "shenzhen",
+      "url": "https://pnr.sz.gov.cn/gkmlpt/content/12/12471/post_12471240.html",
+      "starts": "2023-06-02",
+      "notes": "2025 年汇总公告确认第 6 章整章修订。充电比例摘要见市政府 https://www.sz.gov.cn/cn/xxgk/zfxxgj/zwdt/content/post_10647269.html"
+    },
+    "shenzhenCharging": {
+      "name": "深圳市新能源汽车充换电设施管理办法 深发改规〔2023〕10号",
+      "jurisdiction": "shenzhen",
+      "url": "https://www.sz.gov.cn/attachment/1/1369/1369027/10906908.pdf#page=4",
+      "starts": "2023-10-08",
+      "expires": "2028-10-07",
+      "notes": "既有停车场的 20% 实装属于鼓励指标。"
+    },
+    "hangzhou": {
+      "name": "杭政办函〔2023〕75号 杭州市新能源汽车充电设施建设运营实施办法",
+      "jurisdiction": "hangzhou",
+      "url": "https://zfgb.hangzhou.gov.cn/10/105220253/t117220253054/518473.shtml",
+      "starts": "2023-12-12"
+    },
+    "nanjing": {
+      "name": "南京市建筑物配建停车设施设置标准与准则（2026版）",
+      "jurisdiction": "nanjing",
+      "url": "https://ghj.nanjing.gov.cn/njsgtzyj/202607/t20260722_5881689.html",
+      "starts": "2026-09-01",
+      "expires": "2031-08-31"
+    },
+    "geometry": {
+      "name": "停车模式工程模板和规划模型",
+      "jurisdiction": "engineering",
+      "url": "https://jncc.jinan.gov.cn/cms_files/jcms1/web19/site/attach/0/ae49086858f94404be221c77b7b5c17b.pdf?fileName=ae49086858f94404be221c77b7b5c17b.pdf",
+      "notes": "轴距、轮距、悬长和生成模板为方案阶段代表模型或排布参数。依据第4.1.4条扫掠模型及条文说明中的车辆示例建立，请用项目车辆数据复核。"
+    }
+  },
+  "scenarios": {
+    "outdoor": {
+      "name": "室外地面停车场",
+      "requiredInputs": [
+        "boundary",
+        "entrances",
+        "use"
+      ],
+      "refs": [
+        {
+          "source": "cjj37",
+          "clause": "11.2",
+          "kind": "definition"
+        }
+      ]
+    },
+    "indoor": {
+      "name": "地上室内停车库",
+      "requiredInputs": [
+        "boundary",
+        "entrances",
+        "columns"
+      ],
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.1～4.3",
+          "kind": "definition"
+        }
+      ]
+    },
+    "underground": {
+      "name": "单层地下停车库",
+      "requiredInputs": [
+        "boundary",
+        "entrances",
+        "columns",
+        "ramp",
+        "floor"
+      ],
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.2.10、4.3",
+          "kind": "definition"
+        }
+      ]
+    }
+  },
+  "vehicles": {
+    "micro": {
+      "name": "微型车",
+      "length": 3.8,
+      "width": 1.6,
+      "height": 1.8,
+      "clearHeight": 2.2,
+      "wheelbase": 2.4,
+      "frontOverhang": 0.7,
+      "rearOverhang": 0.7,
+      "frontTrack": 1.3,
+      "turnRadiusMin": 4.5,
+      "turnRadiusMax": 4.5,
+      "clearanceSide": 0.6,
+      "clearanceColumn": 0.3,
+      "clearanceWallSide": 0.6,
+      "clearanceEnd": 0.5,
+      "clearanceParallelEnd": 1.2,
+      "clearanceWallEnd": 0.5,
+      "equivalents": 0.7,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "表4.1.1、表4.1.2",
+          "kind": "definition"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.1.3、表4.1.5、表4.2.5",
+          "kind": "minimum"
+        },
+        {
+          "source": "geometry",
+          "clause": "4.1.4 车型扫掠规划参数",
+          "kind": "example"
+        }
+      ]
+    },
+    "small": {
+      "name": "小型车",
+      "length": 4.8,
+      "width": 1.8,
+      "height": 2,
+      "clearHeight": 2.2,
+      "wheelbase": 2.8,
+      "frontOverhang": 1,
+      "rearOverhang": 1,
+      "frontTrack": 1.5,
+      "turnRadiusMin": 6,
+      "turnRadiusMax": 6,
+      "clearanceSide": 0.6,
+      "clearanceColumn": 0.3,
+      "clearanceWallSide": 0.6,
+      "clearanceEnd": 0.5,
+      "clearanceParallelEnd": 1.2,
+      "clearanceWallEnd": 0.5,
+      "equivalents": 1,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "表4.1.1、表4.1.2",
+          "kind": "definition"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.1.3、表4.1.5、表4.2.5",
+          "kind": "minimum"
+        },
+        {
+          "source": "geometry",
+          "clause": "4.1.4 车型扫掠规划参数",
+          "kind": "example"
+        }
+      ]
+    },
+    "light": {
+      "name": "轻型车",
+      "length": 7,
+      "width": 2.25,
+      "height": 2.75,
+      "clearHeight": 2.95,
+      "wheelbase": 4.05,
+      "frontOverhang": 1.15,
+      "rearOverhang": 1.8,
+      "frontTrack": 1.85,
+      "turnRadiusMin": 6,
+      "turnRadiusMax": 7.2,
+      "clearanceSide": 0.8,
+      "clearanceColumn": 0.3,
+      "clearanceWallSide": 0.8,
+      "clearanceEnd": 0.7,
+      "clearanceParallelEnd": 1.2,
+      "clearanceWallEnd": 0.5,
+      "equivalents": 1.5,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "表4.1.1、表4.1.2",
+          "kind": "definition"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.1.3、表4.1.5、表4.2.5",
+          "kind": "minimum"
+        },
+        {
+          "source": "geometry",
+          "clause": "4.1.4 车型扫掠规划参数",
+          "kind": "example"
+        }
+      ]
+    },
+    "mediumBus": {
+      "name": "中型客车",
+      "length": 9,
+      "width": 2.5,
+      "height": 3.2,
+      "clearHeight": 3.7,
+      "wheelbase": 4.5,
+      "frontOverhang": 1.9,
+      "rearOverhang": 2.6,
+      "frontTrack": 2.05,
+      "turnRadiusMin": 7.2,
+      "turnRadiusMax": 9,
+      "clearanceSide": 1,
+      "clearanceColumn": 0.4,
+      "clearanceWallSide": 1,
+      "clearanceEnd": 0.8,
+      "clearanceParallelEnd": 2.4,
+      "clearanceWallEnd": 0.5,
+      "equivalents": 2,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "表4.1.1、表4.1.2",
+          "kind": "definition"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.1.3、表4.1.5、表4.2.5",
+          "kind": "minimum"
+        },
+        {
+          "source": "geometry",
+          "clause": "4.1.4 车型扫掠规划参数",
+          "kind": "example"
+        }
+      ]
+    },
+    "mediumTruck": {
+      "name": "中型货车",
+      "length": 9,
+      "width": 2.5,
+      "height": 4,
+      "clearHeight": 4.2,
+      "wheelbase": 5.1,
+      "frontOverhang": 1.4,
+      "rearOverhang": 2.5,
+      "frontTrack": 2.05,
+      "turnRadiusMin": 7.2,
+      "turnRadiusMax": 9,
+      "clearanceSide": 1,
+      "clearanceColumn": 0.4,
+      "clearanceWallSide": 1,
+      "clearanceEnd": 0.8,
+      "clearanceParallelEnd": 2.4,
+      "clearanceWallEnd": 0.5,
+      "equivalents": 2,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "表4.1.1、表4.1.2",
+          "kind": "definition"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.1.3、表4.1.5、表4.2.5",
+          "kind": "minimum"
+        },
+        {
+          "source": "geometry",
+          "clause": "4.1.4 车型扫掠规划参数",
+          "kind": "example"
+        }
+      ]
+    },
+    "largeBus": {
+      "name": "大型客车",
+      "length": 12,
+      "width": 2.5,
+      "height": 3.5,
+      "clearHeight": 3.7,
+      "wheelbase": 6,
+      "frontOverhang": 2.6,
+      "rearOverhang": 3.4,
+      "frontTrack": 2.05,
+      "turnRadiusMin": 9,
+      "turnRadiusMax": 10.5,
+      "clearanceSide": 1,
+      "clearanceColumn": 0.4,
+      "clearanceWallSide": 1,
+      "clearanceEnd": 0.8,
+      "clearanceParallelEnd": 2.4,
+      "clearanceWallEnd": 0.5,
+      "equivalents": 2.5,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "表4.1.1、表4.1.2",
+          "kind": "definition"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.1.3、表4.1.5、表4.2.5",
+          "kind": "minimum"
+        },
+        {
+          "source": "geometry",
+          "clause": "4.1.4 车型扫掠规划参数",
+          "kind": "example"
+        }
+      ]
+    },
+    "largeTruck": {
+      "name": "大型货车",
+      "length": 11.5,
+      "width": 2.5,
+      "height": 4,
+      "clearHeight": 4.2,
+      "wheelbase": 6.2,
+      "frontOverhang": 1.5,
+      "rearOverhang": 3.8,
+      "frontTrack": 2.05,
+      "turnRadiusMin": 9,
+      "turnRadiusMax": 10.5,
+      "clearanceSide": 1,
+      "clearanceColumn": 0.4,
+      "clearanceWallSide": 1,
+      "clearanceEnd": 0.8,
+      "clearanceParallelEnd": 2.4,
+      "clearanceWallEnd": 0.5,
+      "equivalents": 2.5,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "表4.1.1、表4.1.2",
+          "kind": "definition"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.1.3、表4.1.5、表4.2.5",
+          "kind": "minimum"
+        },
+        {
+          "source": "geometry",
+          "clause": "4.1.4 车型扫掠规划参数",
+          "kind": "example"
+        }
+      ]
+    }
+  },
+  "layouts": [
+    {
+      "id": "parallel-single",
+      "name": "平行单排",
+      "angle": 0,
+      "loading": "single",
+      "entry": "reverse",
+      "oneWay": false,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 6,
+        "depthAdjacent": 2.1,
+        "depthWall": 2.4,
+        "aisleWidth": 3.8
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "parallel-double",
+      "name": "平行双排",
+      "angle": 0,
+      "loading": "double",
+      "entry": "reverse",
+      "oneWay": false,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 6,
+        "depthAdjacent": 2.1,
+        "depthWall": 2.4,
+        "aisleWidth": 3.8
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "angled-30-single",
+      "name": "30° 单排斜列",
+      "angle": 30,
+      "loading": "single",
+      "entry": "forward",
+      "oneWay": true,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 4.8,
+        "depthAdjacent": 3.6,
+        "depthWall": 4.8,
+        "aisleWidth": 3.8
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "angled-30-herringbone",
+      "name": "30° 双排鱼骨",
+      "angle": 30,
+      "loading": "herringbone",
+      "entry": "forward",
+      "oneWay": true,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 4.8,
+        "depthAdjacent": 3.6,
+        "depthWall": 4.8,
+        "aisleWidth": 3.8
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "angled-45-single",
+      "name": "45° 单排斜列",
+      "angle": 45,
+      "loading": "single",
+      "entry": "forward",
+      "oneWay": true,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 3.4,
+        "depthAdjacent": 4.6,
+        "depthWall": 5.5,
+        "aisleWidth": 3.8
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "angled-45-herringbone",
+      "name": "45° 双排鱼骨",
+      "angle": 45,
+      "loading": "herringbone",
+      "entry": "forward",
+      "oneWay": true,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 3.4,
+        "depthAdjacent": 4.6,
+        "depthWall": 5.5,
+        "aisleWidth": 3.8
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "angled-60-single",
+      "name": "60° 单排斜列",
+      "angle": 60,
+      "loading": "single",
+      "entry": "forward",
+      "oneWay": true,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 2.8,
+        "depthAdjacent": 5,
+        "depthWall": 5.8,
+        "aisleWidth": 4.5
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "angled-60-herringbone",
+      "name": "60° 双排鱼骨",
+      "angle": 60,
+      "loading": "herringbone",
+      "entry": "forward",
+      "oneWay": true,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 2.8,
+        "depthAdjacent": 5,
+        "depthWall": 5.8,
+        "aisleWidth": 4.5
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "angled-60-single-reverse",
+      "name": "60° 倒车斜列",
+      "angle": 60,
+      "loading": "single",
+      "entry": "reverse",
+      "oneWay": true,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 2.8,
+        "depthAdjacent": 5,
+        "depthWall": 5.8,
+        "aisleWidth": 4.2
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "perpendicular-single",
+      "name": "90° 垂直单排",
+      "angle": 90,
+      "loading": "single",
+      "entry": "reverse",
+      "oneWay": false,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 2.4,
+        "depthAdjacent": 5.1,
+        "depthWall": 5.3,
+        "aisleWidth": 5.5
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "perpendicular-single-forward",
+      "name": "90° 前进垂直单排",
+      "angle": 90,
+      "loading": "single",
+      "entry": "forward",
+      "oneWay": false,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 2.4,
+        "depthAdjacent": 5.1,
+        "depthWall": 5.3,
+        "aisleWidth": 9
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "perpendicular-double",
+      "name": "90° 垂直双排",
+      "angle": 90,
+      "loading": "double",
+      "entry": "reverse",
+      "oneWay": false,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 2.4,
+        "depthAdjacent": 5.1,
+        "depthWall": 5.3,
+        "aisleWidth": 5.5
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "perpendicular-staggered",
+      "name": "90° 双排错列",
+      "angle": 90,
+      "loading": "staggered",
+      "entry": "reverse",
+      "oneWay": false,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 2.4,
+        "depthAdjacent": 5.1,
+        "depthWall": 5.3,
+        "aisleWidth": 5.5
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "perpendicular-through",
+      "name": "90° 双端贯通",
+      "angle": 90,
+      "loading": "through",
+      "entry": "through",
+      "oneWay": false,
+      "positioning": "rows",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances",
+        "twoUsableAisles"
+      ],
+      "smallCar": {
+        "pitch": 2.4,
+        "depthAdjacent": 5.1,
+        "depthWall": 5.3,
+        "aisleWidth": 5.5
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "column-bays",
+      "name": "按柱跨成组",
+      "angle": 90,
+      "loading": "double",
+      "entry": "reverse",
+      "oneWay": false,
+      "positioning": "columns",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances",
+        "columnsOrGrid"
+      ],
+      "smallCar": {
+        "pitch": 2.4,
+        "depthAdjacent": 5.1,
+        "depthWall": 5.3,
+        "aisleWidth": 5.5
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "edge-infill",
+      "name": "沿斜边或凹边补位",
+      "angle": 0,
+      "loading": "single",
+      "entry": "reverse",
+      "oneWay": false,
+      "positioning": "edge",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 6,
+        "depthAdjacent": 2.1,
+        "depthWall": 2.4,
+        "aisleWidth": 3.8
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "zoned-mixed",
+      "name": "分区组合",
+      "angle": 90,
+      "loading": "double",
+      "entry": "reverse",
+      "oneWay": false,
+      "positioning": "zoned",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances"
+      ],
+      "smallCar": {
+        "pitch": 2.4,
+        "depthAdjacent": 5.1,
+        "depthWall": 5.3,
+        "aisleWidth": 5.5
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "preserve-existing",
+      "name": "保留现状车位周边增设",
+      "angle": 90,
+      "loading": "staggered",
+      "entry": "reverse",
+      "oneWay": false,
+      "positioning": "existing",
+      "vehicleClasses": [
+        "micro",
+        "small",
+        "light",
+        "mediumBus",
+        "mediumTruck",
+        "largeBus",
+        "largeTruck"
+      ],
+      "requiredInputs": [
+        "boundary",
+        "entrances",
+        "fixedSpaces"
+      ],
+      "smallCar": {
+        "pitch": 2.4,
+        "depthAdjacent": 5.1,
+        "depthWall": 5.3,
+        "aisleWidth": 5.5
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.3.3、表4.3.4",
+          "kind": "recommendation"
+        },
+        {
+          "source": "geometry",
+          "clause": "模块组合及准入条件",
+          "kind": "example"
+        }
+      ]
+    }
+  ],
+  "aisle": {
+    "oneWay": 3,
+    "twoWay": 6,
+    "minIndoorInnerRadius": 3,
+    "minSiteInnerRadius": 3.5,
+    "sweepClearance": 0.25,
+    "sweepWallClearance": 0.5,
+    "internalCurbFillets": {
+      "scene": "outdoor",
+      "trialRadii": [3, 2, 1.5, 1],
+      "scope": "室外停车场内部车道交接处、停车排端及车道尽端的路面边缘圆角",
+      "method": "两侧直边与圆弧相切。自动试配须保留通行净宽、车辆扫掠、车位和保留区。项目指定半径时按指定值校验候选。",
+      "refs": [{ "source": "geometry", "clause": "停车模式场内路缘拟合参数，项目可另行指定", "kind": "example" }]
+    },
+    "refs": [
+      {
+        "source": "jgj100",
+        "clause": "4.3.4、4.3.5",
+        "kind": "minimum"
+      },
+      {
+        "source": "jgj100",
+        "clause": "3.2.5、3.2.6",
+        "kind": "minimum"
+      },
+      {
+        "source": "jgj100",
+        "clause": "4.1.4",
+        "kind": "recommendation"
+      },
+      {
+        "source": "geometry",
+        "clause": "双向通道基线，按车型与路段几何扩大",
+        "kind": "example"
+      }
+    ]
+  },
+  "gates": {
+    "publicOutdoor": {
+      "oneWay": 5,
+      "twoWay": 7,
+      "recommendedSeparation": 30,
+      "minimumCount": 2,
+      "singleGateBelow": 50,
+      "refs": [
+        {
+          "source": "cjj37",
+          "clause": "11.2.5 第4、5款",
+          "kind": "minimum"
+        }
+      ]
+    },
+    "garage": {
+      "oneWay": 4,
+      "twoWay": 7,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.2.4",
+          "kind": "minimum"
+        }
+      ]
+    },
+    "siteSmall": {
+      "oneWay": 4,
+      "twoWay": 6,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "3.2.5",
+          "kind": "minimum"
+        }
+      ]
+    },
+    "siteHeavy": {
+      "oneWay": 4,
+      "twoWay": 7,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "3.2.5",
+          "kind": "minimum"
+        }
+      ]
+    }
+  },
+  "ramp": {
+    "micro": {
+      "straightOneWay": 3,
+      "straightTwoWay": 5.5,
+      "curvedOneWay": 3.8,
+      "curvedTwoWay": 7,
+      "maxStraightSlope": 15,
+      "maxCurvedSlope": 12,
+      "minThresholdSlope": 10,
+      "straightBufferLength": 3.6,
+      "curvedBufferLength": 2.4,
+      "curvedBufferRadius": 20,
+      "straightBufferSlopeFactor": 0.5,
+      "minCurvedInnerRadius": {
+        "upTo90": 4,
+        "under180": 5,
+        "atLeast180": 6
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.2.10、表4.2.10-1、表4.2.10-2",
+          "kind": "minimum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-2",
+          "kind": "maximum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-3",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    "small": {
+      "straightOneWay": 3,
+      "straightTwoWay": 5.5,
+      "curvedOneWay": 3.8,
+      "curvedTwoWay": 7,
+      "maxStraightSlope": 15,
+      "maxCurvedSlope": 12,
+      "minThresholdSlope": 10,
+      "straightBufferLength": 3.6,
+      "curvedBufferLength": 2.4,
+      "curvedBufferRadius": 20,
+      "straightBufferSlopeFactor": 0.5,
+      "minCurvedInnerRadius": {
+        "upTo90": 4,
+        "under180": 5,
+        "atLeast180": 6
+      },
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.2.10、表4.2.10-1、表4.2.10-2",
+          "kind": "minimum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-2",
+          "kind": "maximum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-3",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    "light": {
+      "straightOneWay": 3.5,
+      "straightTwoWay": 7,
+      "curvedOneWay": 5,
+      "curvedTwoWay": 10,
+      "maxStraightSlope": 13.3,
+      "maxCurvedSlope": 10,
+      "minThresholdSlope": 10,
+      "straightBufferLength": 3.6,
+      "curvedBufferLength": 2.4,
+      "curvedBufferRadius": 20,
+      "straightBufferSlopeFactor": 0.5,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.2.10、表4.2.10-1、表4.2.10-2",
+          "kind": "minimum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-2",
+          "kind": "maximum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-3",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    "mediumBus": {
+      "straightOneWay": 3.5,
+      "straightTwoWay": 7,
+      "curvedOneWay": 5,
+      "curvedTwoWay": 10,
+      "maxStraightSlope": 12,
+      "maxCurvedSlope": 10,
+      "minThresholdSlope": 10,
+      "straightBufferLength": 3.6,
+      "curvedBufferLength": 2.4,
+      "curvedBufferRadius": 20,
+      "straightBufferSlopeFactor": 0.5,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.2.10、表4.2.10-1、表4.2.10-2",
+          "kind": "minimum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-2",
+          "kind": "maximum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-3",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    "mediumTruck": {
+      "straightOneWay": 3.5,
+      "straightTwoWay": 7,
+      "curvedOneWay": 5,
+      "curvedTwoWay": 10,
+      "maxStraightSlope": 12,
+      "maxCurvedSlope": 10,
+      "minThresholdSlope": 10,
+      "straightBufferLength": 3.6,
+      "curvedBufferLength": 2.4,
+      "curvedBufferRadius": 20,
+      "straightBufferSlopeFactor": 0.5,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.2.10、表4.2.10-1、表4.2.10-2",
+          "kind": "minimum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-2",
+          "kind": "maximum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-3",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    "largeBus": {
+      "straightOneWay": 3.5,
+      "straightTwoWay": 7,
+      "curvedOneWay": 5,
+      "curvedTwoWay": 10,
+      "maxStraightSlope": 10,
+      "maxCurvedSlope": 8,
+      "minThresholdSlope": 10,
+      "straightBufferLength": 3.6,
+      "curvedBufferLength": 2.4,
+      "curvedBufferRadius": 20,
+      "straightBufferSlopeFactor": 0.5,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.2.10、表4.2.10-1、表4.2.10-2",
+          "kind": "minimum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-2",
+          "kind": "maximum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-3",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    "largeTruck": {
+      "straightOneWay": 3.5,
+      "straightTwoWay": 7,
+      "curvedOneWay": 5,
+      "curvedTwoWay": 10,
+      "maxStraightSlope": 10,
+      "maxCurvedSlope": 8,
+      "minThresholdSlope": 10,
+      "straightBufferLength": 3.6,
+      "curvedBufferLength": 2.4,
+      "curvedBufferRadius": 20,
+      "straightBufferSlopeFactor": 0.5,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.2.10、表4.2.10-1、表4.2.10-2",
+          "kind": "minimum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-2",
+          "kind": "maximum"
+        },
+        {
+          "source": "jgj100",
+          "clause": "表4.2.10-3",
+          "kind": "recommendation"
+        }
+      ]
+    }
+  },
+  "slopes": {
+    "outdoor": {
+      "min": 0.3,
+      "max": 3,
+      "refs": [
+        {
+          "source": "cjj37",
+          "clause": "11.2.5 第7款",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    "garageDrainage": {
+      "min": 0.5,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.4.3（敞开车库或需排水停车区）",
+          "kind": "minimum"
+        }
+      ]
+    },
+    "garagePlaza": {
+      "min": 0.3,
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "3.2.10（车库总平面广场）",
+          "kind": "minimum"
+        }
+      ]
+    },
+    "accessible": {
+      "min": 0,
+      "max": 2,
+      "refs": [
+        {
+          "source": "gb55019",
+          "clause": "2.9.3",
+          "kind": "maximum"
+        }
+      ]
+    }
+  },
+  "accessibility": {
+    "minimum": 1,
+    "threshold": 100,
+    "ratio": 0.01,
+    "civicRatio": 0.02,
+    "sideAisleWidth": 1.2,
+    "maxSlope": 2,
+    "dropOffWidth": 2.4,
+    "dropOffLength": 7,
+    "refs": [
+      {
+        "source": "gb55019",
+        "clause": "2.9.1～2.9.6",
+        "kind": "minimum"
+      }
+    ]
+  },
+  "greenery": {
+    "minWidth": 0,
+    "defaultWidth": 3,
+    "perimeterBelt": {
+      "scene": "outdoor",
+      "method": "先沿用地边界向内偏移，按已确认的车辆出入口留出开口，再在剩余场地规划车道与泊位。保留既有设施及其通行空间。",
+      "drawingLayer": "GREEN_BELT"
+    },
+    "treeCanopyRecommended": 0.3,
+    "treeClearHeight": {
+      "micro": 2.5,
+      "small": 2.5,
+      "light": 4.5,
+      "mediumBus": 3.5,
+      "mediumTruck": 4.5,
+      "largeBus": 4.5,
+      "largeTruck": 4.5
+    },
+    "forms": [
+      {
+        "id": "perimeter",
+        "suggestedWidth": 3,
+        "refs": [
+          {
+            "source": "geometry",
+            "clause": "项目设定的周界向内偏移距离",
+            "kind": "example"
+          }
+        ]
+      },
+      {
+        "id": "betweenRows",
+        "suggestedWidth": 2,
+        "refs": [
+          {
+            "source": "geometry",
+            "clause": "排间绿带概念尺寸",
+            "kind": "example"
+          }
+        ]
+      },
+      {
+        "id": "endIsland",
+        "suggestedWidth": 2,
+        "suggestedLength": 5,
+        "refs": [
+          {
+            "source": "geometry",
+            "clause": "端头绿岛概念尺寸",
+            "kind": "example"
+          }
+        ]
+      },
+      {
+        "id": "plantingPit",
+        "suggestedWidth": 1.6,
+        "suggestedLength": 1.6,
+        "refs": [
+          {
+            "source": "gb51192",
+            "clause": "7.1.18（公园停车场种植池）",
+            "kind": "minimum"
+          }
+        ]
+      }
+    ],
+    "refs": [
+      {
+        "source": "cjj75",
+        "clause": "5.2.1～5.2.4",
+        "kind": "recommendation"
+      },
+      {
+        "source": "geometry",
+        "clause": "绿带方案默认宽度",
+        "kind": "example"
+      }
+    ]
+  },
+  "shanghaiSlopes": {
+    "outdoor": {
+      "min": 0.3,
+      "max": 3,
+      "refs": [{ "source": "shanghaiParking", "clause": "3.0.6（室外场地）", "kind": "minimum" }]
+    },
+    "indoor": {
+      "min": 0.2,
+      "max": 0.5,
+      "refs": [{ "source": "shanghaiParking", "clause": "3.0.6（室内场地）", "kind": "minimum" }]
+    }
+  },
+  "beijingAttachedGreenery": {
+    "separatingStripWidthStrictlyAbove": 1.5,
+    "refs": [{ "source": "beijingGreenery", "clause": "4.5.6（计入附属绿地的停车场隔离绿化带）", "kind": "minimum" }]
+  },
+  "parkPlantingPit": {
+    "widthStrictlyAbove": 1.5,
+    "shadedRatioRecommended": 0.3,
+    "refs": [
+      {
+        "source": "gb51192",
+        "clause": "4.2.9、7.1.18",
+        "kind": "recommendation"
+      }
+    ]
+  },
+  "turnarounds": [
+    {
+      "id": "loop",
+      "names": [
+        "环形回车"
+      ],
+      "reversing": false,
+      "method": "sweptPath",
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.1.4（环道内外缘按车型计算）",
+          "kind": "derived"
+        }
+      ]
+    },
+    {
+      "id": "rectangular",
+      "names": [
+        "矩形回车"
+      ],
+      "reversing": false,
+      "method": "sweptPath",
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "4.1.4（以车辆扫掠范围确定净尺寸）",
+          "kind": "derived"
+        }
+      ]
+    },
+    {
+      "id": "hammerhead",
+      "names": [
+        "T形回车"
+      ],
+      "reversing": true,
+      "method": "sweptPath",
+      "refs": [
+        {
+          "source": "geometry",
+          "clause": "允许倒车时以车辆扫掠范围计算",
+          "kind": "example"
+        }
+      ]
+    },
+    {
+      "id": "fire-12",
+      "names": [
+        "普通消防"
+      ],
+      "width": 12,
+      "length": 12,
+      "appliesBeyondLength": 40,
+      "reversing": true,
+      "method": "fireGuideline",
+      "refs": [
+        {
+          "source": "gb55037",
+          "clause": "3.4.5 第6款（尽端消防车道）",
+          "kind": "minimum"
+        },
+        {
+          "source": "fireGuide",
+          "clause": "GB 50016 第7.1.9条",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    {
+      "id": "fire-15",
+      "names": [
+        "高层消防"
+      ],
+      "width": 15,
+      "length": 15,
+      "appliesBeyondLength": 40,
+      "reversing": true,
+      "method": "fireGuideline",
+      "refs": [
+        {
+          "source": "gb55037",
+          "clause": "3.4.5 第6款（尽端消防车道）",
+          "kind": "minimum"
+        },
+        {
+          "source": "fireGuide",
+          "clause": "GB 50016 第7.1.9条",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    {
+      "id": "fire-18",
+      "names": [
+        "重型消防"
+      ],
+      "width": 18,
+      "length": 18,
+      "appliesBeyondLength": 40,
+      "reversing": true,
+      "method": "fireGuideline",
+      "refs": [
+        {
+          "source": "gb55037",
+          "clause": "3.4.5 第6款（尽端消防车道）",
+          "kind": "minimum"
+        },
+        {
+          "source": "fireGuide",
+          "clause": "GB 50016 第7.1.9条",
+          "kind": "recommendation"
+        }
+      ]
+    }
+  ],
+  "chargingFacility": {
+    "vehicleClearance": 0.4,
+    "operatingDepth": 0.8,
+    "operatingDepthKind": "example",
+    "installation": [
+      "end",
+      "side",
+      "wall",
+      "floor"
+    ],
+    "indoorMaxBasement": -3,
+    "indoorFireUnitMaxArea": {
+      "singleLevel": 1500,
+      "multiLevel": 1250,
+      "undergroundOrHighRise": 1000
+    },
+    "recommendedTechnology": {
+      "homeAndWork": "AC",
+      "publicShortStay": "DC"
+    },
+    "retrofitPlanning": [
+      "盘点既有供电及消防条件",
+      "按车辆与停留时长测算需求",
+      "用可用容量和分期需求选择首期车位",
+      "保留后续配电和管线安装条件"
+    ],
+    "refs": [
+      {
+        "source": "gb51313",
+        "clause": "3.0.2、3.0.3、4.0.2、6.1.5～6.1.6",
+        "kind": "recommendation"
+      },
+      {
+        "source": "ministryFireEV",
+        "clause": "新建、既有车库的地下充电设置要求",
+        "kind": "minimum"
+      },
+      {
+        "source": "gb50966",
+        "clause": "4.2.1～4.2.2（独立充电站）",
+        "kind": "recommendation"
+      },
+      {
+        "source": "geometry",
+        "clause": "设备检修空间以选型资料为准，本字段为概念预留深度",
+        "kind": "example"
+      }
+    ]
+  },
+  "engineeringReview": [
+    {
+      "id": "public-street-access", "title": "出入口接驳与视距", "strength": "standardRequirement",
+      "scenes": ["outdoor"], "uses": ["public", "park"],
+      "scope": "与城市道路相接的地面公共机动车停车场",
+      "check": "叠合道路边线、过街设施、公交站、桥隧和铁路道口，核对开口位置、切点及视距三角形。一个开口的例外情形仍要求能够双向通行。",
+      "inputs": [{"id":"gateOpenings","label":"开口端点和通行方向"},{"id":"streetSurvey","label":"相邻道路测绘与公共交通设施"},{"id":"sightSurvey","label":"视距三角形及遮挡物测绘"}],
+      "refs": [{"source":"cjj37","clause":"11.2.5 第3～6款","kind":"requirement"}]
+    },
+    {
+      "id": "curb-return", "title": "出入口缘石圆弧与车辆扫掠", "strength": "designReview",
+      "scope": "场地与外部道路的接驳口；内部车库通道另按设计车型和缝隙核验。",
+      "check": "以实测路缘、接入角和来去方向确定两侧切点、净宽及圆弧，再模拟设计车辆驶入和驶出。车库基地的道路转弯半径推荐值有特定适用范围；公共地面场只有场内几何时，应保留外部接驳待核。",
+      "inputs": [{"id":"gateOpenings","label":"开口端点和通行方向"},{"id":"streetSurvey","label":"外部道路两侧缘石线及接入方向"},{"id":"vehicleTemplate","label":"设计车型及车辆尺寸"},{"id":"gateSweeps","label":"含场外来去路径的车辆扫掠图"}],
+      "refs": [{"source":"jgj100","clause":"3.1.6 第6款、3.2.6（车库基地）","kind":"recommendation"},{"source":"cjj37","clause":"11.2.5 第1、3、6款（公共停车场）","kind":"requirement"}]
+    },
+    {
+      "id": "garage-road-radius", "title": "车库基地及场内道路弯道", "strength": "standardRequirement",
+      "scenes": ["indoor", "underground"],
+      "scope": "机动车库基地出入口及车库总平面内的微型、小型车道路",
+      "check": "区分基地开口道路转弯半径、场内道路转弯半径和车辆外侧转向轮轨迹。基地开口处宜采用至少6m的道路转弯半径，且要能容纳实际通行车辆；消防车单独复核。",
+      "limits": [{"metric":"siteSmallVehicleRoadRadius","op":"gte","value":3.5,"unit":"m","when":"车库总平面内部微型、小型车道路；此值不用于替代外部接驳口核算"}],
+      "inputs": [{"id":"gateOpenings","label":"车库基地接驳口"},{"id":"vehicleTemplate","label":"设计车型及车辆尺寸"},{"id":"circulation","label":"道路几何与通行方向"},{"id":"gateSweeps","label":"含场外来去路径的车辆扫掠图"}],
+      "refs": [{"source":"jgj100","clause":"3.1.6 第6款","kind":"recommendation"},{"source":"jgj100","clause":"3.2.6～3.2.7","kind":"minimum"}]
+    },
+    {
+      "id": "public-parking-groups", "title": "分区车位数与组间通道", "strength": "standardRequirement",
+      "scenes": ["outdoor"], "uses": ["public", "park"],
+      "scope": "地面公共机动车停车场，含混合角度组合",
+      "check": "按通道实际分隔划分车位组，逐组统计泊位。两组间缺少通道时单独预留防火通道，并保留辅助设施及车辆进出所需空间。",
+      "limits": [{"metric":"spacesPerGroup","op":"lte","value":50,"unit":"spaces","when":"一个停车组"},{"metric":"groupFirePassage","op":"gte","value":6,"unit":"m","when":"各组之间无通道"}],
+      "inputs": [{"id":"parkingRows","label":"车位行列与泊位轮廓"},{"id":"circulation","label":"连续车道及净宽"},{"id":"parkingGroups","label":"按通道划分的车位组及边界"}],
+      "refs": [{"source":"cjj37","clause":"11.2.3、11.2.5 第1、2款","kind":"requirement"}]
+    },
+    {
+      "id": "accessible-route", "title": "无障碍泊位和连续通行", "strength": "mandatoryCode",
+      "scope": "设有无障碍机动车泊位的项目",
+      "check": "从泊位侧面轮椅通道连续到达无障碍入口，核验实际标高、选位距离、泊位地面标志和引导标识。数量按总位数和使用场所核算。",
+      "limits": [{"metric":"wheelchairSideAisle","op":"gte","value":1.2,"unit":"m","when":"无障碍车位一侧轮椅通道净宽"},{"metric":"accessibleStallSlope","op":"lte","value":2,"unit":"%","when":"无障碍泊位局部地面坡度"}],
+      "inputs": [{"id":"accessibleAnchor","label":"无障碍入口或电梯厅"},{"id":"localAccessibleLevels","label":"泊位和步行线路标高及高差处理"},{"id":"accessibleMarkings","label":"轮椅通道、地面标志及引导标识"}],
+      "refs": [{"source":"gb55019","clause":"2.9.1～2.9.5","kind":"requirement"}]
+    },
+    {
+      "id": "stormwater-outfall", "title": "场地竖向与雨水出口", "strength": "mandatoryCode",
+      "scenes": ["outdoor"],
+      "scope": "城镇建设用地的竖向、径流控制及源头减排设施",
+      "check": "根据标高及汇水分区确认雨水可进入相应设施，核算设计降雨、接入条件与安全溢流。绿岛设计为下凹滞蓄设施时须有进水及溢流路径。",
+      "inputs": [{"id":"spotLevels","label":"场地、道路和建筑控制标高"},{"id":"drainageOutfall","label":"雨水口、管网接点及溢流出口标高"},{"id":"designRain","label":"项目设计降雨及径流控制目标"}],
+      "refs": [{"source":"gb55027","clause":"3.2.2～3.2.4","kind":"requirement"}]
+    },
+    {
+      "id": "public-parking-grade", "title": "室外停车场排水坡度", "strength": "recommendation",
+      "scenes": ["outdoor"], "uses": ["public", "park"],
+      "scope": "全国地面公共机动车停车场；适用地方规则见 slope 字段",
+      "check": "分区核验场坪坡向、局部低点和公共道路接坡，结合项目竖向选用设计坡度。无障碍泊位单独按局部坡度复核。",
+      "limits": [{"metric":"publicLotSlope","op":"gte","value":0.3,"unit":"%","when":"全国公共停车场推荐坡度下限"},{"metric":"publicLotSlope","op":"lte","value":3,"unit":"%","when":"全国公共停车场推荐坡度上限"}],
+      "inputs": [{"id":"siteSlopePercent","label":"场坪设计坡度"},{"id":"spotLevels","label":"场地控制标高和坡向"}],
+      "refs": [{"source":"cjj37","clause":"11.2.5 第7款","kind":"recommendation"}]
+    },
+    {
+      "id": "social-lot-planting", "title": "周界、场内绿带与乔木净空", "strength": "standardRequirement",
+      "scenes": ["outdoor"], "uses": ["public"],
+      "scope": "社会停车场的新建、改建和扩建绿化设计",
+      "check": "规划周边及场内乔木，校核成熟树木枝下净高、开口视线、人车通行和照明。树种、根系和管线条件确定后细化种植位置。",
+      "inputs": [{"id":"plantingPlan","label":"种植定位、树种及枝下高度"},{"id":"sightSurvey","label":"进出口及交叉点视距"},{"id":"utilities","label":"地上地下管线与灯位"}],
+      "refs": [{"source":"cjj75","clause":"5.2.1～5.2.3、第7章","kind":"requirement"}]
+    },
+    {
+      "id": "social-lot-cover", "title": "绿化投影覆盖率", "strength": "recommendation",
+      "scenes": ["outdoor"], "uses": ["public"],
+      "scope": "社会停车场绿化设计，采用绿化覆盖面积口径",
+      "check": "以场界裁剪并合并植物投影后计算覆盖率，单独列出绿带用地面积；仅有绿带轮廓时，覆盖率待提供种植投影。",
+      "limits": [{"metric":"greenCover","op":"gt","value":0.3,"unit":"fraction","when":"社会停车场绿化覆盖率推荐值"}],
+      "inputs": [{"id":"treeCanopy","label":"经确认的植物覆盖投影"},{"id":"plantingPlan","label":"种植定位、树种及成长条件"}],
+      "refs": [{"source":"cjj75","clause":"5.2.2 及条文说明","kind":"recommendation"}]
+    },
+    {
+      "id": "park-planting-pits", "title": "公园停车场种植池与树荫", "strength": "standardRequirement",
+      "scenes": ["outdoor"], "uses": ["park"],
+      "scope": "公园室外停车场内的种植池",
+      "check": "核对种植池自身宽度和树种、车道、乔木分枝的关系。公园停车场遮阴面积另按推荐值核算。",
+      "limits": [{"metric":"plantingPitWidth","op":"gt","value":1.5,"unit":"m","when":"场内种植池净宽"}],
+      "inputs": [{"id":"plantingPlan","label":"种植池边界、树种及枝下高度"},{"id":"treeCanopy","label":"停车场遮阴投影"}],
+      "refs": [{"source":"gb51192","clause":"7.1.18 第3款","kind":"minimum"},{"source":"gb51192","clause":"4.2.9 第5款","kind":"recommendation"}]
+    },
+    {
+      "id": "fire-access", "title": "消防车道与救援场地", "strength": "mandatoryCode",
+      "scope": "建筑消防总平面涉及的消防车道或兼作消防车道的道路，须先确定适用范围",
+      "check": "对照消防总图和满载消防车型核验净宽、净高、弯道、坡度、承载及回车条件，保留作业场地、构筑物和上空净空。",
+      "inputs": [{"id":"fireBrief","label":"消防总图、适用范围和设计消防车型"},{"id":"protectedCirculation","label":"消防通行及作业保护范围"},{"id":"fireAccessSection","label":"净空、坡度和路面承载资料"}],
+      "refs": [{"source":"gb55037","clause":"3.4.1～3.4.5","kind":"requirement"}]
+    },
+    {
+      "id": "charging-supply", "title": "充电预留或实装条件", "strength": "standardRequirement",
+      "scope": "拟设置或预留分散充电设施的配套车位，按适用城市、项目和车位分母核定配比",
+      "check": "分别列出预留、实装和快充。预留核对电源容量、管线路由及接入位置；实装另核设备位置和防撞保护，空间及安全措施随设备选型复核。",
+      "inputs": [{"id":"evAnchor","label":"配电接入点或分区"},{"id":"electricalCapacity","label":"可用容量与负荷计算"},{"id":"evConduits","label":"电缆管线路由和预留条件"}],
+      "refs": [{"source":"gb51313","clause":"3.0.4、4.0.8、第5章","kind":"requirement"}]
+    },
+    {
+      "id": "traffic-markings", "title": "交通组织与导向标线", "strength": "mandatoryCode",
+      "uses": ["public"],
+      "scope": "允许社会车辆通行的公共停车场及其进出通道",
+      "check": "结合交通流与人行过街位置，核验停车线、导向箭头及适用的停让标线、材质和颜色。开口方向与场内行车指引应一致。",
+      "inputs": [{"id":"circulation","label":"车道及允许行驶方向"},{"id":"pedestrianCrossings","label":"人行通道及过街位置"},{"id":"markingPlan","label":"标线定位、尺寸和材料表"}],
+      "refs": [{"source":"gb5768markings","clause":"道路交通标线设置与制作，按项目所需标线类型核验","kind":"requirement"}]
+    },
+    {
+      "id": "garage-ramp", "title": "坡道衔接和全程净空", "strength": "standardRequirement",
+      "scenes": ["underground"],
+      "scope": "地下车库车辆坡道",
+      "check": "按车型及单双向核验坡道净宽、坡度和缓坡段；对坡顶、坡底和梁管下净空作剖面复核，曲线段需核验内半径和横坡。",
+      "inputs": [{"id":"ramp","label":"坡道几何、坡度和方向"},{"id":"vehicleTemplate","label":"设计车辆尺寸"},{"id":"clearHeight","label":"坡道全程梁管最低净高"},{"id":"rampProfile","label":"坡顶、坡底、弯道的纵横断面"}],
+      "refs": [{"source":"jgj100","clause":"4.2.5、4.2.10","kind":"requirement"}]
+    },
+    {
+      "id": "public-lot-lighting", "title": "夜间照明与出入口明暗过渡", "strength": "standardRequirement",
+      "scenes": ["outdoor"], "uses": ["public", "park"],
+      "scope": "室外公共停车场的功能照明",
+      "check": "按实际交通量校核维持照度和均匀度，加强开口处照明并与外部道路衔接，校核灯杆、树冠、停放车辆和行人的遮挡关系。",
+      "inputs": [{"id":"trafficVolume","label":"使用时段及交通量等级"},{"id":"lightingPlan","label":"灯位、配光和照度计算"},{"id":"streetSurvey","label":"相邻道路及衔接照明条件"}],
+      "refs": [{"source":"cjj45","clause":"5.2.10 第1、2款及表5.2.10","kind":"requirement"}]
+    },
+    {
+      "id": "garage-ev-fire", "title": "车库充电设施防火分隔", "strength": "standardRequirement",
+      "scenes": ["indoor", "underground"],
+      "scope": "建筑内配建分散充电设施，按新建或既有建筑条件复核",
+      "check": "确定项目楼层、耐火等级、充电区防火单元及消防系统。既有车库增加设施时核查原有报警、灭火、排烟、应急照明和疏散指示条件。",
+      "inputs": [{"id":"floor","label":"充电区楼层"},{"id":"fireBrief","label":"消防专项及防火单元"},{"id":"garageFireSystems","label":"建筑耐火等级和现有消防系统"}],
+      "refs": [{"source":"gb51313","clause":"6.1 节","kind":"requirement"},{"source":"ministryFireEV","clause":"第一部分（二）","kind":"definition"}]
+    }
+  ],
+  "chargingPolicies": [
+    {
+      "id": "cn-residential-fixed",
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "metric": "coverage",
+      "fraction": 1,
+      "denominator": "fixedResidential",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "state2023",
+          "clause": "二（四）",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "cn-public",
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "public"
+      ],
+      "metric": "coverage",
+      "fraction": 0.1,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "gb51313",
+          "clause": "3.0.2",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "cn-large-public-building",
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "office",
+        "school",
+        "hospital",
+        "commercial",
+        "cultural",
+        "sports",
+        "transport"
+      ],
+      "largePublicBuilding": true,
+      "metric": "coverage",
+      "fraction": 0.1,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "gb51313",
+          "clause": "3.0.2",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "bj-residential-ready",
+      "places": [
+        "beijing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "rounding": "beijingSuggested",
+      "metric": "coverage",
+      "fraction": 1,
+      "denominator": "aboveB3",
+      "refs": [
+        {
+          "source": "beijing",
+          "clause": "表4.3.1及条文说明",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "bj-residential-commercial",
+      "places": [
+        "beijing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "housing": "commercial",
+      "directBuild": true,
+      "metric": "directBuild",
+      "fraction": 0.4,
+      "denominator": "total",
+      "rounding": "beijingSuggested",
+      "refs": [
+        {
+          "source": "beijing",
+          "clause": "表4.3.1及条文说明",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "bj-residential-saleSubsidized",
+      "places": [
+        "beijing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "housing": "saleSubsidized",
+      "directBuild": true,
+      "metric": "directBuild",
+      "fraction": 0.3,
+      "denominator": "total",
+      "rounding": "beijingSuggested",
+      "refs": [
+        {
+          "source": "beijing",
+          "clause": "表4.3.1及条文说明",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "bj-residential-otherSubsidized",
+      "places": [
+        "beijing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "housing": "otherSubsidized",
+      "directBuild": true,
+      "metric": "directBuild",
+      "fraction": 0.18,
+      "denominator": "total",
+      "rounding": "beijingSuggested",
+      "refs": [
+        {
+          "source": "beijing",
+          "clause": "表4.3.1及条文说明",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "bj-residential-ready-only",
+      "places": [
+        "beijing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "directBuild": false,
+      "metric": "directBuild",
+      "fraction": 0,
+      "denominator": "total",
+      "rounding": "beijingSuggested",
+      "refs": [
+        {
+          "source": "beijing",
+          "clause": "表4.3.1",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "bj-institution-direct",
+      "places": [
+        "beijing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "office",
+        "school",
+        "hospital"
+      ],
+      "metric": "directBuild",
+      "fraction": 0.25,
+      "denominator": "total",
+      "rounding": "beijingSuggested",
+      "refs": [
+        {
+          "source": "beijing",
+          "clause": "表4.3.1及条文说明",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "bj-institution-ready",
+      "places": [
+        "beijing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "office",
+        "school",
+        "hospital"
+      ],
+      "metric": "coverage",
+      "fraction": 0.35,
+      "denominator": "aboveB3",
+      "rounding": "beijingSuggested",
+      "maximumFraction": 0.52,
+      "refs": [
+        {
+          "source": "beijing",
+          "clause": "表4.3.1及条文说明",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "bj-commercial-direct",
+      "places": [
+        "beijing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "commercial",
+        "cultural",
+        "sports",
+        "transport",
+        "public"
+      ],
+      "metric": "directBuild",
+      "fraction": 0.2,
+      "denominator": "total",
+      "rounding": "beijingSuggested",
+      "refs": [
+        {
+          "source": "beijing",
+          "clause": "表4.3.1及条文说明",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "bj-commercial-ready",
+      "places": [
+        "beijing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "commercial",
+        "cultural",
+        "sports",
+        "transport",
+        "public"
+      ],
+      "metric": "coverage",
+      "fraction": 0.35,
+      "denominator": "aboveB3",
+      "rounding": "beijingSuggested",
+      "maximumFraction": 0.66,
+      "refs": [
+        {
+          "source": "beijing",
+          "clause": "表4.3.1及条文说明",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sh-public-functional-1",
+      "places": [
+        "shanghai"
+      ],
+      "uses": [
+        "public"
+      ],
+      "projects": [
+        "new",
+        "retrofit"
+      ],
+      "regionClass": 1,
+      "metric": "functional",
+      "fraction": 0.15,
+      "denominator": "total",
+      "rounding": "up",
+      "powerFactorKw": 22.9,
+      "minimumPerBayKw": 7,
+      "notes": "在满足最低功率和最低快充位数量时允许功率折算。",
+      "refs": [
+        {
+          "source": "shanghai",
+          "clause": "第5、7条",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sh-public-functional-2",
+      "places": [
+        "shanghai"
+      ],
+      "uses": [
+        "public"
+      ],
+      "projects": [
+        "new",
+        "retrofit"
+      ],
+      "regionClass": 2,
+      "metric": "functional",
+      "fraction": 0.12,
+      "denominator": "total",
+      "rounding": "up",
+      "powerFactorKw": 22.9,
+      "minimumPerBayKw": 7,
+      "notes": "在满足最低功率和最低快充位数量时允许功率折算。",
+      "refs": [
+        {
+          "source": "shanghai",
+          "clause": "第5、7条",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sh-public-functional-3",
+      "places": [
+        "shanghai"
+      ],
+      "uses": [
+        "public"
+      ],
+      "projects": [
+        "new",
+        "retrofit"
+      ],
+      "regionClass": 3,
+      "metric": "functional",
+      "fraction": 0.1,
+      "denominator": "total",
+      "rounding": "up",
+      "powerFactorKw": 22.9,
+      "minimumPerBayKw": 7,
+      "notes": "在满足最低功率和最低快充位数量时允许功率折算。",
+      "refs": [
+        {
+          "source": "shanghai",
+          "clause": "第5、7条",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sh-public-fast",
+      "places": [
+        "shanghai"
+      ],
+      "uses": [
+        "public"
+      ],
+      "projects": [
+        "new",
+        "retrofit"
+      ],
+      "metric": "fast",
+      "fraction": 0.3,
+      "denominator": "activeCharging",
+      "rounding": "up",
+      "minimumPerBayKw": 60,
+      "refs": [
+        {
+          "source": "shanghai",
+          "clause": "第5、7条",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sh-existing-functional",
+      "places": [
+        "shanghai"
+      ],
+      "uses": [
+        "public"
+      ],
+      "projects": [
+        "existing"
+      ],
+      "metric": "functional",
+      "fraction": 0.05,
+      "denominator": "total",
+      "rounding": "up",
+      "powerFactorKw": 22.9,
+      "minimumPerBayKw": 7,
+      "refs": [
+        {
+          "source": "shanghai",
+          "clause": "第6、7条",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sh-existing-fast",
+      "places": [
+        "shanghai"
+      ],
+      "uses": [
+        "public"
+      ],
+      "projects": [
+        "existing"
+      ],
+      "metric": "fast",
+      "fraction": 0.015,
+      "denominator": "total",
+      "rounding": "up",
+      "minimumPerBayKw": 60,
+      "refs": [
+        {
+          "source": "shanghai",
+          "clause": "第6、7条",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sh-public-dedicated",
+      "places": ["shanghai"],
+      "uses": ["public"],
+      "metric": "dedicated",
+      "fraction": 0.03,
+      "denominator": "total",
+      "rounding": "up",
+      "alternativeCountCap": 15,
+      "notes": "专用充电停车位为仅用于新能源汽车充电的车位，优先结合快充设置。",
+      "refs": [{ "source": "shanghai", "clause": "第12、13条", "kind": "minimum" }]
+    },
+    {
+      "id": "sz-new-installed",
+      "places": [
+        "shenzhen"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "public",
+        "residential",
+        "office",
+        "school",
+        "hospital",
+        "commercial",
+        "cultural",
+        "sports",
+        "transport"
+      ],
+      "metric": "installed",
+      "fraction": 0.3,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "shenzhenPlanning",
+          "clause": "第6章充电配置及发布说明",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sz-new-ready",
+      "places": [
+        "shenzhen"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "public",
+        "residential",
+        "office",
+        "school",
+        "hospital",
+        "commercial",
+        "cultural",
+        "sports",
+        "transport"
+      ],
+      "metric": "coverage",
+      "fraction": 1,
+      "denominator": "total",
+      "rounding": "up",
+      "minimumPerBayKw": 7,
+      "refs": [
+        {
+          "source": "shenzhenCharging",
+          "clause": "第6条（二）",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sz-new-electrical",
+      "places": [
+        "shenzhen"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "public",
+        "residential",
+        "office",
+        "school",
+        "hospital",
+        "commercial",
+        "cultural",
+        "sports",
+        "transport"
+      ],
+      "metric": "electricalCapacity",
+      "fraction": 1,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "shenzhenCharging",
+          "clause": "第6条（二）",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "sz-existing-recommended",
+      "places": [
+        "shenzhen"
+      ],
+      "projects": [
+        "existing",
+        "retrofit"
+      ],
+      "uses": [
+        "public",
+        "residential",
+        "office",
+        "school",
+        "hospital",
+        "commercial",
+        "cultural",
+        "sports",
+        "transport"
+      ],
+      "metric": "installed",
+      "fraction": 0.2,
+      "denominator": "smallPassenger",
+      "rounding": "up",
+      "notes": "推荐指标，既有建筑及社会公共停车场小型汽车停车位。",
+      "refs": [
+        {
+          "source": "shenzhenCharging",
+          "clause": "第6条（一）",
+          "kind": "recommendation"
+        }
+      ]
+    },
+    {
+      "id": "sz-new-highway-installed",
+      "places": ["shenzhen"],
+      "uses": ["highwayService"],
+      "projects": ["new"],
+      "metric": "installed",
+      "fraction": 0.2,
+      "denominator": "smallPassenger",
+      "rounding": "up",
+      "refs": [{ "source": "shenzhenCharging", "clause": "第6条（四）", "kind": "minimum" }]
+    },
+    {
+      "id": "hz-new-residential-ready",
+      "places": [
+        "hangzhou"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "metric": "coverage",
+      "fraction": 1,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "hangzhou",
+          "clause": "三（二）1",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "hz-new-residential-capacity",
+      "places": [
+        "hangzhou"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "metric": "electricalCapacity",
+      "fraction": 0.2,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "hangzhou",
+          "clause": "三（二）1",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "hz-new-residential-meter-civil",
+      "places": [
+        "hangzhou"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "metric": "meterBox",
+      "fraction": 1,
+      "denominator": "civilDefense",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "hangzhou",
+          "clause": "三（二）1",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "hz-new-residential-meter-general",
+      "places": [
+        "hangzhou"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "metric": "meterBox",
+      "fraction": 0.5,
+      "denominator": "nonCivilDefense",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "hangzhou",
+          "clause": "三（二）1",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "hz-new-residential-visitor",
+      "places": [
+        "hangzhou"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential",
+        "residentialVisitor"
+      ],
+      "scenes": [
+        "outdoor"
+      ],
+      "metric": "installed",
+      "fraction": 1,
+      "denominator": "visitorOutdoor",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "hangzhou",
+          "clause": "三（二）1",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "hz-new-attached-ready",
+      "places": [
+        "hangzhou"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "office",
+        "school",
+        "hospital",
+        "commercial",
+        "cultural",
+        "sports",
+        "transport"
+      ],
+      "metric": "coverage",
+      "fraction": 0.1,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "hangzhou",
+          "clause": "三（二）2",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "hz-new-public-installed",
+      "places": [
+        "hangzhou"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "public"
+      ],
+      "metric": "installed",
+      "fraction": 0.1,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "hangzhou",
+          "clause": "三（二）2",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "hz-new-highway-installed",
+      "places": [
+        "hangzhou"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "highwayService"
+      ],
+      "metric": "installed",
+      "fraction": 0.1,
+      "denominator": "smallPassenger",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "hangzhou",
+          "clause": "三（二）3",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "nj-new-residential-ready",
+      "places": [
+        "nanjing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "metric": "coverage",
+      "fraction": 1,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "nanjing",
+          "clause": "第23条",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "nj-new-residential-installed",
+      "places": [
+        "nanjing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "residential"
+      ],
+      "metric": "installed",
+      "fraction": 0.2,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "nanjing",
+          "clause": "第23条",
+          "kind": "minimum"
+        }
+      ]
+    },
+    {
+      "id": "nj-new-attached-installed",
+      "places": [
+        "nanjing"
+      ],
+      "projects": [
+        "new"
+      ],
+      "uses": [
+        "office",
+        "school",
+        "hospital",
+        "commercial",
+        "cultural",
+        "sports",
+        "transport"
+      ],
+      "metric": "installed",
+      "fraction": 0.1,
+      "denominator": "total",
+      "rounding": "up",
+      "refs": [
+        {
+          "source": "nanjing",
+          "clause": "第23条",
+          "kind": "minimum"
+        }
+      ]
+    }
+  ]
+}

@@ -113,7 +113,7 @@ function formatEnvironmentContext(context: RuntimeEnvironmentContext): string {
   const lines = [
     "Environment:",
     "- Current working directory: " + context.cwd,
-    "- CCAGENT temporary directory: " + context.toolTempRoot + " (shell TEMP/TMP/TMPDIR; readable by file tools)",
+    "- CCAGENT temporary directory: " + context.toolTempRoot + " (CCAGENT_TMPDIR, TEMP, TMP, TMPDIR; readable by file tools). Write intermediates here when a later tool needs to read them.",
     ...(taskScratchScope.getStore() ? [
       "- Create intermediate scripts, trial exports, render previews for verification, and diagnostics in the task temporary directory. CCAGENT cleans it after delivery.",
       "- Save requested deliverables, their required assets, and sources the user wants to keep in the workspace. Verify and link the final files. Leave pre-existing project files where they are. Do not sweep the workspace or move its files into a temporary directory for cleanup.",

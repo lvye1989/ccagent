@@ -1,9 +1,12 @@
-/** Offline file-panel resizing tests. No workspace content or live service is accessed. */
+/** Offline file-panel interaction tests. No workspace content or live service is accessed. */
 import assert from 'node:assert/strict';
 import { Window } from 'happy-dom';
 import { createWorkspaceFiles } from '../web/workspace-files.js';
 
 const storageKey = 'ccagent.workspaceFiles.width.v1';
+const windowsWorkspace = String.raw`C:\fixture`;
+const folder = { path: '资料 文件', absolutePath: String.raw`C:\fixture\资料 文件`, name: '资料 文件', directory: true };
+const nestedFile = { path: '资料 文件/协议.md', absolutePath: String.raw`C:\fixture\资料 文件\协议.md`, name: '协议.md', size: 18, format: 'text' };
 async function fixture({ stored, blockedStorage = false } = {}) {
   const window = new Window({ url: 'http://offline-files.test/' });
   window.document.write('<div class="topbar-tools"></div><main id="content"></main>');
@@ -13,10 +16,16 @@ async function fixture({ stored, blockedStorage = false } = {}) {
   window.ResizeObserver = class { constructor(callback) { observerCallback = callback; } observe() {} };
   if (stored !== undefined) window.localStorage.setItem(storageKey, stored);
   if (blockedStorage) Object.defineProperty(window, 'localStorage', { get() { throw new Error('Storage is blocked'); }, configurable: true });
-  const requests = [];
+  const requests = [], clipboard = [], toasts = [];
+  Object.defineProperty(window.navigator, 'clipboard', { value: { writeText: async text => { clipboard.push(text); } } });
   const files = createWorkspaceFiles({
-    getWorkspace: () => 'C:\\fixture', reference() {}, toast() {},
-    api: async route => { requests.push(route); assert(route.startsWith('/api/files?')); return { path: '', entries: [], nextOffset: null, total: 0 }; },
+    getWorkspace: () => windowsWorkspace, reference() {}, toast: text => toasts.push(text),
+    api: async route => {
+      requests.push(route);
+      assert(route.startsWith('/api/files?'));
+      const path = new URL(route, window.location.origin).searchParams.get('path');
+      return { path, entries: path === folder.path ? [nestedFile] : [folder], nextOffset: null, total: 1 };
+    },
   });
   const $ = id => window.document.getElementById(id), body = window.document.querySelector('.workbench-body'), resizer = $('workspace-files-resizer');
   body.getBoundingClientRect = () => ({ width: available });
@@ -31,8 +40,8 @@ async function fixture({ stored, blockedStorage = false } = {}) {
   function resize(width, container) { viewport = width; available = container; window.dispatchEvent(new window.Event('resize')); }
   const width = () => Number.parseInt(body.style.getPropertyValue('--workspace-files-width'), 10);
   const clean = () => { assert(!body.classList.contains('files-resizing')); assert(!window.document.documentElement.classList.contains('workspace-files-resizing')); assert.equal(captures.size, 0); };
-  await files.workspaceChanged('C:\\fixture');
-  return { window, files, $, body, resizer, captures, pointer, key, resize, width, clean, requests, observe: () => observerCallback() };
+  await files.workspaceChanged(windowsWorkspace);
+  return { window, files, $, body, resizer, captures, pointer, key, resize, width, clean, requests, clipboard, toasts, observe: () => observerCallback() };
 }
 
 let current;
@@ -80,5 +89,43 @@ try {
   current = await fixture({ stored: '99999999' }); assert.equal(current.width(), 432, 'Invalid stored widths are ignored');
   await current.window.happyDOM.close();
   current = await fixture({ blockedStorage: true }); current.key('ArrowLeft'); assert.equal(current.width(), 452, 'Blocked storage does not prevent keyboard resizing'); current.clean();
-  console.log('Workspace files DOM: pointer capture, direction/bounds, keyboard/ARIA, exact width persistence, viewport restoration, mobile limits, cancel/Escape/blur/close/view/account cleanup and blocked storage passed. No files, models or live APIs accessed.');
+  await current.window.happyDOM.close();
+  current = await fixture();
+  const { window: copyWindow, $: get, clipboard, toasts } = current;
+  const menu = get('files-context-menu'), selectedRow = () => get('files-list').querySelector('.files-row');
+  const rightClick = node => node.dispatchEvent(new copyWindow.MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 1437, clientY: 890 }));
+  assert.equal(rightClick(selectedRow()), false, 'Right click opens the app menu');
+  assert.equal(menu.hidden, false);
+  assert.equal(selectedRow().getAttribute('aria-expanded'), 'true');
+  assert.equal(document.activeElement.textContent, '复制绝对路径');
+  menu.querySelector('[data-path-kind="absolutePath"]').click();
+  await Promise.resolve();
+  assert.deepEqual(clipboard, [folder.absolutePath]);
+  assert.deepEqual(toasts, ['绝对路径已复制']);
+  assert.equal(document.activeElement, selectedRow());
+  assert.equal(menu.hidden, true);
+  assert.equal(current.requests.length, 1, 'Copying a folder does not open it');
+  selectedRow().click();
+  await Promise.resolve();
+  assert.equal(selectedRow().dataset.path, nestedFile.path);
+  selectedRow().dispatchEvent(new copyWindow.KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }));
+  assert.equal(menu.hidden, false);
+  document.activeElement.dispatchEvent(new copyWindow.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  assert.equal(document.activeElement.textContent, '复制相对路径');
+  document.activeElement.click();
+  await Promise.resolve();
+  assert.deepEqual(clipboard, [folder.absolutePath, nestedFile.path]);
+  assert.deepEqual(toasts, ['绝对路径已复制', '相对路径已复制']);
+  assert.equal(current.requests.length, 2, 'Copying the nested file does not request its contents');
+  rightClick(selectedRow());
+  document.activeElement.dispatchEvent(new copyWindow.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  assert.equal(menu.hidden, true);
+  assert.equal(document.activeElement, selectedRow());
+  rightClick(selectedRow());
+  document.body.dispatchEvent(new copyWindow.PointerEvent('pointerdown', { bubbles: true }));
+  assert.equal(menu.hidden, true);
+  rightClick(selectedRow());
+  copyWindow.dispatchEvent(new copyWindow.Event('ccagent:account-changing'));
+  assert.equal(menu.hidden, true);
+  console.log('Workspace files DOM: pointer/keyboard resizing, width persistence, accessibility, absolute folder and nested relative file clipboard actions, and context-menu cleanup passed.');
 } finally { if (current) await current.window.happyDOM.close(); }

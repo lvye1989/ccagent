@@ -162,7 +162,7 @@ async function main(): Promise<void> {
       const pidPath = path.join(tmp, "child.pid").replace(/\\/g, "/");
       const childScript = `require("fs").writeFileSync("${pidPath}",String(process.pid));setInterval(()=>{},1000)`;
       const timedOut = await bashTool.call(
-        { command: `node -e ${shellQuote(childScript)}`, timeout: 300 },
+        { command: `node -e ${shellQuote(childScript)}`, timeout: 2000 },
         { cwd: tmp },
       );
       assert(timedOut.isError === true, "Bash timeout returns an error");

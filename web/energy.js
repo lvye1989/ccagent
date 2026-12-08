@@ -23,10 +23,92 @@ const ICONS = {
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>',
 };
 const DRAFT_TITLE = "办公楼合同能源管理";
+const REPORT_SUGGESTION = "请根据调研资料生成报告";
+const PROMPT_PLACEHOLDER = `上传调研资料后，输入「${REPORT_SUGGESTION}」，或直接修改、查询指定内容`;
 const ATTACHMENT_LIMIT = 16 * 1024 * 1024;
 const IMAGE_LIMIT = 8 * 1024 * 1024;
+const PROGRESS_POLL_MS = 1000;
 const ATTACHMENT_TYPES = ".doc,.docx,.pdf,.md,.txt,.csv,.xlsx,.json,.mp3,.wav,.m4a,.mp4,.ogg,.webm,.flac,.jpg,.jpeg,.png";
 const FORMATTED_NUMBER = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4 });
+const FORMATTED_MONEY = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const FORMATTED_RATE = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+const paragraphLimit = 6000;
+
+function formulaValue(formula) {
+  if (formula?.displayValue !== undefined) return formula.displayValue;
+  if (formula?.value == null) return null;
+  const format = /^元(?:\/(?:人·)?年)?$/u.test(formula.unit)
+    ? FORMATTED_MONEY : formula.unit === "%" || formula.unit === "年" ? FORMATTED_RATE : FORMATTED_NUMBER;
+  return format.format(formula.value);
+}
+
+function editableParts(root) {
+  const parts = [];
+  const appendText = text => {
+    if (!text) return;
+    if (typeof parts.at(-1) === "string") parts[parts.length - 1] += text;
+    else parts.push(text);
+  };
+  const newline = () => {
+    if (parts.length && (typeof parts.at(-1) !== "string" || !parts.at(-1).endsWith("\n"))) appendText("\n");
+  };
+  let blockEnd = false;
+  function visit(node) {
+    if (node.nodeType === 3) {
+      if (!node.textContent) return;
+      if (blockEnd) newline();
+      blockEnd = false;
+      appendText(node.textContent);
+    } else if (node.nodeType === 1) {
+      if (node.dataset.energySlot) {
+        if (blockEnd) newline();
+        blockEnd = false;
+        parts.push({ field: node.dataset.energySlot });
+      } else if (node.tagName === "BR") {
+        // Editing hosts keep a trailing break to render the caret after Enter.
+        if (node.nextSibling || node.parentNode !== root && node.parentNode.nextSibling) appendText("\n");
+      } else {
+        const block = node.tagName === "DIV" || node.tagName === "P";
+        if (block) {
+          newline();
+          blockEnd = false;
+        }
+        for (const child of node.childNodes) visit(child);
+        if (block) blockEnd = true;
+      }
+    }
+  }
+  for (const child of root.childNodes) visit(child);
+  return parts;
+}
+
+function partLength(parts) {
+  return parts.reduce((length, part) => length + (typeof part === "string" ? part.length : 1), 0);
+}
+
+function editorPoint(host, offset) {
+  // Rendered prose consists of text nodes and atomic field spans.
+  for (const [index, child] of [...host.childNodes].entries()) {
+    if (child.nodeType === 3) {
+      if (offset <= child.textContent.length) return [child, offset];
+      offset -= child.textContent.length;
+    } else if (child.dataset?.energySlot) {
+      if (offset === 0) return [host, index];
+      offset--;
+    }
+  }
+  return [host, host.childNodes.length];
+}
+
+function savedImageCaptions(state) {
+  return Object.fromEntries((state?.exhibits || []).flatMap(item => item.kind === "image" ? [[item.id, item.title]] : []));
+}
+
+function sameEntries(left, right = {}) {
+  const entries = Object.entries(left);
+  return entries.length === Object.keys(right).length && entries.every(([key, value]) =>
+    Object.hasOwn(right, key) && (value === right[key] || JSON.stringify(value) === JSON.stringify(right[key])));
+}
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -57,19 +139,55 @@ function linkURL(path, workspace, values = {}) {
   return `/api/energy/${path}?${query}`;
 }
 
-async function uploadFiles(files, images) {
+async function uploadFiles(files, images, onFile) {
   let total = 0;
   const result = [];
   if (files.length > 10) throw new Error("每次最多上传 10 个文件。");
-  for (const file of files) {
+  for (const [index, file] of files.entries()) {
     if (!file.size || (total += file.size) > ATTACHMENT_LIMIT) throw new Error("本次上传文件的总大小须在 16 MB 以内。");
     if (images && (file.size > IMAGE_LIMIT || !/\.(png|jpe?g)$/i.test(file.name))) throw new Error("请选择不超过 8 MB 的 PNG 或 JPEG 图片。");
+    onFile?.(file, index + 1);
     const bytes = new Uint8Array(await file.arrayBuffer());
     let binary = "";
     for (let start = 0; start < bytes.length; start += 8192) binary += String.fromCharCode(...bytes.subarray(start, start + 8192));
     result.push({ name: file.name, mimeType: file.type, data: btoa(binary) });
   }
   return result;
+}
+
+function importProgressLabel(progress) {
+  const { phase, fileIndex, totalFiles, fileName, model, modelLocal, chunksDone, chunksTotal } = progress;
+  const file = fileName ? `第 ${fileIndex}/${totalFiles} 份 · ${fileName}` : `共 ${totalFiles} 份文件`;
+  if (phase === "preparing") return `正在准备上传 · ${file}`;
+  if (phase === "uploading") return `正在上传调研资料 · ${file}`;
+  if (phase === "reading") return `正在读取文件 · ${file}`;
+  if (phase === "model") {
+    const name = model ? ` ${model}` : "";
+    const chunks = chunksTotal > 0 ? ` · 已抽取 ${chunksDone ?? 0}/${chunksTotal} 段` : "";
+    return `正在用${modelLocal ? "本地模型" : "模型"}${name}抽取资料 · ${file}${chunks}`;
+  }
+  if (phase === "applying") return `正在核对并填入字段 · ${file}`;
+  if (phase === "completed") return "抽取完成，正在载入结果…";
+  if (phase === "failed") return "提取结束，正在载入处理结果…";
+  return `正在提取调研资料 · ${file}`;
+}
+
+function chatProgressLabel(progress) {
+  const { phase, mode, activeChapters, retryingChapters } = progress;
+  if (phase === "completed") return "处理完成，正在载入结果…";
+  if (phase === "failed") return "处理未完成，正在载入结果…";
+  if (phase === "applying") {
+    if (mode === "report") return "正在写入报告…";
+    return mode === "query" ? "正在整理答复…" : "正在写入修改…";
+  }
+  if (phase === "preparing") return "正在准备方案…";
+  if (mode === "report") {
+    const active = activeChapters?.join("、");
+    const retrying = retryingChapters?.join("、");
+    return ["正在生成报告", active && `正在处理 ${active}`, retrying && `正在重试 ${retrying}`].filter(Boolean).join(" · ");
+  }
+  if (mode === "query") return "正在查阅方案…";
+  return mode === "edit" ? "正在修改方案…" : "正在处理方案…";
 }
 
 function displayTable(columns, rows) {
@@ -171,8 +289,11 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const prompt = element("textarea", "energy-prompt");
   prompt.rows = 2;
   prompt.maxLength = 8000;
-  prompt.placeholder = "上传调研资料，或描述需要修改的内容";
+  prompt.placeholder = PROMPT_PLACEHOLDER;
   prompt.setAttribute("aria-label", "方案指令");
+  const promptHint = element("small", "energy-prompt-hint", "按 Tab 确认建议");
+  promptHint.id = "energy-prompt-hint";
+  promptHint.hidden = true;
   const controls = element("div", "energy-compose-actions");
   const attach = button("上传调研资料", "energy-button energy-quiet", () => documents.click(), "upload");
   const models = element("select", "energy-models");
@@ -187,7 +308,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   documents.hidden = true;
   documents.id = "energy-survey-input";
   controls.append(attach, models, send);
-  composer.append(prompt, controls, documents);
+  composer.append(prompt, promptHint, controls, documents);
   dock.append(status, composer);
   conversation.append(timeline, dock);
 
@@ -199,6 +320,13 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const editorActions = element("div", "energy-editor-actions");
   const outline = element("select", "energy-outline");
   outline.setAttribute("aria-label", "跳转章节");
+  const undo = button("撤销", "energy-button", () => stepEditorHistory("undo"));
+  const redo = button("恢复", "energy-button", () => stepEditorHistory("redo"));
+  undo.title = "撤销上一次编辑";
+  redo.title = "恢复已撤销的编辑";
+  for (const historyButton of [undo, redo]) {
+    historyButton.addEventListener("mousedown", event => event.preventDefault());
+  }
   const imageButton = button("插入图片", "energy-button", () => pickImages(selectedPlacement().after), "upload");
   const productButton = button("产品库", "energy-button", () => showProducts(selectedPlacement().after));
   const editorMenu = button("⋯", "energy-icon-button", event => showContext(event.currentTarget, selectedPlacement()));
@@ -206,7 +334,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   editorMenu.setAttribute("aria-haspopup", "menu");
   const closeDrawer = button("", "energy-icon-button", () => setDrawer(false), "close");
   closeDrawer.setAttribute("aria-label", "关闭方案编辑");
-  editorActions.append(outline, imageButton, productButton, editorMenu, closeDrawer);
+  editorActions.append(outline, undo, redo, imageButton, productButton, editorMenu, closeDrawer);
   editorHeader.append(editorTitle, editorActions);
   const paperScroll = element("div", "energy-paper-scroll");
   const paper = element("article", "energy-paper");
@@ -216,7 +344,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const editorFooter = element("footer", "energy-editor-footer");
   const saveStatus = element("span", "energy-save-status");
   saveStatus.setAttribute("role", "status");
-  const downloads = ["doc", "pdf"].map(format => {
+  const downloads = ["docx", "doc", "pdf"].map(format => {
     const anchor = element("a", "energy-button", `下载 ${format.toUpperCase()}`);
     anchor.addEventListener("click", event => { if (!anchor.hasAttribute("href")) event.preventDefault(); });
     return [format, anchor];
@@ -283,6 +411,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   let draft, view = "category", imagePlacement, lastAnchor, contextOrigin;
   let drawerOpen = false, financeOpen = false;
   const paragraphs = new Map();
+  const paragraphEditors = new Map();
   const headings = new Map();
   const anchors = new Map();
   const fieldNodes = new Map();
@@ -313,11 +442,16 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   function absorb(record, snapshot, preserveEdits = false) {
     const oldValues = record.snapshot?.state.values || {}, oldEdits = record.snapshot?.state.edits || {};
     const oldFinance = record.snapshot?.state.financeValues || {};
-    const imageTitles = state => Object.fromEntries((state?.exhibits || []).flatMap(item => item.kind === "image" ? [[item.id, item.title]] : []));
-    const oldTitles = imageTitles(record.snapshot?.state), newTitles = imageTitles(snapshot.state);
+    const oldTitles = savedImageCaptions(record.snapshot?.state), newTitles = savedImageCaptions(snapshot.state);
     const oldOutline = record.snapshot?.state.outline || emptyEnergyOutline();
     const changesTo = (local, original) => Object.fromEntries(Object.entries(local).filter(([key, value]) => value !== original[key]));
-    record.values = { ...snapshot.state.values, ...(preserveEdits ? changesTo(record.values, oldValues) : {}) };
+    const values = { ...snapshot.state.values };
+    if (preserveEdits) for (const id of new Set([...Object.keys(oldValues), ...Object.keys(record.values)])) {
+      if (oldValues[id] === record.values[id]) continue;
+      if (Object.hasOwn(record.values, id)) values[id] = record.values[id];
+      else delete values[id];
+    }
+    record.values = values;
     const finance = { ...snapshot.state.financeValues };
     if (preserveEdits) for (const id of new Set([...Object.keys(oldFinance), ...Object.keys(record.financeValues)])) {
       if (oldFinance[id] === record.financeValues[id]) continue;
@@ -325,17 +459,30 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       else delete finance[id];
     }
     record.financeValues = finance;
-    record.edits = { ...snapshot.state.edits, ...(preserveEdits ? changesTo(record.edits, oldEdits) : {}) };
+    const edits = { ...snapshot.state.edits };
+    if (preserveEdits) for (const id of new Set([...Object.keys(oldEdits), ...Object.keys(record.edits)])) {
+      if (JSON.stringify(oldEdits[id]) === JSON.stringify(record.edits[id])) continue;
+      if (Object.hasOwn(record.edits, id)) edits[id] = record.edits[id];
+      else delete edits[id];
+    }
+    record.edits = edits;
     if (!preserveEdits || JSON.stringify(record.outline) === JSON.stringify(oldOutline)) record.outline = structuredClone(snapshot.state.outline || emptyEnergyOutline());
     record.imageCaptions = { ...newTitles, ...(preserveEdits ? Object.fromEntries(Object.entries(changesTo(record.imageCaptions, oldTitles)).filter(([id]) => Object.hasOwn(newTitles, id))) : {}) };
     record.historyGroup = null;
     record.snapshot = snapshot;
-    record.dirty = preserveEdits && record.dirty;
+    record.dirty = preserveEdits && hasDraftChanges(record);
     record.calcSequence++;
   }
 
   function editorState(record) {
     return { values: { ...record.values }, financeValues: { ...record.financeValues }, edits: { ...record.edits }, outline: structuredClone(record.outline), imageCaptions: { ...record.imageCaptions } };
+  }
+
+  function hasDraftChanges(record) {
+    const state = record.snapshot.state;
+    return !sameEntries(record.values, state.values) || !sameEntries(record.financeValues, state.financeValues) ||
+      !sameEntries(record.edits, state.edits) || JSON.stringify(record.outline) !== JSON.stringify(state.outline || emptyEnergyOutline()) ||
+      !sameEntries(record.imageCaptions, savedImageCaptions(state));
   }
 
   function rememberEdit(group = null) {
@@ -348,23 +495,16 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   function stepEditorHistory(direction) {
     if (!draft?.snapshot || draft.pending || draft.loading || !draft[direction].length) return false;
-    const active = document.activeElement;
-    const field = active?.dataset.energyField;
-    const index = fieldNodes.get(field)?.indexOf(active) ?? -1;
     const scrollTop = paperScroll.scrollTop;
     draft[direction === "undo" ? "redo" : "undo"].push(editorState(draft));
     const edit = draft[direction].pop();
     // A separately removed image is not restored by a text-edit undo.
     edit.imageCaptions = { ...draft.imageCaptions, ...Object.fromEntries(Object.entries(edit.imageCaptions).filter(([id]) => Object.hasOwn(draft.imageCaptions, id))) };
-    Object.assign(draft, edit, { dirty: true, historyGroup: null });
+    Object.assign(draft, edit, { historyGroup: null });
+    draft.dirty = hasDraftChanges(draft);
     renderDocument();
     recalculate(draft);
     paperScroll.scrollTop = scrollTop;
-    const next = fieldNodes.get(field)?.[index];
-    if (next?.getAttribute("contenteditable") === "plaintext-only") {
-      next.focus({ preventScroll: true });
-      window.getSelection()?.collapse(next, next.childNodes.length);
-    } else paper.focus({ preventScroll: true });
     return true;
   }
 
@@ -429,15 +569,19 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   function syncControls() {
     const ready = draft?.snapshot && !draft.loading && !draft.pending;
     const active = Boolean(ready);
+    const suggest = active && !prompt.value && draft.snapshot.state.sources?.some(source => source.status === "processed");
+    prompt.placeholder = suggest ? REPORT_SUGGESTION : PROMPT_PLACEHOLDER;
+    promptHint.hidden = !suggest;
+    if (suggest) prompt.setAttribute("aria-describedby", promptHint.id);
+    else prompt.removeAttribute("aria-describedby");
     send.disabled = !active || !prompt.value.trim();
     attach.disabled = models.disabled = save.disabled = !active;
     openFinance.disabled = !draft?.snapshot?.finance;
     imageButton.disabled = productButton.disabled = editorMenu.disabled = !active;
+    undo.disabled = !active || draft.undo.length === 0;
+    redo.disabled = !active || draft.redo.length === 0;
     outline.disabled = !draft?.snapshot;
-    status.classList.toggle("energy-error", Boolean(draft?.error));
-    status.replaceChildren();
-    if (draft?.error || draft?.pending || draft?.message || draft?.loading) status.append(document.createTextNode(draft.error || draft.pending || draft.message || "正在载入方案…"));
-    if (draft?.error && !draft.loading && (!draft.snapshot || draft.refreshNeeded)) status.append(button("重新载入", "energy-button energy-quiet", () => void load(draft, true)));
+    renderStatus();
     const saved = draft?.snapshot?.state.savedAt;
     saveStatus.textContent = draft?.pending === "正在保存方案…" ? "正在保存" : draft?.dirty ? "待保存" : saved ? "已保存" : "";
     for (const [format, anchor] of downloads) {
@@ -450,27 +594,90 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         anchor.setAttribute("aria-disabled", "true");
       }
     }
-    for (const [id, fields] of fieldNodes) for (const field of fields) {
-      const editable = active && draft.snapshot.calculations[id]?.value == null ? "plaintext-only" : "false";
+    for (const editor of paragraphEditors.values()) {
+      const editable = active ? "plaintext-only" : "false";
+      if (editor.getAttribute("contenteditable") !== editable) editor.setAttribute("contenteditable", editable);
+    }
+    for (const fields of fieldNodes.values()) for (const field of fields) {
+      const editable = active && field.dataset.calculated !== "true" ? "plaintext-only" : "false";
       if (field.getAttribute("contenteditable") !== editable) field.setAttribute("contenteditable", editable);
+      field.tabIndex = editable === "false" ? -1 : 0;
+      field.setAttribute("aria-readonly", String(editable === "false"));
     }
     for (const choice of timeline.querySelectorAll(".energy-conflict-option")) choice.disabled = !active;
     for (const action of paper.querySelectorAll(".energy-exhibit-remove, .energy-image-caption-edit")) action.disabled = !active;
     if (financeOpen) financeUI.setStatus(draft);
   }
 
-  async function mutate(action, input, pending, prepare) {
+  function renderStatus() {
+    status.classList.toggle("energy-error", Boolean(draft?.error));
+    status.replaceChildren();
+    const job = draft?.progressJob;
+    const progress = job?.progress;
+    if (progress && !draft.error) {
+      const importing = job.type === "import";
+      status.append(element("div", "energy-progress-label", importing ? importProgressLabel(progress) : chatProgressLabel(progress)));
+      const total = importing ? progress.totalFiles : progress.totalChapters;
+      const completed = importing ? progress.completedFiles : (progress.completedChapters ?? 0);
+      const determinate = total > 0 && completed != null;
+      if (!importing || determinate) {
+        const meter = element("progress", "energy-progress-meter");
+        meter.setAttribute("aria-label", importing ? "已处理文件数" : "方案处理进度");
+        if (determinate) {
+          meter.max = total;
+          meter.value = completed;
+        }
+        status.append(meter);
+        if (determinate) {
+          const count = importing ? `已处理 ${completed}/${total} 份文件` : `已完成 ${completed}/${total} 章`;
+          status.append(element("small", "energy-progress-count", count));
+        }
+      }
+    } else if (draft?.error || draft?.pending || draft?.message || draft?.loading) {
+      status.append(document.createTextNode(draft.error || draft.pending || draft.message || "正在载入方案…"));
+    }
+    if (draft?.error && !draft.loading && (!draft.snapshot || draft.refreshNeeded)) status.append(button("重新载入", "energy-button energy-quiet", () => void load(draft, true)));
+  }
+
+  function setProgress(record, job, progress) {
+    if (record.progressJob !== job || JSON.stringify(job.progress) === JSON.stringify(progress)) return;
+    job.progress = progress;
+    if (draft === record && view === "office") renderStatus();
+  }
+
+  async function pollProgress(record, job) {
+    if (job.controller.signal.aborted) return;
+    if ((getWorkspace() || "") === record.workspace) {
+      try {
+        const { progress } = await api(linkURL(`${job.type}-progress`, record.workspace, { id: job.id }), { signal: job.controller.signal });
+        if (progress) setProgress(record, job, progress);
+      } catch {
+        // Keep the last known progress. The corresponding POST reports the outcome.
+      }
+    }
+    if (!job.controller.signal.aborted) job.timer = setTimeout(() => void pollProgress(record, job), PROGRESS_POLL_MS);
+  }
+
+  async function mutate(action, input, pending, prepare, job) {
     const record = draft;
     if (!record?.snapshot || record.pending || record.loading) return false;
     record.pending = pending;
+    record.progressJob = job;
     record.error = record.message = "";
     syncControls();
     try {
-      const extra = prepare ? await prepare() : {};
+      const extra = prepare ? await prepare(record) : {};
       if ((getWorkspace() || "") !== record.workspace) return false;
       const body = { revision: record.snapshot.state.revision, values: record.values, financeValues: record.financeValues, edits: record.edits, outline: record.outline, imageCaptions: record.imageCaptions, ...input, ...extra };
-      const snapshot = await api(`/api/energy/${action}`, { method: "POST", body: JSON.stringify(body) });
-      absorb(record, snapshot);
+      const request = api(`/api/energy/${action}`, { method: "POST", body: JSON.stringify(body) });
+      if (job) void pollProgress(record, job);
+      const snapshot = await request;
+      absorb(record, snapshot, snapshot.chatMode === "query");
+      if (snapshot.chatMode === "query" && record.dirty) recalculate(record);
+      if (snapshot.chatMode === "report" && draft === record && view === "office") {
+        setDrawer(true);
+        paperScroll.scrollTop = 0;
+      }
       if (action === "save") record.message = "方案已保存。";
       return true;
     } catch (error) {
@@ -478,6 +685,11 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       record.refreshNeeded = error.status === 409;
       return false;
     } finally {
+      if (job) {
+        clearTimeout(job.timer);
+        job.controller.abort();
+        record.progressJob = undefined;
+      }
       record.pending = "";
       if (draft === record && view === "office") render();
     }
@@ -531,10 +743,10 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   function refreshFormulas() {
     const calculations = draft.snapshot?.calculations || {};
-    const fieldIds = new Set(draft.snapshot?.template.fields.map(field => field.id));
+    const fields = new Map(draft.snapshot?.template.fields.map(field => [field.id, field]));
     const financeConflicts = new Map((draft.snapshot?.finance?.conflicts || []).flatMap(conflict => {
       const field = conflict.proposalField || conflict.id;
-      return fieldIds.has(field) ? [[field, conflict]] : [];
+      return fields.has(field) ? [[field, conflict]] : [];
     }));
     for (const [id, displays] of formulaNodes) {
       const formula = calculations[id];
@@ -542,26 +754,32 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         wrapper.hidden = !formula;
         if (!formula) continue;
         wrapper.classList.toggle("energy-formula-conflict", financeConflicts.has(id));
-        const answer = formula.value == null ? "待填参数" : `${FORMATTED_NUMBER.format(formula.value)}${formula.unit ? ` ${formula.unit}` : ""}`;
+        const value = formulaValue(formula);
+        const answer = value == null ? "待核" : `${value}${formula.unit && value !== "—" ? ` ${formula.unit}` : ""}`;
         summary.textContent = `${formula.label} ${answer}`;
         detail.replaceChildren(element("p", "", formula.expression));
-        if (formula.value == null) {
-          const inputs = formula.missing.filter(key => fieldIds.has(key) && calculations[key]?.value == null);
-          detail.append(button("填写参数", "energy-button energy-quiet", () => showParameters(inputs.length ? inputs : undefined)));
+        const inputs = value == null ? missingInputsFor(id, fields) : [];
+        if (inputs.length) {
+          detail.append(element("p", "", `需核对 ${inputs.map(key => fields.get(key).label).join("、")}`),
+            button("填写参数", "energy-button energy-quiet", () => showParameters(inputs)));
+        } else if (value == null) {
+          detail.append(element("p", "", "请核对输入值和统计口径。"));
         }
       }
     }
     for (const [id, controls] of fieldNodes) for (const control of controls) {
-      const value = calculations[id]?.value;
-      const wasResult = control.classList.contains("energy-field-result");
-      control.classList.toggle("energy-field-result", value != null);
+      const calculated = control.dataset.calculated === "true";
+      const value = calculated ? formulaValue(calculations[id]) : fieldValue(id);
+      control.classList.toggle("energy-field-result", calculated);
       const conflict = financeConflicts.get(id);
       control.classList.toggle("energy-field-conflict", !!conflict);
       if (conflict) control.setAttribute("aria-invalid", "true");
       else control.removeAttribute("aria-invalid");
-      control.title = conflict ? `测算值 ${conflict.finance}` : control.getAttribute("aria-label");
-      if (value != null) control.textContent = FORMATTED_NUMBER.format(value);
-      else if (wasResult || control !== document.activeElement) control.textContent = fieldValue(id);
+      const inputs = calculated && value == null ? missingInputsFor(id, fields) : [];
+      const pendingHint = inputs.length ? `，待核 ${inputs.map(key => fields.get(key).label).join("、")}。双击填写所需参数。`
+        : calculated && value == null ? "，待核。请检查输入值和统计口径。" : "";
+      control.title = conflict ? `测算值 ${conflict.finance}` : `${control.getAttribute("aria-label")}${pendingHint}`;
+      if (calculated || control !== document.activeElement) showFieldValue(control, value ?? "");
     }
     if (financeOpen) financeUI.update(draft);
     syncControls();
@@ -587,40 +805,155 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return draft.values[id]?.trim() ? draft.values[id] : draft.snapshot?.linkedValues?.[id] || "";
   }
 
+  function showFieldValue(control, value) {
+    control.parentElement.toggleAttribute("data-empty", !value);
+    if (control.textContent !== value || (!value && control.firstChild)) control.textContent = value;
+  }
+
+  function isCalculated(field) {
+    return field.classification
+      ? field.classification === "calculated"
+      : Boolean(field.automatic || Object.hasOwn(draft.snapshot.calculations || {}, field.id));
+  }
+
+  function missingInputsFor(id, fields = new Map(draft.snapshot.template.fields.map(field => [field.id, field]))) {
+    const missing = draft.snapshot.calculations?.[id]?.missing ?? [];
+    return missing.filter(key => fields.has(key) && !isCalculated(fields.get(key)));
+  }
+
   function fieldEditor(field) {
-    const control = element("span", "energy-field", fieldValue(field.id));
+    const calculated = isCalculated(field);
+    const slot = element("span", "energy-field-slot");
+    slot.dataset.energySlot = field.id;
+    slot.dataset.placeholder = calculated ? "「待核」" : `「${field.placeholder || field.label} 待输入」`;
+    slot.setAttribute("contenteditable", "false");
+    const control = element("span", "energy-field");
     control.setAttribute("role", "textbox");
-    control.setAttribute("aria-label", `${field.label}${field.unit ? `（${field.unit}）` : ""}`);
+    control.setAttribute("aria-label", `${field.label}${field.unit ? `（${field.unit}）` : ""}${calculated ? "（自动计算）" : "（待输入）"}`);
     control.title = control.getAttribute("aria-label");
-    control.dataset.placeholder = field.placeholder || field.label;
     control.dataset.energyField = field.id;
+    control.dataset.calculated = String(calculated);
+    slot.append(control);
+    showFieldValue(control, calculated ? formulaValue(draft.snapshot.calculations?.[field.id]) ?? "" : fieldValue(field.id));
     if (!fieldNodes.has(field.id)) fieldNodes.set(field.id, []);
     fieldNodes.get(field.id).push(control);
-    control.addEventListener("click", () => {
-      if (control.getAttribute("contenteditable") !== "plaintext-only" || control.textContent) return;
+    if (calculated) control.addEventListener("dblclick", () => {
+      const fields = missingInputsFor(field.id);
+      if (fields.length) showParameters(fields);
+    });
+    const focusEmptyField = event => {
+      if (control.getAttribute("contenteditable") !== "plaintext-only" || !slot.hasAttribute("data-empty")) return;
+      event.preventDefault();
       control.focus({ preventScroll: true });
       window.getSelection()?.collapse(control, 0);
-    });
+    };
+    control.addEventListener("click", focusEmptyField);
+    control.addEventListener("dblclick", focusEmptyField);
     control.addEventListener("keydown", event => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); control.blur(); }
     });
-    control.addEventListener("input", event => {
+    const update = event => {
+      event.stopPropagation();
+      if (calculated || draft.pending) return;
       const text = (control.innerText ?? control.textContent).trim().slice(0, 3000);
-      if (text === fieldValue(field.id)) return;
+      slot.toggleAttribute("data-empty", !text);
+      if (event.isComposing || text === fieldValue(field.id)) return;
       const separateEdit = ["insertFromPaste", "insertFromDrop", "deleteByCut"].includes(event.inputType);
       rememberEdit(separateEdit ? null : control);
       draft.values[field.id] = text;
       draft.dirty = true;
-      for (const peer of fieldNodes.get(field.id)) if (peer !== control) peer.textContent = text;
+      for (const peer of fieldNodes.get(field.id)) if (peer !== control) showFieldValue(peer, text);
       recalculate(draft);
       syncControls();
-    });
+    };
+    control.addEventListener("input", update);
+    control.addEventListener("compositionend", update);
     control.addEventListener("blur", () => {
       if (draft.historyGroup === control) draft.historyGroup = null;
-      const value = draft.snapshot?.calculations[field.id]?.value;
-      control.textContent = value == null ? fieldValue(field.id) : FORMATTED_NUMBER.format(value);
+      const value = calculated ? formulaValue(draft.snapshot?.calculations?.[field.id]) ?? "" : fieldValue(field.id);
+      showFieldValue(control, value);
     });
-    return control;
+    return slot;
+  }
+
+  function renderParts(host, parts, fields) {
+    host.replaceChildren();
+    for (const part of parts) {
+      if (typeof part === "string") {
+        if (part) host.append(document.createTextNode(part));
+      } else if (fields.has(part.field)) host.append(fieldEditor(fields.get(part.field)));
+    }
+  }
+
+  function paragraphEdit(block, host, fields, heading) {
+    paragraphEditors.set(block.id, host);
+    host.dataset.energyEditText = block.id;
+    const commit = (event, separateEdit = false) => {
+      if ((event && event.target !== host) || event?.isComposing || draft.pending || draft.loading) return;
+      const parts = editableParts(host);
+      let value = parts.some(part => typeof part !== "string") ? parts : parts.join("");
+      const previous = draft.edits[block.id];
+      const original = heading ? energyHeadingTitle(block.parts.join("")) : block.parts;
+      if (heading) value = energyHeadingTitle(typeof value === "string" ? value.replace(/\r?\n/g, " ") : "");
+      const max = heading ? 200 : paragraphLimit;
+      if (partLength(parts) > max) {
+        const old = previous ?? original;
+        renderParts(host, typeof old === "string" ? [old] : old, fields);
+        window.getSelection()?.collapse(host, host.childNodes.length);
+        return;
+      }
+      const normalized = atoms => typeof atoms === "string" ? [atoms] : atoms;
+      const same = (a, b) => {
+        const aParts = normalized(a), bParts = normalized(b);
+        return (aParts.every(part => typeof part === "string") && bParts.every(part => typeof part === "string"))
+          ? aParts.join("") === bParts.join("") : JSON.stringify(aParts) === JSON.stringify(bParts);
+      };
+      if (same(value, previous ?? original)) return;
+      rememberEdit(separateEdit ? null : host);
+      if (same(value, original)) delete draft.edits[block.id];
+      else draft.edits[block.id] = value;
+      if (heading) {
+        if (headings.has(block.id)) headings.get(block.id).title = value;
+        const option = [...outline.options].find(item => item.value === block.id);
+        if (option) option.textContent = "　".repeat(heading.level - 1) + energyHeadingText({ ...heading, title: value });
+      }
+      draft.dirty = hasDraftChanges(draft);
+      syncControls();
+    };
+    host.addEventListener("input", event =>
+      commit(event, ["insertFromPaste", "insertFromDrop", "deleteByCut"].includes(event.inputType)));
+    host.addEventListener("compositionend", commit);
+    host.addEventListener("pointerdown", event => {
+      if (!event.target.closest?.(".energy-field-slot") && draft.historyGroup === host) draft.historyGroup = null;
+    });
+    host.addEventListener("keydown", event => {
+      if (heading && event.target === host && event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        host.blur();
+      }
+    });
+    host.addEventListener("paste", event => {
+      if (event.target !== host || host.getAttribute("contenteditable") !== "plaintext-only") return;
+      const selection = window.getSelection();
+      if (!selection?.rangeCount || !event.clipboardData) return;
+      const range = selection.getRangeAt(0);
+      if (!host.contains(range.startContainer) || !host.contains(range.endContainer)) return;
+      const clipboard = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n").replaceAll("\0", "");
+      const outsideSelection = partLength(editableParts(host)) - partLength(editableParts(range.cloneContents()));
+      const plainText = (heading ? clipboard.replaceAll("\n", " ") : clipboard).slice(0, Math.max(0, (heading ? 200 : paragraphLimit) - outsideSelection));
+      event.preventDefault();
+      if (!plainText) return;
+      const node = document.createTextNode(plainText);
+      range.deleteContents();
+      range.insertNode(node);
+      selection.collapse(node, node.length);
+      commit(null, true);
+    });
+    host.addEventListener("blur", () => {
+      if (draft.historyGroup === host) draft.historyGroup = null;
+      const value = draft.edits[block.id];
+      if (heading && typeof value === "string" && host.textContent !== value) host.textContent = value;
+    });
   }
 
   function paragraph(block, fields, heading, removed) {
@@ -630,14 +963,18 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     container.dataset.energyAnchor = block.id;
     anchors.set(block.id, container);
     const content = element(({ title: "h2", h1: "h3", h2: "h4", h3: "h5" })[style] || "p", "energy-paragraph-text");
-    if (removed) content.hidden = true;
-    else if (heading) content.textContent = energyHeadingText(heading);
-    else if (Object.hasOwn(draft.edits, block.id)) content.textContent = draft.edits[block.id];
-    else for (const part of block.parts) {
-      if (typeof part === "string") content.append(document.createTextNode(part));
-      else if (fields.has(part.field)) content.append(fieldEditor(fields.get(part.field)));
+    if (removed) {
+      content.hidden = true;
+    } else if (heading) {
+      if (heading.number) content.append(document.createTextNode(`${heading.number} `));
+      const title = element("span", "energy-heading-title", heading.title);
+      content.append(title);
+      paragraphEdit(block, title, fields, heading);
+    } else {
+      const parts = draft.edits[block.id] ?? block.parts;
+      renderParts(content, typeof parts === "string" ? [parts] : parts, fields);
+      paragraphEdit(block, content, fields);
     }
-    if (!content.childNodes.length && ["title", "h1", "h2", "h3"].includes(style)) content.hidden = true;
     container.append(content);
     const list = element("div", "energy-formula-list");
     for (const id of block.formulas || []) {
@@ -678,8 +1015,46 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return figure;
   }
 
+  function editorCaret() {
+    const active = document.activeElement;
+    const id = active?.dataset.energyEditText;
+    const field = active?.dataset.energyField;
+    if (!paper.contains(active) || !(id || field)) return null;
+    const selection = window.getSelection();
+    const offsetOf = (node, offset) => {
+      if (!node || !active.contains(node)) return null;
+      const prefix = document.createRange();
+      prefix.selectNodeContents(active);
+      prefix.setEnd(node, offset);
+      return partLength(editableParts(prefix.cloneContents()));
+    };
+    return { id, field, index: fieldNodes.get(field)?.indexOf(active),
+      anchor: offsetOf(selection?.anchorNode, selection?.anchorOffset),
+      focus: offsetOf(selection?.focusNode, selection?.focusOffset) };
+  }
+
+  function restoreEditorCaret(caret) {
+    if (!caret) return;
+    const host = caret.id ? paragraphEditors.get(caret.id) : fieldNodes.get(caret.field)?.[caret.index];
+    if (host?.getAttribute("contenteditable") !== "plaintext-only") return;
+    host.focus({ preventScroll: true });
+    const selection = window.getSelection();
+    if (!selection) return;
+    if (caret.anchor == null || caret.focus == null) {
+      selection.collapse(host, host.childNodes.length);
+      return;
+    }
+    const [anchorNode, anchorOffset] = editorPoint(host, caret.anchor);
+    const [focusNode, focusOffset] = editorPoint(host, caret.focus);
+    if (typeof selection.setBaseAndExtent === "function") {
+      selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+    } else selection.collapse(focusNode, focusOffset);
+  }
+
   function renderDocument() {
+    const caret = editorCaret();
     paragraphs.clear();
+    paragraphEditors.clear();
     headings.clear();
     fieldNodes.clear();
     formulaNodes.clear();
@@ -719,10 +1094,14 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         anchors.set(block.id, wrapper);
         const table = element("table", "energy-table");
         const body = table.createTBody();
-        for (const cells of block.rows) {
+        for (const [rowIndex, cells] of block.rows.entries()) {
           const row = body.insertRow();
-          for (const blocks of cells) {
+          for (const [columnIndex, blocks] of cells.entries()) {
+            const [colSpan, rowSpan] = block.cellSpans?.[rowIndex]?.[columnIndex] ?? [1, 1];
+            if (rowSpan === 0) continue;
             const cell = row.insertCell();
+            if (colSpan > 1) cell.colSpan = colSpan;
+            if (rowSpan > 1) cell.rowSpan = rowSpan;
             for (const item of blocks) { cell.append(paragraph(item, fieldMap)); appendExhibits(cell, item.id); }
           }
         }
@@ -734,6 +1113,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     for (const after of byAnchor.keys()) appendExhibits(fragment, after);
     paper.append(fragment);
     refreshFormulas();
+    restoreEditorCaret(caret);
   }
 
   function render() {
@@ -755,7 +1135,9 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       && (!owner || range.intersectsNode(owner));
     const selectionAfter = selectedInPaper ? anchorOf(range.endContainer)?.dataset.energyAnchor : undefined;
     const last = draft?.snapshot?.template.blocks.at(-1)?.id;
+    const field = (node?.nodeType === 1 ? node : node?.parentElement)?.closest("[data-energy-field]");
     return { after: owner?.dataset.energyAnchor || selectionAfter || lastAnchor || last, selectionAfter,
+      result: field?.dataset.calculated === "true" ? field.dataset.energyField : null,
       selection: selectedInPaper ? selection.toString().trim() : "" };
   }
 
@@ -771,16 +1153,21 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     dismissContext();
     contextOrigin = origin;
     const heading = headings.get(placement.after);
+    const inputs = placement.result ? missingInputsFor(placement.result) : [];
     const choices = [
       ["新增标题", () => editHeading(placement.after)],
       ...(heading ? [
-        ["编辑标题", () => editHeading(placement.after, heading)],
+        ["编辑标题", () => editParagraph(placement.after)],
+        ...(heading.custom ? [["调整标题级别", () => editHeading(placement.after, heading)]] : []),
         ["删除标题", () => removeHeading(placement.after)],
       ] : []),
       ["插入图片", () => pickImages(placement.after)],
       ["绘制表格", () => showGraphic("table", placement), !placement.selection],
       ["绘制图表", () => showGraphic("chart", placement), !placement.selection],
       ["编辑段落", () => editParagraph(placement.after), Boolean(heading) || !paragraphs.has(placement.after)],
+      ...(Object.hasOwn(draft.edits, placement.after) && paragraphs.has(placement.after)
+        ? [["恢复模板文字", () => restoreParagraph(placement.after)]] : []),
+      ...(inputs.length ? [["填写所需参数", () => showParameters(inputs)]] : []),
       ["项目参数", () => showParameters()],
       ["插入产品", () => showProducts(placement.after)],
     ];
@@ -806,7 +1193,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   }
 
   function applyEditorChange(id) {
-    draft.dirty = true;
+    draft.dirty = hasDraftChanges(draft);
     if (modal.open) modal.close();
     renderDocument();
     syncControls();
@@ -910,19 +1297,19 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   function showParameters(ids) {
     if (draft?.pending) return;
-    const fields = draft.snapshot.template.fields.filter(field => ids ? ids.includes(field.id) : !fieldNodes.has(field.id));
+    const fields = draft.snapshot.template.fields.filter(field => !isCalculated(field) && (ids ? ids.includes(field.id) : !fieldNodes.has(field.id)));
     const conflicts = new Map((draft.snapshot.finance?.conflicts || []).map(conflict => [conflict.proposalField || conflict.id, conflict]));
     const form = element("form", "energy-modal-form");
     const items = element("div", "energy-parameters");
     const inputs = new Map();
-    if (!fields.length) items.append(element("p", "", "方案正文已包含全部参数。"));
+    if (!fields.length) items.append(element("p", "", "这里没有需要填写的参数。"));
     for (const field of fields) {
       const label = element("label", "energy-parameter");
       const input = element("textarea", "energy-modal-input");
       input.rows = 1;
       input.maxLength = 3000;
       input.value = fieldValue(field.id);
-      input.placeholder = field.placeholder || "待填写";
+      input.placeholder = field.placeholder || "待输入";
       const conflict = conflicts.get(field.id);
       if (conflict) {
         label.classList.add("energy-finance-conflict");
@@ -953,35 +1340,19 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   }
 
   function editParagraph(id) {
-    const block = paragraphs.get(id);
-    if (!block) return;
-    const input = element("textarea", "energy-modal-input");
-    input.setAttribute("aria-label", "段落内容");
-    input.rows = 6;
-    input.maxLength = 6000;
-    const initial = draft.edits[id] ?? block.parts.map(part => typeof part === "string" ? part : fieldValue(part.field)).join("");
-    input.value = initial;
-    const form = element("form", "energy-modal-form");
-    const actions = element("div", "energy-modal-actions");
-    const original = button("恢复模板段落", "energy-button", () => {
-      rememberEdit();
-      delete draft.edits[id];
-      applyEditorChange(id);
-    });
-    if (Object.hasOwn(draft.edits, id)) actions.append(original);
-    const apply = button("应用编辑", "energy-button energy-primary");
-    apply.type = "submit";
-    actions.append(apply);
-    form.append(input, actions);
-    form.addEventListener("submit", event => {
-      event.preventDefault();
-      if (input.value === initial) { modal.close(); return; }
-      rememberEdit();
-      draft.edits[id] = input.value;
-      applyEditorChange(id);
-    });
-    openModal("编辑段落", form);
-    input.focus();
+    const host = paragraphEditors.get(id);
+    if (!host || host.getAttribute("contenteditable") !== "plaintext-only") return;
+    host.focus({ preventScroll: true });
+    host.scrollIntoView({ block: "nearest" });
+    window.getSelection()?.collapse(host, host.childNodes.length);
+  }
+
+  function restoreParagraph(id) {
+    if (!Object.hasOwn(draft.edits, id)) return;
+    rememberEdit();
+    delete draft.edits[id];
+    applyEditorChange(id);
+    editParagraph(id);
   }
 
   function showGraphic(kind, { after, selectionAfter = after, selection }) {
@@ -1054,21 +1425,38 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   prompt.addEventListener("input", () => { if (draft) draft.prompt = prompt.value; syncControls(); });
   prompt.addEventListener("keydown", event => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!send.disabled) composer.requestSubmit(); }
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Tab" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && !prompt.value && !promptHint.hidden) {
+      event.preventDefault();
+      prompt.setRangeText(REPORT_SUGGESTION, 0, 0, "end");
+      prompt.dispatchEvent(new window.Event("input", { bubbles: true }));
+    } else if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      if (!send.disabled) composer.requestSubmit();
+    }
   });
   models.addEventListener("change", () => { draft.model = models.value; });
   composer.addEventListener("submit", async event => {
     event.preventDefault();
     if (send.disabled) return;
     const message = prompt.value.trim(), record = draft;
-    if (!await mutate("chat", { message, after: lastAnchor, model: models.value || undefined }, "正在处理方案…")) return;
+    const job = { type: "chat", id: crypto.randomUUID(), controller: new AbortController(), progress: { phase: "preparing" } };
+    if (!await mutate("chat", { chatId: job.id, message, after: lastAnchor, model: models.value || undefined }, "正在处理方案…", undefined, job)) return;
     if (record.prompt.trim() === message) record.prompt = "";
     if (draft === record) { prompt.value = record.prompt; syncControls(); }
   });
   documents.addEventListener("change", () => {
     const files = Array.from(documents.files);
     documents.value = "";
-    if (files.length) void mutate("import", { model: models.value || undefined }, "正在提取调研资料…", async () => ({ files: await uploadFiles(files, false) }));
+    if (!files.length) return;
+    const totalFiles = files.length;
+    const job = { type: "import", id: crypto.randomUUID(), controller: new AbortController(), progress: { phase: "preparing", totalFiles, fileIndex: 1, fileName: files[0].name } };
+    void mutate("import", { importId: job.id, model: models.value || undefined }, "正在提取调研资料…", async (record) => {
+      const packed = await uploadFiles(files, false, (file, fileIndex) =>
+        setProgress(record, job, { phase: "preparing", totalFiles, fileIndex, fileName: file.name }));
+      setProgress(record, job, { phase: "uploading", totalFiles });
+      return { files: packed };
+    }, job);
   });
   imageFile.addEventListener("change", () => {
     const files = Array.from(imageFile.files), placement = imagePlacement;
@@ -1077,6 +1465,11 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (files.length && placement?.draft === draft) void mutate("media", { after: placement.after }, "正在插入图片…", async () => ({ files: await uploadFiles(files, true) }));
   });
   paper.addEventListener("click", event => { lastAnchor = anchorOf(event.target)?.dataset.energyAnchor || lastAnchor; });
+  paper.addEventListener("beforeinput", event => {
+    if (event.inputType !== "historyUndo" && event.inputType !== "historyRedo") return;
+    event.preventDefault();
+    stepEditorHistory(event.inputType === "historyUndo" ? "undo" : "redo");
+  });
   paper.addEventListener("contextmenu", event => {
     if (!draft?.snapshot || draft.pending) return;
     event.preventDefault();

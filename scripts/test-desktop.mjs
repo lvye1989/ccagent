@@ -59,6 +59,16 @@ const mock = createServer(async (req, res) => {
   const body = JSON.parse(text); assert.equal(body.model, 'desktop-fixture');
   assert.equal(req.headers.authorization, 'Bearer desktop-fixture-key'); sawRequest = true;
   res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const reply = (delta, reason) => res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: reason }] }) + '\n\n');
+  if (body.messages.some(message => message.role === 'user' && message.content === 'DESKTOP_PYTHON_FIXTURE') &&
+      !body.messages.some(message => message.role === 'tool')) {
+    reply({ tool_calls: [{ index: 0, id: 'desktop-python-fixture', type: 'function', function: {
+      name: 'PowerShell', arguments: JSON.stringify({ command: `python -c 'import sys; print(sys.executable); print(6*7)'` }),
+    } }] }, null);
+    reply({}, 'tool_calls');
+    res.end('data: [DONE]\n\n');
+    return;
+  }
   res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: 'DESKTOP_CONNECTION_OK' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 } }) + '\n\ndata: [DONE]\n\n');
 });
 await new Promise(resolve => mock.listen(0, '127.0.0.1', resolve));
@@ -94,6 +104,23 @@ try {
   assert(!JSON.stringify(models).includes('desktop-fixture-key'));
   assert.match((await api('/api/customize/model-test', { id: 'desktop-fixture' })).reply, /DESKTOP_CONNECTION_OK/);
   assert(sawRequest);
+  if (env.CCAGENT_PYTHON) {
+    const { sessionId } = await api('/api/sessions', { model: 'desktop-fixture', mode: 'full', temporary: true });
+    await api(`/api/sessions/${sessionId}/messages`, { text: 'DESKTOP_PYTHON_FIXTURE' });
+    let snapshot;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      snapshot = await api(`/api/sessions/${sessionId}`);
+      if (!snapshot.busy && snapshot.lastTurnReason) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(snapshot?.lastTurnReason, 'completed');
+    const pythonResult = snapshot.messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+      .find(block => block.type === 'tool_result');
+    assert.ok(pythonResult && !pythonResult.is_error);
+    assert.ok(pythonResult.content.toLowerCase().includes(env.CCAGENT_PYTHON.toLowerCase()));
+    assert.match(pythonResult.content, /\b42\b/);
+    console.log('PASS desktop: PowerShell used the configured Python from the packaged runtime and returned 42.');
+  }
   await fs.writeFile(path.join(workspace, '资料.txt'), 'DESKTOP_FILE_EVIDENCE');
   assert(JSON.stringify(await api('/api/files')).includes('资料.txt'));
   const switched = await api('/api/workspaces/select', { path: second });

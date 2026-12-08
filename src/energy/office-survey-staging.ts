@@ -1,0 +1,76 @@
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { z } from "zod";
+import type { EnergyFact } from "./agent.js";
+
+const batchPattern = /^survey-[A-Za-z0-9]{6}$/u;
+const sourcePattern = /^[a-f0-9]{64}$/u;
+const structuredSchema = z.object({
+  sourceId: z.string(),
+  facts: z.array(z.object({ field: z.string(), value: z.string(), reference: z.string().optional() })),
+  notes: z.array(z.string()).default([]),
+});
+
+export type StagedOfficeSurvey = { facts: EnergyFact[]; notes: string[] };
+
+function missing(error: unknown) {
+  return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+}
+
+export class OfficeSurveyStaging {
+  constructor(private readonly root: string) {}
+
+  async begin(): Promise<string> {
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    return path.basename(await mkdtemp(path.join(this.root, "survey-")));
+  }
+
+  async writeText(batchId: string, sourceId: string, text: string): Promise<void> {
+    await writeFile(this.file(batchId, sourceId, ".txt"), text, { encoding: "utf8", mode: 0o600 });
+  }
+
+  async readText(batchId: string, sourceId: string): Promise<string> {
+    return readFile(this.file(batchId, sourceId, ".txt"), "utf8");
+  }
+
+  async writeStructured(batchId: string, sourceId: string, result: StagedOfficeSurvey): Promise<void> {
+    const payload = JSON.stringify({ sourceId, facts: result.facts, notes: result.notes });
+    await writeFile(this.file(batchId, sourceId, ".json"), payload, { encoding: "utf8", mode: 0o600 });
+  }
+
+  async readStructured(batchId: string, sourceId: string): Promise<StagedOfficeSurvey | undefined> {
+    const text = await readFile(this.file(batchId, sourceId, ".json"), "utf8").catch((error: unknown) => {
+      if (!missing(error)) throw error;
+      return undefined;
+    });
+    if (text === undefined) return undefined;
+    try {
+      const { sourceId: storedId, facts, notes } = structuredSchema.parse(JSON.parse(text));
+      if (storedId === sourceId) return { facts, notes };
+    } catch { /* Both a schema error and a source mismatch require reimport. */ }
+    throw new Error("调研资料的临时记录已损坏，请重新导入。");
+  }
+
+  async remove(batchId: string): Promise<void> {
+    const directory = this.directory(batchId);
+    const info = await lstat(directory).catch((error: unknown) => {
+      if (!missing(error)) throw error;
+      return undefined;
+    });
+    if (!info) return;
+    if (!info.isDirectory()) throw new Error("调研资料的临时目录无效。");
+    const [root, resolved] = await Promise.all([realpath(this.root), realpath(directory)]);
+    if (path.relative(root, resolved) !== batchId) throw new Error("调研资料的临时目录无效。");
+    await rm(resolved, { recursive: true, force: true });
+  }
+
+  private directory(batchId: string) {
+    if (!batchPattern.test(batchId)) throw new Error("调研资料的批次标识无效。");
+    return path.join(this.root, batchId);
+  }
+
+  private file(batchId: string, sourceId: string, extension: ".txt" | ".json") {
+    if (!sourcePattern.test(sourceId)) throw new Error("调研资料的文件标识无效。");
+    return path.join(this.directory(batchId), `${sourceId}${extension}`);
+  }
+}

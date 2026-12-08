@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { realpath } from "node:fs/promises";
-import { homedir } from "node:os";
-import { getCCAgentHome, taskScratchScope } from "../utils/paths.js";
+import { homedir, tmpdir } from "node:os";
+import { getCCAgentHome, getToolTempRoot, taskScratchScope } from "../utils/paths.js";
 
 // Extra roots beyond cwd + ~/.ccagent, from the `additionalDirectories`
 // setting. Resolved to absolute paths and installed once at startup (see
@@ -60,9 +60,11 @@ export function ensureInsideAllowedRoots(resolvedPath: string, cwd: string): voi
       return;
     }
   }
-  throw new Error(
-    `Path is outside the allowed roots: ${resolvedPath}. Allowed roots: ${describeAllowedRoots(cwd)}`,
-  );
+  const relativeToTemp = path.relative(tmpdir(), normalizedPath);
+  const tempHint = relativeToTemp !== ".." && !relativeToTemp.startsWith(".." + path.sep) && !path.isAbsolute(relativeToTemp)
+    ? ` For a generated intermediate file, rerun the creating command with CCAGENT_TMPDIR as its output directory (${getToolTempRoot()}), then read the resulting path.`
+    : "";
+  throw new Error(`Path is outside the allowed roots: ${resolvedPath}. Allowed roots: ${describeAllowedRoots(cwd)}.${tempHint}`);
 }
 
 export function resolveWorkspacePath(filePath: string, cwd: string): string {

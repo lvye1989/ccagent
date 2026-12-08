@@ -75,6 +75,8 @@ export interface StreamRequestParams {
    */
   toolChoice?: Anthropic.MessageCreateParams["tool_choice"];
   signal?: AbortSignal;
+  /** For long single-purpose calls to a loopback model host. */
+  localRequestTimeoutMs?: number;
   /**
    * Stage 27: foreground (user waiting) vs background (summary / title).
    * Controls whether a 529 capacity overload is retried. Defaults to

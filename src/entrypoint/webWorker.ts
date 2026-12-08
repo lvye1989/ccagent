@@ -1,4 +1,5 @@
 import { WEB_ASSET_MIME as MIME } from "./webAssets.js";
+import { decideParking, parkingDecisionPayload } from "../cad/parking_mode/decisions.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { lstat, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -7,6 +8,8 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { QueryEngine } from "../core/queryEngine.js";
+import { LiveTurnInput, type SteeringPrompt } from "../core/liveTurn.js";
+import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
 import { MAX_TOOL_TURNS } from "../core/agenticLoop.js";
 import { createMemoryExecutionJournal, projectTurnEvent, type ExecutionRecorder, type TurnOutcome } from "../session/execution.js";
 import type { QueryEngineEvent } from "../core/queryEngine.js";
@@ -18,6 +21,7 @@ import {
   createSessionId,
   createExecutionRecorder,
   createExecutionReplayFence,
+  extractFirstPrompt,
   initSessionStorage,
   listProjectSessions,
   listPinnedSessionIds,
@@ -35,7 +39,7 @@ import { loadProfiles } from "../services/api/providers/profile.js";
 import { prepareBrowserSearchInput } from "../tools/browserSearchTool.js";
 import { readMergedStringSetting, readTrustedStringArraySetting } from "../utils/settings.js";
 import { loadEnv } from "../utils/loadEnv.js";
-import { effectiveModelHandle, envMain, envVision, localModelRuntime, refreshLocalModelRuntime } from "../services/localModelServices.js";
+import { effectiveModelHandle, envDeepSeek, envMain, envVision, localModelRuntime, refreshLocalModelRuntime } from "../services/localModelServices.js";
 import { isLocalGatewayModel } from "../services/localGateway.js";
 import { syncWebSecrets } from "../utils/webSecrets.js";
 import { resolveApiKeyFromHelper } from "../services/api/apiKeyHelper.js";
@@ -95,15 +99,19 @@ import { changeWebApp, webAppsView } from "./webApps.js";
 import { runPhotoshopWebTest } from "./webPhotoshop.js";
 import { runComfyuiWebTest } from "./webComfyui.js";
 import { runSketchupWebTest } from "./webSketchup.js";
+import { runQgisWebTest } from "./webQgis.js";
 import { runSshNodeWebTest } from "./webSshNode.js";
 import { handleWhiteboard, WhiteboardError } from "./webWhiteboards.js";
 import { serveWhiteboardAsset, WHITEBOARD_EDITOR_CSP } from "./webWhiteboardAssets.js";
+import { CADCRAFT_BODY_LIMIT, CadcraftError, createCadcraftBridge, importCadcraftDrawing, openCadcraftFile, saveCadcraftFile, serveCadcraftAsset } from "./webCadcraft.js";
+import { createGisPoiService, GisPoiError, parseGisBounds, type GisPilot } from "./webGis.js";
+import { AMAP_CONFIG_PATH, AMAP_FRAME_HEADERS, AMAP_FRAME_PATH, AMAP_SERVICE_PREFIX, AmapError, createAmapService, isAmapFrameRequest } from "./webAmap.js";
 import { createWhiteboardAIManager, WhiteboardAIError } from "./webWhiteboardAI.js";
 import { createWhiteboardDesignManager, WhiteboardDesignError } from "./webWhiteboardDesign.js";
 import { getDesignImageConfig, saveDesignImageConfig, DesignImageError } from "../services/images/designImageProvider.js";
 import { bootstrapWorkfriendScheduler, clearWorkfriendTimers } from "../workfriend/scheduler.js";
 import { sanitizeToolProgress, toolProgressSummary } from "../tools/toolProgress.js";
-import { ENERGY_DRAFT_LIMIT, ENERGY_REQUEST_LIMIT, EnergyError, EnergyWorkbench } from "../energy/workbench.js";
+import { ENERGY_DRAFT_LIMIT, ENERGY_IMPORT_REQUEST_TIMEOUT_MS, ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS, ENERGY_REQUEST_LIMIT, EnergyError, EnergyWorkbench } from "../energy/workbench.js";
 import { energyAsk } from "../energy/agent.js";
 
 const execFileAsync = promisify(execFile);
@@ -155,6 +163,10 @@ type WebSession = {
   team: string;
   engine: QueryEngine;
   busy: boolean;
+  liveTurn?: LiveTurnInput;
+  turnSettled?: Promise<void>;
+  steeringMessages: WeakSet<MessageParam>;
+  draftSteering: SteeringPrompt[];
   restoredSnapshots: FileHistorySnapshotRecord[];
   clients: Set<ServerResponse>;
   events: Array<{ id: number; data: Record<string, unknown> }>;
@@ -215,7 +227,7 @@ function publish(session: WebSession, data: Record<string, unknown>): void {
     data = { ...data, startedAt: timestamp };
   }
   const execution = session.execution;
-  if (data.type === "stream_restart" && (data.reason === "output_limit_continuation" || data.reason === "presentation_expansion_fallback") && execution) {
+  if (data.type === "stream_restart" && (data.reason === "output_limit_continuation" || data.reason === "presentation_expansion_fallback" || data.reason === "live_update") && execution) {
     for (const tool of execution.tools) {
       if (tool.phase === "preparing" && !tool.completedAt) { tool.outcome = "discarded"; tool.completedAt = timestamp; }
     }
@@ -321,6 +333,7 @@ export function summarizeEvent(event: QueryEngineEvent): Record<string, unknown>
         ...(outcome ? { outcome } : {}), ...(detail ? { detail: detail.slice(0, 2500) } : {}) };
     }
     case "assistant_message": return { type: "assistant", message: event.message };
+    case "steering_notice": return { type: "notice", tone: event.isError ? "error" : "info", message: event.message };
     case "tool_result_message": return { type: "tool_result", message: event.message };
     // The Web client consumes incremental events and restores history with
     // GET /api/sessions/:id. Re-sending the entire history here is unused and
@@ -345,7 +358,8 @@ function sessionSnapshot(session: WebSession) {
   const pending = session.interactions[0];
   return {
     sessionId: session.id, model: state.model, mode: session.engine.getPermissionMode(), temporary: session.temporary, browserUrl: session.browserUrl ?? null,
-    messages: state.messages, usage: state.totalUsage, busy: session.busy, team: session.team,
+    messages: state.messages.map(message => session.steeringMessages.has(message) ? { ...message, steering: true } : message),
+    draftSteering: session.draftSteering.map(prompt => prompt.text), usage: state.totalUsage, busy: session.busy, team: session.team,
     modelFiles: session.modelFiles ?? [],
     execution: session.execution ?? null, serverTime: new Date().toISOString(),
     lastEventId: session.nextEventId - 1, ...terminalState(session),
@@ -470,6 +484,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
     }
   }
   if (!webRoot) throw new Error("Web assets are missing. Run npm run build or reinstall CCAGENT.");
+  const cadcraft = createCadcraftBridge(workspace);
+  const gisPoi = createGisPoiService(fetch, async () => JSON.parse(await readFile(path.join(webRoot, "gis-shichahai.json"), "utf8")) as GisPilot);
+  const amap = createAmapService();
+  let activeCadcraftToken: string | undefined;
   const energy = new EnergyWorkbench(getCCAgentPath(), workspace, webRoot);
   // Source-mode entrypoints and the packaged binary have different parents.
   const chartsPath = path.join(webRoot, "../dist/charts.js");
@@ -516,6 +534,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       model: savedModel,
       toolContext: {
         cwd: sessionWorkspace, sessionId: id,
+        controlCadcraft: (operation, turnId, signal) => cadcraft.command(activeCadcraftToken, id, turnId, operation, signal),
         recordExecutionEvent: observeExecution(() => session, createExecutionRecorder(sessionWorkspace, id)),
         findUnresolvedExecutions: createExecutionReplayFence(sessionWorkspace, id),
         get executionScope() { return session?.execution ? { turnId: session.execution.id, step: 0, agentSessionId: id } : undefined; },
@@ -534,6 +553,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     session = {
       id, model: savedModel, temporary: false, scheduled: false, team: await readSessionTeam(sessionWorkspace, id), engine, busy: false,
       restoredSnapshots: restored.fileHistorySnapshots, lastTurn: restored.lastTurn,
+      steeringMessages: restored.steeringMessages, draftSteering: restored.draftSteering,
       modelFiles: await modelFiles.list(id),
       clients: new Set(), events: [], interactions: [], approvalRevision: 0, nextEventId: 1, persistenceUnavailable: false,
     };
@@ -570,6 +590,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       maxTurns: scheduled ? MAX_TOOL_TURNS : undefined,
       toolContext: {
         cwd: workspace, sessionId: id, temporaryChat: temporary,
+        controlCadcraft: (operation, turnId, signal) => cadcraft.command(activeCadcraftToken, id, turnId, operation, signal),
         findUnresolvedExecutions: journal.findUnresolvedExecutions,
         recordExecutionEvent: observeExecution(() => session, journal.recordExecutionEvent),
         get executionScope() { return session?.execution ? { turnId: session.execution.id, step: 0, agentSessionId: id } : undefined; },
@@ -583,7 +604,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
       permissionSettings: permissions,
       onPermissionRequest: (request) => waitForPermission(session, request),
     });
-    session = { id, model: selectedModel, temporary, scheduled, team, engine, busy: false, lastTurn: {}, restoredSnapshots: [], clients: new Set(), events: [], interactions: [], approvalRevision: 0, nextEventId: 1, persistenceUnavailable };
+    session = { id, model: selectedModel, temporary, scheduled, team, engine, busy: false, lastTurn: {}, restoredSnapshots: [],
+      steeringMessages: new WeakSet(), draftSteering: [], clients: new Set(), events: [], interactions: [], approvalRevision: 0, nextEventId: 1, persistenceUnavailable };
     if (!temporary) await saveSessionTeam(workspace, id, team);
     registerSession(session);
     if (persistenceUnavailable) publish(session, {
@@ -639,9 +661,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
     const { profiles } = await loadProfiles(workspace);
     const local = localModelRuntime();
     const official = local?.main ? null : await readServiceConfiguration().catch(() => null);
-    return Object.values(profiles).filter(profile => !local?.main || profile.id === envMain || profile.id === envVision || isLocalGatewayModel(profile.id)).map((profile) => ({
-      id: profile.id, label: profile.id === envMain ? `本机配置 · ${profile.model}` : isLocalGatewayModel(profile.id) ? `本地网关 · ${profile.displayName || profile.model}` : profile.provider ? `${profile.provider === "ollama" ? "Ollama" : "llama.cpp"} · ${profile.model}` : ({ deepseek: "DeepSeek", "qwen-plus": "Qwen Plus" } as Record<string, string>)[profile.id] || profile.id,
+    return Object.values(profiles).filter(profile => !local?.main || profile.environmentModel || isLocalGatewayModel(profile.id)).map((profile) => ({
+      id: profile.id, label: profile.id === envDeepSeek ? `DeepSeek · ${profile.model}` : profile.id === envMain ? `本机配置 · ${profile.model}` : isLocalGatewayModel(profile.id) ? `本地网关 · ${profile.displayName || profile.model}` : profile.provider ? `${profile.provider === "ollama" ? "Ollama" : "llama.cpp"} · ${profile.model}` : ({ deepseek: "DeepSeek", "qwen-plus": "Qwen Plus" } as Record<string, string>)[profile.id] || profile.id,
       model: profile.model, configured: true, localGateway: isLocalGatewayModel(profile.id),
+      localEndpoint: /^(localhost|127\.0\.0\.1|\[::1\])$/u.test(URL.parse(profile.baseURL || "")?.hostname ?? ""),
       // Keep auxiliary profiles available to tools and existing sessions, but
       // expose only the configured official main route in the chat picker.
       mainModelSelectable: profile.id !== envVision && (!profile.platformService || Boolean(official?.roles.main === profile.platformService
@@ -748,7 +771,12 @@ export async function runWebWorker(args: string[]): Promise<void> {
     return { error: "工作区或配置操作正在进行，请稍后再发送。", code: "TASK_BUSY", reason: "configuration_busy", activeSessionId: null, canInterrupt: false };
   }
 
-  async function runTurn(session: WebSession, input: string, queueMs = 0): Promise<boolean> {
+  async function runTurn(session: WebSession, input: string, queueMs = 0, canvas?: { token: string; accountId: string }): Promise<boolean> {
+    const isPrompt = classifyUserInput(input).isLlmTriggering;
+    const liveTurn = isPrompt ? new LiveTurnInput() : undefined;
+    let settleTurn!: () => void;
+    session.liveTurn = liveTurn;
+    session.turnSettled = new Promise<void>(resolve => { settleTurn = resolve; });
     session.busy = true;
     activeTurn = session.id;
     publish(session, { type: "turn_started" });
@@ -756,6 +784,13 @@ export async function runWebWorker(args: string[]): Promise<void> {
     let measured = false;
     const turnTimings = () => measured ? session.engine.getTurnTimings() : undefined;
     const finishTurn = async (reason: string) => {
+      if (liveTurn) {
+        liveTurn.accepting = false;
+        if (liveTurn.hasPrompts) {
+          session.draftSteering.push(...liveTurn.drainPrompts());
+          publish(session, { type: "steering_cancelled", prompts: session.draftSteering.map(prompt => prompt.text) });
+        }
+      }
       // Local commands and failures outside the model loop can finish without an engine terminal event.
       if (session.lastTurn.reason !== reason) {
         const event = { phase: "web_turn_end" as const, id: randomUUID(), timestamp: new Date().toISOString(),
@@ -770,12 +805,13 @@ export async function runWebWorker(args: string[]): Promise<void> {
       publish(session, { type: "turn_complete", reason, timings: turnTimings() });
     };
     try {
+      if (canvas) activeCadcraftToken = cadcraft.start(canvas.token, { accountId: canvas.accountId, sessionId: session.id, turnId: session.execution!.id });
       await syncWebSecrets();
       session.engine.selectSessionTeam(session.team !== "off", await sessionTeamInstructions(session.team));
       await configureFileHistory(workspace, session.id, session.temporary);
       if (session.restoredSnapshots.length) restoreFileHistorySnapshots(session.restoredSnapshots);
       session.restoredSnapshots = [];
-      if (classifyUserInput(input).isLlmTriggering) {
+      if (isPrompt) {
         const messageId = session.engine.beginUserTurn();
         await persistTranscript(session, {
           type: "message", timestamp: new Date().toISOString(), role: "user",
@@ -784,7 +820,11 @@ export async function runWebWorker(args: string[]): Promise<void> {
         });
       }
       if (input) publish(session, { type: "user", text: input });
-      const run = session.engine.submitMessage(input, queueMs);
+      if (liveTurn?.stopSignal.aborted) {
+        await finishTurn("stopped_before_request");
+        return false;
+      }
+      const run = session.engine.submitMessage(input, queueMs, liveTurn);
       measured = isTimedTurn(input);
       while (true) {
         const { value, done } = await run.next();
@@ -796,11 +836,22 @@ export async function runWebWorker(args: string[]): Promise<void> {
         }
         const outgoing = summarizeEvent(value);
         if (outgoing) publish(session, outgoing);
-        if (value.type === "compacted") {
+        if (value.type === "user_steering") {
+          session.steeringMessages.add(value.message);
+          publish(session, { type: "user", text: value.prompt.text, steering: true });
+          await persistTranscript(session, {
+            type: "message", timestamp: new Date().toISOString(), role: "user", message: { role: "user", content: value.prompt.text },
+            steeringId: value.prompt.id,
+            executionScope: { turnId: session.execution!.id, agentSessionId: session.id, step: 0 },
+          });
+        } else if (value.type === "steering_rejected") {
+          session.draftSteering.push(value.prompt);
+          publish(session, { type: "steering_cancelled", prompts: session.draftSteering.map(prompt => prompt.text) });
+        } else if (value.type === "compacted") {
           if (value.trigger === "micro") {
             await persistTranscript(session, { type: "system", timestamp: new Date().toISOString(), level: "info", message: "compaction:micro" });
           } else {
-            await persistSessionChange(session, () => appendCompactionSnapshot(workspace, session.id, value.trigger as "auto" | "manual", session.engine.getState().messages));
+            await persistSessionChange(session, () => appendCompactionSnapshot(workspace, session.id, value.trigger as "auto" | "manual", session.engine.getState().messages, session.steeringMessages));
           }
         } else if (value.type === "model_changed") {
           session.model = value.model;
@@ -830,9 +881,14 @@ export async function runWebWorker(args: string[]): Promise<void> {
       publish(session, { type: "notice", tone: "error", message: error instanceof Error ? error.message : String(error) });
       await finishTurn("error");
     } finally {
+      if (activeCadcraftToken) cadcraft.end(activeCadcraftToken);
+      activeCadcraftToken = undefined;
       session.busy = false;
+      session.liveTurn = undefined;
+      session.turnSettled = undefined;
       activeTurn = null;
       teamOwner = getActiveTeam() ? session.id : null;
+      settleTurn();
       notificationDispatcher?.request();
     }
     return succeeded;
@@ -882,7 +938,82 @@ export async function runWebWorker(args: string[]): Promise<void> {
       if (req.method === "POST" && req.headers["x-ccagent-web"] !== "1") return json(res, 403, { error: "Missing local request header" });
 
       if (req.method === "GET" && route === "/api/health") return json(res, 200, { ok: true, version: VERSION });
-      await requirePlatformScope();
+      const account = await requirePlatformScope();
+      if (route === AMAP_CONFIG_PATH && (req.method === "GET" || req.method === "POST")) {
+        if (req.headers["x-ccagent-web"] !== "1") return json(res, 403, { error: "Missing local request header" });
+        if (req.method === "GET") return json(res, 200, await amap.config());
+        const body = await readJson(req, 2048);
+        return json(res, 200, await amap.save(body, async () => { await requirePlatformScope(0); }));
+      }
+      if (req.method === "GET" && route.startsWith(AMAP_SERVICE_PREFIX)) {
+        const referrer = req.headers.referer;
+        if (!referrer || !isAmapFrameRequest(String(req.headers["sec-fetch-site"] ?? ""), referrer)) {
+          return json(res, 403, { error: "高德地图服务仅供 GIS 底图使用。" });
+        }
+        const abort = new AbortController();
+        const disconnected = () => abort.abort();
+        res.once("close", disconnected);
+        try {
+          const response = await amap.proxy(url, referrer, abort.signal);
+          if (res.destroyed) return;
+          res.writeHead(200, {
+            "content-type": response.contentType,
+            "x-content-type-options": "nosniff",
+            "cache-control": "no-store",
+            "cross-origin-resource-policy": "same-origin",
+          });
+          return res.end(response.body);
+        } finally { res.off("close", disconnected); }
+      }
+      if (req.method === "GET" && route === "/api/gis/poi") {
+        if (req.headers["x-ccagent-web"] !== "1") return json(res, 403, { error: "Missing local request header" });
+        const abort = new AbortController();
+        const disconnected = () => abort.abort();
+        res.once("close", disconnected);
+        try {
+          const lookup = await gisPoi(parseGisBounds(url.searchParams.get("bbox")), abort.signal);
+          if (!res.destroyed) return json(res, 200, lookup);
+          return;
+        } finally { res.off("close", disconnected); }
+      }
+      if (req.method === "GET" && route.startsWith("/cadcraft-assets/")) return await serveCadcraftAsset(res, route, webRoot);
+      if (route.startsWith("/api/cadcraft/")) {
+        if (req.headers["x-ccagent-web"] !== "1") return json(res, 403, { error: "Missing local request header" });
+        if (req.method === "POST" && route === "/api/cadcraft/parking/decision") {
+          const parsed = parkingDecisionPayload.safeParse(await readJson(req, 16 * 1024));
+          if (!parsed.success) return json(res, 400, { error: "停车排布决策摘要不符合数据格式。" });
+          const abort = new AbortController();
+          const disconnected = () => abort.abort();
+          res.once("close", disconnected);
+          try {
+            const decision = await decideParking(parsed.data, abort.signal);
+            if (!res.destroyed) return json(res, 200, decision);
+            return;
+          } finally { res.off("close", disconnected); }
+        }
+        if (req.method === "GET" && route === "/api/cadcraft/poll") {
+          const command = await cadcraft.poll(url.searchParams.get("token") || "", account.user.id, res);
+          if (!res.destroyed) return json(res, 200, command);
+          return;
+        }
+        if (req.method === "GET" && route === "/api/cadcraft/file") {
+          const { name, data } = await openCadcraftFile(workspace, url.searchParams.get("path"));
+          return json(res, 200, await importCadcraftDrawing(webRoot, name, data));
+        }
+        if (req.method === "POST" && route === "/api/cadcraft/import") {
+          const { name, data } = await readJson(req, CADCRAFT_BODY_LIMIT);
+          return json(res, 200, await importCadcraftDrawing(webRoot, name, data));
+        }
+        if (req.method === "POST" && route === "/api/cadcraft/result") {
+          cadcraft.receive(await readJson(req, CADCRAFT_BODY_LIMIT), account.user.id);
+          return json(res, 200, { ok: true });
+        }
+        if (req.method === "POST" && route === "/api/cadcraft/export") {
+          const { path: relative, data } = await readJson(req, CADCRAFT_BODY_LIMIT);
+          return json(res, 201, await saveCadcraftFile(workspace, relative, data));
+        }
+        return json(res, 404, { error: "Unknown CADCraft action" });
+      }
       // Other project processes may have saved account-level credentials.
       // Refresh only the generated credential namespace between turns; static
       // assets/status polling never contend on the credential transaction.
@@ -908,12 +1039,29 @@ export async function runWebWorker(args: string[]): Promise<void> {
           activeSessionId: owner?.id ?? null, pending: owner?.interactions[0]?.kind ?? null,
         });
       }
+      if (req.method === "GET" && route === "/api/workspaces/live-chats") {
+        return json(res, 200, [...sessions.values()].filter(session => !session.temporary).map(session => ({
+          sessionId: session.id,
+          firstPrompt: extractFirstPrompt(session.engine.getState().messages).slice(0, 80),
+          updatedAt: session.execution?.completedAt ?? session.execution?.startedAt ?? "",
+        })));
+      }
       if (route === "/api/energy" || route.startsWith("/api/energy/")) {
         const action = route.slice("/api/energy/".length);
         if (req.method === "GET" && route === "/api/energy") return json(res, 200, await energy.view());
+        if (req.method === "GET" && action === "import-progress") {
+          res.setHeader("cache-control", "no-store");
+          return json(res, 200, { progress: energy.importProgress(url.searchParams.get("id")) });
+        }
+        if (req.method === "GET" && action === "chat-progress") {
+          res.setHeader("cache-control", "no-store");
+          return json(res, 200, { progress: energy.chatProgress(url.searchParams.get("id")) });
+        }
         const controller = new AbortController();
         res.once("close", () => controller.abort());
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(240_000)]);
+        const requestTimeout = action === "import" ? ENERGY_IMPORT_REQUEST_TIMEOUT_MS : action === "chat" ? 480_000 : 240_000;
+        const deadline = AbortSignal.timeout(requestTimeout);
+        const signal = AbortSignal.any([controller.signal, deadline]);
         if (req.method === "GET" && (action === "export" || action === "finance/export" || action === "image")) {
           const file = action === "image" ? await energy.imageAsset(url.searchParams.get("id") ?? "")
             : await energy.export(url.searchParams.get("format") ?? "", signal, action === "finance/export" ? "finance" : "proposal");
@@ -927,7 +1075,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         const supported = ["calculate", "save", "chat", "import", "media", "visualize", "resolve", "product", "remove-exhibit"];
         if (req.method !== "POST" || !supported.includes(action)) return json(res, 404, { error: "未知的方案操作。" });
         const body = await readJson(req, ["import", "media"].includes(action) ? ENERGY_REQUEST_LIMIT : ENERGY_DRAFT_LIMIT);
-        if (action === "calculate") return json(res, 200, energy.calculate(body));
+        if (action === "calculate") return json(res, 200, await energy.calculate(body));
         const assertCurrent = async () => { await requirePlatformScope(0); };
         const modelOperation = ["chat", "import", "visualize"].includes(action);
         if (!modelOperation) return json(res, 200, await energy.mutate(action, body, { signal, assertCurrent }));
@@ -936,8 +1084,16 @@ export async function runWebWorker(args: string[]): Promise<void> {
         energyTurn = activeTurn = owner;
         try {
           const selected = effectiveModelHandle(typeof body.model === "string" && body.model ? body.model : model);
-          const allowed = (await webModels()).some(item => item.id === selected && item.available && item.mainModelSelectable);
-          return json(res, 200, await energy.mutate(action, body, { signal, assertCurrent, ...(allowed && { ask: energyAsk(selected, signal) }) }));
+          const allowed = (await webModels()).find(item => item.id === selected && item.available && item.mainModelSelectable);
+          const local = Boolean(allowed?.localGateway || allowed?.localEndpoint);
+          const modelContext = allowed && (action === "import" ? { importModel: { label: allowed.model, local,
+            timeoutMs: local ? ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS : 240_000,
+            ask: (modelSignal: AbortSignal) => energyAsk(selected, modelSignal, local ? ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS : undefined) } }
+            : { ask: energyAsk(selected, signal) });
+          return json(res, 200, await energy.mutate(action, body, { signal, assertCurrent, ...modelContext }));
+        } catch (error) {
+          if (action === "import" && deadline.aborted && !controller.signal.aborted) throw new EnergyError("读取调研资料超时，请分批上传后重试。", 504, "ENERGY_IMPORT_TIMEOUT");
+          throw error;
         } finally {
           if (activeTurn === owner) activeTurn = null;
           energyTurn = null;
@@ -1221,6 +1377,15 @@ export async function runWebWorker(args: string[]): Promise<void> {
         });
       }
       if (req.method === "GET" && route === "/api/apps") return json(res, 200, await webAppsView(workspace));
+      if (req.method === "POST" && route === "/api/apps/qgis/test") {
+        if (Object.keys(await readJson(req)).length) throw new Error("QGIS 连接测试无需参数。");
+        const app = (await webAppsView(workspace)).apps.find(item => item.id === "qgis");
+        const entry = app?.state === "connected" && app.serverName ? getMcpRegistryEntry(app.serverName) : undefined;
+        if (entry?.connection.type !== "connected" || !entry.tools.some(tool => tool.name === "mcp__app-qgis__get_qgis_info" && tool.isEnabled())) {
+          return json(res, 409, { error: "请先添加并连接 QGIS MCP。" });
+        }
+        return json(res, 200, await runQgisWebTest(entry.connection));
+      }
       if (req.method === "POST" && route === "/api/apps/ssh-node/test") {
         if (activeTurn || scheduleDispatching || pluginMutationBusy || getActiveTeam() || getRunningAsyncAgents().length) return json(res, 409, { error: "请先等待当前任务、后台 Agent 或团队结束，再测试 SSH Node。" });
         pluginMutationBusy = true;
@@ -1540,10 +1705,39 @@ export async function runWebWorker(args: string[]): Promise<void> {
           const input = typeof body.text === "string" ? body.text.trim() : "";
           if (!input || input.length > 50000) return json(res, 400, { error: "Message must be 1–50000 characters" });
           if (/^\/(resume|clear)\b/i.test(input)) return json(res, 400, { error: "Use the task list or New task button to switch conversations" });
-          if (activeTurn || scheduleDispatching || session.busy || pluginMutationBusy || (teamOwner && teamOwner !== session.id)) return json(res, 409, taskConflict(session));
+          if (body.steering !== undefined && typeof body.steering !== "boolean") return json(res, 400, { error: "Invalid steering flag" });
+          const restored = body.restoredSteering;
+          if (restored !== undefined && (!Array.isArray(restored) || restored.some(prompt => typeof prompt !== "string"))) {
+            return json(res, 400, { error: "Invalid draft list" });
+          }
+          const token = body.cadcraftChannel;
+          if (token !== undefined && (typeof token !== "string" || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(token))) {
+            return json(res, 400, { error: "无效的 CAD 画布连接。" });
+          }
+          const steering = body.steering === true && !token && !body.resumeTurnId;
+          if (steering && activeTurn === session.id && !session.liveTurn?.accepting) await session.turnSettled;
+          if (sessions.get(session.id) !== session) return json(res, 404, { error: "聊天记录已删除或工作文件夹已切换。" });
+          const live = steering && activeTurn === session.id && session.liveTurn?.accepting ? session.liveTurn : null;
+          if (!live && (activeTurn || scheduleDispatching || session.busy || pluginMutationBusy || (teamOwner && teamOwner !== session.id))) {
+            return json(res, 409, taskConflict(session));
+          }
+          const queued = live?.enqueue(input);
+          if (live && !queued) return json(res, 429, { error: "追加消息暂时已满，请等待当前消息处理后重试。" });
+          const consumedIds: string[] = [];
+          for (const text of restored ?? []) {
+            const index = session.draftSteering.findIndex(prompt => prompt.text === text);
+            if (index >= 0) consumedIds.push(session.draftSteering.splice(index, 1)[0]!.id);
+          }
+          if (consumedIds.length) publish(session, { type: "steering_drafts", prompts: session.draftSteering.map(prompt => prompt.text) });
+          if (queued) {
+            await persistTranscript(session, { type: "steering_queue", timestamp: new Date().toISOString(), prompt: queued });
+            if (consumedIds.length) await persistTranscript(session, { type: "steering_consumed", timestamp: new Date().toISOString(), ids: consumedIds });
+            return json(res, 202, { accepted: true, steering: true });
+          }
           // Reserve the process-wide file-history store before returning 202.
           activeTurn = session.id;
-          void runTurn(session, input);
+          void runTurn(session, input, 0, token ? { token, accountId: account.user.id } : undefined);
+          if (consumedIds.length) await persistTranscript(session, { type: "steering_consumed", timestamp: new Date().toISOString(), ids: consumedIds });
           return json(res, 202, { accepted: true });
         }
         if (req.method === "POST" && action === "browser") {
@@ -1569,20 +1763,26 @@ export async function runWebWorker(args: string[]): Promise<void> {
           return json(res, 200, { team: session.team });
         }
         if (req.method === "POST" && action === "model") {
-          if (activeTurn || session.busy) return json(res, 409, { error: "Wait for the current task to finish" });
           const body = await readJson(req);
           const selected = body.model;
           if (typeof selected !== "string" || !(await validateWebModel(selected))) {
             return json(res, 400, { error: "Model profile is not configured or available" });
           }
-          if (localModelRuntime()?.main && !isLocalGatewayModel(selected) && !isLocalGatewayModel(session.engine.getState().model)) {
-            return json(res, 200, { model: session.engine.getState().model });
+          if (sessions.get(session.id) !== session) return json(res, 404, { error: "聊天记录已删除或工作文件夹已切换。" });
+          const previous = session.engine.getState();
+          if (localModelRuntime()?.main && selected !== envMain && selected !== envDeepSeek && !isLocalGatewayModel(selected) && !isLocalGatewayModel(previous.model)) {
+            return json(res, 200, { model: previous.model, source: previous.modelSource, appliesOnNextRequest: false });
           }
-          session.engine.selectSessionModel(selected);
+          const live = session.liveTurn?.accepting ? session.liveTurn : undefined;
+          session.engine.selectSessionModel(selected, Boolean(live));
           session.model = selected;
+          const next = session.engine.getState();
+          const appliesOnNextRequest = Boolean(live && next.model !== previous.model);
+          const result = { model: next.model, source: next.modelSource, appliesOnNextRequest };
+          if (appliesOnNextRequest) live?.changed();
+          publish(session, { type: "model", ...result });
           await persistTranscript(session, { type: "model_change", timestamp: new Date().toISOString(), model: selected });
-          publish(session, { type: "model", model: selected, source: "session" });
-          return json(res, 200, { model: selected });
+          return json(res, 200, result);
         }
         if (req.method === "POST" && action === "mode") {
           const body = await readJson(req);
@@ -1592,12 +1792,14 @@ export async function runWebWorker(args: string[]): Promise<void> {
           return json(res, 200, { mode: body.mode });
         }
         if (req.method === "POST" && action === "interrupt") {
+          const live = session.liveTurn?.accepting ? session.liveTurn : undefined;
+          session.liveTurn?.stop();
           session.approvalRevision++;
           for (const pending of session.interactions.splice(0)) {
             if (pending.kind === "permission") pending.resolve("deny");
             else pending.resolve(null);
           }
-          const interrupted = session.engine.interrupt();
+          const interrupted = session.engine.interrupt() || Boolean(live);
           return json(res, 200, { interrupted });
         }
         if (req.method === "POST" && action === "respond") {
@@ -1654,20 +1856,26 @@ export async function runWebWorker(args: string[]): Promise<void> {
         return json(res, 200, { file, diff });
       }
 
-      if (req.method === "GET" && route in MIME) {
+      if (req.method === "GET" && Object.hasOwn(MIME, route)) {
         const file = route === "/" ? "index.html" : route.slice(1);
-        const bytes = await readFile(route === "/charts.js" ? chartsPath : path.join(webRoot, file));
+        const root = file.startsWith("depthmapx/") ? path.dirname(webRoot) : webRoot;
+        const library = ["/gis-ol.js", "/gis-ol.css", "/parking-worker.js"].includes(route) ? path.join(webRoot, "../dist", file) : undefined;
+        const bytes = await readFile(library ?? (route === "/charts.js" ? chartsPath : path.join(root, file)));
+        const mainPage = route === "/" || route === "/index.html";
+        const tileOrigin = mainPage ? " https://tile.openstreetmap.org" : "";
         res.writeHead(200, {
           "content-type": MIME[route], "cache-control": "no-store",
-          "content-security-policy": route === "/whiteboard-editor.html" ? WHITEBOARD_EDITOR_CSP : "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'",
+          "content-security-policy": route === "/whiteboard-editor.html" ? WHITEBOARD_EDITOR_CSP : `default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:${tileOrigin}; frame-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'`,
           "x-content-type-options": "nosniff",
-          "referrer-policy": "no-referrer",
+          "referrer-policy": mainPage ? "strict-origin-when-cross-origin" : "no-referrer",
+          ...(route === AMAP_FRAME_PATH ? AMAP_FRAME_HEADERS : {}),
         });
         return res.end(bytes);
       }
       return json(res, 404, { error: "Not found" });
     } catch (error) {
       if (res.destroyed) return;
+      if (error instanceof CadcraftError || error instanceof GisPoiError || error instanceof AmapError) return json(res, error.status, { error: error.message });
       if (error instanceof EnergyError || error instanceof WhiteboardDesignError || error instanceof DesignImageError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof WhiteboardAIError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof WhiteboardError) return json(res, error.status, { error: error.message, code: error.code });

@@ -16,6 +16,11 @@ const DRAW_NS = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
 const SVG_NS = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 const TEXT_NS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
 const run = promisify(execFile);
+const officeSurveyTitle = "合同能源管理项目调研模板";
+const officeSurveyMarker = "办公楼合同能源管理调研填报表";
+const officeSurveyHeader = "数据项\t填写值\t单位\t数据来源\t字段编号";
+
+export type EnergySourceContent = { text: string; officeSurveyText?: string };
 
 export function parseEnergyXml(xml: string): Document {
   if (/<!DOCTYPE|<!ENTITY/i.test(xml)) throw new Error("不支持包含外部实体声明的文档。");
@@ -42,7 +47,7 @@ function wordParagraphText(element: Element): string {
   return result;
 }
 
-function readWord(bytes: Uint8Array): string {
+function readWord(bytes: Uint8Array): EnergySourceContent {
   const files = unzipSync(bytes, { filter(entry) {
     if (entry.name !== "word/document.xml") return false;
     if (entry.originalSize > MAX_DOCUMENT_XML) throw new Error("Word 正文超出读取大小限制。");
@@ -53,16 +58,33 @@ function readWord(bytes: Uint8Array): string {
   const document = parseEnergyXml(strFromU8(content));
   const body = document.getElementsByTagNameNS(WORD_NS, "body")[0];
   if (!body) throw new Error("未找到可读取的 Word 正文。");
+  function rowCells(row: Element, clean = false): string[] {
+    return wordChildren(row, "tc").map(cell => {
+      const parts = blocks(cell);
+      const values = clean ? parts.map(part => part.replace(/[\t\r\n\u0000]+/g, " ").trim()) : parts;
+      return values.filter(Boolean).join(" / ");
+    });
+  }
   function blocks(container: Element): string[] {
     return wordChildren(container).flatMap((child) => {
       if (child.localName === "p") return [wordParagraphText(child)];
-      if (child.localName === "tbl") return wordChildren(child, "tr").map((row) => wordChildren(row, "tc").map((cell) => blocks(cell).filter(Boolean).join(" / ")).join("\t"));
+      if (child.localName === "tbl") return wordChildren(child, "tr").map(row => rowCells(row).join("\t"));
       if (child.localName === "sdt") return wordChildren(child, "sdtContent").flatMap(blocks);
       if (child.localName === "customXml" || child.localName === "ins") return blocks(child);
       return [];
     });
   }
-  return blocks(body).join("\n");
+  const text = blocks(body).join("\n");
+  const front = wordChildren(body).slice(0, 6).filter(child => child.localName === "p").map(p => wordParagraphText(p).trim());
+  const title = front.indexOf(officeSurveyTitle);
+  if (title < 0 || !front.includes(officeSurveyMarker, title + 1)) return { text };
+
+  const officeSurveyText = wordChildren(body, "tbl").flatMap(table => {
+    const [header, ...rows] = wordChildren(table, "tr");
+    if (!header || rowCells(header, true).join("\t") !== officeSurveyHeader) return [];
+    return rows.map(row => rowCells(row, true)).filter(cells => cells[1]).map(cells => cells.join("\t"));
+  }).join("\n");
+  return { text, officeSurveyText };
 }
 
 function decodeText(bytes: Uint8Array) {
@@ -169,7 +191,7 @@ async function readPdf(bytes: Uint8Array, signal?: AbortSignal) {
         catch {
           if (signal?.aborted) throw signal.reason;
           if (process.platform !== "win32") throw error;
-          return readWord(await convertDocumentBytes(bytes, "pdf-to-docx", signal));
+          return readWord(await convertDocumentBytes(bytes, "pdf-to-docx", signal)).text;
         }
       }
     }
@@ -184,19 +206,21 @@ export async function rasterizeEnergyPdf(bytes: Uint8Array, signal?: AbortSignal
   });
 }
 
-export async function extractEnergySource(file: { name: string; mimeType: string; bytes: Uint8Array }, signal?: AbortSignal): Promise<string> {
+type EnergyDocumentUpload = { name: string; mimeType: string; bytes: Uint8Array };
+
+export async function extractEnergySourceContent(file: EnergyDocumentUpload, signal?: AbortSignal): Promise<EnergySourceContent> {
   const { bytes } = file;
   if (!bytes.length || bytes.length > MAX_UPLOAD_BYTES) throw new Error("文件为空或超过 24 MB。");
   const ext = path.extname(file.name).toLowerCase();
-  let result: string;
+  let result: EnergySourceContent;
   try {
     if (ext === ".docx") result = readWord(bytes);
     else if (ext === ".doc") {
       if (Buffer.from(bytes.subarray(0, 8)).toString("hex") !== "d0cf11e0a1b11ae1") throw new Error("这不是有效的 DOC 文件。");
       result = readWord(await convertDocumentBytes(bytes, "doc-to-docx", signal));
-    } else if (ext === ".pdf") result = await readPdf(bytes, signal);
-    else if (ext === ".xlsx") result = readSpreadsheet(bytes);
-    else if ([".txt", ".md", ".csv", ".json"].includes(ext)) result = decodeText(bytes);
+    } else if (ext === ".pdf") result = { text: await readPdf(bytes, signal) };
+    else if (ext === ".xlsx") result = { text: readSpreadsheet(bytes) };
+    else if ([".txt", ".md", ".csv", ".json"].includes(ext)) result = { text: decodeText(bytes) };
     else throw new Error("不支持该资料格式。");
   } catch (error) {
     if (signal?.aborted) throw signal.reason;
@@ -205,8 +229,12 @@ export async function extractEnergySource(file: { name: string; mimeType: string
     if (ext === ".docx") throw new Error("无法读取此 DOCX，请确认文件完整且未加密。", { cause: error });
     throw error;
   }
-  result = result.replace(/\u0000/g, "").trim();
-  if (!result) throw new Error("该资料没有可读取的文字。");
-  if (result.length > MAX_EXTRACTED_TEXT) throw new Error("资料文字量过大，请分成较小的文件上传。");
-  return result;
+  const text = result.text.replace(/\u0000/g, "").trim();
+  if (!text) throw new Error("该资料没有可读取的文字。");
+  if (text.length > MAX_EXTRACTED_TEXT) throw new Error("资料文字量过大，请分成较小的文件上传。");
+  return { ...result, text };
+}
+
+export async function extractEnergySource(file: EnergyDocumentUpload, signal?: AbortSignal): Promise<string> {
+  return (await extractEnergySourceContent(file, signal)).text;
 }

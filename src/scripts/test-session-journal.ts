@@ -112,6 +112,26 @@ try {
   assert.deepEqual((await restoreSession(workspace, checkpointId)).messages, replacement);
   pass("only complete checksummed snapshots replace the recovery baseline");
 
+  const steeringId = await fresh(); await seed(steeringId);
+  const applied = { id: randomUUID(), text: "accepted requirement added during execution" };
+  const waitingDraft = { id: randomUUID(), text: "queued requirement at worker interruption" };
+  const consumed = { id: randomUUID(), text: "previously restored and resubmitted draft" };
+  const steeringMessage: MessageParam = { role: "user", content: applied.text };
+  // Model progress and HTTP acknowledgement can enter the journal in either order.
+  await appendTranscriptEntry(workspace, steeringId, { type: "message", timestamp, role: "user", message: steeringMessage, steeringId: applied.id });
+  for (const prompt of [applied, waitingDraft, consumed]) {
+    await appendTranscriptEntry(workspace, steeringId, { type: "steering_queue", timestamp, prompt });
+  }
+  await appendTranscriptEntry(workspace, steeringId, { type: "steering_consumed", timestamp, ids: [consumed.id] });
+  const restoredSteering = await restoreSession(workspace, steeringId);
+  assert.deepEqual(restoredSteering.draftSteering, [waitingDraft]);
+  assert.deepEqual(restoredSteering.messages.filter(item => restoredSteering.steeringMessages.has(item)), [steeringMessage]);
+  await appendCompactionSnapshot(workspace, steeringId, "auto", [replacement[0]!, steeringMessage], new WeakSet([steeringMessage]));
+  const afterCompaction = await restoreSession(workspace, steeringId);
+  assert.deepEqual(afterCompaction.draftSteering, [waitingDraft]);
+  assert.ok(afterCompaction.steeringMessages.has(afterCompaction.messages[1]!));
+  pass("restart recovers just unprocessed steering drafts and compaction preserves the applied message marker");
+
   const knownId = await fresh();
   const s1 = { turnId: randomUUID(), requestId: randomUUID(), step: 1, agentSessionId: knownId };
   const s2 = { turnId: randomUUID(), requestId: randomUUID(), step: 1, agentSessionId: knownId };

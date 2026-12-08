@@ -25,6 +25,7 @@ import * as path from "node:path";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import assert from "node:assert";
 import {
+  prepareRequest,
   streamViaProvider,
   collectViaProvider,
 } from "../services/api/providers/providerStream.js";
@@ -328,6 +329,10 @@ async function buildRecording(): Promise<string> {
     chunks: RESPONSES_MINIMAL,
   }));
   setSessionThinkingConfig(undefined);
+
+  const terra = { ...oai("openai-responses", "oair"), model: "gpt-6.1-terra" };
+  assert.deepEqual(prepareRequest(terra, params(TEXT_MSGS, { thinking: { type: "disabled" } })).body.reasoning, { effort: "none" });
+  assert.deepEqual(prepareRequest(terra, params(TEXT_MSGS, { effortLevel: "max" })).body.reasoning, { effort: "max", summary: "auto" });
 
   push("openai-responses / reasoning-summary stream → thinking events", await record({
     name: "openai-responses reasoning summary",

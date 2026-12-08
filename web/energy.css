@@ -103,10 +103,14 @@
 .energy-status { font-size: 12px; padding: 9px 0; color: #525252; white-space: pre-wrap; overflow-wrap: anywhere; }
 .energy-status .energy-button { margin-left: 6px; }
 .energy-status.energy-error { color: #9b3d36; }
+.energy-progress-label { font-weight: 600; }
+.energy-progress-meter { vertical-align: middle; width: min(130px, 38%); margin-right: 8px; accent-color: #383838; }
+.energy-progress-count { font-size: inherit; }
 .energy-composer { display: flex; flex-direction: column; background: #fff; border: 1px solid #dedede; border-radius: 15px; box-shadow: 0 5px 20px #0000000c; }
 .energy-composer:focus-within { border-color: #8a8a8a; }
 .energy-prompt { padding: 14px 14px 5px; width: 100%; min-height: 66px; max-height: 170px; resize: vertical; border: 0; outline: 0; background: transparent; font-size: 13px; line-height: 1.65; }
 .energy-prompt::placeholder { color: #6b6b6b; }
+.energy-prompt-hint { margin: 0 14px 2px; font-size: 11px; color: #6b6b6b; }
 .energy-compose-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding: 7px 9px; }
 .energy-compose-actions > .energy-quiet { margin-right: auto; }
 .energy-models, .energy-outline { display: block; min-width: 0; max-width: 140px; min-height: 32px; padding: 5px 8px; border: 1px solid var(--energy-line); border-radius: 8px; background: #fff; font-size: 12px; text-overflow: ellipsis; }
@@ -126,6 +130,10 @@
 .energy-paper:empty::after { content: "正在载入模板…"; color: #636363; }
 .energy-paragraph { margin: 0 0 7px; scroll-margin-top: 14px; }
 .energy-paragraph-text { white-space: pre-wrap; }
+:is(.energy-paragraph-text, .energy-heading-title)[contenteditable="plaintext-only"] { cursor: text; outline: none; }
+.energy-paragraph-text[contenteditable="plaintext-only"]:empty { min-block-size: 1.55em; }
+.energy-heading-title[contenteditable="plaintext-only"]:empty { display: inline-block; min-inline-size: 24px; min-block-size: 1em; }
+:is(.energy-paragraph-text, .energy-heading-title)[contenteditable="plaintext-only"]:focus { outline: 1px solid #d8dce2; outline-offset: 2px; border-radius: 2px; caret-color: #222; }
 .energy-title { margin: 4px 0 24px; text-align: center; }
 .energy-title h2 { font-size: clamp(20px, 5cqi, 31px); line-height: 1.45; letter-spacing: -.04em; }
 .energy-h1 { margin: 30px 0 12px; padding: 0 0 9px; border-bottom: 1px solid #e3e3e3; }
@@ -136,11 +144,14 @@
 .energy-caption { text-align: center; }
 .energy-field { display: inline; padding: 0 2px; background: #f2f2f2; border-radius: 3px; outline: none; white-space: pre-wrap; }
 .energy-field[contenteditable="plaintext-only"] { cursor: text; }
-.energy-field:empty { display: inline-block; max-inline-size: 100%; overflow-wrap: anywhere; background: transparent; text-decoration: underline; text-decoration-color: #b24840; text-underline-offset: 4px; text-decoration-thickness: 1.5px; color: #9b3d36; }
-.energy-field:empty::before { content: "「" attr(data-placeholder) "」"; opacity: .96; pointer-events: none; user-select: none; }
-.energy-field:empty:focus::before { visibility: hidden; }
 .energy-field:focus { box-shadow: 0 0 0 1px #8a96aa; caret-color: #222; background: #f3f4f6; }
 .energy-field-result { background: #f2f2f2; color: #343434; font-variant-numeric: tabular-nums; }
+.energy-field-slot[data-empty] { display: inline-grid; max-inline-size: 100%; color: #9b3d36; --energy-field-underline: #b24840; }
+.energy-field-slot[data-empty]:has(> .energy-field-result) { color: #53677a; --energy-field-underline: #8295a3; }
+.energy-field-slot[data-empty]::before, .energy-field-slot[data-empty] > .energy-field { grid-area: 1 / 1; overflow-wrap: anywhere; }
+.energy-field-slot[data-empty]::before { content: attr(data-placeholder); padding: 0 2px 0 4px; text-decoration: underline 1.5px var(--energy-field-underline); text-underline-offset: 4px; pointer-events: none; user-select: none; }
+.energy-field-slot[data-empty]:focus-within { background: #f3f4f6; }
+.energy-field-slot[data-empty] > .energy-field { background: transparent; }
 .energy-formula-list { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 7px; margin: 5px 0 9px; }
 .energy-formula { background: #f7f7f7; border-radius: 7px; border: 1px solid #e3e3e3; color: #454545; max-width: 100%; font-size: 11px; padding: 2px 7px; }
 .energy-formula > summary { cursor: pointer; }

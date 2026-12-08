@@ -9,27 +9,31 @@ type WordValue = string | number | null | undefined;
 const mime = { doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", pdf: "application/pdf" };
 const PAGE_WIDTH = 14638;
 const amount = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4 });
+const money = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
 const officeRelationships = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-function text(value: WordValue): string {
-  return typeof value === "number" && Number.isFinite(value) ? amount.format(value) : typeof value === "string" && value ? value : "—";
+function text(value: WordValue, unit: string): string {
+  const formatter = /^元(?:\/|$)/u.test(unit) ? money : amount;
+  return typeof value === "number" && Number.isFinite(value) ? formatter.format(value) : typeof value === "string" && value ? value : "—";
 }
 
-function paragraph(value: WordValue, { style = "", alignment = "", bold = false, red = false } = {}) {
+function paragraph(value: WordValue, { style = "", alignment = "", bold = false, red = false, unit = "" } = {}) {
   const properties = style || alignment ? `<w:pPr>${style ? `<w:pStyle w:val="${style}"/>` : ""}${alignment ? `<w:jc w:val="${alignment}"/>` : ""}</w:pPr>` : "";
   const format = bold || red ? `<w:rPr>${bold ? "<w:b/>" : ""}${red ? '<w:color w:val="A62F33"/>' : ""}</w:rPr>` : "";
-  return `<w:p>${properties}<w:r>${format}<w:t xml:space="preserve">${xmlText(text(value))}</w:t></w:r></w:p>`;
+  return `<w:p>${properties}<w:r>${format}<w:t xml:space="preserve">${xmlText(text(value, unit))}</w:t></w:r></w:p>`;
 }
 
-function table(columns: string[], rows: WordValue[][], redRows = false) {
+function table(columns: string[], rows: WordValue[][], redRows = false, unitColumn?: number) {
   const labelWidth = columns.length <= 4 ? Math.floor(PAGE_WIDTH * 0.35) : 3300;
   const remainder = Math.floor((PAGE_WIDTH - labelWidth) / Math.max(columns.length - 1, 1));
   const widths = columns.map((_, index) => index === 0 ? labelWidth : remainder);
   const renderRow = (values: WordValue[], header: boolean) => `<w:tr><w:trPr><w:cantSplit/>${header ? "<w:tblHeader/>" : ""}</w:trPr>` + columns.map((_, index) => {
     const value = values[index];
-    return `<w:tc><w:tcPr><w:tcW w:w="${widths[index]}" w:type="dxa"/>${header ? '<w:shd w:fill="EDF1F5"/>' : ""}</w:tcPr>${paragraph(value, { bold: header, red: redRows && !header, alignment: !header && typeof value === "number" ? "right" : "left" })}</w:tc>`;
+    const unit = (unitColumn === undefined ? "" : String(values[unitColumn] ?? ""))
+      || (/（元）$/u.test(columns[index] ?? "") ? "元" : "");
+    return `<w:tc><w:tcPr><w:tcW w:w="${widths[index]}" w:type="dxa"/>${header ? '<w:shd w:fill="EDF1F5"/>' : ""}</w:tcPr>${paragraph(value, { bold: header, red: redRows && !header, alignment: !header && typeof value === "number" ? "right" : "left", unit })}</w:tc>`;
   }).join("") + "</w:tr>";
   const borders = ["top", "left", "bottom", "right", "insideH", "insideV"].map(side => `<w:${side} w:val="single" w:sz="4" w:color="D9DFE6"/>`).join("");
   return `<w:tbl><w:tblPr><w:tblW w:w="${PAGE_WIDTH}" w:type="dxa"/><w:tblBorders>${borders}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="75" w:type="dxa"/><w:left w:w="125" w:type="dxa"/><w:bottom w:w="75" w:type="dxa"/><w:right w:w="125" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${widths.map(width => `<w:gridCol w:w="${width}"/>`).join("")}</w:tblGrid>${renderRow(columns, true)}${rows.map(row => renderRow(row, false)).join("")}</w:tbl>`;
@@ -39,14 +43,14 @@ function wordPackage(finance: EnergyFinance, options: ExportOptions): Uint8Array
   const heading = (label: string) => paragraph(label, { style: "Heading1" });
   const blocks = [paragraph("投资运营测算", { style: "Title" })];
   if (options.projectName?.trim()) blocks.push(paragraph(options.projectName.trim(), { style: "Subtitle" }));
-  blocks.push(heading("测算指标"), table(["指标", "结果", "单位"], finance.metrics.map(metric => [metric.label, metric.value, metric.unit])));
+  blocks.push(heading("测算指标"), table(["指标", "结果", "单位"], finance.metrics.map(metric => [metric.label, metric.value, metric.unit]), false, 2));
   if (finance.conflicts.length) blocks.push(heading("数据冲突"), table(["参数", "编辑方案", "投资运营测算"], finance.conflicts.map(conflict => [conflict.label, conflict.proposal, conflict.finance]), true));
   for (const section of finance.sections) {
     if (!section.rows.length || !section.columns.length) continue;
     for (let first = 0; first < section.columns.length; first += 7) {
       const columns = section.columns.slice(first, first + 7);
       const title = section.columns.length <= 7 ? section.label : `${section.label}（${columns[0]}至${columns.at(-1)}）`;
-      blocks.push(heading(title), table(["项目", "单位", ...columns], section.rows.map(row => [row.label, row.unit, ...row.values.slice(first, first + 7)])));
+      blocks.push(heading(title), table(["项目", "单位", ...columns], section.rows.map(row => [row.label, row.unit, ...row.values.slice(first, first + 7)]), false, 1));
     }
   }
   for (const group of finance.groups) {
@@ -56,7 +60,7 @@ function wordPackage(finance: EnergyFinance, options: ExportOptions): Uint8Array
       const value = choice?.label ?? (Number.isFinite(number) ? number : field.value || (field.required ? "待填" : null));
       return [field.label, value, field.unit];
     });
-    blocks.push(heading(group.label), table(["输入参数", "数值", "单位"], rows));
+    blocks.push(heading(group.label), table(["输入参数", "数值", "单位"], rows, false, 2));
   }
   const ns = "http://schemas.openxmlformats.org/package/2006/content-types";
   const front = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';

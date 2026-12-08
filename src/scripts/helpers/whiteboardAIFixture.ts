@@ -8,25 +8,50 @@ import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { startAccountFixture } from "./accountFixture.js";
 import { accountHome } from "../../platform/account.js";
 
-export async function startWhiteboardAIFixture(options: { reviewReads?: boolean } = {}) {
+export async function startWhiteboardAIFixture(options: {
+  reviewReads?: boolean;
+  scriptedTool?: (prompt: string, workspace: string) => { name: string; input: Record<string, unknown> } | undefined;
+} = {}) {
   const root = path.resolve(import.meta.dirname, "../../.."), parent = await fs.realpath(os.tmpdir());
   const temp = await fs.realpath(await fs.mkdtemp(path.join(parent, "ccagent-whiteboard-ai-")));
   const workspace = path.join(temp, "workspace"), secondWorkspace = path.join(temp, "other-workspace"), base = path.join(temp, "profile");
   await fs.mkdir(workspace); await fs.mkdir(secondWorkspace);
   const account = await startAccountFixture(base);
-  const requests: Array<{ tools: string[]; lastUser: string; toolNames: string[] }> = [];
+  const requests: Array<{ tools: string[]; lastUser: string; toolNames: string[]; userMessages: string[]; model: string }> = [];
   let held = 0, calls = 0;
   let finishModeWrite: (() => void) | undefined;
   const modelServer = createServer(async (req, res) => {
     try {
       let raw = ""; for await (const chunk of req) raw += chunk;
-      const body = JSON.parse(raw) as { messages: Array<{ role: string; content?: unknown; tool_calls?: Array<{ function: { name: string } }> }>; tools?: Array<{ function: { name: string } }> };
+      const body = JSON.parse(raw) as { model: string; messages: Array<{ role: string; content?: unknown; tool_calls?: Array<{ function: { name: string } }> }>; tools?: Array<{ function: { name: string } }> };
       const messages = body.messages ?? [];
       let lastIndex = messages.length - 1;
       while (lastIndex >= 0 && messages[lastIndex]!.role !== "user") lastIndex--;
       const lastUser = String(messages[lastIndex]?.content ?? ""), recent = messages.slice(lastIndex + 1);
       const toolNames = recent.flatMap(m => m.tool_calls ?? []).map(t => t.function.name);
-      requests.push({ tools: (body.tools ?? []).map(t => t.function.name), lastUser, toolNames }); calls++;
+      requests.push({ tools: (body.tools ?? []).map(t => t.function.name), lastUser, toolNames,
+        model: body.model, userMessages: messages.filter(message => message.role === "user").map(message => String(message.content ?? "")) }); calls++;
+      const scripted = options.scriptedTool?.(lastUser, workspace);
+      if (scripted) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const send = (delta: unknown, reason: string | null) => {
+          res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: reason }] })}\n\n`);
+        };
+        if (toolNames.length) send({ content: "WEB_RUNTIME_VERIFIED" }, "stop");
+        else {
+          send({ tool_calls: [{ index: 0, id: `runtime-${calls}`, type: "function", function: {
+            name: scripted.name, arguments: JSON.stringify(scripted.input),
+          } }] }, null);
+          send({}, "tool_calls");
+        }
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      if (lastUser.includes("LIVE_SWITCH_BACKOFF") && body.model === "whiteboard-fixture") {
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "8" });
+        res.end(JSON.stringify({ error: { message: "Synthetic rate limit", type: "rate_limit_error" } }));
+        return;
+      }
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
       if (lastUser.includes("MODE_SWITCH_")) {
         const chunk = (delta: unknown, reason: string | null) => res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: reason }] })}\n\n`);
@@ -50,7 +75,8 @@ export async function startWhiteboardAIFixture(options: { reviewReads?: boolean 
         } else finish();
         return;
       }
-      if (lastUser.includes("HOLD_WEB_RESPONSE") || lastUser.includes("HOLD_WEB_TOOL")) {
+      if (lastUser.includes("HOLD_WEB_RESPONSE") || lastUser.includes("HOLD_WEB_TOOL") ||
+        (lastUser.includes("LIVE_SWITCH_MODEL") && body.model === "whiteboard-fixture")) {
         held++;
         const delta = lastUser.includes("HOLD_WEB_TOOL")
           ? { role: "assistant", tool_calls: [{ index: 0, id: "interrupted-write", type: "function", function: { name: "Write", arguments: JSON.stringify({ file_path: path.join(workspace, "must-not-exist.txt"), content: "forbidden interrupted tool" }) } }] }
@@ -59,8 +85,8 @@ export async function startWhiteboardAIFixture(options: { reviewReads?: boolean 
         const pulse = setInterval(() => res.write(": waiting\n\n"), 1000);
         res.on("close", () => { clearInterval(pulse); held--; }); return;
       }
-      if (lastUser.includes("WEB_RESPONSE_COMPLETE")) {
-        res.write(`data: ${JSON.stringify({ id: `fixture-${calls}`, choices: [{ index: 0, delta: { role: "assistant", content: "WEB_RESUMED_EXPLICITLY" }, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 } })}\n\ndata: [DONE]\n\n`);
+      if (lastUser.includes("WEB_RESPONSE_COMPLETE") || lastUser.includes("LIVE_SWITCH_")) {
+        res.write(`data: ${JSON.stringify({ id: `fixture-${calls}`, choices: [{ index: 0, delta: { role: "assistant", content: lastUser.includes("LIVE_SWITCH_") ? "LIVE_SWITCH_COMPLETE" : "WEB_RESUMED_EXPLICITLY" }, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 } })}\n\ndata: [DONE]\n\n`);
         res.end(); return;
       }
       if (lastUser.includes("WAIT_WEB_PERMISSION")) {
@@ -91,7 +117,9 @@ export async function startWhiteboardAIFixture(options: { reviewReads?: boolean 
   });
   await new Promise<void>(resolve => modelServer.listen(0, "127.0.0.1", resolve));
   const modelAddress = modelServer.address(); assert.ok(modelAddress && typeof modelAddress !== "string");
-  const profile = { defaultModel: "whiteboard-fixture", models: { "whiteboard-fixture": { protocol: "openai-chat", model: "whiteboard-fixture", baseURL: `http://127.0.0.1:${modelAddress.port}/v1`, apiKey: "fixture-only-not-a-provider-key" } }, mcpServers: {}, disableAllHooks: true };
+  const testProfile = (model: string) => ({ protocol: "openai-chat", model, baseURL: `http://127.0.0.1:${modelAddress.port}/v1`, apiKey: "fixture-only-not-a-provider-key" });
+  const profile = { defaultModel: "whiteboard-fixture", models: { "whiteboard-fixture": testProfile("whiteboard-fixture"),
+    "steering-fixture": testProfile("steering-fixture") }, mcpServers: {}, disableAllHooks: true };
   const reviewRead = { type: "command", shell: "sh", command: `printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}'` };
   const settings = options.reviewReads ? { ...profile, disableAllHooks: false,
     hooks: { PreToolUse: [{ matcher: "Read", hooks: [reviewRead] }] } } : profile;

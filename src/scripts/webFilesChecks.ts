@@ -44,8 +44,15 @@ export async function checkWebFiles(base: string, workspace: string, headers: Re
   const get = async (action: string, relative: string) => {
     const response = await fetch(fileUrl(action, relative)); assert.equal(response.status, 200, await response.clone().text()); return await response.json();
   };
+  const rootListing = await get("", "");
+  const folderEntry = rootListing.entries.find((item: { name: string }) => item.name === "中文 文件");
+  assert.equal(folderEntry.directory, true);
+  assert.equal(folderEntry.path, "中文 文件");
+  assert.equal(folderEntry.absolutePath, await fs.realpath(directory));
   const listing = await get("", "中文 文件");
-  assert(listing.entries.some((item: { name: string }) => item.name === "source.ts"));
+  const sourceEntry = listing.entries.find((item: { name: string }) => item.name === "source.ts");
+  assert.equal(sourceEntry.path, "中文 文件/source.ts");
+  assert.equal(sourceEntry.absolutePath, await fs.realpath(path.join(directory, "source.ts")));
   assert(listing.entries.some((item: { name: string }) => item.name === "binary.dat"), "Unknown formats are browsable");
   assert(!listing.entries.some((item: { name: string }) => item.name.startsWith(".")));
   const hidden = await (await fetch(fileUrl("", "中文 文件") + "&hidden=1")).json();

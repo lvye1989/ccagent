@@ -40,7 +40,7 @@ import { getPlatformAccountClient } from "../../../platform/account.js";
 import { normalizeOllamaBaseURL } from "../../ollama.js";
 import { normalizeLlamaCppBaseURL } from "../../localModelDiscovery.js";
 import { isLocalGatewayModel, localGatewayBaseURL } from "../../localGateway.js";
-import { effectiveModelHandle, envMain, envVision, localModelRuntime } from "../../localModelServices.js";
+import { effectiveModelHandle, envDeepSeek, envMain, envVision, localModelRuntime } from "../../localModelServices.js";
 
 export type ModelProtocol =
   | "anthropic"
@@ -216,7 +216,7 @@ export async function loadProfiles(cwd: string = process.cwd()): Promise<LoadedP
   for (const [id, raw] of Object.entries(merged)) {
     if (raw.disabled === true) { warnings.push(`models.${id}: disabled; complete the imported configuration in Settings`); continue; }
     if (id.startsWith(officialModelPrefix)) { warnings.push("CCAGENT 官方模型编号不能由项目或自定义配置覆盖。"); continue; }
-    if (id === envMain || id === envVision) { warnings.push("本机 .env 的模型编号由应用管理。"); continue; }
+    if (id === envMain || id === envDeepSeek || id === envVision) { warnings.push("本机 .env 的模型编号由应用管理。"); continue; }
     const built = buildProfile(id, raw, warnings);
     if (built) profiles[id] = built;
   }
@@ -235,6 +235,7 @@ export async function loadProfiles(cwd: string = process.cwd()): Promise<LoadedP
   }
   const local = localModelRuntime();
   if (local?.main) { profiles[envMain] = local.main; defaultModel = envMain; }
+  if (local?.deepseek) profiles[envDeepSeek] = local.deepseek;
   if (local?.vision) profiles[envVision] = local.vision;
   return { profiles, defaultModel, warnings, disabledProfiles: Object.entries(merged).filter(([, raw]) => raw.disabled === true).map(([id]) => id) };
 }
@@ -327,7 +328,7 @@ export async function resolveProfile(
   const declared = profiles[handle];
   if (declared) return declared;
   if (isLocalGatewayModel(handle)) throw new Error("本地网关模型不可用，请从本地模型网关重新选择。");
-  if (handle === envMain || handle === envVision) throw new Error("所选本机 .env 模型当前不可用，请检查账户的模型接入设置。");
+  if (handle === envMain || handle === envDeepSeek || handle === envVision) throw new Error("所选本机 .env 模型当前不可用，请检查账户的模型接入设置。");
   if (disabledProfiles?.includes(handle)) throw new Error("该导入模型尚未启用，请先在设置中补全配置并保存。");
   if (handle.startsWith(officialModelPrefix)) throw new Error("官方模型不可用，请验证平台 Key 并刷新服务目录。");
   return { id: handle, protocol: "anthropic", model: handle };

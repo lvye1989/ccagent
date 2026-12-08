@@ -181,11 +181,11 @@ function markdown(value) {
 function updateTodo(names, reviews) {
   const items = names.map(name => readJson(path.join(logs, name))).filter(Boolean);
   items.sort((left, right) => left.timestamp.localeCompare(right.timestamp) || left.observedAt.localeCompare(right.observedAt));
-  const labels = { notified: "待你决定", declined: "已拒绝", done: "已修复并验证" };
-  const rows = items.map(item => {
+  const labels = { notified: "待你决定", declined: "已拒绝" };
+  const rows = items.filter(item => reviews[item.id]?.status !== "done").map(item => {
     const review = reviews[item.id];
     const status = labels[review?.status] || "待分析";
-    const checked = ["declined", "done"].includes(review?.status) ? "x" : " ";
+    const checked = review?.status === "declined" ? "x" : " ";
     const note = typeof review?.note === "string" ? " · " + markdown(review.note) : "";
     return `- [${checked}] [${item.id}](logs/${item.id}.json) · ${status} · ${timeFormat.format(new Date(item.timestamp))} · ${item.kind} · ${markdown(item.message)}${note}`;
   });
@@ -194,7 +194,7 @@ function updateTodo(names, reviews) {
     "",
     "时间使用北京时间。逐项在当前 Codex 聊天说明修复方案，收到对该编号的明确同意后才开始修改。",
     "",
-    ...(rows.length ? rows : ["暂无新报错。"]),
+    ...(rows.length ? rows : ["暂无待办。"]),
     "",
   ].join("\n"));
 }

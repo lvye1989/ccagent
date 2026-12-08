@@ -6,16 +6,16 @@ type Operation = ReturnType<typeof projectOperations>[number];
 const NUMERIC_TOLERANCE = 1e-10;
 const normalized = (value: number) => Math.abs(value) < NUMERIC_TOLERANCE ? 0 : Number.isFinite(value) ? value : null;
 const total = (entries: number[]) => entries.length ? entries.reduce((sum, value) => sum + value, 0) : NaN;
-const seriesRow = (label: string, values: number[], mode: "sum" | "last" | "first" = "sum", unit = "万元"): FinanceSection["rows"][number] => {
+const seriesRow = (label: string, values: number[], mode: "sum" | "last" | "first" = "sum", unit = "元"): FinanceSection["rows"][number] => {
   const result = mode === "last" ? values.at(-1) : mode === "first" ? values[0] : total(values);
   return { label, unit, values: [normalized(result ?? NaN), ...values.map(normalized)] };
 };
 
 export function financeSchedules(input: {
   projection: ProjectionInputs; operations: Operation[]; schedule: number[]; discount: number;
-  constructionCosts: number[]; constructionVat: number; annualNetSaving: number;
+  constructionCosts: number[]; engineeringItems: [string, number][]; constructionVat: number; annualNetSaving: number;
 }): FinanceSection[] {
-  const { projection, operations, schedule, discount, constructionCosts, constructionVat, annualNetSaving } = input;
+  const { projection, operations, schedule, discount, constructionCosts, engineeringItems, constructionVat, annualNetSaving } = input;
   const { investment } = projection;
   const [construction, equipment] = constructionCosts;
   const periodNames = operations.map((_, index) => `第${index + 1}年`);
@@ -27,6 +27,7 @@ export function financeSchedules(input: {
   const initialGross = investment.unleveredInvestment;
   const investmentRows: FinanceSection["rows"] = [
     ["工程费（含税）", investment.engineering],
+    ...engineeringItems,
     ["建安工程费", construction ?? NaN],
     ["设备购置费", equipment ?? NaN],
     ["工程建设其他费用", investment.otherConstruction],
@@ -37,7 +38,7 @@ export function financeSchedules(input: {
     ["动态总投资", investment.total],
     ["建设期进项税", constructionVat],
     ["核定年净节约费用", annualNetSaving],
-  ].map(([label, value]) => ({ label: String(label), unit: label === "核定年净节约费用" ? "万元/年" : "万元", values: [normalized(Number(value))] }));
+  ].map(([label, value]) => ({ label: String(label), unit: label === "核定年净节约费用" ? "元/年" : "元", values: [normalized(Number(value))] }));
   const beforeTaxProject = operations.map(row => row.beforeTaxProjectFlow);
   const afterTaxProject = operations.map(row => row.projectFlow);
   const equityFlow = operations.map(row => row.equityFlow);
@@ -120,9 +121,9 @@ export function financeSchedules(input: {
       atStart("运营成本和管理费", 0, row => row.grossOperating + row.management), atStart("增值税及附加", 0, row => row.vatPayable + row.surtax),
       atStart("税前净现金流量", -initialGross, row => row.beforeTaxProjectFlow), atStart("调整所得税", 0, row => row.unleveredTax),
       atStart("税后净现金流量", -initialGross, row => row.projectFlow), atStart("累计净现金流量", -initialGross, row => row.projectCumulative, "last"),
-      { label: "税前净现值", unit: "万元", values: [normalized(netPresentValue(initialGross, beforeTaxProject, discount))] },
-      { label: "税后净现值", unit: "万元", values: [normalized(netPresentValue(initialGross, afterTaxProject, discount))] },
-      { label: "资本金净现值", unit: "万元", values: [normalized(netPresentValue(investment.equity, equityFlow, discount))] },
+      { label: "税前净现值", unit: "元", values: [normalized(netPresentValue(initialGross, beforeTaxProject, discount))] },
+      { label: "税后净现值", unit: "元", values: [normalized(netPresentValue(initialGross, afterTaxProject, discount))] },
+      { label: "资本金净现值", unit: "元", values: [normalized(netPresentValue(investment.equity, equityFlow, discount))] },
     ] },
     { id: "vat-comparison", label: "建设期进项税抵扣对比", columns: ["合计", "建设期", ...periodNames], rows: [
       atStart(projection.initialVatCredit > 0 ? "抵扣后净现金流" : "当前净现金流", -initialGross, row => row.projectFlow),
@@ -134,7 +135,7 @@ export function financeSchedules(input: {
       atStart("股东借款现金流", -investment.shareholderDebt, row => row.shareholder.principal + row.shareholder.interest),
       atStart("项目公司资金盈余", 0, row => row.cashBalance, "last"),
     ] },
-    { id: "sensitivity", label: "敏感性分析", columns: ["净利润（万元）", "净现值（万元）", "回收期（年）", "资本金IRR（%）", "全投资IRR（%）"], rows: [
+    { id: "sensitivity", label: "敏感性分析", columns: ["净利润（元）", "净现值（元）", "回收期（年）", "资本金IRR（%）", "全投资IRR（%）"], rows: [
       { label: "基准", unit: "", values: sensitivityMetrics(operations) },
       { label: "收入下降10%", unit: "", values: sensitivityMetrics(projectOperations(projection, 0.9, 1)) },
       { label: "运营成本上升5%", unit: "", values: sensitivityMetrics(projectOperations(projection, 1, 1.05)) },

@@ -4,7 +4,7 @@ import { readServiceConfiguration, type ServiceConfiguration, type OfficialServi
 import { officialRole } from "../../platform/gatewayClient.js";
 import { resolveProfile, type ModelProfile } from "../api/providers/profile.js";
 import { saveWorkspaceAttachment } from "../../entrypoint/webFiles.js";
-import { envMain, localModelRuntime } from "../localModelServices.js";
+import { envDeepSeek, envMain, localModelRuntime } from "../localModelServices.js";
 
 type Dependencies = {
   configuration: () => Promise<ServiceConfiguration | null>;
@@ -33,7 +33,7 @@ export async function prepareOfficialImageReferences(
   signal?.throwIfAborted();
   if (!messages.some(message => containsImage(message.content))) return { messages, imageCount: 0 };
   const useLocalVision = Boolean(localModelRuntime()?.vision);
-  const useCloudVision = model === envMain && !useLocalVision && requireAuxiliary && Boolean(await dependencies.vision());
+  const useCloudVision = (model === envMain || model === envDeepSeek) && !useLocalVision && requireAuxiliary && Boolean(await dependencies.vision());
   if (!useLocalVision && !useCloudVision) {
     if (!model.startsWith("ccagent:")) return { messages, imageCount: 0 };
     const profile = await dependencies.profile(model, cwd);

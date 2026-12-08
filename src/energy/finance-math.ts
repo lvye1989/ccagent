@@ -1,14 +1,22 @@
 export function parseFinanceNumber(value: string | undefined, unit?: string): number {
   let normalized = value?.normalize("NFKC").trim();
   const suffix = unit?.normalize("NFKC");
+  const explicitMoney = normalized && suffix && /^(?:万)?元(?:\/|$)/u.test(suffix)
+    ? /(万?元)((?:\/[^\d]+)?)$/u.exec(normalized) : undefined;
+  let scale = 1;
+  if (explicitMoney && suffix && (!explicitMoney[2] || suffix.endsWith(explicitMoney[2]))) {
+    if (explicitMoney[1]!.startsWith("万") !== suffix.startsWith("万")) scale = suffix.startsWith("万") ? .0001 : 10000;
+    normalized = normalized!.slice(0, explicitMoney.index).trim();
+  }
   if (normalized && suffix && normalized.endsWith(suffix)) normalized = normalized.slice(0, -suffix.length).trim();
   if (!normalized || !/^[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$/iu.test(normalized)) return NaN;
-  const number = Number(normalized.replaceAll(",", ""));
+  const number = Number(normalized.replaceAll(",", "")) * scale;
   return Number.isFinite(number) ? number : NaN;
 }
 
-export function parseCashFlowSeries(value: string): number[] {
-  return value.split(/[，,；;、\s]+/u).filter(Boolean).map(part => parseFinanceNumber(part, "万元"));
+export function parseCashFlowSeries(value: string, unit = "元"): number[] {
+  return value.replace(/(\d)\s+(万?元)/gu, "$1$2")
+    .split(/[，,；;、\s]+/u).filter(Boolean).map(part => parseFinanceNumber(part, unit));
 }
 
 export function netPresentValue(initial: number, flows: readonly number[], rate: number): number {

@@ -1,0 +1,140 @@
+.rail-button.cadcraft-rail { display: grid; justify-items: center; align-content: center; gap: 0; }
+.cadcraft-rail .nav-line-icon { width: 17px; height: 17px; }
+.cadcraft-rail span { font-size: 8px; line-height: 11px; font-weight: 700; }
+
+.app-shell:has(.cadcraft-active) #sidebar:not(.open),
+.app-shell:has(.cadcraft-active) #sidebar-resizer,
+.main-area:has(.cadcraft-active) .surface-switch { display: none; }
+.main-area:has(.cadcraft-active) #sidebar-open { display: inline-grid; }
+#content.cadcraft-active { display: grid; grid-template-columns: minmax(320px, 29%) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.cadcraft-active > :is(.home-view, .thread-view) { min-width: 0; width: 100%; max-width: none; }
+.cadcraft-active .activity-panel { display: none; }
+.cadcraft-active .timeline, .cadcraft-active .thread-bottom { padding-inline: 12px; }
+.cadcraft-active .composer-options, .cadcraft-active .composer-actions { flex-wrap: wrap; }
+.cadcraft-view:not(.hidden) { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid #dce2e8; background: #f4f6f8; color: #26313d; }
+.cadcraft-toolbar, .cadcraft-open-form { display: flex; align-items: center; gap: 8px; padding: 8px 10px; }
+.cadcraft-toolbar { flex-wrap: wrap; background: #fff; border-bottom: 1px solid #dce2e8; }
+.cadcraft-toolbar strong { margin-right: auto; }
+.cadcraft-open-form input { min-width: 0; flex: 1; border: 1px solid #bdc7d1; border-radius: 6px; padding: 6px 8px; background: #fff; color: inherit; }
+.cadcraft-status { padding: 0 10px 8px; margin: 0; color: #475569; font-size: 12px; overflow-wrap: anywhere; }
+.cadcraft-status:empty { display: none; }
+.cadcraft-status[data-error="true"] { color: #9d2e26; }
+.cadcraft-work-area { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.cadcraft-stage { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; background: #22282f; }
+.cadcraft-stage iframe { border: 0; width: 100%; min-width: 0; height: 100%; }
+.cadcraft-view[aria-busy="true"] .cadcraft-stage iframe { pointer-events: none; }
+
+.cadcraft-syntax-trigger[aria-expanded="true"], .cadcraft-syntax-run { background: #125c80; border-color: #125c80; color: #fff; }
+.cadcraft-syntax-trigger[aria-expanded="true"]:hover, .cadcraft-syntax-run:hover { background: #0b4766; color: #fff; }
+.cadcraft-syntax-overlay { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.cadcraft-syntax-panel { flex: 0 1 300px; width: 44%; max-width: 300px; min-width: 200px; min-height: 0; overflow: auto; border-left: 1px solid #dce2e8; background: #fff; padding: 0 13px 14px; font-size: 13px; }
+.cadcraft-syntax-panel [hidden], .cadcraft-syntax-panel[hidden], .cadcraft-syntax-overlay[hidden] { display: none; }
+.cadcraft-syntax-header { position: sticky; z-index: 2; top: 0; display: flex; align-items: center; justify-content: space-between; padding: 10px 0 8px; border-bottom: 1px solid #e3e8ee; background: #fff; }
+.cadcraft-syntax-header h2 { margin: 0; font-size: 16px; }
+.cadcraft-syntax-form, .cadcraft-syntax-fields, .cadcraft-syntax-result { display: grid; gap: 8px; }
+.cadcraft-syntax-form { padding-top: 10px; }
+.cadcraft-syntax-method { display: grid; gap: 4px; }
+.cadcraft-syntax-method-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cadcraft-syntax-panel .cadcraft-syntax-help-toggle { min-height: 23px; padding: 1px 7px; border-radius: 4px; color: #125c80; }
+.cadcraft-syntax-help-toggle[aria-expanded="true"] { background: #e9f3f9; border-color: #8fb4c8; }
+.cadcraft-syntax-guide { display: grid; gap: 5px; padding: 7px; border: 1px solid #cddde7; border-radius: 7px; background: #f4f8fb; }
+.cadcraft-syntax-guide details { background: #fff; }
+.cadcraft-syntax-guide-body { display: grid; gap: 6px; }
+.cadcraft-syntax-guide-body p { margin: 0; color: #33485c; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.cadcraft-syntax-panel .cadcraft-syntax-guide-prompt { min-height: 76px; background: #f7f9fa; font-size: 12px; line-height: 1.45; field-sizing: content; }
+.cadcraft-syntax-guide-copy { display: grid; grid-template-columns: max-content 1fr; align-items: center; gap: 6px; }
+.cadcraft-syntax-panel .cadcraft-syntax-guide-copy p { color: #125c80; }
+.cadcraft-syntax-panel button:focus-visible { outline: 2px solid #125c80; outline-offset: 1px; }
+.cadcraft-syntax-form small, .cadcraft-syntax-diagnostics p { color: #475569; line-height: 1.45; }
+.cadcraft-syntax-panel label { display: grid; gap: 4px; min-width: 0; font-weight: 600; }
+.cadcraft-syntax-panel :is(input:not([type="checkbox"]), select, textarea) { box-sizing: border-box; width: 100%; min-width: 0; border: 1px solid #bdc7d1; border-radius: 6px; padding: 5px 7px; background: #fff; color: inherit; font: inherit; font-weight: 400; }
+.cadcraft-syntax-panel textarea { resize: vertical; }
+.cadcraft-syntax-panel :is(input, select, textarea, summary):focus-visible { outline: 2px solid #125c80; outline-offset: 1px; }
+.cadcraft-syntax-panel details { border: 1px solid #e3e8ee; border-radius: 6px; padding: 6px 8px; }
+.cadcraft-syntax-panel details summary { cursor: pointer; font-weight: 600; }
+.cadcraft-syntax-panel details[open] > div { margin-top: 8px; }
+.cadcraft-syntax-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.cadcraft-syntax-panel .mini-button { font-size: 12px; }
+.cadcraft-syntax-status { margin: 10px 0; color: #415468; line-height: 1.45; overflow-wrap: anywhere; }
+.cadcraft-syntax-status:empty { display: none; }
+.cadcraft-syntax-status[data-error="true"] { color: #9d2e26; }
+.cadcraft-syntax-result { border-top: 1px solid #dce2e8; padding-top: 10px; }
+.cadcraft-syntax-result-selects { display: flex; flex-wrap: wrap; gap: 6px; }
+.cadcraft-syntax-result-selects label { flex: 1 1 90px; }
+.cadcraft-syntax-panel .cadcraft-syntax-check { display: flex; align-items: center; gap: 5px; font-weight: 400; }
+.cadcraft-syntax-legend { display: grid; grid-template-columns: 1fr 1fr; row-gap: 3px; font-variant-numeric: tabular-nums; font-size: 11px; }
+#cadcraft-syntax-colorscale { grid-column: span 2; height: 8px; border-radius: 4px; }
+#cadcraft-syntax-legend-max { text-align: right; }
+.cadcraft-syntax-ranking { display: grid; gap: 4px; }
+.cadcraft-syntax-measures { display: grid; grid-template-columns: 1fr auto; gap: 6px; margin: 0; padding: 8px; border: 1px solid #e3e8ee; border-radius: 6px; }
+.cadcraft-syntax-measures :is(dd, dt) { margin: 0; overflow-wrap: anywhere; }
+.cadcraft-syntax-measures dd { text-align: right; font-variant-numeric: tabular-nums; }
+.cadcraft-syntax-diagnostics { display: grid; gap: 6px; padding: 8px; border: 1px solid #e3e8ee; border-radius: 6px; }
+.cadcraft-syntax-diagnostics p { margin: 0; overflow-wrap: anywhere; }
+.cadcraft-syntax-diagnostics p span { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.cadcraft-syntax-diagnostics p i { width: 8px; height: 8px; border: 1px solid #64748b; border-radius: 50%; }
+
+.cadcraft-parking-trigger[aria-expanded="true"], .cadcraft-parking-primary { background: #155a53; border-color: #155a53; color: #fff; }
+.cadcraft-parking-trigger[aria-expanded="true"]:hover, .cadcraft-parking-primary:hover { background: #104940; color: #fff; }
+.cadcraft-parking-overlay { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.cadcraft-parking-gate-canvas { position: absolute; z-index: 3; inset: 0; width: 100%; height: 100%; cursor: none; touch-action: none; }
+.cadcraft-parking-gate-canvas:focus { outline: none; }
+.cadcraft-parking-gate-notice { position: absolute; z-index: 4; inset: 10px 12px auto; margin-inline: auto; width: max-content; max-width: calc(100% - 24px); box-sizing: border-box; display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 7px 12px; padding: 6px 8px 6px 13px; border-radius: 7px; background: #18302e; color: #eefbf6; box-shadow: 0 3px 12px #0004; font-size: 12px; }
+.cadcraft-parking-gate-notice .mini-button { color: #123a33; background: #dcefe7; border-color: #dcefe7; }
+.cadcraft-parking-gate-canvas[hidden], .cadcraft-parking-gate-notice[hidden] { display: none; }
+.cadcraft-parking-gate-fields { display: grid; gap: 7px; padding: 8px; border: 1px solid #d8e7e1; border-radius: 6px; background: #f7fbf9; }
+.cadcraft-parking-panel { flex: 0 1 322px; width: 46%; max-width: 342px; min-width: 218px; min-height: 0; overflow: auto; border-left: 1px solid #dce2e8; padding: 0 12px 14px; background: #fff; font-size: 13px; }
+.cadcraft-parking-panel [hidden], .cadcraft-parking-panel[hidden], .cadcraft-parking-overlay[hidden] { display: none; }
+.cadcraft-parking-header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid #e3e8ee; background: #fff; }
+.cadcraft-parking-header h2 { margin: 0; font-size: 16px; }
+.cadcraft-parking-form, .cadcraft-parking-fields, .cadcraft-parking-result { display: grid; gap: 8px; }
+.cadcraft-parking-form { padding-top: 10px; }
+.cadcraft-parking-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.cadcraft-parking-panel label { display: grid; align-content: start; gap: 3px; min-width: 0; font-weight: 600; }
+.cadcraft-parking-panel :is(input:not([type="checkbox"]), select, textarea) { box-sizing: border-box; width: 100%; min-width: 0; padding: 5px 6px; border: 1px solid #bdc7d1; border-radius: 5px; background: #fff; color: #26313d; font: inherit; font-weight: 400; }
+.cadcraft-parking-panel textarea { resize: vertical; }
+.cadcraft-parking-panel :is(input, select, textarea, summary, button, a):focus-visible { outline: 2px solid #155a53; outline-offset: 2px; }
+.cadcraft-parking-panel details { min-width: 0; border: 1px solid #e1e7e6; border-radius: 6px; padding: 6px 7px; }
+.cadcraft-parking-panel summary { cursor: pointer; font-weight: 600; }
+.cadcraft-parking-panel details[open] > :not(summary) { margin-top: 8px; }
+.cadcraft-parking-panel small { color: #53616c; line-height: 1.45; }
+.cadcraft-parking-panel .cadcraft-parking-check { display: flex; align-items: center; font-weight: 400; }
+.cadcraft-parking-vehicles { min-width: 0; padding: 6px 0 0; margin: 0; border: 0; }
+.cadcraft-parking-vehicles legend { padding: 0; font-weight: 600; }
+.cadcraft-parking-reload { justify-self: start; }
+.cadcraft-parking-actions, .cadcraft-parking-progress { display: flex; align-items: start; flex-wrap: wrap; gap: 6px; }
+.cadcraft-parking-progress:not(:empty) { margin: 8px 0; }
+.cadcraft-parking-progress:has(p:empty):has(button[hidden]) { margin: 0; }
+.cadcraft-parking-progress p { flex: 1 1 110px; margin: 0; color: #405261; overflow-wrap: anywhere; }
+.cadcraft-parking-progress p:empty { display: none; }
+.cadcraft-parking-progress p[data-error="true"] { color: #9d2e26; }
+.cadcraft-parking-result { padding-top: 8px; border-top: 1px solid #dce2e8; }
+.cadcraft-parking-recommendation { margin: 0; font-weight: 600; color: #155a53; }
+.cadcraft-parking-recommendation:empty, .cadcraft-parking-metrics:empty, .cadcraft-parking-compare:empty, .cadcraft-parking-legend:empty, .cadcraft-parking-diagnostics:empty { display: none; }
+.cadcraft-parking-compare { display: grid; gap: 5px; }
+.cadcraft-parking-choice { display: flex; flex-wrap: wrap; text-align: left; gap: 3px 9px; padding: 5px 7px; border: 1px solid #d5e1de; border-radius: 5px; background: #f6f8f7; color: #26313d; font: inherit; cursor: pointer; }
+.cadcraft-parking-choice[aria-pressed="true"] { border-color: #226a59; background: #e3f2ed; }
+.cadcraft-parking-choice:disabled { cursor: default; }
+.cadcraft-parking-choice strong { margin-inline-end: auto; }
+.cadcraft-parking-metrics { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 7px; margin: 0; padding: 7px; border: 1px solid #e1e7e6; border-radius: 6px; }
+.cadcraft-parking-metrics :is(dt, dd) { margin: 0; overflow-wrap: anywhere; }
+.cadcraft-parking-metrics dd { text-align: right; font-variant-numeric: tabular-nums; }
+.cadcraft-parking-legend { display: flex; flex-wrap: wrap; gap: 3px 8px; padding: 0; margin: 0; list-style: none; }
+.cadcraft-parking-legend li { display: inline-flex; gap: 4px; align-items: center; font-size: 11px; }
+.cadcraft-parking-legend i { width: 8px; height: 8px; border-radius: 2px; background: var(--parking-swatch, #94a3b8); box-shadow: 0 0 0 1px #26313d36; }
+.cadcraft-parking-diagnostics, #cadcraft-parking-sources { margin: 0; padding-inline-start: 17px; line-height: 1.5; overflow-wrap: anywhere; }
+.cadcraft-parking-diagnostics li + li { margin-top: 4px; }
+.cadcraft-parking-diagnostics { color: #5a4d3c; }
+#cadcraft-parking-sources a { color: #155a53; }
+
+@media (max-width: 900px) {
+  #content.cadcraft-active { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(160px, .75fr) minmax(230px, 1fr); overflow: auto; }
+  .cadcraft-active .home-center { display: none; }
+  .cadcraft-view:not(.hidden) { border-left: 0; border-top: 1px solid #dce2e8; }
+}
+
+@media (max-width: 560px) {
+  .cadcraft-work-area:has(:is(.cadcraft-syntax-panel, .cadcraft-parking-panel):not([hidden])) { flex-direction: column; overflow: auto; }
+  .cadcraft-work-area:has(:is(.cadcraft-syntax-panel, .cadcraft-parking-panel):not([hidden])) .cadcraft-stage { flex: 1 0 230px; }
+  :is(.cadcraft-syntax-panel, .cadcraft-parking-panel) { flex: 0 0 auto; width: auto; max-width: none; min-width: 0; overflow: visible; border-top: 1px solid #dce2e8; border-left: 0; }
+}

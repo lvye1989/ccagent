@@ -54,7 +54,7 @@ export async function browseWorkspaceFiles(workspace: string, relative: string, 
       if (!inside(root, canonical) || !allowed(path.relative(root, canonical))) return null;
       const info = await stat(canonical);
       if (!info.isFile() && !info.isDirectory()) return null;
-      return { path: relativePath, name: entry.name, directory: info.isDirectory(), size: info.size, updatedAt: info.mtime.toISOString(), ...describeFile(entry.name) };
+      return { path: relativePath, absolutePath: path.join(root, relativePath), name: entry.name, directory: info.isDirectory(), size: info.size, updatedAt: info.mtime.toISOString(), ...describeFile(entry.name) };
     } catch { return null; }
   }));
   return { workspace, path: folder.relative, parent: folder.relative ? path.posix.dirname(folder.relative) === "." ? "" : path.posix.dirname(folder.relative) : null, entries: files.filter(Boolean), total: entries.length, nextOffset: offset + 250 < entries.length ? offset + 250 : null };

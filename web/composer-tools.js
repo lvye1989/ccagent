@@ -141,7 +141,7 @@ function hasDraggedFiles(transfer) {
   return transfer && (Array.from(transfer.types ?? []).includes("Files") || Array.from(transfer.items ?? []).some((item) => item.kind === "file"));
 }
 
-export function createComposerTools({ api, toast, getWorkspace, getInput, files, chooseWorkspace, navigate }) {
+export function createComposerTools({ api, toast, getWorkspace, getInput, files, chooseWorkspace, navigate, canSend, canUseVoice }) {
   const $ = (id) => document.getElementById(id);
   const menu = document.createElement("div");
   menu.id = "composer-tools";
@@ -192,8 +192,8 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
     const input = $(id), prefix = id === "home-input" ? "home" : "thread";
     const draft = drafts.get(id), content = Boolean(input.value.trim() || draft.files.length || draft.uploading);
     $(`${prefix}-send`).classList.toggle("hidden", !content || input.disabled);
-    $(`${prefix}-send`).disabled = input.disabled || draft.uploading > 0;
-    $(`${prefix}-voice`).classList.toggle("hidden", content || input.disabled);
+    $(`${prefix}-send`).disabled = input.disabled || draft.uploading > 0 || !canSend(id);
+    $(`${prefix}-voice`).classList.toggle("hidden", content || input.disabled || !canUseVoice());
     editors.get(id).refreshCompletion();
     resizeInput(id);
   }
@@ -338,7 +338,7 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
   async function addFiles(selected, id) {
     if (!selected.length) return;
     const current = getWorkspace(), version = generation, draft = drafts.get(id);
-    const isCurrent = () => version === generation && current === getWorkspace();
+    const isCurrent = () => version === generation && current === getWorkspace() && draft === drafts.get(id);
     draft.uploading += selected.length; render(id);
     for (const file of selected) {
       try {
@@ -351,7 +351,7 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
         const result = await api("/api/files/upload", { method: "POST", body: JSON.stringify({ workspace: current, name: file.name, base64: btoa(binary) }) });
         if (isCurrent()) reference(result, id);
       } catch (error) { if (isCurrent()) toast(`添加文件失败：${error.message}`); }
-      finally { if (version === generation) { draft.uploading--; render(id); } }
+      finally { if (isCurrent()) { draft.uploading--; render(id); } }
     }
   }
   upload.addEventListener("change", () => {
@@ -376,18 +376,31 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
   window.addEventListener("resize", () => close());
   return {
     reference, close, sync: () => { for (const id of drafts.keys()) syncInput(id); },
+    getDraft(id) {
+      const { files, search } = drafts.get(id);
+      return { files: [...files], search };
+    },
+    setDraft(id, draft) {
+      drafts.set(id, { files: draft?.files || [], search: Boolean(draft?.search), uploading: 0 });
+      render(id);
+    },
     prepare: (text, id) => {
       const draft = drafts.get(id);
       if (draft.uploading) { toast("请等待附件添加完成后发送。"); return null; }
       if (!text && !draft.files.length) return null;
-      const references = draft.files.map((file) => `- ${file.format === "image" ? "@" : ""}${JSON.stringify(file.path)} (${file.size ?? 0} 字节)`);
-      const office = draft.files.filter((file) => file.format === "office" && (file.content || file.sheets)).map((file) => {
+      const submittedFiles = [...draft.files], submittedSearch = draft.search;
+      const references = submittedFiles.map((file) => `- ${file.format === "image" ? "@" : ""}${JSON.stringify(file.path)} (${file.size ?? 0} 字节)`);
+      const office = submittedFiles.filter((file) => file.format === "office" && (file.content || file.sheets)).map((file) => {
         const content = file.content || file.sheets.map((sheet) => `${sheet.name}\n${sheet.rows.map((row) => row.join("\t")).join("\n")}`).join("\n\n");
         return `${officeExcerptHeader(file.path)}\n${content.slice(0, 12000)}${content.length > 12000 ? "\n（摘录已截断）" : ""}\n${OFFICE_EXCERPT_END}`;
       });
-      return `${text}${references.length ? `\n\n${FILE_REFERENCES_START}\n${references.join("\n")}\n${FILE_REFERENCES_END}` : ""}${office.length ? `\n\n${office.join("\n\n")}` : ""}${draft.search ? `\n\n${SEARCH_REQUEST}` : ""}`.trim();
+      const input = `${text}${references.length ? `\n\n${FILE_REFERENCES_START}\n${references.join("\n")}\n${FILE_REFERENCES_END}` : ""}${office.length ? `\n\n${office.join("\n\n")}` : ""}${submittedSearch ? `\n\n${SEARCH_REQUEST}` : ""}`.trim();
+      return { input, consume() {
+        draft.files = draft.files.filter(file => !submittedFiles.includes(file));
+        if (submittedSearch) draft.search = false;
+        render(id);
+      } };
     },
-    clear: (id) => { const draft = drafts.get(id); draft.files = []; draft.search = false; render(id); },
     move: (from, to) => {
       const source = drafts.get(from), target = drafts.get(to);
       for (const file of source.files) if (!target.files.some((item) => item.path === file.path)) target.files.push(file);

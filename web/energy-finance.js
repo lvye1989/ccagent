@@ -1,4 +1,5 @@
 const numberFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4 });
+const moneyFormat = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function node(tag, className, label) {
   const element = document.createElement(tag);
@@ -7,8 +8,9 @@ function node(tag, className, label) {
   return element;
 }
 
-function text(value) {
-  return typeof value === "number" && Number.isFinite(value) ? numberFormat.format(value) : value == null || value === "" ? "—" : String(value);
+function text(value, unit = "") {
+  const format = /^元(?:\/|$)/u.test(unit) ? moneyFormat : numberFormat;
+  return typeof value === "number" && Number.isFinite(value) ? format.format(value) : value == null || value === "" ? "—" : String(value);
 }
 
 function button(label, action) {
@@ -130,7 +132,8 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
       section.columns.forEach((_, index) => {
         const value = row.values[index];
         const cell = item.insertCell();
-        cell.textContent = text(value);
+        const unit = row.unit || (/（元）$/u.test(section.columns[index]) ? "元" : "");
+        cell.textContent = text(value, unit);
         if (typeof value === "number" && value < 0) cell.classList.add("energy-finance-negative");
       });
     }
@@ -173,7 +176,7 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
     }
     summary.replaceChildren(...current.metrics.map(metric => {
       const card = node("div", "energy-finance-metric");
-      const result = node("strong", "", text(metric.value));
+      const result = node("strong", "", text(metric.value, metric.unit));
       if (metric.value != null && metric.unit) result.append(node("span", "", metric.unit));
       card.append(node("span", "", metric.label), result);
       return card;

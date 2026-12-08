@@ -44,6 +44,9 @@ const api = async (route, options) => {
     if (sketchupReply instanceof Error) throw sketchupReply;
     return structuredClone(sketchupReply);
   }
+  if (route === "/api/apps/qgis/test") {
+    return { ok: true, qgisConnected: true, version: "3.44.16-Solothurn", message: "已读取 QGIS Desktop 的程序版本。" };
+  }
   if (route === "/api/apps/ssh-node/test") {
     if (delaySshNodeTest) await new Promise((resolve) => { releaseSshNodeTest = resolve; });
     return structuredClone(sshNodeReply);
@@ -64,7 +67,7 @@ try {
   await pluginUI.open("plugins");
   assert.equal(document.querySelectorAll(".app-card").length, COMMON_APPS.length);
   assert.equal(document.querySelectorAll(".app-card img[src^='data:image/svg+xml,']").length, COMMON_APPS.length);
-  for (const id of ["canva", "figma", "autocad"]) assert.ok(document.querySelector(`[data-app-id="${id}"] img[src^='data:image/svg+xml,']`), `${id} has a locally bundled icon`);
+  for (const id of ["canva", "figma", "autocad", "qgis"]) assert.ok(document.querySelector(`[data-app-id="${id}"] img[src^='data:image/svg+xml,']`), `${id} has a locally bundled icon`);
   document.querySelector('[data-app-id="github"]').click();
   assert.equal(document.activeElement, $("plugin-dialog-close"));
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, cancelable: true }));
@@ -466,6 +469,22 @@ try {
   assert.ok(!$("plugin-dialog-body").textContent.includes("Photoshop"));
   clickAction("确认卸载"); await flush();
   assert.ok(!$("installed-sidebar-list").textContent.includes("AutoCAD"));
+
+  document.querySelector('[data-app-id="qgis"]').click();
+  const qgisPort = document.querySelector('input[name="port"]');
+  assert.equal(qgisPort.value, "9876");
+  assert.equal(document.querySelector('input[name="token"]').type, "password");
+  qgisPort.value = "65536"; clickAction("添加并连接"); await flush();
+  assert.ok(!calls.some(call => call.route === "/api/apps/action" && call.body.id === "qgis"));
+  qgisPort.value = "19876"; clickAction("添加并连接"); await flush();
+  assert.deepEqual(calls.find(call => call.route === "/api/apps/action" && call.body.id === "qgis").body,
+    { id: "qgis", op: "install", credentials: { port: "19876", token: "", mcpExecutable: "" } });
+  assert.ok(document.querySelector('[data-qgis-test="connection"]').disabled);
+  clickAction("重新检测"); await flush();
+  document.querySelector('[data-qgis-test="connection"]').click(); await flush();
+  assert.match($("plugin-dialog-body").textContent, /QGIS 3\.44\.16-Solothurn/);
+  clickAction("卸载"); clickAction("确认卸载"); await flush();
+  assert.ok(!$("installed-sidebar-list").textContent.includes("QGIS"));
 
   const canvaApp = apps.find((app) => app.id === "canva");
   Object.assign(canvaApp, { url: "javascript:alert(1)", help: "https://user:secret@unsafe.example/", note: "<img src=x onerror=alert(1)>" });

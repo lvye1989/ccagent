@@ -1,6 +1,7 @@
 // Brand glyphs from Simple Icons (CC0), plus locally drawn application tiles.
 // Bundled locally; no third-party image requests.
 const icons = {
+  qgis: `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#244c3e"/><path d="m6 10 7-3 6 3 7-3v15l-7 3-6-3-7 3zM13 7v15m6-12v15" fill="none" stroke="#f0f7db" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>')}`,
   obsidian: `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#24183c"/><path d="m17 4 7 7-2 8 3 6-8 3-8-4-2-8Z" fill="#9871ed"/><path d="m17 4 1 9-5 7-4 4-2-8Z" fill="#b49bff"/><path d="m18 13 4 6 3 6-8 3-4-8Z" fill="#6f45c5"/></svg>')}`,
   "ssh-node": `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#17263c"/><path d="M11 10l5 6-5 6m7 0h5" fill="none" stroke="#8de1d3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="8" cy="8" r="2" fill="#8de1d3"/><circle cx="24" cy="9" r="2" fill="#8de1d3"/></svg>')}`,
   "canva": `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="canva" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#00c4cc"/><stop offset="1" stop-color="#7d2ae8"/></linearGradient></defs><rect width="32" height="32" rx="16" fill="url(#canva)"/><text x="16" y="24" text-anchor="middle" font-family="Georgia, serif" font-size="25" font-style="italic" font-weight="bold" fill="#fff">C</text></svg>')}`,
@@ -25,14 +26,16 @@ export function appIcon(id, compact = false) {
  holder.setAttribute('aria-hidden', 'true'); holder.append(image); return holder;
 }
 
-export function folderIcon() {
+export function folderIcon(open = false) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("class", "folder-icon");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("focusable", "false");
   const path = document.createElementNS(svg.namespaceURI, "path");
-  path.setAttribute("d", "M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zM3 8h18");
+  path.setAttribute("d", open
+    ? "M3 19V6a2 2 0 0 1 2-2h5l2 3h6a2 2 0 0 1 2 2v1M3 19l4-9h15l-3.4 8.7A2 2 0 0 1 16.7 20H5a2 2 0 0 1-2-1z"
+    : "M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zM3 8h18");
   svg.append(path);
   return svg;
 }

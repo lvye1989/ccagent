@@ -1,6 +1,6 @@
 import { folderIcon } from "./app-icons.js";
 
-export function createWorkspaceFiles({ api, toast, getWorkspace, reference }) {
+export function createWorkspaceFiles({ api, toast, getWorkspace, reference, openCadDrawing }) {
   const $ = (id) => document.getElementById(id);
   const body = document.createElement("div");
   body.className = "workbench-body";
@@ -47,6 +47,72 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference }) {
   const fileUrl = (action, file) => `/api/files/${action}?workspace=${encodeURIComponent(workspace)}&path=${encodeURIComponent(file)}`;
   const element = (tag, className, text) => { const node = document.createElement(tag); node.className = className; if (text !== undefined) node.textContent = text; return node; };
   const formatSize = (size) => size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KB` : `${(size / 1024 / 1024).toFixed(1)} MB`;
+  const menu = element("div", "files-context-menu");
+  menu.id = "files-context-menu";
+  menu.hidden = true;
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "文件路径操作");
+  document.body.append(menu);
+  let menuTarget = null;
+  for (const [key, label] of [["absolutePath", "绝对路径"], ["path", "相对路径"]]) {
+    const item = element("button", "", `复制${label}`);
+    item.type = "button";
+    item.tabIndex = -1;
+    item.dataset.pathKind = key;
+    item.setAttribute("role", "menuitem");
+    item.addEventListener("click", async () => {
+      const path = menuTarget?.file[key];
+      if (!path) return;
+      closeMenu(true);
+      try {
+        await window.navigator.clipboard.writeText(path);
+        toast(`${label}已复制`);
+      } catch { toast("复制失败，请检查浏览器剪贴板权限"); }
+    });
+    menu.append(item);
+  }
+
+  function closeMenu(restoreFocus = false) {
+    if (!menuTarget) return;
+    const { row } = menuTarget;
+    menuTarget = null;
+    menu.hidden = true;
+    row.setAttribute("aria-expanded", "false");
+    if (restoreFocus && row.isConnected) row.focus({ preventScroll: true });
+  }
+
+  function openMenu(row, file, event) {
+    event.preventDefault();
+    closeMenu();
+    menuTarget = { row, file };
+    row.setAttribute("aria-expanded", "true");
+    const items = Array.from(menu.querySelectorAll("button"));
+    for (const item of items) item.disabled = !file[item.dataset.pathKind];
+    menu.hidden = false;
+    const anchor = row.getBoundingClientRect();
+    const x = event.type === "contextmenu" && event.clientX ? event.clientX : anchor.left;
+    const y = event.type === "contextmenu" && event.clientY ? event.clientY : anchor.bottom;
+    menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - menu.offsetWidth - 4))}px`;
+    menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - menu.offsetHeight - 4))}px`;
+    items.find(item => !item.disabled)?.focus({ preventScroll: true });
+  }
+
+  menu.addEventListener("keydown", event => {
+    if (event.key === "Tab" || event.key === "Escape") {
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); }
+      closeMenu(true);
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const items = Array.from(menu.querySelectorAll("button:not(:disabled)"));
+    const current = items.indexOf(event.target);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+      : (items.length + current + (event.key === "ArrowDown" ? 1 : -1)) % items.length;
+    items[next]?.focus({ preventScroll: true });
+  });
+  document.addEventListener("pointerdown", event => { if (!menu.contains(event.target)) closeMenu(); });
+  $("files-list").addEventListener("scroll", () => closeMenu());
 
   function widthBounds() {
     const available = Math.max(1, Math.floor(body.getBoundingClientRect().width || window.innerWidth));
@@ -84,7 +150,7 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference }) {
 
   function sync() {
     const visible = opened && ["tasks", "thread"].includes(view);
-    if (!visible) finishResize();
+    if (!visible) { finishResize(); closeMenu(); }
     panel.classList.toggle("hidden", !visible);
     body.classList.toggle("files-open", visible);
     toggle.classList.toggle("hidden", !["tasks", "thread"].includes(view));
@@ -107,6 +173,7 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference }) {
     if (!workspace) return;
     const id = ++request, current = workspace;
     if (!offset) {
+      closeMenu();
       $("files-list").replaceChildren();
       $("files-status").textContent = "正在读取文件…";
     }
@@ -122,12 +189,19 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference }) {
         row.type = "button";
         row.title = file.path;
         row.dataset.path = file.path;
+        row.setAttribute("aria-haspopup", "menu");
+        row.setAttribute("aria-expanded", "false");
+        row.setAttribute("aria-controls", menu.id);
         const icon = element("span", `files-icon ${file.directory ? "folder" : file.format}`);
         icon.append(folderIcon());
         const name = element("span", "files-name", file.name);
         const meta = element("small", "files-meta", file.directory ? "文件夹" : formatSize(file.size));
         row.append(icon, name, meta);
         row.addEventListener("click", () => { if (file.directory) { $("files-query").value = ""; void browse(file.path); } else void preview(file.path); });
+        row.addEventListener("contextmenu", event => openMenu(row, file, event));
+        row.addEventListener("keydown", event => {
+          if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) openMenu(row, file, event);
+        });
         $("files-list").append(row);
       }
       if (nextOffset !== null) {
@@ -155,6 +229,15 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference }) {
       const add = element("button", "", "引用到对话"); add.type = "button";
       add.addEventListener("click", () => reference(file));
       const download = element("a", "", "下载原文件"); download.href = fileUrl("download", file.path); download.download = file.name;
+      const drawing = openCadDrawing && /\.(?:dxf|dwg)$/i.test(file.path);
+      if (drawing) {
+        const open = element("button", "", "在 CAD 中打开");
+        open.type = "button";
+        open.title = "在 CAD 中打开 " + file.name;
+        open.dataset.cadDrawing = file.path;
+        open.addEventListener("click", () => void openCadDrawing(file.path, open, current));
+        actions.append(open);
+      }
       actions.append(add, download);
       pane.append(heading, meta, actions);
       if (file.note) pane.append(element("p", "files-note", file.note));
@@ -172,7 +255,7 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference }) {
           scroll.append(table); pane.append(scroll);
         }
       } else if (typeof file.content === "string") pane.append(element("pre", "files-text", file.content || "（空文件）"));
-      else pane.append(element("p", "files-empty", "此格式暂不支持内嵌预览，可下载原文件查看，也可引用到对话处理。"));
+      else if (!drawing) pane.append(element("p", "files-empty", "此格式暂不支持内嵌预览，可下载原文件查看，也可引用到对话处理。"));
       if (file.truncated) pane.append(element("p", "files-note", "预览已截断，下载可查看完整内容。"));
     } catch (error) {
       if (id !== previewRequest || current !== workspace) return;
@@ -185,6 +268,7 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference }) {
   async function workspaceChanged(next, forceOpen = false) {
     if (next !== workspace) {
       finishResize();
+      closeMenu();
       workspace = next; directory = ""; selected = null; request++; previewRequest++;
       $("files-query").value = "";
       $("files-list").replaceChildren();
@@ -226,13 +310,13 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference }) {
     if (width === null || !bounds.adjustable) return;
     event.preventDefault(); applyWidth(width); rememberWidth();
   });
-  const resize = () => { finishResize(); applyWidth(); };
-  const cancelDrag = () => finishResize();
+  const resize = () => { finishResize(); closeMenu(); applyWidth(); };
+  const cancelPointerActions = () => { finishResize(); closeMenu(); };
   window.addEventListener("resize", resize);
-  window.addEventListener("blur", cancelDrag);
-  window.addEventListener("pagehide", cancelDrag);
-  window.addEventListener("ccagent:account-changing", cancelDrag);
-  document.addEventListener("visibilitychange", () => { if (document.hidden) finishResize(); });
+  window.addEventListener("blur", cancelPointerActions);
+  window.addEventListener("pagehide", cancelPointerActions);
+  window.addEventListener("ccagent:account-changing", cancelPointerActions);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) cancelPointerActions(); });
   if (typeof window.ResizeObserver === "function") new window.ResizeObserver(resize).observe(body);
   applyWidth();
   return { open: show, close, refresh: () => browse(), workspaceChanged, setView: (next) => { view = next; sync(); }, openPath: async (file) => { if (getWorkspace() !== workspace) await workspaceChanged(getWorkspace()); opened = true; sync(); await preview(file); } };

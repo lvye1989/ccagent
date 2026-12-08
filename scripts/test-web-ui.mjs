@@ -15,6 +15,7 @@ globalThis.setInterval = () => 0;
 globalThis.EventSource = class { constructor(url) { this.url = url; this.closed = false; globalThis.lastEventSource = this; } close() { this.closed = true; } };
 const calls = [], models = [
   { id: "fixture", label: "Fixture", model: "fixture", available: true },
+  { id: "fixture-switch", label: "Fixture Switch", model: "fixture-switch", available: true },
   { id: "ccagent:qwen-vision", label: "Qwen vision tool", model: "qwen-vision", available: true, mainModelSelectable: false },
   { id: "ccagent:backup", label: "Official backup", model: "backup", available: true, mainModelSelectable: false },
 ];
@@ -40,6 +41,7 @@ const storedAttachmentTrailer = [
 ].join("\n");
 let sessionMode = "default", failUpload = false, failSubmit = false, effortLevel = "", useCreationSnapshot = true;
 let pendingModeSave;
+let pendingPrompt;
 let recoveredSessionSnapshot = null;
 let expiredApprovalId;
 let failSessionSnapshotReads = 0;
@@ -67,6 +69,7 @@ const files = [
 let officialConfigured = false, selectedOfficialRoles = {}, officialFallback = false, officialAuxiliaryEnabled = false, officialDefaultModel = '';
 const envFiles = [String.raw`C:\fixture-account\.env`, String.raw`C:\offline-project\.env`];
 const envMain = { id: "local-env-main", label: "本机 .env · Fixture", model: "fixture-env", available: true, managedByEnvironment: true };
+const envDeepSeek = { id: "env:deepseek", label: "DeepSeek · deepseek-flash", model: "deepseek-flash", available: true };
 const envServiceRows = [
   ["main", "任务主模型", "openai-chat", ["CCAGENT_MAIN_MODEL", "CCAGENT_MAIN_PROTOCOL", "CCAGENT_MAIN_API_KEY"]],
   ["image", "读图", "Qwen", ["QWEN_MODEL"]],
@@ -103,6 +106,7 @@ globalThis.fetch = async (route, options = {}) => {
   calls.push({ route, payload, headers: options.headers });
   let data;
   if (route === "/api/bootstrap") data = { sessions: recentSessions, workspace: "C:\\offline-project", version: "test", model: "fixture", defaultMode: "plan" };
+  else if (route === "/api/workspaces/chats") data = { projects: [{ workspace: "C:\\offline-project", chats: recentSessions }] };
   else if (route === `/api/memory/sessions/${removableSessionId}` && payload?.action === "delete") {
     assert.equal(payload.workspace, "C:\\offline-project");
     recentSessions = recentSessions.filter((item) => item.sessionId !== removableSessionId);
@@ -120,10 +124,12 @@ globalThis.fetch = async (route, options = {}) => {
     sessionMode = payload.mode;
     data = { mode: sessionMode };
   }
+  else if (route === `/api/sessions/${sessionId}/model`) data = { model: payload.model, appliesOnNextRequest: true };
   else if (route === `/api/sessions/${sessionId}/messages`) {
     if (failSubmit) throw new Error("Fixture submit failure");
     if (payload?.resumeTurnId === "already-resumed") return { status: 409, ok: false, json: async () => ({ code: "STALE_RESUME", error: "任务状态已更新" }) };
-    data = { accepted: true };
+    if (pendingPrompt) await pendingPrompt;
+    data = { accepted: true, steering: payload?.steering === true };
   }
   else if (route === `/api/sessions/${sessionId}/respond`) {
     if (payload.id === expiredApprovalId) return { status: 409, ok: false, json: async () => ({ code: "APPROVAL_EXPIRED", error: "Web 服务已重启，上次工具审批已失效。请在原对话继续任务。" }) };
@@ -143,7 +149,7 @@ globalThis.fetch = async (route, options = {}) => {
   else if (route.startsWith("/api/visualization?")) data = { workspace: "C:\\offline-project", datasets: [] };
   else if (route.startsWith("/api/workspaces/browse")) data = { path: "C:\\offline-project", parent: null, breadcrumbs: [], folders: [], total: 0 };
   else if (route === "/api/changes") data = { files: [] };
-  else if (route === "/api/models") data = { defaultModel: envEnabled ? envMain.id : "ccagent:qwen-vision", localMode: envEnabled, localMain: envEnabled, models: envEnabled ? [envMain] : models };
+  else if (route === "/api/models") data = { defaultModel: envEnabled ? envMain.id : "ccagent:qwen-vision", localMode: envEnabled, localMain: envEnabled, models: envEnabled ? [envMain, envDeepSeek] : models };
   else if (route === "/api/customize/local-services") {
     if (payload?.op === "configure") {
       for (const [name, value] of Object.entries(payload.values)) {
@@ -225,7 +231,7 @@ function draftKey(input, key, options = {}) {
 function action(label) { return [...$("editor-actions").querySelectorAll("button")].find((b) => b.textContent === label); }
 try {
   for (const id of ["home-model", "thread-model-select"]) {
-    assert.deepEqual([...$(id).options].map(option => option.value), ["fixture"], "Only main models appear; auxiliary and backup profiles remain outside the chat picker");
+    assert.deepEqual([...$(id).options].map(option => option.value), ["fixture", "fixture-switch"], "Only main models appear; auxiliary and backup profiles remain outside the chat picker");
     assert.equal($(id).value, "fixture", "A stale auxiliary default must not become the next chat's main model");
   }
   for (const prefix of ["home", "thread"]) {
@@ -339,7 +345,12 @@ try {
     $(id).value = mode;
     $(id).dispatchEvent(new window.Event("change", { bubbles: true }));
   };
-  assert.equal($("thread-model-select").disabled, true, "Only permission changes become available during a running turn");
+  assert.equal($("thread-model-select").disabled, false, "The active chat can switch its model");
+  selectMode("thread-model-select", "fixture-switch");
+  await settle();
+  assert.equal($("thread-model-select").value, "fixture-switch");
+  assert.match($("toast").textContent, /Fixture Switch.*下次模型请求/);
+  emit({ type: "model", model: "fixture" });
   let rejectSave;
   pendingModeSave = new Promise((resolve, reject) => { rejectSave = reject; });
   selectMode("thread-mode-select", "plan");
@@ -350,12 +361,27 @@ try {
   selectMode("thread-mode-select", "full");
   await settle();
   assert.equal(sessionMode, "full");
-  assert.equal($("thread-input").disabled, true, "A permission update does not unlock, stop or resubmit the active turn");
-  assert($("thread-input-completion").hidden, "A busy composer offers no completion");
+  assert.equal($("thread-input").disabled, false, "Users can append prompts while permission mode updates");
   assert.equal(document.querySelectorAll(".turn-active").length, 1, "A team continuation without a user event still shows its real elapsed time");
   emit({ type: "execution_state", execution: { id: executionId, startedAt, completedAt: null, reason: null, tools: [] }, serverTime: new Date().toISOString() });
   emit({ type: "user", text: "展示真实执行状态" });
   assert.equal(document.querySelector(".turn-activity").previousElementSibling?.textContent, "展示真实执行状态", "An early execution snapshot keeps the header below the arriving user bubble");
+  let resolvePrompt;
+  pendingPrompt = new Promise(resolve => { resolvePrompt = resolve; });
+  const beforeSteering = calls.length;
+  setDraft($("thread-input"), "请一起核对原始数据");
+  assert.equal($("thread-send").getAttribute("aria-label"), "追加消息");
+  $("thread-form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  $("thread-form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  assert.deepEqual(calls.slice(beforeSteering).map(call => [call.route, call.payload]), [[`/api/sessions/${sessionId}/messages`, { text: "请一起核对原始数据", steering: true }]]);
+  assert.equal($("thread-send").disabled, true, "An unacknowledged send cannot be repeated");
+  setDraft($("thread-input"), "我正在键入下一条消息");
+  resolvePrompt(); await settle(); pendingPrompt = undefined;
+  assert.equal($("thread-input").value, "我正在键入下一条消息", "Acknowledging a prompt preserves later text");
+  setDraft($("thread-input"), "");
+  emit({ type: "user", text: "请一起核对原始数据", steering: true });
+  assert.equal(document.querySelector(".turn-activity").previousElementSibling?.textContent, "展示真实执行状态", "Appended prompts preserve the original execution header");
+  assert.equal([...$("timeline").querySelectorAll(".message.user")].at(-1).textContent, "请一起核对原始数据");
   assert.match(document.querySelector(".turn-elapsed").textContent, /已处理 2分/);
   emit({ type: "tool_start", id: "read-state", name: "Read", timestamp: startedAt });
   assert.match($("thread-status-label").textContent, /正在调用.*读取文件.*Read/);
@@ -412,6 +438,16 @@ try {
   emit({ type: "model_file", file: { ...modelFile, id: "55555555-5555-4555-8555-555555555555", openUrl: "javascript:alert(1)" } });
   assert.equal(document.querySelectorAll(".model-file-card").length, 1, "Only the current session's exact open route can be rendered");
   emit({ type: "turn_complete", reason: "completed" });
+  emit({ type: "steering_cancelled", prompts: ["中断前尚未处理的补充"] });
+  await click("#thread-steering-drafts");
+  assert.equal($("thread-input").value, "中断前尚未处理的补充");
+  $("thread-form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  assert.deepEqual(calls.findLast(call => call.route.endsWith("/messages")).payload, {
+    text: "中断前尚未处理的补充", restoredSteering: ["中断前尚未处理的补充"],
+  });
+  emit({ type: "steering_drafts", prompts: [] });
+  assert.equal($("thread-steering-drafts").hidden, true);
   console.log("Execution DOM: early-snapshot ordering, server-clock elapsed, current tools, reconnect deduplication, terminal tool state and frozen duration passed.");
   lastEventSource.onmessage({ data: JSON.stringify({ type: "model", model: "ccagent:fixture" }) });
   lastEventSource.onmessage({ data: JSON.stringify({ type: "turn_started" }) });
@@ -604,6 +640,14 @@ try {
   assert(!$("timeline").textContent.includes("过期连接不能写入"));
   assert(!$("interaction-overlay").classList.contains("hidden"));
   assert.match($("interaction-title").textContent, /Write/);
+  const beforeMinimize = calls.length;
+  await click("#interaction-return");
+  assert($("interaction-overlay").classList.contains("hidden"));
+  assert.equal($("thread-interaction").hidden, false);
+  assert.equal(document.activeElement, $("thread-input"));
+  await click("#thread-interaction");
+  assert(!$("interaction-overlay").classList.contains("hidden"));
+  assert.equal(calls.length, beforeMinimize, "Returning to chat preserves the pending approval");
   assert.equal($("interaction-mode-select").value, sessionMode, "A restored approval shows the authoritative session permission");
   const beforeApprovalChange = calls.length;
   const approvalMode = sessionMode === "plan" ? "default" : "plan";
@@ -660,7 +704,7 @@ try {
   const beforeApprovalReconnect = calls.length;
   emit({ type: "execution_state", execution: null, lastTurnReason: "approval_expired", resumableTurnId: "restart-detected-on-reconnect" });
   await settle();
-  assert.deepEqual(calls.slice(beforeApprovalReconnect).map(({ route }) => route), [`/api/sessions/${sessionId}`]);
+  assert.deepEqual(calls.slice(beforeApprovalReconnect).map(({ route }) => route).filter(route => route !== "/api/workspaces/chats"), [`/api/sessions/${sessionId}`]);
   assert($("interaction-overlay").classList.contains("hidden"));
   assert.equal($("thread-continue").hidden, false);
   assert.equal(location.href, originalUrl);
@@ -864,6 +908,19 @@ try {
   assert.equal($("thread-model-select").value, envMain.id, "The existing conversation follows the local source");
   assert.match($("settings-content").textContent, /图像生成云端/);
   assert.match($("settings-content").textContent, /本机 .env 优先，云端补充/);
+  await click("#new-task");
+  await click("#recent-list .recent-item");
+  emit({ type: "model", model: envMain.id });
+  const activeModelControl = $("thread-model-select");
+  assert([...activeModelControl.options].some(option => option.value === envDeepSeek.id && !option.disabled));
+  activeModelControl.value = envDeepSeek.id;
+  activeModelControl.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await settle();
+  document.dispatchEvent(new window.Event("ccagent:models-changed"));
+  await settle();
+  assert.equal(activeModelControl.value, envDeepSeek.id, "Catalog refresh keeps the chosen local alternate");
+  assert.equal($("home-model").value, envMain.id, "Choosing DeepSeek in a thread does not change the home default");
+  await click('[data-view="settings"]');
   await click('[data-setting="models"]');
   await click('[data-setting="local"]');
   const appliedLocal = localButton("已切换至本地");
@@ -1108,6 +1165,11 @@ try {
   // Use the real application and picker to keep two project tasks alive.
   const projectA = "C:\\offline-project", projectB = "D:\\并行项目 B";
   const projectBSession = "55555555-5555-4555-8555-555555555555";
+  const olderProjectBSession = "66666666-6666-4666-8666-666666666666";
+  const projectBChats = [
+    ...Array.from({ length: 5 }, (_, index) => ({ sessionId: `cached-b-${index}`, firstPrompt: `B saved chat ${index + 1}` })),
+    { sessionId: olderProjectBSession, firstPrompt: "B older chat" },
+  ];
   let currentProject = projectA, projectBBusy = false, slowChanges, releaseOldChanges, unavailableProject;
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (route, options = {}) => {
@@ -1118,7 +1180,8 @@ try {
       return { status: 409, ok: false, json: async () => ({ error: "Project is no longer available", code: "workspace_not_open" }) };
     }
     let data;
-    if (route === "/api/workspaces") data = { current: workspace, recent: [projectA, projectB], locations: [], nativePickerAvailable: false, activeWorkers: [{ workspace: projectA, busy: true, activeSessionId: sessionId }, { workspace: projectB, busy: projectBBusy, activeSessionId: projectBBusy ? projectBSession : null }] };
+    if (route === "/api/workspaces/chats") data = { projects: [{ workspace: projectA, chats: recentSessions }, { workspace: projectB, chats: [...(projectBBusy ? [{ sessionId: projectBSession, firstPrompt: "B project task" }] : []), ...projectBChats] }] };
+    else if (route === "/api/workspaces") data = { current: workspace, recent: [projectA, projectB], locations: [], nativePickerAvailable: false, activeWorkers: [{ workspace: projectA, busy: true, activeSessionId: sessionId }, { workspace: projectB, busy: projectBBusy, activeSessionId: projectBBusy ? projectBSession : null }] };
     else if (route.startsWith("/api/workspaces/browse")) data = { path: new URL(route, location.href).searchParams.get("path"), parent: null, breadcrumbs: [], folders: [], total: 0 };
     else if (route === "/api/workspaces/select") { currentProject = payload.path; data = { workspace: currentProject, activeSessionId: currentProject === projectA ? sessionId : projectBBusy ? projectBSession : null, preservedBackgroundTasks: true }; }
     else if (route === "/api/bootstrap") data = { workspace, sessions: workspace === projectA ? recentSessions : projectBBusy ? [{ sessionId: projectBSession, firstPrompt: "B project task" }] : [], version: "test", model: "fixture", defaultMode: "plan" };
@@ -1126,6 +1189,7 @@ try {
     else if (route === "/api/sessions" && workspace === projectB) data = { sessionId: projectBSession, snapshot: { sessionId: projectBSession, mode: "plan", model: "fixture", messages: [], team: "off", busy: false } };
     else if (route === `/api/sessions/${projectBSession}/messages`) { assert.equal(workspace, projectB); projectBBusy = true; data = { accepted: true }; }
     else if (route === `/api/sessions/${projectBSession}`) { assert.equal(workspace, projectB); data = { sessionId: projectBSession, mode: "plan", model: "fixture", messages: [], team: "off", busy: projectBBusy }; }
+    else if (route === `/api/sessions/${olderProjectBSession}`) { assert.equal(workspace, projectB); data = { sessionId: olderProjectBSession, mode: "plan", model: "fixture", messages: [{ role: "user", content: "Archive from project B" }], team: "off", busy: false }; }
     else return originalFetch(route, options);
     calls.push({ route, payload, headers: options.headers });
     return { ok: true, json: async () => data };
@@ -1171,14 +1235,35 @@ try {
   await switchProject(projectA);
   assert.equal(new URLSearchParams(location.search).get("session"), sessionId);
   assert.equal(new URLSearchParams(location.search).get("workspace"), projectA);
-  assert.equal($("thread-input").disabled, true, "Returning to A restores its still-running task");
+  assert.equal($("thread-input").placeholder, "追加问题或补充要求…", "Returning to A restores its still-running task");
   assert.equal($("thread-input").value, "A project draft", "Returning to A restores its own text draft");
   await switchProject(projectB);
   assert.equal(new URLSearchParams(location.search).get("session"), projectBSession);
-  assert.equal($("thread-input").disabled, true, "Returning to B restores its independent running task");
+  assert.equal($("thread-input").placeholder, "追加问题或补充要求…", "Returning to B restores its independent running task");
   assert.equal(calls.slice(beforeProjectSwitch).filter(call => call.route.endsWith("/interrupt")).length, 0, "Project switching never interrupts either root task");
   assert(calls.slice(beforeProjectSwitch).some(call => call.headers?.["x-ccagent-workspace"] === encodeURIComponent(projectB)), "Unicode project paths are encoded in request headers");
   console.log("Parallel projects DOM: independent submissions, running-task restoration, encoded request/SSE/URL binding, picker task status and stale response/event isolation passed.");
+
+  await switchProject(projectA);
+  const projectGroup = folder => [...$("recent-list").children].find(node => node.dataset.workspace === folder);
+  const groupB = () => projectGroup(projectB);
+  assert.match(projectGroup(projectA).textContent, /保留的历史任务/);
+  assert(!projectGroup(projectA).textContent.includes("B older chat"));
+  const folderB = groupB().querySelector(".workspace-project");
+  if (folderB.getAttribute("aria-expanded") === "true") await click(folderB);
+  assert(groupB().querySelector(".sidebar-project-chats").hidden);
+  await click(groupB().querySelector(".workspace-project"));
+  assert(!groupB().querySelector(".sidebar-project-chats").hidden);
+  assert.equal(groupB().querySelectorAll(".recent-item").length, 5);
+  await click(groupB().querySelector(".sidebar-project-more"));
+  const archived = [...groupB().querySelectorAll(".recent-item")].find(node => node.textContent === "B older chat");
+  await click(archived);
+  assert.equal(new URLSearchParams(location.search).get("session"), olderProjectBSession, "Opening an archived chat chooses the clicked session over the project's running chat");
+  assert.equal(new URLSearchParams(location.search).get("workspace"), projectB);
+  assert.equal(groupB().querySelector('[aria-current="true"]').textContent, "B older chat");
+  assert.match($("timeline").textContent, /Archive from project B/);
+  assert(projectBBusy);
+  console.log("Project sidebar DOM: projects group their own chats, collapse and reveal overflow, and directly reopen archived chats without interrupting running ones.");
 
   unavailableProject = projectB;
   currentProject = projectA;
@@ -1199,4 +1284,85 @@ try {
   assert(!$("workspace-overlay").classList.contains("hidden"), "The project picker remains usable after account or directory changes");
   await click("#workspace-cancel");
   console.log("Unavailable project DOM: one unbound bootstrap recovery, removed stale URL/session, default project restored and usable project picker passed.");
+
+  const planPath = "parking-layout/parking-305x430m.dxf";
+  const savedFetch = globalThis.fetch;
+  let requestedPlan;
+  globalThis.fetch = async (route, options) => {
+    const url = new URL(route, location.href);
+    if (url.pathname !== "/api/cadcraft/file") return savedFetch(route, options);
+    requestedPlan = { path: url.searchParams.get("path"), workspace: url.searchParams.get("workspace"), header: options.headers["x-ccagent-workspace"] };
+    return { ok: true, json: async () => ({ name: "parking-305x430m.dxf", data: "RFhG" }) };
+  };
+  await click("#recent-list .recent-item");
+  lastEventSource.onmessage({ data: JSON.stringify({ type: "assistant", message: { role: "assistant", content: [
+    String.raw`[完整车位总平面](C:\offline-project\parking-layout\parking-305x430m.dxf)`,
+    "`parking-layout/备选.DWG`",
+    "[越界文件](../private.dxf)",
+    String.raw`[其他工作区的文件](D:\outside\other.dxf)`,
+  ].join("\n") } }) });
+  const drawings = [...$("timeline").querySelectorAll("[data-cad-drawing]")];
+  assert.deepEqual(drawings.map(button => button.dataset.cadDrawing), [planPath, "parking-layout/备选.DWG"]);
+  assert.match(drawings[0].textContent, /完整车位总平面.*在 CAD 中打开/);
+  await click(drawings[0]);
+  const cadFrame = $("cadcraft-stage").querySelector("iframe");
+  assert(cadFrame);
+  assert(!$("cadcraft-view").classList.contains("hidden"));
+  assert.equal(requestedPlan, undefined, "The drawing request waits for CAD readiness");
+  let openedPlan;
+  const cadWindow = cadFrame.contentWindow ?? {};
+  if (!cadFrame.contentWindow) Object.defineProperty(cadFrame, "contentWindow", { value: cadWindow });
+  cadWindow.cadcraft = { request(method, input) {
+    if (method === "ui.inspect") return { session: { documents: [{ index: 0, title: openedPlan?.name || "Drawing1", active: true, dirty: false, revision: 1 }] } };
+    if (method === "engine.execute" && input.command === "open") { openedPlan = input.params; return {}; }
+    if (method === "drawing.inspect") return { title: openedPlan.name, skipped: { count: 0 } };
+    throw new Error("Unexpected CAD fixture request: " + method);
+  } };
+  window.dispatchEvent(new window.MessageEvent("message", { origin: location.origin, source: cadWindow, data: { type: "cadcraft:ready" } }));
+  await settle();
+  assert.deepEqual(requestedPlan, { path: planPath, workspace: projectA, header: encodeURIComponent(projectA) });
+  assert.deepEqual(openedPlan, { name: "parking-305x430m.dxf", data: "RFhG" });
+  assert.match($("cadcraft-status").textContent, /已打开 parking-305x430m\.dxf/);
+  assert.equal(drawings[0].disabled, false);
+  globalThis.fetch = savedFetch;
+  console.log("CAD Drawing DOM: workspace-scoped DXF/DWG reply actions, CAD readiness and active drawing open passed.");
+
+  const parkingCard = { type: "interaction", kind: "question", id: "parking-card", request: { questions: [], parking: {
+    draft: { scene: "outdoor", project: "new", use: "public", total: 100, evReady: 10 }, missing: [],
+    drawing: { id: "drawing-3", title: "Drawing3", layers: ["0"], metersPerUnit: 0.0254, unitsLabel: "英寸",
+      boundaryCandidates: [{ handle: "100", layer: "0", vertexCount: 5 }] },
+  } } };
+  emit(parkingCard);
+  assert($('interaction-overlay').classList.contains("hidden"), "An inline CAD question must leave the canvas interactive");
+  const parkedForm = $("timeline").querySelector(".parking-question-card");
+  assert(parkedForm);
+  const parkField = name => parkedForm.querySelector(`[name="${name}"]`);
+  const parkSet = (name, value) => {
+    parkField(name).value = value;
+    parkField(name).dispatchEvent(new window.Event("change", { bubbles: true }));
+  };
+  parkSet("boundaryScope", "site");
+  parkSet("metersPerUnit", "1");
+  parkSet("gateMethod", "coordinates");
+  parkSet("gateCenter", "13.5, 12");
+  parkSet("gateWidthMeters", "7");
+  parkSet("gateDirection", "entry");
+  [...parkedForm.querySelectorAll("button")].find(button => button.textContent === "添加出入口").click();
+  const secondGate = parkedForm.querySelectorAll(".parking-card-gate-row")[1];
+  secondGate.querySelector('[name="gateCenter"]').value = "7.5, 0";
+  secondGate.querySelector('[name="gateWidthMeters"]').value = "7";
+  secondGate.querySelector('[name="gateDirection"]').value = "exit";
+  emit(parkingCard);
+  assert.equal($("timeline").querySelectorAll(".parking-question-card").length, 1, "Replay keeps the editable card and input");
+  assert.equal(parkField("metersPerUnit").value, "1");
+  parkedForm.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+  await settle();
+  const parkingResponse = calls.findLast(({ route, payload }) => route.endsWith("/respond") && payload?.id === "parking-card");
+  assert(parkingResponse);
+  assert.deepEqual(JSON.parse(parkingResponse.payload.answers.parking), { boundaryHandles: ["100"], metersPerUnit: 1,
+    scene: "outdoor", project: "new", use: "public", boundaryScope: "site", total: 100, evReady: 10,
+    entrances: [{ center: [13.5, 12], widthMeters: 7, direction: "entry" }, { center: [7.5, 0], widthMeters: 7, direction: "exit" }],
+  });
+  assert(!$("timeline").querySelector(".parking-question-card"), "Answered cards release their canvas callbacks");
+  console.log("CAD Parking Chat DOM: inline question event, mixed direction answer, duplicate replay and structured chat submission passed.");
 } finally { await window.happyDOM.close(); }

@@ -4,7 +4,7 @@ function node(tag, className = "", value = "") {
   const element = document.createElement(tag); element.className = className; element.textContent = value; return element;
 }
 const statusLabels = { available: "未安装", connected: "已连接", degraded: "工具加载异常", pending: "连接中", failed: "连接失败", disabled: "已断开", conflict: "配置已变更" };
-const connectionOnlyApps = ["canva", "figma", "autocad", "ssh-node", "obsidian"];
+const connectionOnlyApps = ["canva", "figma", "autocad", "qgis", "ssh-node", "obsidian"];
 const discoveryOnlyApps = ["figma", "autocad", "obsidian"];
 function status(app) {
   if (connectionOnlyApps.includes(app.id) && app.state === "available") return app.auth === "local" ? "未配置" : "未连接";
@@ -104,6 +104,29 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
       toast(op === "auth" ? "已启动浏览器授权，请在浏览器中完成连接。" : op === "close" ? "已断开应用连接。" : "正在重新连接应用。");
     } catch (error) { toast(error.message); }
     finally { state.loading = false; }
+  }
+  function qgisTesting(body, app) {
+    const panel = node("div", "app-test-panel");
+    const actions = node("div", "app-test-actions");
+    const button = node("button", "mini-button", "测试连接");
+    const output = node("p", "app-test-detail", "测试会读取 QGIS Desktop 的版本。");
+    output.setAttribute("role", "status");
+    button.type = "button";
+    button.dataset.qgisTest = "connection";
+    button.disabled = app.state !== "connected";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      output.textContent = "正在检查 QGIS Desktop…";
+      try {
+        const result = await api("/api/apps/qgis/test", { method: "POST", body: JSON.stringify({}) });
+        output.textContent = result.qgisConnected ? `QGIS ${result.version} · ${result.message}` : result.message;
+      } catch (error) {
+        output.textContent = error.message;
+      } finally { button.disabled = false; }
+    });
+    actions.append(button);
+    panel.append(actions, output);
+    body.append(panel);
   }
   async function testComfy(app) {
     if (state.loading) return;
@@ -353,6 +376,10 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
             body.append(node("p", "", "将移除当前账号的 Obsidian MCP 配置和已保存的 API Key。"));
             return;
           }
+          if (app.id === "qgis") {
+            body.append(node("p", "", "将移除当前账号的 QGIS MCP 配置和已保存的连接令牌。"));
+            return;
+          }
           body.append(node("p", "", app.id === "sketchup" ? "将移除当前账号中的应用入口和 MCP 配置。本机 SketchUp、模型文件和已安装的 RBZ 扩展会保留；如需移除原生扩展，请在 SketchUp 扩展管理器中操作。" : app.id === "comfyui" ? "将移除当前账号中的应用入口和 MCP 配置。本机 ComfyUI、模型和工作流会保留。" : app.id === "autocad" ? "将移除当前账号中的应用入口和 MCP 配置。本机 AutoCAD、MCP 程序及 DWG / DXF 图纸会保留。" : app.id === "figma" ? "将移除当前账号中的应用入口和 MCP 配置。本机 Figma、设计文件及桌面版 MCP 设置会保留。" : app.auth === "local" ? "将移除当前账号中的应用入口和 MCP 配置。本机 Photoshop、已有文档和导出的测试文件会保留。" : "将移除当前账号中的应用入口、MCP 配置和专用令牌。远端资料不会删除；第三方授权可在对应平台的账号设置中撤销。"));
         }, [{ label: "取消", onClick: () => show(app) }, { label: "确认卸载", className: "danger", onClick: () => mutate(app, "uninstall") }]) },
       ]), { label: "完成", onClick: closeDialog },
@@ -368,6 +395,7 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
       if (app.id === "autocad" && credentials.progId && !/^AutoCAD\.Application\.\d+(?:\.\d+)?$/.test(credentials.progId)) return toast("请填写有效的 AutoCAD COM 标识，例如 AutoCAD.Application.25。");
       if (app.id === "comfyui" && !credentials.localUrl) return toast("请填写本机 ComfyUI 地址。");
       if (app.id === "sketchup" && (!/^[1-9]\d{0,4}$/.test(credentials.port) || Number(credentials.port) > 65535)) return toast("请填写 1 至 65535 之间的 SketchUp 扩展端口。");
+      if (app.id === "qgis" && (!/^[1-9]\d{0,4}$/.test(credentials.port) || Number(credentials.port) > 65535)) return toast("请填写 1 至 65535 之间的 QGIS MCP 端口。");
       void mutate(app, "install", credentials);
     } }];
     dialog(app.name, "应用连接", (body) => {
@@ -391,6 +419,7 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
         if (app.id === "photoshop" && app.state !== "conflict") photoshopTesting(body, app);
         if (app.id === "comfyui" && app.state !== "conflict") comfyTesting(body, app);
         if (app.id === "sketchup" && app.state !== "conflict") sketchupTesting(body, app);
+        if (app.id === "qgis" && app.state !== "conflict") qgisTesting(body, app);
         if (app.id === "ssh-node" && app.state !== "conflict") sshNodeTesting(body, app);
       } else {
         if (app.auth === "google") {
@@ -414,6 +443,12 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
           input(body, "mcpExecutable", "已安装的 autocad-mcp 可执行文件绝对路径", true, "text");
           body.append(node("p", "app-credential-hint", "AutoCAD 2025 使用 AutoCAD.Application.25，2020 使用 AutoCAD.Application.23.1。请先手动启动对应版本；连接配置关闭自动启动和 Lisp，并限制图纸操作在所选工作目录内。"));
           body.append(node("p", "app-credential-hint", "留空 MCP 路径时使用 uvx 运行固定提交的 autocad-mcp，需要 uv 和 Python 3.11；首次连接可能下载依赖。AutoCAD 本体需另行安装，本机版本兼容性需实机验证。文件导出限所选目录，原生 COM 命令直接操作当前打开的图纸。"));
+        }
+        else if (app.id === "qgis") {
+          input(body, "port", "QGIS MCP 插件端口", false, "text", "9876");
+          input(body, "token", app.tokenLabel, true);
+          input(body, "mcpExecutable", "已安装的 qgis-mcp-server 可执行文件绝对路径", true, "text");
+          body.append(node("p", "app-credential-hint", "程序路径留空时，CCAGENT 优先使用本机准备好的 QGIS MCP 运行环境，再尝试 uvx。通过 CCAGENT 的本机启动器打开 QGIS 时使用端口 9876，并粘贴启动器复制的令牌。自行安装插件时填写插件当前的端口与令牌。"));
         }
         else if (app.id === "comfyui") {
           input(body, "localUrl", "本机 ComfyUI 地址", false, "text", "http://127.0.0.1:8188");

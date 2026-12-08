@@ -15,6 +15,7 @@ import { buildSketchupMcpConfig } from "../services/mcp/sketchup.js";
 import { buildSshNodeMcpConfig } from "../services/mcp/sshNode.js";
 import { buildFigmaMcpConfig } from "../services/mcp/figma.js";
 import { buildAutocadMcpConfig, removeAutocadMcpConfig } from "../services/mcp/autocad.js";
+import { buildQgisMcpConfig, normalizeQgisMcpToken, QGIS_MCP_VERSION } from "../services/mcp/qgis.js";
 import { clearBrowserMcpOAuthCredentials } from "../services/mcp/browserOAuth.js";
 
 type App = { id: string; name: string; description: string; category: string; auth: "google" | "token" | "local" | "oauth"; url: string; help: string; note: string; tokenLabel?: string; mcpUrl?: string };
@@ -26,6 +27,7 @@ export const COMMON_APPS: readonly App[] = [
   { id: "canva", name: "Canva（可画）", description: "授权连接 Canva，调用账号可用的设计工具", category: "设计", auth: "oauth", url: "https://www.canva.com/", help: "https://www.canva.dev/docs/apps/mcp/access/", note: "使用 Canva 官方 MCP。需先在 Canva 开发者门户创建应用、启用 Canva MCP 并登记回调地址，再填写 Client ID / Secret 并点击授权连接。可用功能与账号及服务实际返回的工具有关；添加配置后尚未授权不代表已连接。" },
   { id: "figma", name: "Figma", description: "读取桌面版 Figma 的设计上下文、组件与布局", category: "设计", auth: "local", url: "https://www.figma.com/", help: "https://developers.figma.com/docs/figma-mcp-server/local-server-installation/", note: "使用 Figma 官方桌面 MCP。先启动桌面版，在 Dev Mode 中启用 MCP Server，默认地址 http://127.0.0.1:3845/mcp。需要适用套餐及 Dev / Full 席位。桌面 MCP 提供设计上下文读取，不支持写入画布；无需填写 API Key。" },
   { id: "autocad", name: "AutoCAD", description: "连接本机 AutoCAD，操作二维图纸并导出 CAD 成果", category: "建模", auth: "local", url: "https://www.autodesk.com/products/autocad/overview", help: "https://github.com/C48H74/autocad-mcp", note: "采用社区 MIT 开源 C48H74/autocad-mcp 0.3.1 固定提交，支持 Windows COM 与 DXF 模式。需选择专用 CAD 文件夹；未指定已安装程序时通过 uvx 下载依赖及 Python 3.11。默认连接 AutoCAD 2025，关闭自动启动和 Lisp。DXF / PDF 等文件导出受所选目录限制；原生 COM 操作直接作用于当前打开的图纸，操作前请核对。请自行启动 AutoCAD 并打开图纸；本机 2020 / 2025 绘图兼容性尚未实测。DWG 仅支持已有文件原位保存。" },
+  { id: "qgis", name: "QGIS", description: "从对话框调用本机 QGIS，读取项目和图层、变换坐标、运行空间处理", category: "GIS", auth: "local", url: "https://qgis.org/download/", help: `https://github.com/nkarasiak/qgis-mcp/releases/tag/v${QGIS_MCP_VERSION}`, tokenLabel: "QGIS MCP 令牌", note: `连接本机 QGIS Desktop。安装 QGIS MCP ${QGIS_MCP_VERSION} 插件后，在 QGIS 中启动本机服务。这里登记同版本的 MCP 服务和连接端口。` },
   { id: "sketchup", name: "SketchUp", description: "连接本机 SketchUp，读取模型、创建组件并导出文件", category: "建模", auth: "local", url: "https://www.sketchup.com/", help: "https://github.com/zinin/sketchup-mcp2/releases/tag/v0.4.0", note: "采用社区 MIT 开源 sketchup-mcp2 0.4.0，需要在桌面版 SketchUp 安装配套签名 RBZ 并启动 MCP Server。本地已有运行时会自动复用；否则使用 uvx 固定版本，需要 uv 和 Python 3.10 以上。无需 API Key。视口截图要求 SketchUp 2026，本入口先提供只读连接检查。" },
   { id: "photoshop", name: "Adobe Photoshop", description: "连接本机 Photoshop，编辑图层并导出图片", category: "图像", auth: "local", url: "https://www.adobe.com/products/photoshop.html", help: "https://github.com/alisaitteke/photoshop-mcp", note: "使用固定版本 1.7.37 的社区 MCP。需要本机 Photoshop；首次安装可能需要下载依赖。安装后可测试真实连接、创建独立样例并导出 PNG / PSD。" },
   { id: "comfyui", name: "ComfyUI", description: "连接本机 ComfyUI，运行图像工作流并获取结果", category: "图像", auth: "local", url: "https://www.comfy.org/", help: "https://github.com/Comfy-Org/comfy-mcp", note: "使用 Comfy 官方本地 MCP。可复用已安装的 comfy-mcp 和 comfy CLI；留空程序路径时通过 uvx 运行固定版本 0.10.0 / 1.18.0，需要 uv 和 Python 3.10 以上。ComfyUI、模型和节点需另行安装并启动，本地工作流无需 API Key。" },
@@ -133,6 +135,10 @@ export async function changeWebApp(workspace: string, body: Record<string, unkno
         else if (app.id === "comfyui") server = await buildComfyuiMcpConfig(credentials);
         else if (app.id === "figma") server = buildFigmaMcpConfig(credentials);
         else if (app.id === "autocad") server = createdAutocad = await buildAutocadMcpConfig(credentials);
+        else if (app.id === "qgis") {
+          const token = normalizeQgisMcpToken(credentials.token);
+          server = await buildQgisMcpConfig(credentials, token ? await save(app.tokenLabel!, token) : "");
+        }
         else if (app.id === "photoshop") server = await buildPhotoshopMcpConfig();
         else if (app.id === "obsidian") {
           const url = obsidianMcpUrl(credentials.localUrl);

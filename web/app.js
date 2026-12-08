@@ -14,6 +14,8 @@ import { createCloudTVUI } from "./cloudtv.js";
 import { createEnergyUI } from "./energy.js";
 import { bindSplitPane } from "./split-pane.js";
 import { createWhiteboardUI } from "./whiteboard.js";
+import { createCadcraftUI } from "./cadcraft.js";
+import { createParkingQuestionCard } from "./parking-question-card.js";
 import { folderIcon } from "./app-icons.js";
 
 const $ = (id) => document.getElementById(id);
@@ -21,9 +23,17 @@ const initialWorkspace = new URLSearchParams(location.search).get("workspace") |
 const state = { workspace: initialWorkspace, model: "", mode: "default", selectedModel: "", availableModels: [], localMain: false, version: "", sessions: [], changes: [], sessionId: null, temporary: false, source: null, busy: false, pending: null, view: "tasks", composeMode: "work", activity: "changes", streamNode: null, toolNodes: new Map(), toolGroupNode: null, execution: null, executionNode: null, executionTimer: null, serverClockOffset: 0, storageWarningShown: false };
 let toastTimer;
 let sessionListRequest = 0;
+let projectChatsRequest = 0;
+let projectChats = [];
+const projectExpansion = new Map();
+const fullProjectLists = new Set();
 let openingSession = null;
 let modeChange = null;
+let modelChange = null;
+let composerSubmission = null;
+let loadedSteering = [];
 let answeringInteraction = null;
+let parkingInteraction = null;
 let sessionRecoveryTimer = null;
 let sessionRecoveryAttempt = 0;
 const deletingSessions = new Set();
@@ -40,6 +50,7 @@ let gatewayConnecting = false;
 let activeGatewayTicket;
 const workspaceSessions = new Map();
 const workspaceDrafts = new Map();
+const threadDrafts = new Map();
 const STALE_WORKSPACE = "工作区已切换，忽略原项目响应";
 
 function projectUrl(values = {}) {
@@ -199,26 +210,112 @@ function taskTitle(session) {
 }
 
 function renderSessions() {
-  $("task-count").textContent = state.sessions.length ? String(state.sessions.length) : "";
   const list = $("recent-list");
   list.replaceChildren();
-  if (!state.sessions.length) {
+  if (!state.workspace) {
+    $("task-count").textContent = "";
     const empty = document.createElement("div");
     empty.className = "sidebar-empty";
-    empty.textContent = "还没有任务，点击新聊天开始";
+    empty.textContent = "正在载入项目…";
     list.append(empty);
+    return;
   }
-  for (const session of state.sessions) {
-    const row = document.createElement("div");
-    row.className = "recent-row";
-    const title = taskTitle(session);
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = `recent-item${session.sessionId === state.sessionId ? " active" : ""}`;
-    button.textContent = title;
-    button.title = `${title} · ${relativeTime(session.updatedAt)}`;
-    button.disabled = deletingSessions.has(session.sessionId);
-    button.addEventListener("click", () => openSession(session.sessionId));
+  const current = new Map(projectChats.find(project => project.workspace === state.workspace)?.chats.map(chat => [chat.sessionId, chat]));
+  for (const chat of state.sessions) {
+    if (!chat.cwd || chat.cwd === state.workspace) {
+      const previous = current.get(chat.sessionId);
+      current.set(chat.sessionId, { ...chat, firstPrompt: chat.firstPrompt || previous?.firstPrompt });
+    }
+  }
+  const recent = [...current.values()].sort((left, right) => (right.updatedAt || "").localeCompare(left.updatedAt || ""));
+  const projects = [{ workspace: state.workspace, chats: recent }, ...projectChats.filter(project => project.workspace !== state.workspace)];
+  const total = projects.reduce((count, project) => count + project.chats.length, 0);
+  $("task-count").textContent = total ? String(total) : "";
+  for (const { workspace, chats } of projects) renderProject(list, workspace, chats);
+}
+
+function renderProject(list, workspace, chats) {
+  const current = workspace === state.workspace;
+  const expanded = projectExpansion.get(workspace) ?? current;
+  const project = document.createElement("section");
+  project.className = "sidebar-project";
+  project.dataset.workspace = workspace;
+  const header = document.createElement("div");
+  header.className = "sidebar-project-header";
+  const folder = document.createElement("button");
+  folder.type = "button";
+  folder.className = "workspace-project";
+  folder.title = workspace;
+  folder.setAttribute("aria-expanded", String(expanded));
+  const name = document.createElement("span");
+  name.textContent = workspace.split(/[\\/]/).filter(Boolean).at(-1) || workspace;
+  folder.append(folderIcon(expanded), name);
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "sidebar-project-open";
+  open.title = `打开工作区 ${name.textContent}`;
+  open.setAttribute("aria-label", open.title);
+  open.hidden = current;
+  open.innerHTML = '<svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>';
+  open.addEventListener("click", () => void selectWorkspace(workspace).catch(error => toast(error.message)));
+  header.append(folder, open);
+  const body = document.createElement("div");
+  body.className = "sidebar-project-chats";
+  body.hidden = !expanded;
+  if (!chats.length) {
+    const empty = document.createElement("div");
+    empty.className = "sidebar-empty";
+    empty.textContent = "暂无聊天";
+    body.append(empty);
+  }
+  const all = fullProjectLists.has(workspace);
+  const recent = chats.slice(0, 5);
+  const active = current && chats.slice(5).find(chat => chat.sessionId === state.sessionId);
+  if (active) recent.push(active);
+  for (const session of all ? chats : recent) body.append(renderProjectChat(session, workspace));
+  if (chats.length > recent.length) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "sidebar-project-more";
+    more.textContent = all ? "收起更多聊天" : "显示更多聊天";
+    more.addEventListener("click", () => {
+      if (all) fullProjectLists.delete(workspace); else fullProjectLists.add(workspace);
+      renderSessions();
+      [...list.children].find(item => item.dataset.workspace === workspace)?.querySelector(".sidebar-project-more")?.focus();
+    });
+    body.append(more);
+  }
+  folder.addEventListener("click", () => {
+    const next = body.hidden;
+    projectExpansion.set(workspace, next);
+    body.hidden = !next;
+    folder.setAttribute("aria-expanded", String(next));
+    folder.firstElementChild.replaceWith(folderIcon(next));
+  });
+  project.append(header, body);
+  list.append(project);
+}
+
+function renderProjectChat(session, workspace) {
+  const current = workspace === state.workspace;
+  const active = current && session.sessionId === state.sessionId;
+  const row = document.createElement("div");
+  row.className = "recent-row";
+  const title = taskTitle(session);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `recent-item${active ? " active" : ""}`;
+  button.textContent = title;
+  button.title = `${title} · ${relativeTime(session.updatedAt)}`;
+  if (active) button.setAttribute("aria-current", "true");
+  button.disabled = deletingSessions.has(session.sessionId);
+  button.addEventListener("click", () => {
+    if (state.switchingWorkspace) return;
+    if (current) void openSession(session.sessionId);
+    else void selectWorkspace(workspace, session.sessionId).catch(error => toast(error.message));
+  });
+  row.append(button);
+  if (current) {
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "recent-delete";
@@ -227,9 +324,18 @@ function renderSessions() {
     remove.disabled = button.disabled;
     remove.innerHTML = '<svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg>';
     remove.addEventListener("click", () => void deleteRecentSession(session, remove, button));
-    row.append(button, remove);
-    list.append(row);
+    row.append(remove);
   }
+  return row;
+}
+
+function recordProjectChat(text, updatedAt) {
+  if (state.temporary || !state.sessionId) return;
+  const sessionId = state.sessionId;
+  const titled = chat => chat.sessionId === sessionId && chat.firstPrompt;
+  if (state.sessions.some(titled) || projectChats.find(project => project.workspace === state.workspace)?.chats.some(titled)) return;
+  state.sessions = [{ sessionId, cwd: state.workspace, firstPrompt: text, updatedAt }, ...state.sessions.filter(chat => chat.sessionId !== sessionId)];
+  renderSessions();
 }
 
 async function deleteRecentSession(session, remove, button) {
@@ -253,12 +359,15 @@ async function deleteRecentSession(session, remove, button) {
 async function onSessionDeleted(id) {
   for (const [workspace, sessionId] of workspaceSessions) if (sessionId === id) workspaceSessions.delete(workspace);
   sessionListRequest++;
+  projectChatsRequest++;
   state.sessions = state.sessions.filter((item) => item.sessionId !== id);
+  projectChats = projectChats.map(project => ({ ...project, chats: project.chats.filter(chat => chat.sessionId !== id) }));
   if (openingSession?.id === id) openingSession = null;
   if (state.sessionId === id) {
     if (state.view === "thread") await newTask();
     else clearOpenSession();
   }
+  threadDrafts.delete(id);
   renderSessions();
   void refreshSessions();
 }
@@ -348,16 +457,55 @@ async function showDiff(file) {
 }
 
 let viewRequest = 0;
+let gisUI;
+let gisLoading;
+let cadGisOpen = false;
+function showCadGis(visible) {
+  cadGisOpen = visible && cadcraftUI.visible();
+  const button = $("cadcraft-gis"), workArea = $("cadcraft-work-area");
+  button.setAttribute("aria-pressed", String(cadGisOpen));
+  button.title = cadGisOpen ? "返回 CAD 画布" : "打开 GIS 平台";
+  workArea.inert = cadGisOpen;
+  if (cadGisOpen) workArea.setAttribute("aria-hidden", "true");
+  else workArea.removeAttribute("aria-hidden");
+  $("gis-view").classList.toggle("hidden", !cadGisOpen);
+  if (!cadGisOpen) return gisUI?.show(false);
+  if (gisUI) return gisUI.show(true);
+  gisLoading ??= import("./gis.js").then(({ createGisUI }) => createGisUI({
+    onReadCad: () => cadcraftUI.readGisDrawing(),
+    onReadSyntax: () => cadcraftUI.readGisSyntax(),
+    onDemo: async () => (await import("./gis-demo.js")).loadGisDemo(),
+    onExportCad: async (...args) => (await import("./gis-demo.js")).sketchDxf(...args),
+    queryPoi: (bounds, signal) => api(`/api/gis/poi?${new URLSearchParams({ bbox: bounds.join(",") })}`, { signal }),
+    saveAmapConfig: config => api("/api/gis/amap/config", { method: "POST", body: JSON.stringify(config) }),
+    onStatus: toast,
+  }));
+  return gisLoading.then(ui => {
+    gisUI = ui;
+    if (cadGisOpen) return ui.show(true);
+  }).catch(error => {
+    gisLoading = undefined;
+    if (cadGisOpen) {
+      showCadGis(false);
+      toast(error.message || "GIS 平台载入失败。");
+    }
+  });
+}
+
 async function setView(view) {
   const request = ++viewRequest;
   if (state.view === "whiteboard" && view !== "whiteboard") {
     if (!await whiteboardUI.beforeLeave() || request !== viewRequest) return false;
   }
   if (state.view === "energy" && view !== "energy") energyUI.close();
+  if (!["tasks", "thread"].includes(view)) {
+    if (cadGisOpen) showCadGis(false);
+    cadcraftUI.show(false);
+  }
   if (view !== state.view) { composeContext++; clearTaskConflict(); }
   if (view !== state.view) voiceUI.stopDictation();
   state.view = view;
-  workspaceFiles.setView(view);
+  workspaceFiles.setView(cadcraftUI.visible() ? "cadcraft" : view);
   composerTools.close();
   const pluginView = ["plugins", "skills", "agents", "mcp"].includes(view);
   const customizing = pluginView || view === "teams" || view === "power-settings";
@@ -403,6 +551,7 @@ async function setView(view) {
   $("whiteboard-view").classList.toggle("hidden", view !== "whiteboard");
   $("header-title").textContent = view === "thread" ? $("thread-title").textContent : ({ tasks: "任务", changes: "代码更改", about: "关于工作区", library: "资料空间", memory: "记忆管理", schedules: "定时任务", plugins: "Plugins", skills: "Skills", agents: "Agents", mcp: "MCP 服务", teams: "Agent Teams", settings: "设置", "power-settings": "软件权限设置" })[view];
   document.querySelectorAll(".rail-button[data-view]").forEach((item) => item.classList.toggle("selected", item.dataset.view === (view === "thread" ? "tasks" : customizing ? "plugins" : view)));
+  if (cadcraftUI.visible()) document.querySelector('.rail-button[data-view="tasks"]').classList.remove("selected");
   $("customize-search").classList.toggle("hidden", !pluginView);
   $("sidebar").classList.remove("open");
   $("customize-sidebar").classList.remove("open");
@@ -444,12 +593,13 @@ function appendTimeline(row) {
   $("timeline").append(row);
 }
 
-function addUser(text) {
+function addUser(text, steering = false) {
   const node = document.createElement("div");
   node.className = "message user";
+  if (steering) node.dataset.steering = "1";
   appendUserMessageContent(node, text);
   appendTimeline(node);
-  if (state.execution && !state.execution.completedAt) {
+  if (!steering && state.execution && !state.execution.completedAt) {
     ensureExecutionNode(node);
     // An SSE connection can snapshot turn_started before the user message is persisted.
     // Keep that turn's activity header below its own user bubble when the message arrives.
@@ -469,14 +619,29 @@ async function copyReply(text, button) {
 }
 
 const artifactExtension = /\.(?:md|txt|pdf|docx|pptx|xlsx|csv|html|xmind|png|jpe?g|webp)$/i;
+const cadDrawingExtension = /\.(?:dxf|dwg)$/i;
 
 function normalizeArtifactPath(value) {
   const raw = value.trim().replace(/^<|>$/g, "").replaceAll("\\", "/");
-  if (/^[a-z][a-z\d+.-]*:\/\//i.test(raw) || !artifactExtension.test(raw)) return null;
+  const drawing = cadDrawingExtension.test(raw);
+  if (/^[a-z][a-z\d+.-]*:\/\//i.test(raw) || (!drawing && !artifactExtension.test(raw))) return null;
   const root = state.workspace.replaceAll("\\", "/").replace(/\/$/, "");
   const relative = root && raw.toLowerCase().startsWith(`${root.toLowerCase()}/`) ? raw.slice(root.length + 1) : raw;
   if (/^(?:[a-z]:\/|\/)/i.test(relative) || relative.split("/").includes("..")) return null;
+  if (drawing && /[:\x00-\x1f\x7f]/.test(relative)) return null;
   return relative.replace(/^\.\//, "");
+}
+
+function appendCadDrawingAction(parent, label, path) {
+  const workspace = state.workspace, epoch = workspaceEpoch;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "message-artifact-link";
+  button.textContent = label + " · 在 CAD 中打开";
+  button.title = "在 CAD 中打开 " + path;
+  button.dataset.cadDrawing = path;
+  button.addEventListener("click", () => void openCadDrawing(path, button, workspace, epoch));
+  parent.append(button);
 }
 
 function appendLink(parent, label, destination, artifacts) {
@@ -489,6 +654,10 @@ function appendLink(parent, label, destination, artifacts) {
   const artifact = webUrl ? null : normalizeArtifactPath(target);
   if (!webUrl && !artifact) {
     parent.append(document.createTextNode(label));
+    return;
+  }
+  if (artifact && cadDrawingExtension.test(artifact)) {
+    appendCadDrawingAction(parent, label, artifact);
     return;
   }
   const link = document.createElement("button");
@@ -519,9 +688,14 @@ function appendInline(parent, source, artifacts, depth = 0) {
       const end = source.indexOf(marker, i + marker.length);
       if (end > i) {
         flush();
-        const code = document.createElement("code");
-        code.textContent = source.slice(i + marker.length, end).replace(/^ | $/g, "");
-        parent.append(code);
+        const value = source.slice(i + marker.length, end).replace(/^ | $/g, "");
+        const drawing = cadDrawingExtension.test(value) && normalizeArtifactPath(value);
+        if (drawing) appendCadDrawingAction(parent, value, drawing);
+        else {
+          const code = document.createElement("code");
+          code.textContent = value;
+          parent.append(code);
+        }
         i = end + marker.length; continue;
       }
     }
@@ -702,7 +876,7 @@ function addAssistant(text) {
   appendMarkdown(body, text, artifacts);
   for (const match of text.matchAll(/`([^`\n]{1,260})`/g)) {
     const path = normalizeArtifactPath(match[1]);
-    if (path) artifacts.add(path);
+    if (path && !cadDrawingExtension.test(path)) artifacts.add(path);
   }
   const actions = document.createElement("div"); actions.className = "assistant-actions";
   const copy = document.createElement("button"); copy.type = "button"; copy.textContent = "复制回复"; copy.title = "复制完整回复";
@@ -743,6 +917,7 @@ const toolLabels = {
   Write: "写入文件", Edit: "编辑文件", MultiEdit: "编辑文件", Bash: "执行命令", PowerShell: "执行命令", GenerateImage: "生成图片",
   WebSearch: "搜索网页", WebFetch: "读取网页", SearchMcpTools: "搜索插件工具", Task: "调用 Agent", Agent: "调用 Agent",
   WhiteboardRead: "读取画布", WhiteboardDraw: "绘制画布", AskUserQuestion: "询问用户",
+  CadCraftParkingQuestions: "确认停车条件", CadCraftParkingPreview: "生成停车预览", CadCraftParkingApply: "应用停车方案",
 };
 
 function toolLabel(name) { return toolLabels[name] || "调用工具"; }
@@ -962,7 +1137,7 @@ function restoreExecution(execution, serverTime) {
     return;
   }
   if (state.executionNode?.dataset.turnId !== execution.id) state.executionNode = null;
-  if (!state.executionNode) ensureExecutionNode([...$("timeline").querySelectorAll(".message.user")].at(-1));
+  if (!state.executionNode) ensureExecutionNode([...$("timeline").querySelectorAll(".message.user:not([data-steering])")].at(-1));
   for (const tool of state.execution.tools) updateTool(tool);
   syncExecutionClock();
   if (execution.completedAt) syncToolGroup(true);
@@ -1068,9 +1243,11 @@ function renderStoredMessages(messages) {
       }
       const text = messageText(message);
       if (text.trim()) {
-        state.toolNodes.clear();
-        state.toolGroupNode = null;
-        addUser(text);
+        if (!message.steering) {
+          state.toolNodes.clear();
+          state.toolGroupNode = null;
+        }
+        addUser(text, message.steering === true);
       }
       continue;
     }
@@ -1121,6 +1298,14 @@ function syncThreadProgress() {
     : state.busy && !state.pending ? execution?.notice || currentTool?.progress || currentTool?.summary : "";
   $("thread-continue").hidden = !state.resumableTurnId;
   $("thread-continue").textContent = approvalExpired ? "在原对话继续" : quota ? "继续上次任务" : "核对后继续";
+  if (parkingInteraction && parkingInteraction.id !== state.pending?.id) {
+    parkingInteraction.card.dispose();
+    parkingInteraction = null;
+  }
+  $("thread-interaction").hidden = !state.pending || !$("interaction-overlay").classList.contains("hidden");
+  $("thread-interaction").textContent = parkingInteraction ? "查看停车条件" : "查看待处理请求";
+  const recoverSteering = $("thread-steering-drafts");
+  recoverSteering.hidden = !state.steeringDrafts?.length || Boolean(loadedSteering.length);
   const label = $("thread-status-label"), detailNode = $("thread-status-detail");
   detailNode.classList.toggle("request-failure", Boolean(failure));
   const detailText = typeof detail === "string" ? detail.trim().slice(0, 300) : "";
@@ -1130,7 +1315,7 @@ function syncThreadProgress() {
     detailNode.title = detailText;
   }
   detailNode.hidden = !detailText;
-  $("thread-progress").classList.toggle("hidden", !text);
+  $("thread-progress").classList.toggle("hidden", !text && recoverSteering.hidden);
   $("thread-status-dot").classList.toggle("busy", state.busy && Boolean(text));
   $("thread-status-dot").classList.toggle("hidden", !state.busy);
   if (execution && state.executionNode) syncExecutionClock();
@@ -1145,9 +1330,8 @@ function setBusy(busy) {
   syncThreadProgress();
   if (busy) scrollTimeline();
   $("stop-button").classList.toggle("hidden", !busy);
-  $("thread-send").disabled = busy;
-  $("thread-input").disabled = busy;
-  $("thread-model-select").disabled = busy || !state.availableModels.some((item) => item.available);
+  $("thread-send").setAttribute("aria-label", busy ? "追加消息" : "发送消息");
+  $("thread-input").placeholder = busy ? "追加问题或补充要求…" : "继续提问或补充要求…";
   for (const id of ["home-effort", "thread-effort", "thread-dictate"]) $(id).disabled = busy;
   composerTools.sync();
   renderActivity();
@@ -1213,7 +1397,7 @@ function syncModelSelectors() {
     if (selected && !state.availableModels.some((item) => item.id === selected)) {
       const option = document.createElement("option");
       option.value = selected;
-      option.textContent = selected.startsWith("ccagent:") ? "原官方模型不可用，请更新服务或手动选择模型" : `${selected}（此会话）`;
+      option.textContent = selected === "env:deepseek" ? "DeepSeek（当前不可用）" : selected.startsWith("ccagent:") ? "原官方模型不可用，请更新服务或手动选择模型" : `${selected}（此会话）`;
       option.disabled = true;
       select.append(option);
     }
@@ -1221,10 +1405,29 @@ function syncModelSelectors() {
     if (!select.value && state.availableModels.some((item) => item.available)) {
       select.value = state.availableModels.find((item) => item.available).id;
     }
-    select.disabled = !state.availableModels.some((item) => item.available) || (id === "thread-model-select" && state.busy);
+    select.disabled = !state.availableModels.some((item) => item.available) || (id === "thread-model-select" && Boolean(modelChange));
   }
   $("about-model").textContent = modelLabel(state.model || state.selectedModel);
   renderActivity();
+}
+
+async function changeSessionModel(event) {
+  const model = event.target.value, sessionId = state.sessionId;
+  if (!sessionId || modelChange || model === state.model) return;
+  const change = { model, sessionId, observed: false };
+  modelChange = change;
+  syncModelSelectors();
+  composerTools.sync();
+  try {
+    const result = await api(`/api/sessions/${sessionId}/model`, { method: "POST", body: JSON.stringify({ model }) });
+    if (modelChange !== change || state.sessionId !== sessionId) return;
+    if (!change.observed) state.model = result.model;
+    if (result.appliesOnNextRequest && state.model === model) toast(`已选用 ${modelLabel(model)}，下次模型请求生效。`);
+  } catch (error) {
+    if (modelChange === change) toast(error.message);
+  } finally {
+    if (modelChange === change) { modelChange = null; syncModelSelectors(); composerTools.sync(); }
+  }
 }
 
 async function refreshModels() {
@@ -1234,8 +1437,9 @@ async function refreshModels() {
     state.localMain = Boolean(data.localMain);
     state.availableModels = data.models.filter((item) => item.mainModelSelectable !== false);
     if (state.localMain) {
-      if (!state.availableModels.some(item => item.id === state.selectedModel && item.localGateway && item.available)) state.selectedModel = data.defaultModel;
-      if (!state.availableModels.some(item => item.id === state.model && item.localGateway && item.available)) state.model = data.defaultModel;
+      const hasModel = id => state.availableModels.some(item => item.id === id && item.available);
+      if (!hasModel(state.selectedModel)) state.selectedModel = data.defaultModel;
+      if (!hasModel(state.model) && state.model !== "env:deepseek") state.model = data.defaultModel;
     } else if (!state.selectedModel || !state.availableModels.some((item) => item.id === state.selectedModel && item.available)) {
       const requested = state.selectedModel || data.defaultModel;
       const auxiliary = data.models.some((item) => item.id === requested && item.mainModelSelectable === false);
@@ -1254,12 +1458,27 @@ async function refreshModels() {
 }
 
 function showInteraction(pending) {
+  if (parkingInteraction?.id === pending.id) return;
   state.pending = pending;
   $("interaction-mode-error").hidden = true;
   syncSessionMode();
   syncThreadProgress();
   const request = pending.request;
   const question = pending.kind === "question";
+  if (question && request.parking) {
+    $("interaction-overlay").classList.add("hidden");
+    const card = createParkingQuestionCard(request.parking, {
+      onPick: options => cadcraftUI.pickParkingGates(options),
+      onInspect: () => cadcraftUI.inspectParkingDrawing(),
+      onSubmit: options => answerInteraction(true, options),
+      onCancel: () => answerInteraction(false),
+    });
+    parkingInteraction = { id: pending.id, card };
+    $("timeline").append(card.element);
+    syncThreadProgress();
+    scrollTimeline();
+    return;
+  }
   $("interaction-eyebrow").textContent = question ? "需要你的回答" : "需要你的批准";
   $("interaction-title").textContent = question ? "回答问题" : `允许 ${request.toolName}？`;
   $("interaction-summary").textContent = question ? "请逐项选择回答。" : [request.summary, request.requiresHumanReview && request.risk].filter(Boolean).join("\n");
@@ -1292,15 +1511,20 @@ function showInteraction(pending) {
     }
   }
   $("interaction-overlay").classList.remove("hidden");
+  syncThreadProgress();
 }
 
-async function answerInteraction(allow) {
+async function answerInteraction(allow, parkingOptions) {
   const pending = state.pending;
   const sessionId = state.sessionId;
   if (!pending || !sessionId || pending === answeringInteraction || (modeChange && pending.kind === "permission")) return;
   let body;
   if (pending.kind === "permission") body = { id: pending.id, decision: allow ? "allow_once" : "deny" };
   else if (!allow) body = { id: pending.id, answers: null };
+  else if (pending.request.parking) {
+    if (!parkingOptions) return;
+    body = { id: pending.id, answers: { parking: JSON.stringify(parkingOptions) } };
+  }
   else {
     const answers = {};
     for (const [index, item] of (pending.request.questions || []).entries()) {
@@ -1352,10 +1576,18 @@ function handleEvent(event) {
       state.executionTimer = setInterval(syncExecutionClock, 1000);
       setBusy(true);
       break;
-    case "user": addUser(event.text); break;
+    case "user":
+      addUser(event.text, event.steering === true);
+      recordProjectChat(event.text, event.timestamp || new Date().toISOString());
+      break;
+    case "steering_cancelled":
+    case "steering_drafts":
+      state.steeringDrafts = event.prompts || [];
+      syncThreadProgress();
+      break;
     case "text": appendStream(event.text); break;
     case "stream_restart":
-      if (event.reason === "output_limit_continuation" || event.reason === "presentation_expansion_fallback") {
+      if (event.reason === "output_limit_continuation" || event.reason === "presentation_expansion_fallback" || event.reason === "live_update") {
         for (const tool of state.execution?.tools || []) {
           if (tool.phase !== "preparing" || tool.completedAt) continue;
           tool.outcome = "discarded";
@@ -1367,7 +1599,11 @@ function handleEvent(event) {
       break;
     case "assistant": clearStream(); addAssistant(messageText(event.message)); break;
     case "model_file": addModelFile(event.file); scrollTimeline(); break;
-    case "model": state.model = event.model; syncModelSelectors(); break;
+    case "model":
+      state.model = event.model;
+      if (modelChange?.model === event.model) modelChange.observed = true;
+      syncModelSelectors();
+      break;
     case "mode": receiveSessionMode(event.mode); break;
     case "team": customizationUI.setSessionTeam(event.team); break;
     case "tool_preparing":
@@ -1481,11 +1717,19 @@ function handleEvent(event) {
       }
       state.pending = null;
       $("interaction-overlay").classList.add("hidden");
-      finishStream(); setBusy(false); refreshSessions(); refreshChanges();
+      finishStream(); setBusy(false); refreshSessions({ includeProjects: false }); refreshChanges();
       syncToolGroup(true);
       if (event.reason && event.reason !== "completed") toast({ model_error: "模型回复中断，已完成的操作已保留", delivery_review_failed: "交付前全稿核查未通过，工作稿已保留", output_limit: "模型连续达到单次输出上限", aborted: "已停止", max_turns: "已达执行轮数上限" }[event.reason] || "本轮执行中断，请查看执行记录");
       break;
   }
+}
+
+function saveThreadDraft() {
+  if (!state.sessionId) return;
+  const text = $("thread-input").value;
+  const tools = composerTools.getDraft("thread-input");
+  if (text || tools.files.length || tools.search) threadDrafts.set(state.sessionId, { text, tools, restoredSteering: loadedSteering });
+  else threadDrafts.delete(state.sessionId);
 }
 
 async function openSession(id, initialSnapshot, recovery = false) {
@@ -1499,7 +1743,7 @@ async function openSession(id, initialSnapshot, recovery = false) {
   try {
     if (!recovery && state.view === "whiteboard" && !await whiteboardUI.beforeLeave()) return false;
     if (openingSession !== request || deletingSessions.has(id)) return false;
-    if (state.sessionId !== id) voiceUI.stop();
+    if (state.sessionId !== id) { voiceUI.stop(); cadcraftUI.cancelTurn(); }
     if (!recovery) { state.source?.close(); state.source = null; }
     // Creation already returns the authoritative initial state. Reuse only a
     // matching snapshot; ordinary navigation/reconnect still reloads state.
@@ -1509,7 +1753,16 @@ async function openSession(id, initialSnapshot, recovery = false) {
     state.source = null;
     sessionRecoveryAttempt = 0;
     if (modeChange && modeChange.sessionId !== id) modeChange = null;
+    if (modelChange && modelChange.sessionId !== id) modelChange = null;
+    if (state.sessionId !== id) {
+      saveThreadDraft();
+      const draft = threadDrafts.get(id);
+      $("thread-input").value = draft?.text || "";
+      loadedSteering = draft?.restoredSteering || [];
+      composerTools.setDraft("thread-input", draft?.tools);
+    }
     state.sessionId = id;
+    state.steeringDrafts = data.draftSteering || [];
     state.temporary = data.temporary === true;
     $("thread-view").classList.toggle("temporary-thread", state.temporary);
     $("thread-privacy").classList.toggle("hidden", !state.temporary);
@@ -1577,9 +1830,14 @@ async function submit(text, mode) {
   if (gatewayConnecting) { toast("正在连接本地模型，请稍候再发送。"); return false; }
   if (modeChange && state.view === "thread") { toast("正在切换权限模式，请稍后发送。"); return false; }
   const inputId = state.view === "thread" ? "thread-input" : "home-input";
-  const input = composerTools.prepare(text.trim(), inputId);
-  if (!input) return false;
+  if (composerSubmission || (inputId === "thread-input" && modelChange)) return false;
+  const prepared = composerTools.prepare(text.trim(), inputId);
+  if (!prepared) return false;
+  const { input } = prepared;
   if (input.length > 50000) { toast("单条消息不能超过 50000 字符。"); return false; }
+  const submission = {};
+  composerSubmission = submission;
+  composerTools.sync();
   const request = ++submitRequest;
   let context = composeContext;
   const current = () => request === submitRequest && context === composeContext;
@@ -1587,17 +1845,31 @@ async function submit(text, mode) {
     if (!state.sessionId || state.view !== "thread") {
       const created = await api("/api/sessions", { method: "POST", body: JSON.stringify({ mode, model: state.selectedModel || undefined, team: $("home-team").value }) });
       if (!current()) return false;
-      state.sessionId = created.sessionId;
       if (!(await openSession(created.sessionId, created.snapshot))) return false;
       context = composeContext;
     }
-    await api(`/api/sessions/${state.sessionId}/messages`, { method: "POST", body: JSON.stringify({ text: input }) });
+    const sessionId = state.sessionId;
+    const steering = inputId === "thread-input" && state.busy;
+    const restoredSteering = inputId === "thread-input" && loadedSteering.length ? loadedSteering : undefined;
+    if (steering) {
+      const result = await api(`/api/sessions/${sessionId}/messages`, { method: "POST", body: JSON.stringify({ text: input, steering: true, restoredSteering }) });
+      if (current() && result.steering) toast("已追加到当前任务。");
+    } else {
+      const cadcraftChannel = await cadcraftUI.prepareTurn();
+      if (!current() || sessionId !== state.sessionId) { cadcraftUI.cancelTurn(); return false; }
+      try {
+        await api(`/api/sessions/${sessionId}/messages`, { method: "POST", body: JSON.stringify({ text: input, cadcraftChannel, restoredSteering }) });
+        cadcraftUI.startTurn(cadcraftChannel);
+      } catch (error) {
+        cadcraftUI.cancelTurn();
+        throw error;
+      }
+    }
     if (!current()) return false;
     clearTaskConflict();
-    composerTools.clear(inputId);
-    $("home-input").value = "";
-    $("thread-input").value = "";
-    composerTools.sync();
+    if ($(inputId).value === text) $(inputId).value = "";
+    if (restoredSteering) { loadedSteering = []; syncThreadProgress(); }
+    prepared.consume();
     return true;
   } catch (error) {
     if (!current()) return false;
@@ -1609,10 +1881,12 @@ async function submit(text, mode) {
     }
     if (error.conflict) showTaskConflict(error.conflict);
     toast(error.message); return false;
+  } finally {
+    if (composerSubmission === submission) { composerSubmission = null; composerTools.sync(); }
   }
 }
 
-async function refreshSessions() {
+async function refreshSessions({ includeProjects = true } = {}) {
   const request = ++sessionListRequest, epoch = workspaceEpoch;
   try {
     const data = await api("/api/bootstrap");
@@ -1640,13 +1914,13 @@ async function refreshSessions() {
     $("workspace-path").textContent = state.workspace;
     $("workspace-path").title = state.workspace;
     $("composer-workspace").textContent = shortWorkspace();
-    $("workspace-project-name").textContent = shortWorkspace();
     $("hero-workspace").textContent = shortWorkspace();
     $("version-label").textContent = `v${state.version}`;
     $("about-workspace").textContent = state.workspace;
     $("about-model").textContent = modelLabel(state.model);
     $("about-version").textContent = `v${state.version}`;
     renderSessions();
+    if (includeProjects) void refreshProjectChats();
   } catch (error) {
     if (error.code === "workspace_not_open" && state.workspace && request === sessionListRequest && epoch === workspaceEpoch) {
       // A saved project URL can outlive its account or directory. Recover only
@@ -1656,12 +1930,17 @@ async function refreshSessions() {
       clearOpenSession();
       state.workspace = "";
       state.sessions = [];
+      projectChatsRequest++;
+      projectChats = [];
+      projectExpansion.clear();
+      fullProjectLists.clear();
       state.changes = [];
       state.selectedModel = "";
       state.availableModels = [];
       state.model = "";
       workspaceSessions.clear();
       workspaceDrafts.clear();
+      threadDrafts.clear();
       composerTools.workspaceChanged();
       $("home-input").value = "";
       $("thread-input").value = "";
@@ -1682,12 +1961,24 @@ async function refreshSessions() {
   }
 }
 
+async function refreshProjectChats() {
+  const request = ++projectChatsRequest;
+  try {
+    const { projects } = await api("/api/workspaces/chats");
+    if (request !== projectChatsRequest || !Array.isArray(projects)) return;
+    projectChats = projects;
+    renderSessions();
+  } catch { /* The visible project's bootstrap list remains usable. */ }
+}
+
 async function refreshChanges() {
   try { state.changes = (await api("/api/changes")).files; renderChanges(); }
   catch (error) { toast(error.message); }
 }
 
 function clearOpenSession() {
+  saveThreadDraft();
+  cadcraftUI.cancelTurn();
   openingSession = null;
   clearTimeout(sessionRecoveryTimer);
   sessionRecoveryTimer = null;
@@ -1695,7 +1986,8 @@ function clearOpenSession() {
   composeContext++;
   clearTaskConflict();
   clearStream();
-  composerTools.clear("thread-input");
+  $("thread-input").value = "";
+  composerTools.setDraft("thread-input");
   voiceUI.stop();
   browserUI.restore(null);
   state.source?.close();
@@ -1707,6 +1999,11 @@ function clearOpenSession() {
   state.toolGroupNode = null;
   state.sessionId = null;
   modeChange = null;
+  modelChange = null;
+  composerSubmission = null;
+  loadedSteering = [];
+  state.steeringDrafts = [];
+  syncModelSelectors();
   syncSessionMode();
   state.temporary = false;
   state.lastTurnReason = null;
@@ -1728,30 +2025,33 @@ async function newTask() {
   return true;
 }
 
-async function selectWorkspace(folder) {
+async function selectWorkspace(folder, sessionId) {
   if (state.switchingWorkspace) return;
   state.switchingWorkspace = true;
   try {
     if (!await whiteboardUI.beforeLeave()) throw new Error("画布尚未保存，请先重试保存或导出备份。");
+    if (!await cadcraftUI.beforeWorkspaceChange()) return;
     const previousWorkspace = state.workspace;
     const result = await api("/api/workspaces/select", { method: "POST", body: JSON.stringify({ path: folder.trim() }) });
     if (result.workspace !== previousWorkspace) {
       if (state.sessionId) workspaceSessions.set(previousWorkspace, state.sessionId);
-      workspaceDrafts.set(previousWorkspace, { home: $("home-input").value, thread: $("thread-input").value });
+      workspaceDrafts.set(previousWorkspace, $("home-input").value);
       workspaceEpoch++;
       sessionListRequest++;
+      projectChatsRequest++;
       submitRequest++;
       clearOpenSession();
       state.workspace = result.workspace;
+      projectExpansion.set(state.workspace, true);
+      cadcraftUI.workspaceChanged();
+      gisUI?.workspaceChanged();
       state.sessions = [];
       state.changes = [];
       state.selectedModel = "";
       state.availableModels = [];
       state.model = "";
       composerTools.workspaceChanged();
-      const draft = workspaceDrafts.get(state.workspace);
-      $("home-input").value = draft?.home || "";
-      $("thread-input").value = draft?.thread || "";
+      $("home-input").value = workspaceDrafts.get(state.workspace) || "";
       composerTools.sync();
       $("timeline").replaceChildren();
       $("diff-view").classList.add("hidden");
@@ -1759,15 +2059,46 @@ async function selectWorkspace(folder) {
       renderChanges();
       await setView("tasks");
       await Promise.all([refreshSessions(), refreshChanges(), refreshModels(), customizationUI.refreshTeams(), customizationUI.refreshPreferences()]);
-      const previousSession = result.activeSessionId || workspaceSessions.get(state.workspace);
+      const previousSession = sessionId || result.activeSessionId || workspaceSessions.get(state.workspace);
       if (previousSession) await openSession(previousSession);
-    }
+    } else if (sessionId) await openSession(sessionId);
     await workspaceFiles.workspaceChanged(result.workspace, true);
     toast(result.warning || `已在 ${shortWorkspace()} 中工作；其他项目中的任务会继续执行`);
   } finally { state.switchingWorkspace = false; }
 }
 
+async function openCadWorkbench() {
+  const epoch = workspaceEpoch;
+  if (state.switchingWorkspace) return false;
+  if (!["tasks", "thread"].includes(state.view) && !await setView(state.sessionId ? "thread" : "tasks")) return false;
+  if (epoch !== workspaceEpoch || state.switchingWorkspace) return false;
+  cadcraftUI.show(true);
+  workspaceFiles.setView("cadcraft");
+  document.querySelector('.rail-button[data-view="tasks"]').classList.remove("selected");
+  return true;
+}
+
+async function openCadDrawing(path, button, workspace = state.workspace, epoch = workspaceEpoch) {
+  const isCurrent = () => epoch === workspaceEpoch && workspace === state.workspace && !state.switchingWorkspace;
+  if (!isCurrent() || button.disabled) return;
+  button.disabled = true;
+  try {
+    if (!await openCadWorkbench() || !isCurrent()) return;
+    showCadGis(false);
+    await cadcraftUI.openWorkspaceDrawing(path);
+  } catch (error) {
+    if (isCurrent()) toast(error.message);
+  } finally { button.disabled = false; }
+}
+
 function installHandlers() {
+  $("cadcraft-entry").addEventListener("click", openCadWorkbench);
+  $("cadcraft-gis").addEventListener("click", () => { if (!state.switchingWorkspace) void showCadGis(!cadGisOpen); });
+  $("cadcraft-space-syntax").addEventListener("click", event => {
+    if (!cadGisOpen) return;
+    showCadGis(false);
+    if (!$("cadcraft-syntax-panel").hidden) event.stopImmediatePropagation();
+  }, true);
   document.addEventListener("ccagent:official-services", () => customizationUI.openOfficial());
   document.addEventListener("ccagent:models-changed", () => { state.selectedModel = ""; void refreshModels(); });
   $("temporary-chat").addEventListener("click", async () => {
@@ -1799,6 +2130,7 @@ function installHandlers() {
   $("cloudtv-entry").addEventListener("click", () => setView("cloudtv"));
   $("energy-entry").addEventListener("click", () => setView("energy"));
   $("sidebar-open").addEventListener("click", () => {
+    if (cadcraftUI.visible()) { $("sidebar").classList.toggle("open"); return; }
     const shell = document.querySelector(".app-shell");
     if (shell.classList.contains("sidebar-collapsed")) shell.classList.remove("sidebar-collapsed");
     else $(["plugins", "skills", "agents", "mcp", "teams"].includes(state.view) ? "customize-sidebar" : ["schedules", "library", "memory"].includes(state.view) ? "feature-sidebar" : "sidebar").classList.add("open");
@@ -1812,7 +2144,7 @@ function installHandlers() {
   document.querySelectorAll(".rail-button[data-view]").forEach((button) => button.addEventListener("click", () => { if (button.dataset.view === "tasks") newTask(); else setView(button.dataset.view); }));
   document.querySelectorAll(".activity-tab").forEach((button) => button.addEventListener("click", () => { state.activity = button.dataset.activity; renderActivity(); }));
   $("home-form").addEventListener("submit", (event) => { event.preventDefault(); submit($("home-input").value, $("home-mode").value); });
-  $("thread-form").addEventListener("submit", (event) => { event.preventDefault(); if (!state.busy) submit($("thread-input").value); });
+  $("thread-form").addEventListener("submit", (event) => { event.preventDefault(); void submit($("thread-input").value); });
   $("thread-continue").addEventListener("click", async () => {
     const button = $("thread-continue"), sessionId = state.sessionId, resumeTurnId = state.resumableTurnId;
     if (!sessionId || !resumeTurnId || state.busy || button.disabled || button.hidden) return;
@@ -1838,15 +2170,7 @@ function installHandlers() {
     }
   });
   $("home-model").addEventListener("change", (event) => { state.selectedModel = event.target.value; syncModelSelectors(); });
-  $("thread-model-select").addEventListener("change", async (event) => {
-    const selected = event.target.value;
-    if (!state.sessionId || selected === state.model) return;
-    try {
-      await api(`/api/sessions/${state.sessionId}/model`, { method: "POST", body: JSON.stringify({ model: selected }) });
-      state.model = selected;
-      syncModelSelectors();
-    } catch (error) { syncModelSelectors(); toast(error.message); }
-  });
+  $("thread-model-select").addEventListener("change", changeSessionModel);
   const threadMode = $("thread-mode-select"), interactionMode = $("interaction-mode-select");
   interactionMode.replaceChildren(...Array.from(threadMode.options, option => option.cloneNode(true)));
   for (const select of [threadMode, interactionMode]) select.addEventListener("change", changeSessionMode);
@@ -1868,7 +2192,9 @@ function installHandlers() {
     const sessionId = state.sessionId;
     $("stop-button").disabled = true;
     try {
-      const result = await api(`/api/sessions/${sessionId}/interrupt`, { method: "POST", body: "{}" });
+      const request = api(`/api/sessions/${sessionId}/interrupt`, { method: "POST", body: "{}" });
+      cadcraftUI.cancelTurn();
+      const result = await request;
       if (state.sessionId === sessionId && result.interrupted && state.model?.startsWith("ccagent:")) {
         addNotice("已请求停止。已发出的官方服务调用仍会按可核实用量结算。请在“官方服务设置 → 调用与费用明细”核对原请求状态；查询不会新增消费。");
       }
@@ -1878,6 +2204,32 @@ function installHandlers() {
   });
   $("interaction-deny").addEventListener("click", () => answerInteraction(false));
   $("interaction-allow").addEventListener("click", () => answerInteraction(true));
+  $("interaction-return").addEventListener("click", () => {
+    $("interaction-overlay").classList.add("hidden");
+    syncThreadProgress();
+    $("thread-input").focus();
+  });
+  $("thread-interaction").addEventListener("click", () => {
+    if (!state.pending) return;
+    if (parkingInteraction?.id === state.pending.id) {
+      parkingInteraction.card.element.scrollIntoView({ block: "nearest" });
+      parkingInteraction.card.element.querySelector("select, input")?.focus();
+      return;
+    }
+    $("interaction-overlay").classList.remove("hidden");
+    syncThreadProgress();
+    $("interaction-return").focus();
+  });
+  $("thread-steering-drafts").addEventListener("click", () => {
+    if (!state.steeringDrafts?.length || loadedSteering.length) return;
+    const input = $("thread-input");
+    if (input.value.trim()) { toast("请先发送或清空正在编辑的内容。"); input.focus(); return; }
+    loadedSteering = [state.steeringDrafts[0]];
+    input.value = loadedSteering[0];
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    syncThreadProgress();
+    input.focus();
+  });
 }
 
 const pluginUI = createPluginUI({ api, toast, navigate: setView, editAgent: (agent) => customizationUI.agentEditor(agent) });
@@ -1895,8 +2247,11 @@ const customizationUI = createCustomizationUI({ api, toast, navigate: setView, g
   else if (resource === "history") await refreshSessions();
 } });
 const workspacePicker = createWorkspacePicker({ api, onSelect: selectWorkspace, getWorkspace: () => state.workspace });
-const workspaceFiles = createWorkspaceFiles({ api, toast, getWorkspace: () => state.workspace, reference: (file) => composerTools.reference(file) });
-const composerTools = createComposerTools({ api, toast, getWorkspace: () => state.workspace, getInput: () => $(state.view === "thread" ? "thread-input" : "home-input"), files: workspaceFiles, chooseWorkspace: () => workspacePicker.open(), navigate: setView });
+const workspaceFiles = createWorkspaceFiles({
+  api, toast, getWorkspace: () => state.workspace, reference: (file) => composerTools.reference(file), openCadDrawing,
+});
+const composerTools = createComposerTools({ api, toast, getWorkspace: () => state.workspace, getInput: () => $(state.view === "thread" ? "thread-input" : "home-input"), files: workspaceFiles, chooseWorkspace: () => workspacePicker.open(), navigate: setView,
+  canSend: (id) => !composerSubmission && (id !== "thread-input" || !modelChange), canUseVoice: () => !state.busy });
 const cloudTVUI = createCloudTVUI({ onBack: () => {
   setView(state.sessionId ? "thread" : "tasks");
   if (state.sessionId) history.replaceState(null, "", projectUrl({ session: state.sessionId }));
@@ -1921,7 +2276,15 @@ const refreshSidebarSize = bindSplitPane({
   },
 });
 const whiteboardUI = createWhiteboardUI({ api, toast, getWorkspace: () => state.workspace });
-window.ccagentBeforeAccountChange = () => whiteboardUI.beforeLeave();
+const cadcraftUI = createCadcraftUI({ api, getWorkspace: () => state.workspace, onShowDrawing: () => {
+  if (cadGisOpen) showCadGis(false);
+}, hide: () => {
+  showCadGis(false);
+  cadcraftUI.show(false);
+  workspaceFiles.setView(state.view);
+  document.querySelector('.rail-button[data-view="tasks"]').classList.add("selected");
+} });
+window.ccagentBeforeAccountChange = async () => await whiteboardUI.beforeLeave() && await cadcraftUI.beforeWorkspaceChange();
 const visualizationUI = createVisualizationUI({ api, toast, getWorkspace: () => state.workspace, onAnalyze: ({ dataset, analysis }) => {
   newTask(); $("home-input").value = `请使用 AnalyzeData 分析当前工作文件夹的数据集 ${dataset.id}（${dataset.name} / ${dataset.sheet}）。字段映射：${JSON.stringify(analysis.config)}。筛选条件：${JSON.stringify(analysis.filters)}。请核对数据质量、解释图表趋势与异常，并给出有数据依据的建议。保留原文件，标注数据口径和源行。`; $("home-input").dispatchEvent(new Event("input", { bubbles: true })); toast("已填写分析请求，发送即可继续");
 } });
@@ -1977,6 +2340,9 @@ if (queryTicket && new URLSearchParams(location.search).get("localGateway") === 
 if (gatewayTicket) await connectGateway(gatewayTicket);
 else if (!earlySettings && startupViewRequest === viewRequest) {
   if (savedSession && /^[0-9a-f-]{36}$/.test(savedSession)) await openSession(savedSession);
+  else if (params.get("view") === "gis") {
+    if (await setView("tasks") && await openCadWorkbench()) void showCadGis(true);
+  }
   else if (["plugins", "skills", "agents", "mcp", "teams", "settings", "power-settings", "library", "memory", "schedules", "changes", "about", "visualization", "cloudtv", "energy", "whiteboard"].includes(params.get("view"))) await setView(params.get("view"));
   else setView("tasks");
 }

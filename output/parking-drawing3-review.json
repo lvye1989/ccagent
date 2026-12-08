@@ -1,0 +1,946 @@
+{
+  "sourceDocument": "parking-drawing3-boundary.dxf",
+  "boundaryHandle": "100",
+  "drawingUnits": "metres",
+  "siteAreaM2": 4774.242428325444,
+  "ruleset": "CN-2026.12.09",
+  "jurisdiction": "national",
+  "scene": "outdoor",
+  "project": "new",
+  "use": "public",
+  "targets": {
+    "smallStalls": 100,
+    "evReady": 10,
+    "priority": "capacity"
+  },
+  "greenery": true,
+  "entrances": [
+    {
+      "id": "gate-1",
+      "direction": "entry",
+      "start": [
+        9794.905456894365,
+        10166.485655459886
+      ],
+      "end": [
+        9789.078423151655,
+        10167.91592737855
+      ],
+      "clearWidthM": 5.999999999999193
+    },
+    {
+      "id": "gate-2",
+      "direction": "exit",
+      "start": [
+        9799.842321466618,
+        10087.003626132044
+      ],
+      "end": [
+        9805.114444701625,
+        10084.13923848459
+      ],
+      "clearWidthM": 5.9999999999989715
+    }
+  ],
+  "recommended": "plan-48",
+  "candidates": [
+    {
+      "id": "plan-48",
+      "comparisonLayer": "ALT_01_98",
+      "metrics": {
+        "total": 98,
+        "newStalls": 98,
+        "retained": 0,
+        "vehicles": {
+          "small": 98
+        },
+        "accessible": 1,
+        "chargingInstalled": 0,
+        "chargingReady": 10,
+        "chargingFast": 0,
+        "chargingDirectBuild": 0,
+        "greenArea": 528.416273981332,
+        "driveLength": 228.49334456528564,
+        "minimumAisle": 6,
+        "connectedStalls": 98,
+        "shortfall": {
+          "small": 2,
+          "total": 2
+        }
+      },
+      "layoutCounts": {
+        "perpendicular-double": 95,
+        "angled-60-herringbone": 3
+      },
+      "plantingBeds": {
+        "perimeter": 10,
+        "betweenRows": 3,
+        "endIsland": 2
+      },
+      "curbReturns": [
+        {
+          "id": "gate-1-curb",
+          "radiiM": [
+            5.5
+          ]
+        },
+        {
+          "id": "gate-2-curb",
+          "radiiM": [
+            5.5
+          ]
+        }
+      ],
+      "diagnostics": [
+        {
+          "code": "accessible_anchor_review",
+          "message": "已按入口规划无障碍步行连接，请核对实际无障碍出入口或电梯厅位置。",
+          "severity": "warning"
+        },
+        {
+          "code": "total_shortfall_preview",
+          "message": "目标 100 位，本方案 98 位，少 2 位。",
+          "severity": "warning"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-1"
+          ],
+          "message": "gate-1 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-2"
+          ],
+          "message": "gate-2 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "external_curb_alignment",
+          "severity": "warning",
+          "message": "路缘圆角为场内方案；接入道路的实测缘石、行车方向、出入口视距和场外车辆扫掠需补充校核。"
+        }
+      ]
+    },
+    {
+      "id": "plan-42",
+      "comparisonLayer": "ALT_02_96",
+      "metrics": {
+        "total": 96,
+        "newStalls": 96,
+        "retained": 0,
+        "vehicles": {
+          "small": 96
+        },
+        "accessible": 1,
+        "chargingInstalled": 0,
+        "chargingReady": 10,
+        "chargingFast": 0,
+        "chargingDirectBuild": 0,
+        "greenArea": 556.7644716053562,
+        "driveLength": 228.43856840489607,
+        "minimumAisle": 6,
+        "connectedStalls": 96,
+        "shortfall": {
+          "small": 4,
+          "total": 4
+        }
+      },
+      "layoutCounts": {
+        "perpendicular-double": 95,
+        "angled-60-herringbone": 1
+      },
+      "plantingBeds": {
+        "perimeter": 10,
+        "betweenRows": 3,
+        "endIsland": 4
+      },
+      "curbReturns": [
+        {
+          "id": "gate-1-curb",
+          "radiiM": [
+            5.5
+          ]
+        },
+        {
+          "id": "gate-2-curb",
+          "radiiM": [
+            5.5
+          ]
+        }
+      ],
+      "diagnostics": [
+        {
+          "code": "accessible_anchor_review",
+          "message": "已按入口规划无障碍步行连接，请核对实际无障碍出入口或电梯厅位置。",
+          "severity": "warning"
+        },
+        {
+          "code": "total_shortfall_preview",
+          "message": "目标 100 位，本方案 96 位，少 4 位。",
+          "severity": "warning"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-1"
+          ],
+          "message": "gate-1 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-2"
+          ],
+          "message": "gate-2 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "external_curb_alignment",
+          "severity": "warning",
+          "message": "路缘圆角为场内方案；接入道路的实测缘石、行车方向、出入口视距和场外车辆扫掠需补充校核。"
+        }
+      ]
+    },
+    {
+      "id": "plan-39",
+      "comparisonLayer": "ALT_03_97",
+      "metrics": {
+        "total": 97,
+        "newStalls": 97,
+        "retained": 0,
+        "vehicles": {
+          "small": 97
+        },
+        "accessible": 1,
+        "chargingInstalled": 0,
+        "chargingReady": 10,
+        "chargingFast": 0,
+        "chargingDirectBuild": 0,
+        "greenArea": 506.3370886431088,
+        "driveLength": 243.73047111469936,
+        "minimumAisle": 6,
+        "connectedStalls": 97,
+        "shortfall": {
+          "small": 3,
+          "total": 3
+        }
+      },
+      "layoutCounts": {
+        "perpendicular-double": 94,
+        "angled-60-herringbone": 1,
+        "edge-infill": 2
+      },
+      "plantingBeds": {
+        "perimeter": 10,
+        "betweenRows": 4,
+        "endIsland": 1
+      },
+      "curbReturns": [
+        {
+          "id": "gate-1-curb",
+          "radiiM": [
+            4
+          ]
+        },
+        {
+          "id": "gate-2-curb",
+          "radiiM": [
+            5.5
+          ]
+        }
+      ],
+      "diagnostics": [
+        {
+          "code": "accessible_anchor_review",
+          "message": "已按入口规划无障碍步行连接，请核对实际无障碍出入口或电梯厅位置。",
+          "severity": "warning"
+        },
+        {
+          "code": "total_shortfall_preview",
+          "message": "目标 100 位，本方案 97 位，少 3 位。",
+          "severity": "warning"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-1"
+          ],
+          "message": "gate-1 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "curb_return_review",
+          "severity": "warning",
+          "featureIds": [
+            "gate-2"
+          ],
+          "message": "gate-2 一侧有相切圆弧，其余侧需结合直行车道、净距和扫掠空间复核路缘线形。"
+        },
+        {
+          "code": "external_curb_alignment",
+          "severity": "warning",
+          "message": "路缘圆角为场内方案；接入道路的实测缘石、行车方向、出入口视距和场外车辆扫掠需补充校核。"
+        }
+      ]
+    }
+  ],
+  "review": [
+    {
+      "id": "public-street-access",
+      "title": "出入口接驳与视距",
+      "scope": "与城市道路相接的地面公共机动车停车场",
+      "check": "叠合道路边线、过街设施、公交站、桥隧和铁路道口，核对开口位置、切点及视距三角形。一个开口的例外情形仍要求能够双向通行。",
+      "strength": "standardRequirement",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public",
+        "park"
+      ],
+      "inputs": [
+        {
+          "id": "gateOpenings",
+          "label": "开口端点和通行方向"
+        },
+        {
+          "id": "streetSurvey",
+          "label": "相邻道路测绘与公共交通设施"
+        },
+        {
+          "id": "sightSurvey",
+          "label": "视距三角形及遮挡物测绘"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj37",
+          "clause": "11.2.5 第3～6款",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "streetSurvey",
+          "label": "相邻道路测绘与公共交通设施"
+        },
+        {
+          "id": "sightSurvey",
+          "label": "视距三角形及遮挡物测绘"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "curb-return",
+      "title": "出入口缘石圆弧与车辆扫掠",
+      "scope": "场地与外部道路的接驳口；内部车库通道另按设计车型和缝隙核验。",
+      "check": "以实测路缘、接入角和来去方向确定两侧切点、净宽及圆弧，再模拟设计车辆驶入和驶出。车库基地的道路转弯半径推荐值有特定适用范围；公共地面场只有场内几何时，应保留外部接驳待核。",
+      "strength": "designReview",
+      "inputs": [
+        {
+          "id": "gateOpenings",
+          "label": "开口端点和通行方向"
+        },
+        {
+          "id": "streetSurvey",
+          "label": "外部道路两侧缘石线及接入方向"
+        },
+        {
+          "id": "vehicleTemplate",
+          "label": "设计车型及车辆尺寸"
+        },
+        {
+          "id": "gateSweeps",
+          "label": "含场外来去路径的车辆扫掠图"
+        }
+      ],
+      "refs": [
+        {
+          "source": "jgj100",
+          "clause": "3.1.6 第6款、3.2.6（车库基地）",
+          "kind": "recommendation"
+        },
+        {
+          "source": "cjj37",
+          "clause": "11.2.5 第1、3、6款（公共停车场）",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "streetSurvey",
+          "label": "外部道路两侧缘石线及接入方向"
+        },
+        {
+          "id": "gateSweeps",
+          "label": "含场外来去路径的车辆扫掠图"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "public-parking-groups",
+      "title": "分区车位数与组间通道",
+      "scope": "地面公共机动车停车场，含混合角度组合",
+      "check": "按通道实际分隔划分车位组，逐组统计泊位。两组间缺少通道时单独预留防火通道，并保留辅助设施及车辆进出所需空间。",
+      "strength": "standardRequirement",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public",
+        "park"
+      ],
+      "limits": [
+        {
+          "metric": "spacesPerGroup",
+          "op": "lte",
+          "value": 50,
+          "unit": "spaces",
+          "when": "一个停车组"
+        },
+        {
+          "metric": "groupFirePassage",
+          "op": "gte",
+          "value": 6,
+          "unit": "m",
+          "when": "各组之间无通道"
+        }
+      ],
+      "inputs": [
+        {
+          "id": "parkingRows",
+          "label": "车位行列与泊位轮廓"
+        },
+        {
+          "id": "circulation",
+          "label": "连续车道及净宽"
+        },
+        {
+          "id": "parkingGroups",
+          "label": "按通道划分的车位组及边界"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj37",
+          "clause": "11.2.3、11.2.5 第1、2款",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "parkingGroups",
+          "label": "按通道划分的车位组及边界"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "accessible-route",
+      "title": "无障碍泊位和连续通行",
+      "scope": "设有无障碍机动车泊位的项目",
+      "check": "从泊位侧面轮椅通道连续到达无障碍入口，核验实际标高、选位距离、泊位地面标志和引导标识。数量按总位数和使用场所核算。",
+      "strength": "mandatoryCode",
+      "limits": [
+        {
+          "metric": "wheelchairSideAisle",
+          "op": "gte",
+          "value": 1.2,
+          "unit": "m",
+          "when": "无障碍车位一侧轮椅通道净宽"
+        },
+        {
+          "metric": "accessibleStallSlope",
+          "op": "lte",
+          "value": 2,
+          "unit": "%",
+          "when": "无障碍泊位局部地面坡度"
+        }
+      ],
+      "inputs": [
+        {
+          "id": "accessibleAnchor",
+          "label": "无障碍入口或电梯厅"
+        },
+        {
+          "id": "localAccessibleLevels",
+          "label": "泊位和步行线路标高及高差处理"
+        },
+        {
+          "id": "accessibleMarkings",
+          "label": "轮椅通道、地面标志及引导标识"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb55019",
+          "clause": "2.9.1～2.9.5",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "accessibleAnchor",
+          "label": "无障碍入口或电梯厅"
+        },
+        {
+          "id": "localAccessibleLevels",
+          "label": "泊位和步行线路标高及高差处理"
+        },
+        {
+          "id": "accessibleMarkings",
+          "label": "轮椅通道、地面标志及引导标识"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "stormwater-outfall",
+      "title": "场地竖向与雨水出口",
+      "scope": "城镇建设用地的竖向、径流控制及源头减排设施",
+      "check": "根据标高及汇水分区确认雨水可进入相应设施，核算设计降雨、接入条件与安全溢流。绿岛设计为下凹滞蓄设施时须有进水及溢流路径。",
+      "strength": "mandatoryCode",
+      "scenes": [
+        "outdoor"
+      ],
+      "inputs": [
+        {
+          "id": "spotLevels",
+          "label": "场地、道路和建筑控制标高"
+        },
+        {
+          "id": "drainageOutfall",
+          "label": "雨水口、管网接点及溢流出口标高"
+        },
+        {
+          "id": "designRain",
+          "label": "项目设计降雨及径流控制目标"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb55027",
+          "clause": "3.2.2～3.2.4",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "spotLevels",
+          "label": "场地、道路和建筑控制标高"
+        },
+        {
+          "id": "drainageOutfall",
+          "label": "雨水口、管网接点及溢流出口标高"
+        },
+        {
+          "id": "designRain",
+          "label": "项目设计降雨及径流控制目标"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "public-parking-grade",
+      "title": "室外停车场排水坡度",
+      "scope": "全国地面公共机动车停车场；适用地方规则见 slope 字段",
+      "check": "分区核验场坪坡向、局部低点和公共道路接坡，结合项目竖向选用设计坡度。无障碍泊位单独按局部坡度复核。",
+      "strength": "recommendation",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public",
+        "park"
+      ],
+      "limits": [
+        {
+          "metric": "publicLotSlope",
+          "op": "gte",
+          "value": 0.3,
+          "unit": "%",
+          "when": "全国公共停车场推荐坡度下限"
+        },
+        {
+          "metric": "publicLotSlope",
+          "op": "lte",
+          "value": 3,
+          "unit": "%",
+          "when": "全国公共停车场推荐坡度上限"
+        }
+      ],
+      "inputs": [
+        {
+          "id": "siteSlopePercent",
+          "label": "场坪设计坡度"
+        },
+        {
+          "id": "spotLevels",
+          "label": "场地控制标高和坡向"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj37",
+          "clause": "11.2.5 第7款",
+          "kind": "recommendation"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "siteSlopePercent",
+          "label": "场坪设计坡度"
+        },
+        {
+          "id": "spotLevels",
+          "label": "场地控制标高和坡向"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "social-lot-planting",
+      "title": "周界、场内绿带与乔木净空",
+      "scope": "社会停车场的新建、改建和扩建绿化设计",
+      "check": "规划周边及场内乔木，校核成熟树木枝下净高、开口视线、人车通行和照明。树种、根系和管线条件确定后细化种植位置。",
+      "strength": "standardRequirement",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public"
+      ],
+      "inputs": [
+        {
+          "id": "plantingPlan",
+          "label": "种植定位、树种及枝下高度"
+        },
+        {
+          "id": "sightSurvey",
+          "label": "进出口及交叉点视距"
+        },
+        {
+          "id": "utilities",
+          "label": "地上地下管线与灯位"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj75",
+          "clause": "5.2.1～5.2.3、第7章",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "plantingPlan",
+          "label": "种植定位、树种及枝下高度"
+        },
+        {
+          "id": "sightSurvey",
+          "label": "进出口及交叉点视距"
+        },
+        {
+          "id": "utilities",
+          "label": "地上地下管线与灯位"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "social-lot-cover",
+      "title": "绿化投影覆盖率",
+      "scope": "社会停车场绿化设计，采用绿化覆盖面积口径",
+      "check": "以场界裁剪并合并植物投影后计算覆盖率，单独列出绿带用地面积；仅有绿带轮廓时，覆盖率待提供种植投影。",
+      "strength": "recommendation",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public"
+      ],
+      "limits": [
+        {
+          "metric": "greenCover",
+          "op": "gt",
+          "value": 0.3,
+          "unit": "fraction",
+          "when": "社会停车场绿化覆盖率推荐值"
+        }
+      ],
+      "inputs": [
+        {
+          "id": "treeCanopy",
+          "label": "经确认的植物覆盖投影"
+        },
+        {
+          "id": "plantingPlan",
+          "label": "种植定位、树种及成长条件"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj75",
+          "clause": "5.2.2 及条文说明",
+          "kind": "recommendation"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "treeCanopy",
+          "label": "经确认的植物覆盖投影"
+        },
+        {
+          "id": "plantingPlan",
+          "label": "种植定位、树种及成长条件"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "fire-access",
+      "title": "消防车道与救援场地",
+      "scope": "建筑消防总平面涉及的消防车道或兼作消防车道的道路，须先确定适用范围",
+      "check": "对照消防总图和满载消防车型核验净宽、净高、弯道、坡度、承载及回车条件，保留作业场地、构筑物和上空净空。",
+      "strength": "mandatoryCode",
+      "inputs": [
+        {
+          "id": "fireBrief",
+          "label": "消防总图、适用范围和设计消防车型"
+        },
+        {
+          "id": "protectedCirculation",
+          "label": "消防通行及作业保护范围"
+        },
+        {
+          "id": "fireAccessSection",
+          "label": "净空、坡度和路面承载资料"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb55037",
+          "clause": "3.4.1～3.4.5",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "fireBrief",
+          "label": "消防总图、适用范围和设计消防车型"
+        },
+        {
+          "id": "protectedCirculation",
+          "label": "消防通行及作业保护范围"
+        },
+        {
+          "id": "fireAccessSection",
+          "label": "净空、坡度和路面承载资料"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "charging-supply",
+      "title": "充电预留或实装条件",
+      "scope": "拟设置或预留分散充电设施的配套车位，按适用城市、项目和车位分母核定配比",
+      "check": "分别列出预留、实装和快充。预留核对电源容量、管线路由及接入位置；实装另核设备位置和防撞保护，空间及安全措施随设备选型复核。",
+      "strength": "standardRequirement",
+      "inputs": [
+        {
+          "id": "evAnchor",
+          "label": "配电接入点或分区"
+        },
+        {
+          "id": "electricalCapacity",
+          "label": "可用容量与负荷计算"
+        },
+        {
+          "id": "evConduits",
+          "label": "电缆管线路由和预留条件"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb51313",
+          "clause": "3.0.4、4.0.8、第5章",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "evAnchor",
+          "label": "配电接入点或分区"
+        },
+        {
+          "id": "electricalCapacity",
+          "label": "可用容量与负荷计算"
+        },
+        {
+          "id": "evConduits",
+          "label": "电缆管线路由和预留条件"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "traffic-markings",
+      "title": "交通组织与导向标线",
+      "scope": "允许社会车辆通行的公共停车场及其进出通道",
+      "check": "结合交通流与人行过街位置，核验停车线、导向箭头及适用的停让标线、材质和颜色。开口方向与场内行车指引应一致。",
+      "strength": "mandatoryCode",
+      "uses": [
+        "public"
+      ],
+      "inputs": [
+        {
+          "id": "circulation",
+          "label": "车道及允许行驶方向"
+        },
+        {
+          "id": "pedestrianCrossings",
+          "label": "人行通道及过街位置"
+        },
+        {
+          "id": "markingPlan",
+          "label": "标线定位、尺寸和材料表"
+        }
+      ],
+      "refs": [
+        {
+          "source": "gb5768markings",
+          "clause": "道路交通标线设置与制作，按项目所需标线类型核验",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "pedestrianCrossings",
+          "label": "人行通道及过街位置"
+        },
+        {
+          "id": "markingPlan",
+          "label": "标线定位、尺寸和材料表"
+        }
+      ],
+      "status": "needs_input"
+    },
+    {
+      "id": "public-lot-lighting",
+      "title": "夜间照明与出入口明暗过渡",
+      "scope": "室外公共停车场的功能照明",
+      "check": "按实际交通量校核维持照度和均匀度，加强开口处照明并与外部道路衔接，校核灯杆、树冠、停放车辆和行人的遮挡关系。",
+      "strength": "standardRequirement",
+      "scenes": [
+        "outdoor"
+      ],
+      "uses": [
+        "public",
+        "park"
+      ],
+      "inputs": [
+        {
+          "id": "trafficVolume",
+          "label": "使用时段及交通量等级"
+        },
+        {
+          "id": "lightingPlan",
+          "label": "灯位、配光和照度计算"
+        },
+        {
+          "id": "streetSurvey",
+          "label": "相邻道路及衔接照明条件"
+        }
+      ],
+      "refs": [
+        {
+          "source": "cjj45",
+          "clause": "5.2.10 第1、2款及表5.2.10",
+          "kind": "requirement"
+        }
+      ],
+      "missingInputs": [
+        {
+          "id": "trafficVolume",
+          "label": "使用时段及交通量等级"
+        },
+        {
+          "id": "lightingPlan",
+          "label": "灯位、配光和照度计算"
+        },
+        {
+          "id": "streetSurvey",
+          "label": "相邻道路及衔接照明条件"
+        }
+      ],
+      "status": "needs_input"
+    }
+  ],
+  "sources": {
+    "cjj37": {
+      "name": "城市道路工程设计规范 CJJ 37-2012（2016年版）",
+      "jurisdiction": "national",
+      "url": "https://gf.cabr-fire.com/m/article-47382.htm",
+      "starts": "2016-06-28",
+      "notes": "本目录采用第11.2节地面公共停车场条款。2016年局部修订公告见 https://www.mohurd.gov.cn/gongkai/zc/wjk/art/2016/art_17339_228082.html"
+    },
+    "jgj100": {
+      "name": "车库建筑设计规范 JGJ 100-2015",
+      "jurisdiction": "national",
+      "url": "https://jncc.jinan.gov.cn/cms_files/jcms1/web19/site/attach/0/ae49086858f94404be221c77b7b5c17b.pdf?fileName=ae49086858f94404be221c77b7b5c17b.pdf",
+      "starts": "2015-12-01",
+      "notes": "GB 55031-2022 实施后原 3.1.7、4.2.8 强制条文废止。本数据使用其余所列条款。"
+    },
+    "gb55019": {
+      "name": "建筑与市政工程无障碍通用规范 GB 55019-2021",
+      "jurisdiction": "national",
+      "url": "https://snamr.shaanxi.gov.cn/sy/ztzl/sbgxhxfpyjhx/bzcx/gjbz/202410/P020250320617603414157.pdf",
+      "starts": "2022-04-01"
+    },
+    "gb55027": {
+      "name": "城乡排水工程项目规范 GB 55027-2022",
+      "jurisdiction": "national",
+      "url": "https://snamr.shaanxi.gov.cn/sy/ztzl/sbgxhxfpyjhx/bzcx/gjbz/202410/P020250320617795958987.pdf#page=15",
+      "starts": "2022-10-01"
+    },
+    "cjj75": {
+      "name": "城市道路绿化设计标准 CJJ/T 75-2023",
+      "jurisdiction": "national",
+      "url": "https://gf.cabr-fire.com/article-66770.htm",
+      "starts": "2024-01-01"
+    },
+    "gb55037": {
+      "name": "建筑防火通用规范 GB 55037-2022",
+      "jurisdiction": "national",
+      "url": "https://www.mohurd.gov.cn/gongkai/zc/wjk/art/2024/art_17339_770016.html",
+      "starts": "2023-06-01"
+    },
+    "gb51313": {
+      "name": "电动汽车分散充电设施工程技术标准 GB/T 51313-2018",
+      "jurisdiction": "national",
+      "url": "https://ebook.chinabuilding.com.cn/zbooklib/book/detail/show?SiteID=1&bookID=110953",
+      "starts": "2019-03-01",
+      "notes": "结合住建部 2026 年提案答复核对防火适用条款。"
+    },
+    "gb5768markings": {
+      "name": "道路交通标志和标线 第3部分：道路交通标线 GB 5768.3-2025",
+      "jurisdiction": "national",
+      "url": "https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=A9BE85F3DDD0EC531B98C84B3312E240",
+      "starts": "2026-05-01",
+      "notes": "适用于公路、城市道路及允许社会车辆通行的场所，含公共停车场。"
+    },
+    "cjj45": {
+      "name": "城市道路照明设计标准 CJJ 45-2015",
+      "jurisdiction": "national",
+      "url": "https://cgj.sz.gov.cn/attachment/1/1096/1096280/2076186.pdf#page=31",
+      "starts": "2016-06-01"
+    }
+  }
+}

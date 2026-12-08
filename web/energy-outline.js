@@ -32,7 +32,8 @@ export function energyOutlineEntries(blocks, outline = emptyEnergyOutline(), edi
     if (entry.removed || block.kind !== "paragraph" || !/^h[1-3]$/.test(block.style)) continue;
     const sourceLevel = Number(block.style.slice(1));
     const baseTitle = block.parts.filter(part => typeof part === "string").join("");
-    const title = energyHeadingTitle(edits[block.id] ?? baseTitle);
+    const edit = edits[block.id];
+    const title = energyHeadingTitle(typeof edit === "string" ? edit : baseTitle);
     if (!title) continue;
     const appendix = !entry.custom && /^附录\s*([A-Z])(?:\s|$)/i.exec(baseTitle);
     while (active.length && active.at(-1).sourceLevel >= sourceLevel) active.pop();

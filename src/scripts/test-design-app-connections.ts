@@ -9,6 +9,9 @@ import { getUserSettingsPath } from "../utils/paths.js";
 import { resetSettingsCache } from "../config/sources.js";
 import { CANVA_MCP_URL, DEFAULT_CANVA_REDIRECT_URI, changeWebApp, webAppsView } from "../entrypoint/webApps.js";
 import { normalizeFigmaMcpUrl } from "../services/mcp/figma.js";
+import { QGIS_MCP_SOURCE } from "../services/mcp/qgis.js";
+import { runQgisWebTest } from "../entrypoint/webQgis.js";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { loadMcpConfigs } from "../services/mcp/config.js";
 import { startMcpServer, refreshGlobalToolRegistry } from "../services/mcp/bootstrap.js";
 import { clearServerCache } from "../services/mcp/client.js";
@@ -117,8 +120,40 @@ try {
   await changeWebApp(workspace, { id: "autocad", op: "uninstall" }, async () => { assert.ok(await fs.stat(toml)); });
   await assert.rejects(fs.stat(toml), { code: "ENOENT" });
   assert.equal(await fs.readFile(drawing, "utf8"), "fixture-user-drawing");
+
+  for (const port of [0, 65_536, "127.0.0.1:9876", "9876.5", null]) {
+    await assert.rejects(changeWebApp(workspace, { id: "qgis", op: "install", credentials: { port } }), /端口/);
+  }
+  await assert.rejects(changeWebApp(workspace, { id: "qgis", op: "install", credentials: { token: "token\nline" } }), /令牌/);
+  await changeWebApp(workspace, { id: "qgis", op: "install", credentials: { port: "19876", token: "fixture-qgis-token" } });
+  const installedQgis = await readSettings();
+  const qgis = installedQgis.mcpServers["app-qgis"];
+  assert.deepEqual(qgis.args, ["--no-config", "--python", "3.12", "--from", QGIS_MCP_SOURCE, "qgis-mcp-server"]);
+  assert.equal(qgis.env.QGIS_MCP_HOST, "127.0.0.1");
+  assert.equal(qgis.env.QGIS_MCP_PORT, "19876");
+  assert.equal(qgis.env.QGIS_MCP_INSTANCES, "");
+  assert.match(qgis.env.QGIS_MCP_TOKEN, /^\$\{CCAGENT_WEB_KEY_[A-F0-9]+\}$/);
+  assert.ok(!JSON.stringify(installedQgis).includes("fixture-qgis-token"));
+  assert.ok(!JSON.stringify(await webAppsView(workspace)).includes(qgis.env.QGIS_MCP_TOKEN));
+  let live = true;
+  const mockedQgis = { request: async (message: { method: string; params: {name: string} }) => {
+    assert.equal(message.method, "tools/call");
+    assert.equal(message.params.name, "get_qgis_info");
+    return live
+      ? { content: [{ type: "text", text: '{"qgis_version":"3.44.16-Solothurn"}' }] }
+      : { isError: true, content: [{ type: "text", text: "fixture-qgis-token" }] };
+  } };
+  const desktopProbe = await runQgisWebTest({ client: mockedQgis as unknown as Client });
+  assert.equal(desktopProbe.qgisConnected, true);
+  assert.equal(desktopProbe.version, "3.44.16-Solothurn");
+  live = false;
+  const offlineProbe = await runQgisWebTest({ client: mockedQgis as unknown as Client });
+  assert.equal(offlineProbe.qgisConnected, false);
+  assert.ok(!JSON.stringify(offlineProbe).includes("fixture-qgis-token"));
+  await changeWebApp(workspace, { id: "qgis", op: "uninstall" });
+  assert.ok(!(await secrets()).includes("fixture-qgis-token"));
   assert.equal((await readSettings()).sentinel, true);
-  console.log("Design catalog PASS: URL validation, real local MCP tool call, Canva OAuth config/rollback/shared-token cleanup, CAD managed config cleanup and drawing preservation.");
+  console.log("Design catalog PASS: URL validation, real local MCP tool call, OAuth config, CAD and QGIS managed config, private credential cleanup and desktop diagnostic.");
 } finally {
   if (active) { deleteMcpRegistryEntry("app-figma"); await clearServerCache("app-figma", active); }
   globalThis.fetch = originalFetch;

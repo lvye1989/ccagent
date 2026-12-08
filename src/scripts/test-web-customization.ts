@@ -20,6 +20,8 @@ await fs.writeFile(path.join(workspace, "image fixture.png"), Buffer.from("image
 await fs.mkdir(path.join(workspace, ".ccagent", "commands"), { recursive: true });
 await fs.writeFile(path.join(workspace, ".ccagent", "commands", "menu-review.md"), "---\ndescription: Menu command fixture\n---\nMENU_COMMAND_PROMPT $ARGUMENTS\n");
 const secret = "test-only-local-secret", requests: Record<string, any>[] = [];
+const deepseekSecret = "test-only-deepseek-secret", deepseekRequestPath = "/deepseek-fixture/v1/chat/completions";
+const deepseekCalls: { model: unknown; authenticated: boolean }[] = [];
 let menuAttachment = "";
 const mock = createServer(async (req, res) => {
   let input = ""; for await (const chunk of req) input += chunk;
@@ -29,13 +31,15 @@ const mock = createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ results: [{ text: "SOURCE_EVIDENCE " + body.query, source: "local-fixture", score: 0.95 }] })); return;
   }
+  const deepseek = req.url === deepseekRequestPath;
+  if (deepseek) deepseekCalls.push({ model: body.model, authenticated: req.headers.authorization === `Bearer ${deepseekSecret}` });
   requests.push(body);
   const system = body.messages?.filter((m: any) => m.role === "system").map((m: any) => m.content).join("\n") || "";
   const history = JSON.stringify(body.messages || []);
   const notified = (body.messages || []).some((m: any) => m.role === "user" && typeof m.content === "string" && m.content.includes("<task-notification>"));
   const calls = (body.messages || []).flatMap((m: any) => m.tool_calls || []);
   const has = (name: string) => calls.some((c: any) => c.function.name === name);
-  let output = "OK", tool: { name: string; args: object } | undefined;
+  let output = deepseek ? "DEEPSEEK_ALTERNATE_FINISHED" : "OK", tool: { name: string; args: object } | undefined;
   if (history.includes("VISION_TOOL_CHECK") && !body.tools?.length) output = "VISION_SHARED_EVIDENCE";
   else if (system.includes("You read local images and perform OCR")) {
     if (!has("ReadImage")) tool = { name: "ReadImage", args: { file_path: "image fixture.png", prompt: "VISION_TOOL_CHECK" } };
@@ -269,6 +273,10 @@ try {
     "CCAGENT_MAIN_PROTOCOL=openai-chat",
     `CCAGENT_MAIN_BASE_URL=http://127.0.0.1:${mockPort}/v1`,
     `CCAGENT_MAIN_API_KEY=${secret}`,
+    "DEEPSEEK_MODEL=backup-ds-fixture",
+    "DEEPSEEK_PROTOCOL=openai-chat",
+    `DEEPSEEK_BASE_URL=http://127.0.0.1:${mockPort}/deepseek-fixture/v1`,
+    `DEEPSEEK_API_KEY=${deepseekSecret}`,
   ].join("\n"));
   const preview = await get("/api/customize/local-services");
   assert.equal(preview.envFile, path.join(home, ".env"));
@@ -278,7 +286,10 @@ try {
   await post("/api/customize/local-services", { enabled: true, envFile: preview.envFile });
   const localModels = await get("/api/models");
   assert.equal(localModels.localMode, true);
-  assert.deepEqual(localModels.models.map((profile: any) => profile.id), ["env:main"]);
+  assert.equal(localModels.defaultModel, "env:main");
+  assert.deepEqual(localModels.models.map((profile: any) => profile.id).sort(), ["env:deepseek", "env:main"]);
+  assert(localModels.models.some((profile: any) => profile.id === "env:deepseek" && profile.available && profile.mainModelSelectable));
+  assert(!JSON.stringify(localModels).includes(deepseekSecret));
   assert.equal((await get(`/api/sessions/${previousSession.sessionId}`)).model, "env:main");
   const beforeLocalTurn = requests.length;
   await turn(previousSession.sessionId, "Run a turn using the local configuration.");
@@ -286,6 +297,19 @@ try {
   assert(requests.slice(beforeLocalTurn).every(request => request.model === "local-env-fixture"));
   const newLocalSession = await post("/api/sessions", { model: "env:main" }, 201);
   assert.equal(newLocalSession.model, "env:main");
+  const localModelRoute = `/api/sessions/${newLocalSession.sessionId}/model`;
+  assert.equal((await post(localModelRoute, { model: "env:deepseek" })).model, "env:deepseek");
+  assert.equal((await get("/api/models")).defaultModel, "env:main", "A session choice must not replace the workspace default");
+  assert.equal((await get(`/api/sessions/${newLocalSession.sessionId}`)).model, "env:deepseek", "Model catalog refresh must preserve the session choice");
+  await turn(newLocalSession.sessionId, "Use the selected alternate.", "DEEPSEEK_ALTERNATE_FINISHED");
+  assert.deepEqual(deepseekCalls, [{ model: "backup-ds-fixture", authenticated: true }]);
+  assert.equal((await post("/api/sessions", {}, 201)).model, "env:main");
+  assert.equal((await post(localModelRoute, { model: "env:main" })).model, "env:main");
+  const beforeMainTurn = requests.length;
+  await turn(newLocalSession.sessionId, "Switch back to the main model.", "OK");
+  assert(requests.length > beforeMainTurn && requests.slice(beforeMainTurn).every(request => request.model === "local-env-fixture"));
+  assert.equal(deepseekCalls.length, 1);
+  console.log("Local model picker: default retained, DeepSeek credential and endpoint routed correctly, same-session switching verified.");
   await post("/api/customize/local-services", { enabled: false });
   assert.equal((await get(`/api/sessions/${previousSession.sessionId}`)).model, "new-model");
   assert.equal((await get(`/api/sessions/${newLocalSession.sessionId}`)).model, "new-model");
