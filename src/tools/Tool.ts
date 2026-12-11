@@ -39,6 +39,8 @@ export interface UserQuestionRequest {
   questions: UserQuestion[];
   /** CAD uses the same interaction queue with a typed, canvas-aware inline form. */
   parking?: import("../cad/parking_mode/questions.js").ParkingQuestionCardRequest;
+  /** The energy workbench supplies the exact survey snapshot awaiting sign-off. */
+  energySurveyReview?: import("./energySurveyReviewTool.js").EnergySurveyReviewWorkflow;
 }
 
 export interface UserQuestionResponse {
@@ -64,8 +66,17 @@ export interface ToolContext {
     request: import("./rainwaterReuseTool.js").RainwaterToolRequest,
     signal?: AbortSignal,
   ) => Promise<import("./rainwaterReuseTool.js").RainwaterToolResponse>;
+  runLightingOptimizationWorkbench?: (
+    request: import("./lightingOptimizationTool.js").LightingOptimizationToolRequest,
+    signal?: AbortSignal,
+  ) => Promise<import("./lightingOptimizationTool.js").LightingOptimizationToolResponse>;
+  runMonitoringPlatformWorkbench?: (
+    request: import("./monitoringPlatformTool.js").MonitoringPlatformToolRequest,
+    signal?: AbortSignal,
+  ) => Promise<import("./monitoringPlatformTool.js").MonitoringPlatformToolResponse>;
   readEnergyProject?: (request: import("./energyProjectContextTool.js").EnergyProjectContextRequest, signal?: AbortSignal) => Promise<unknown>;
   composeEnergyReport?: (request: import("./energyReportComposeTool.js").EnergyReportComposeRequest, signal?: AbortSignal) => Promise<unknown>;
+  runEnergySurveyReview?: (request: import("./energySurveyReviewTool.js").EnergySurveyReviewRequest, signal?: AbortSignal) => Promise<unknown>;
   /** Most recent parking card result from this chat's tool history. */
   getParkingConfirmation?: () => import("../cad/parking_mode/protocol.js").ParkingOptions | undefined;
   /** Entrypoint-owned durable audit writer, inherited by child agents. */

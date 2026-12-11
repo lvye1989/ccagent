@@ -310,7 +310,7 @@ try {
   assert.equal((await request("/api/energy")).status, 401);
   assert.equal((await request("/api/energy/sync")).status, 401);
   assert.equal((await request("/api/energy/tasks")).status, 401);
-  assert.equal((await request("/api/energy/workflow")).status, 401);
+  assert.equal((await request("/api/energy/database/baseline")).status, 401);
   const entry = await request(`/?${new URLSearchParams({ view: "energy", workspace })}`);
   assert.equal(entry.status, 303);
   assert.equal(entry.headers.get("location"), `/login?${new URLSearchParams({ view: "energy", workspace })}`);
@@ -348,38 +348,116 @@ try {
   assert.doesNotMatch(standardXml, /退役模式独有正文/u);
   console.log("PASS retired energy routes reject old clients and keep the standard report and Word export isolated.");
 
-  const workflowTask = await request("/api/energy/tasks", {});
-  assert.equal(workflowTask.status, 200);
-  const { taskId: workflowTaskId } = await workflowTask.json() as { taskId: string };
-  const workflowQuery = `?task=${encodeURIComponent(workflowTaskId)}`;
-  const workflowRoute = `/api/energy/workflow${workflowQuery}`;
-  const workflowView = async (body?: { revision: number; reviewer: string }) => {
-    const response = await request(workflowRoute, body);
+  const databaseTask = await request("/api/energy/tasks", {});
+  assert.equal(databaseTask.status, 200);
+  const { taskId: databaseTaskId } = await databaseTask.json() as { taskId: string };
+  const databaseRoute = (action: string, params: Record<string, string> = {}) =>
+    `/api/energy/${action}?${new URLSearchParams({ task: databaseTaskId, ...params })}`;
+  async function databaseJson<T>(action: string, body?: unknown, params?: Record<string, string>): Promise<T> {
+    const response = await request(databaseRoute(action, params), body);
     const data = await response.text();
     assert.equal(response.status, 200, data);
-    assert.equal(response.headers.get("cache-control"), "no-store");
-    return JSON.parse(data) as Awaited<ReturnType<EnergyWorkbench["agentWorkflow"]>>;
-  };
-  const emptyWorkflow = await workflowView();
-  assert.equal(emptyWorkflow.status, "needs-data");
-  await assertError(await request(workflowRoute, { revision: emptyWorkflow.revision, reviewer: "核验员" }),
-    409, "ENERGY_WORKFLOW_DATA");
-  const workflowValues = { projectName: "流程联调项目", facilityUse: "办公", buildingArea: "1200",
-    baselineYear: "2025", electricityKwh: "160000", waterM3: "3000" };
-  const surveySaved = await snapshot(await request(`/api/energy/survey-save${workflowQuery}`, {
-    revision: emptyWorkflow.revision, values: workflowValues,
+    return JSON.parse(data) as T;
+  }
+  const baselineAction = "database/baseline";
+  const baseline = (body?: unknown) => databaseJson<Awaited<ReturnType<EnergyWorkbench["databaseBaseline"]>>>(baselineAction, body);
+  const emptyBaseline = await baseline();
+  assert.equal(emptyBaseline.status, "incomplete");
+  await assertError(await request(databaseRoute(baselineAction), { revision: emptyBaseline.revision, reviewer: "核定员" }),
+    409, "ENERGY_BASELINE_BLOCKED");
+  const projectData = { projectName: "数据库联调项目", facilityUse: "办公", buildingArea: "1200",
+    baselineYear: "2025", electricityKwh: "160000" };
+  const surveySaved = await snapshot(await request(databaseRoute("database/surveys/save"), {
+    revision: emptyBaseline.revision, values: projectData,
   }));
-  const review = await workflowView({ revision: surveySaved.state.revision, reviewer: "核验员" });
-  assert.equal(review.status, "verified");
-  assert.equal(review.review?.reviewer, "核验员");
-  assert.deepEqual(await workflowView(), review);
-  assert.equal((await snapshot(await request(`/api/energy${workflowQuery}`))).state.revision, review.revision);
-  const changed = await snapshot(await request(`/api/energy/survey-save${workflowQuery}`, {
-    revision: review.revision, values: { ...workflowValues, waterM3: "3100" },
+  const importedName = "数据库联调用水台账.txt";
+  const imported = await snapshot(await request(databaseRoute("database/surveys/import"), {
+    revision: surveySaved.state.revision, files: [attachment(importedName, Buffer.from("基准年用水量：3000 m³"))],
   }));
-  assert.equal((await workflowView()).status, "stale");
-  assert.equal((await workflowView({ revision: changed.state.revision, reviewer: "复核员" })).status, "verified");
-  console.log("PASS task workflow verifies saved survey data and requires reconfirmation after an input change.");
+  assert.equal(imported.state.values.waterM3, "3000");
+  const surveySources = () => databaseJson<Awaited<ReturnType<EnergyWorkbench["databaseSurveySources"]>>>(
+    "database/surveys/sources", undefined, { q: "基准年用水量" });
+  const source = (await surveySources()).items.find(item => item.name === importedName);
+  assert.equal(source?.facts.find(fact => fact.field === "waterM3")?.value, "3000");
+
+  const readyBaseline = await baseline();
+  assert.equal(readyBaseline.status, "ready");
+  assert.equal(readyBaseline.projectData.fields.find(field => field.id === "waterM3")?.source, importedName);
+  const approval = { revision: readyBaseline.revision, reviewer: "核定员", boundary: "主楼电水总表，排除出租附楼",
+    periodStart: "2025-01-01", periodEnd: "2025-12-31", evidence: Object.fromEntries(readyBaseline.metrics.map(metric =>
+      [metric.id, { source: metric.source ?? "总表与建筑台账", date: "2026-01-05", kind: "actual" }])) };
+  const approved = await baseline(approval);
+  assert.equal(approved.status, "approved");
+  assert.equal(approved.approved?.version, 1);
+  assert.equal(approved.approved?.reviewer, "核定员");
+  assert.equal(approved.approved?.evidence.waterM3?.source, importedName);
+  assert.equal((await request("/api/workspaces/select", { path: workspace })).status, 200);
+  assert.equal((await request("/api/workspaces/select", { path: retiredProjectWorkspace })).status, 200);
+  assert.deepEqual(await baseline(), approved);
+  assert.deepEqual((await surveySources()).items.find(item => item.id === source?.id), source);
+  await snapshot(await request(databaseRoute("database/surveys/save"), {
+    revision: approved.revision, values: { ...projectData, waterM3: "3100" },
+  }));
+  const stale = await baseline();
+  assert.equal(stale.status, "stale");
+  assert.equal(stale.metrics.find(metric => metric.id === "waterM3")?.value, 3100);
+  assert.equal(stale.approved?.metrics.find(metric => metric.id === "waterM3")?.value, 3000);
+  assert.equal((await baseline({ ...approval, revision: stale.revision,
+    evidence: { ...approval.evidence, waterM3: { source: "修订账单", date: "2026-01-07", kind: "actual" } } })).approved?.version, 2);
+
+  const archiveBytes = Buffer.from("办公楼冷冻水泵维护台账\n每周检查泵组振动。");
+  const projectFiles = await databaseJson<{ items: { id: string; name: string }[]; errors: unknown[] }>("database/projects/add",
+    { files: [attachment("冷冻水泵维护记录.txt", archiveBytes)] });
+  assert.deepEqual(projectFiles.errors, []);
+  const projectFile = projectFiles.items.find(item => item.name === "冷冻水泵维护记录.txt");
+  assert(projectFile);
+  assert.deepEqual((await databaseJson("database/projects")), await databaseJson("library"));
+  const projectHits = await databaseJson<Awaited<ReturnType<EnergyWorkbench["librarySearch"]>>>(
+    "database/projects/search", undefined, { q: "冷冻水泵" });
+  assert(projectHits.results.some(result => result.documentId === projectFile.id));
+  for (const route of ["database/projects/asset", "library/asset"]) {
+    const response = await request(databaseRoute(route, { id: projectFile.id, kind: "original" }));
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), archiveBytes);
+  }
+
+  const productsAction = "database/products";
+  const products = (body?: unknown) => databaseJson<{ revision: number; items: EnergySnapshot["products"] }>(productsAction, body);
+  const seededProducts = await products();
+  assert(seededProducts.items.length > 0);
+  const addedProduct = { id: "fixture-led-42", type: "联调面板灯", usage: "走廊改造", source: "测试产品台账",
+    parameters: [{ label: "功率", value: "42 W" }] };
+  const createdProducts = await products({ operation: "create", revision: seededProducts.revision, product: addedProduct });
+  assert.equal(createdProducts.revision, seededProducts.revision + 1);
+  assert.equal((await products()).items.find(item => item.id === addedProduct.id)?.parameters[0]?.value, "42 W");
+  await assertError(await request(databaseRoute(productsAction), { operation: "delete", revision: seededProducts.revision,
+    id: addedProduct.id }), 409, "ENERGY_PRODUCT_REVISION");
+  const updatedProducts = await products({ operation: "update", revision: createdProducts.revision, id: addedProduct.id,
+    product: { ...addedProduct, usage: "楼梯间改造" } });
+  assert.equal((await products()).items.find(item => item.id === addedProduct.id)?.usage, "楼梯间改造");
+  const proposal = await adminSnapshot(databaseTaskId);
+  const insertedProduct = await snapshot(await request(databaseRoute("product"), {
+    revision: proposal.state.revision, productId: addedProduct.id, after: "p96",
+  }));
+  assert(insertedProduct.state.exhibits.some(exhibit => exhibit.kind === "table" &&
+    exhibit.title.includes(addedProduct.type) && exhibit.rows.some(row => row.includes("楼梯间改造"))));
+  const deletedProducts = await products({ operation: "delete", revision: updatedProducts.revision, id: addedProduct.id });
+  assert.deepEqual(deletedProducts.items, seededProducts.items);
+
+  const rainfallAction = "database/rainfall";
+  const nationwide = await databaseJson<{ items: { city: string; completeYears: number[] }[] }>(rainfallAction, undefined, { q: "广州", year: "2024" });
+  assert(nationwide.items.some(item => item.city.includes("广州") && item.completeYears.includes(2024)));
+  const rainfall = await databaseJson<{ item: { id: string; completeYears: number[] } }>(rainfallAction, {
+    city: "联调试点市", location: "办公楼雨量点", label: "雨量记录",
+    csv: "date,mm\n2026-01-01,0\n2026-01-03,2.75",
+  });
+  assert.deepEqual(rainfall.item.completeYears, []);
+  const rainfallList = await databaseJson<{ items: { id: string }[] }>(rainfallAction, undefined, { q: "联调试点市", year: "2026" });
+  assert.deepEqual(rainfallList.items.map(item => item.id), [rainfall.item.id]);
+  const rainfallDetail = await databaseJson<{ days: unknown[]; annual: unknown[] }>(rainfallAction, undefined, { id: rainfall.item.id, year: "2026" });
+  assert.deepEqual(rainfallDetail.days, [{ date: "2026-01-01", mm: 0 }, { date: "2026-01-03", mm: 2.75 }]);
+  assert.deepEqual(rainfallDetail.annual, [{ year: 2026, days: 2, mm: 2.75, complete: false }]);
+  console.log("PASS energy database routes: survey source alignment, versioned baseline, project archive compatibility, product CRUD and rainfall lookup.");
   assert.equal((await request("/api/workspaces/select", { path: workspace })).status, 200);
 
   let state = await adminSnapshot();
@@ -470,7 +548,7 @@ try {
   assert(Math.abs(result.calculations.solarSelfUseWan!.value! - 5.46) < 1e-8);
   assert(Math.abs(result.calculations.solarCurtailedWan!.value! - 1.82) < 1e-8);
   assert.equal(result.calculations.solarComprehensiveUnitCost?.value, 2.7);
-  assert.equal(result.calculations.rainSavedWater?.value, 125);
+  assert.equal(result.calculations.rainSavedWater?.value, 300);
   assert.equal(result.calculations.lightingInvestmentUsed?.value, 10000);
   const lightingPreview = await request("/api/energy/calculate", {
     values: { ...proposalValues, lamp1Count: "101", lamp1UnitCost: "85" }, financeValues: finance,
@@ -530,7 +608,7 @@ try {
   assert.match(wordText, /1 测试新增章节/);
   assert.match(wordText, /图1-已核验图片/);
   assert.match(wordText, /全年自用电量约5\.46万kWh，限发电量约1\.82万kWh/u);
-  assert.match(wordText, /预计年节水125m³/);
+  assert.match(wordText, /预计年节水300m³/);
   const investmentTable = Array.from(document.getElementsByTagNameNS(WORD_NS, "tbl"), table =>
     Array.from(table.getElementsByTagNameNS(WORD_NS, "tr"), row =>
       Array.from(row.getElementsByTagNameNS(WORD_NS, "t"), run => run.textContent).join("")).join("\n"))
@@ -838,7 +916,7 @@ try {
   assert.equal(state.state.values.projectAddress, "北门 / 东侧入口");
   assert.equal(state.state.values.rainEffectiveReuseM3, "250");
   assert.equal(state.state.values.rainReplaceableDemandM3, "270");
-  assert.equal(state.calculations.rainSavedWater?.value, 250);
+  assert.equal(state.calculations.rainSavedWater?.value, 300);
   assert.equal(state.state.values.waterCompany, undefined);
   assert.equal(state.state.values.occupants, undefined);
   assert.equal(state.state.values.baselineElectricity, undefined);
@@ -1016,6 +1094,18 @@ try {
   assert.equal(await readFile(neighborEvidence, "utf8"), "Independent survey fixture");
   assert.deepEqual(await readdir(unrelatedStaging), unrelatedBatches);
   assert.deepEqual((JSON.parse(await readFile(reportDraft, "utf8")) as StoredEnergy).surveyBatches, {});
+  const sourceRecords = await (await request("/api/energy/database/surveys/sources")).json() as
+    Awaited<ReturnType<EnergyWorkbench["databaseSurveySources"]>>;
+  assert.equal(sourceRecords.items.find(item => item.id === reportBillId)?.facts
+    .find(fact => fact.field === "electricityKwh")?.value, "156000");
+  const ownArchive = await (await request("/api/energy/database/projects")).json() as
+    Awaited<ReturnType<EnergyWorkbench["databaseProjects"]>>;
+  const protectedReport = ownArchive.items.find(item => item.mimeType.includes("wordprocessingml") &&
+    item.name.includes("办公楼验证方案"));
+  assert(protectedReport, "The chapter-generation route archives its Word report in the project database");
+  const protectedAsset = `/api/energy/database/projects/asset?id=${protectedReport.id}&kind=original`;
+  assert.equal((await request(protectedAsset)).status, 200);
+  assert.equal((await request(protectedAsset, undefined, secondCookie)).status, 404);
   await mutate("save", { confirm: true });
   const savedReport = state.state;
   assert(savedReport.savedAt);
@@ -1077,7 +1167,11 @@ try {
   assert.deepEqual(Buffer.from(await original.arrayBuffer()), libraryOriginal);
   const graph = await request("/api/energy/library/graph?surface=proposal", { formulaId: "rainSavedWater" });
   assert.equal(graph.status, 200);
-  assert.match(await graph.text(), /rainEffectiveReuseM3/);
+  const rainParameters = (await graph.json() as { parameters: { id: string }[] }).parameters.map(({ id }) => id);
+  assert(rainParameters.includes("waterTargetPct"));
+  assert(rainParameters.includes("waterM3"));
+  assert(!rainParameters.includes("rainEffectiveReuseM3"));
+  assert(!rainParameters.includes("rainReplaceableDemandM3"));
   const toggle = await request("/api/energy/library/toggle", { id: libraryItem.id, enabled: false });
   assert.equal(toggle.status, 200);
   assert.match(await toggle.text(), /"enabled":false/u);

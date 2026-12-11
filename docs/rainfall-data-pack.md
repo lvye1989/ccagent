@@ -8,6 +8,12 @@
 
 源数据可从国家青藏高原科学数据中心取得。应用运行时直接使用已经生成的数据包。 [国家青藏高原科学数据中心](https://data.tpdc.ac.cn/en/data/e5c335d9-cbb9-48a6-ba35-d67dd614bb8c)
 
+## 国内备用下载
+
+用户确认联网下载后，工具先尝试 NASA POWER。主路径无法连接或未返回可核验的日序列时，自动使用已配置的镜像地球 ERA5。主路径的地名服务不可用时，备用接口可独立解析国内行政区。同名地点需要先补全省市。 [NASA POWER 逐日接口](https://power.larc.nasa.gov/docs/services/api/temporal/daily/) · [镜像地球历史数据接口](https://mirror-earth.com/docs/open/get-started/4-history-api)
+
+部署时，在运行 CCAGENT Web 服务的本机环境变量或 `.env` 中设置 `MIRROR_EARTH_API_KEY`。该 Key 需要历史数据访问权限和可用额度。设置后重新启动服务。备用数据按北京时间的自然日累计，使用最近十个完整自然年。数据入库时附上来源链接，Key 仅用于向服务商鉴权。 [镜像地球鉴权说明](https://mirror-earth.com/docs/open/get-started/authentication)
+
 ## 导入项目 CSV
 
 将逐日数据导出为 UTF-8 CSV，表头为 `date,mm`，日期用 `YYYY-MM-DD`。至少提供从 1 月 1 日至 12 月 31 日的一整年，连续多年也可。实际无雨填 `0`，缺测日应从原始记录补齐。

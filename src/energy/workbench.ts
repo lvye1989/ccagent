@@ -5,23 +5,26 @@ import { isDeepStrictEqual } from "node:util";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { getPlatformHome } from "../platform/account.js";
 import { energyHeadingText, energyOutlineEntries } from "../../web/energy-outline.js";
-import { energyProducts } from "./products.js";
+import { OfficeProductDatabase } from "./office-product-database.js";
 import { calculateOfficeFields, officeTemplate } from "./template.js";
-import { heatingCostItems, monitorCostItems } from "./office-formulas.js";
+import { heatingCostItems, monitorCostItems, usesBudgetInvestmentEstimate } from "./office-formulas.js";
 import { exportEnergyProposal, rasterizeEnergyPdf } from "./documents.js";
 import { extractEnergySource, extractEnergySourceContent, type EnergySourceContent } from "./sourceDocuments.js";
 import { calculateEnergyFinance, energyFinanceInputIds, getFinanceProposalInputs } from "./finance.js";
 import { parseFinanceNumber } from "./finance-math.js";
 import { exportEnergyFinance, financeReviewFields } from "./finance-export.js";
-import { isRainwaterToolRequest, isWaterSavingToolRequest, officeChatMode, officeChatScope, RAINWATER_TOOL_REQUEST, WATER_SAVING_TOOL_REQUEST } from "./office-chat-intent.js";
+import { isLightingOptimizationToolRequest, isMonitoringPlatformToolRequest, isRainwaterToolRequest, isWaterSavingToolRequest, officeChatMode, officeChatScope,
+  LIGHTING_OPTIMIZATION_TOOL_REQUEST, MONITORING_PLATFORM_TOOL_REQUEST, RAINWATER_TOOL_REQUEST, WATER_SAVING_TOOL_REQUEST } from "./office-chat-intent.js";
 import { officeChatParagraphText, validateOfficeChatEdit } from "./office-chat-edits.js";
 import { generateOfficeReport } from "./office-report.js";
 import { OfficeReportComposition, type OfficeReportCompositionRequest } from "./office-report-composition.js";
 import { EnergyError } from "./energy-error.js";
 import { officeProjectInputDefaults } from "./office-project-defaults.js";
+import { officePvPlacements } from "./office-pv.js";
 import { officeSurveyFields } from "./office-survey-form.js";
 import { evaluateOfficeAgentWorkflow } from "./office-agent-workflow.js";
-import { annualBillUsageAliases } from "./office-fields.js";
+import { approveOfficeDatabaseBaseline, buildOfficeDatabaseBaseline } from "./office-database-baseline.js";
+import { annualBillUsageAliases, defaultLightingInstallationUnitCost, lightingRows, noMeteringPoint } from "./office-fields.js";
 import { isOfficeSurveySearchRequest, searchOfficeSurvey } from "./office-survey-search.js";
 import { OfficeLibrary, officeLibraryId, type OfficeLibraryHit } from "./office-library.js";
 import { extractOfficeLibraryDocument } from "./office-library-extract.js";
@@ -30,9 +33,14 @@ import { currentOfficeFieldId, migrateOfficeDraft, officeEditHash, OFFICE_DRAFT_
 import { getEnergyOutlineAnchorIds, validateEnergyOutline } from "./outline.js";
 import { energyNumbers, extractLabeledFacts, extractModelSurvey, extractOfficeSurveyFacts, graphicExhibit, normalizeEnergyValue, proposalAgentResult, readEnergyImage, stripSurveyInstructions, surveyNotesFromText, tableFromSelection, transcribeEnergyAudio, type EnergyAsk, type EnergyFact } from "./agent.js";
 import { calculateRainwater, defaultRainwaterInputs, reviewRainwaterInputs, type RainwaterInputs } from "./rainwater.js";
-import { readRainfall } from "./rainwater-data.js";
+import { MissingRainfallCoverageError, RainfallDatabase } from "./rainfall-database.js";
+import { downloadHistoricalRainfall } from "./rainfall-download.js";
+import { projectRainfallLocality } from "./rainfall-locality.js";
+import { rainfallCityKey } from "./rainwater-data.js";
 import { calculateWaterSaving, defaultWaterSavingInputs, previewWaterSaving, reviewWaterSavingInputs } from "./water-saving.js";
-import type { EnergyChatProgress, EnergyImage, EnergyImportProgress, EnergyMessageLink, EnergyOption, EnergyParagraph, EnergyParagraphEdit, EnergyParagraphPart, EnergyProduct, EnergyRainwaterOperation, EnergySnapshot, EnergySource, EnergyState, EnergyWaterSavingOperation, OfficeChatMode } from "./types.js";
+import { calculateLightingOptimization, previewLightingOptimization, reviewLightingOptimizationInputs, type LightingOptimizationInputs, type LightingOptimizationResult } from "./lighting-optimization.js";
+import { calculateMonitoringPlatform, monitoringMeterRows, reviewMonitoringPlatformInputs, type MonitoringPlatformInputs, type MonitoringPlatformResult } from "./monitoring-platform.js";
+import type { EnergyChatProgress, EnergyImage, EnergyImportProgress, EnergyLightingOptimizationOperation, EnergyMessageLink, EnergyMonitoringPlatformOperation, EnergyOption, EnergyParagraph, EnergyParagraphEdit, EnergyParagraphPart, EnergyRainwaterOperation, EnergySnapshot, EnergySource, EnergyState, EnergyWaterSavingOperation, OfficeChatMode, ReviewedEnergyMeasurement } from "./types.js";
 
 const MAX_UPLOAD = 16 * 1024 * 1024;
 const MAX_IMAGE = 8 * 1024 * 1024;
@@ -51,6 +59,7 @@ type Body = Record<string, unknown>;
 type SourceUpload = { name: string; mimeType: string; bytes: Buffer; extension: string; kind: EnergySource["kind"] };
 type ImportModel = { label: string; local: boolean; timeoutMs: number; ask: (signal: AbortSignal) => EnergyAsk };
 type Context = { ask?: EnergyAsk; importModel?: ImportModel; model?: string; surveySearch?: typeof searchOfficeSurvey; signal: AbortSignal; assertCurrent: () => Promise<void> };
+export type ProjectRainfallOffer = { locality: string; token: string };
 type ImportProgressUpdate = (progress: Partial<Omit<EnergyImportProgress, "updatedAt" | "startedAt">>) => void;
 type ChatProgressUpdate = (progress: Partial<Omit<EnergyChatProgress, "mode" | "updatedAt" | "startedAt">>) => void;
 const progressId = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu;
@@ -72,10 +81,11 @@ function retiredProjectMode(): never {
 }
 
 export function publicEnergySnapshot(snapshot: EnergySnapshot): Omit<EnergySnapshot, "finance"> {
-  const { template, state, surveyFields, surveySources, chatMode, rainwater, waterSaving } = snapshot;
+  const { template, state, surveyFields, surveySources, chatMode, rainwater, waterSaving, lightingOptimization, monitoringPlatform } = snapshot;
   const messages = state.messages.filter(message => {
     if (message.administratorOnly !== undefined) return !message.administratorOnly;
     if (message.role === "user") return message.text === RAINWATER_TOOL_REQUEST || message.text === WATER_SAVING_TOOL_REQUEST
+      || message.text === LIGHTING_OPTIMIZATION_TOOL_REQUEST || message.text === MONITORING_PLATFORM_TOOL_REQUEST
       || message.text.startsWith("导入调研资料：");
     return /^(?:雨水回用测算结果：|节水改造比选完成，|已采用「|已填入 \d+ 项。|这些资料已导入。)/u.test(message.text);
   });
@@ -88,7 +98,7 @@ export function publicEnergySnapshot(snapshot: EnergySnapshot): Omit<EnergySnaps
       revision: state.revision, values, edits: {}, exhibits: [], messages, conflicts: state.conflicts.filter(item => surveyInputIds.has(item.field)),
       sources: state.sources, savedAt: null, surveySavedAt: state.surveySavedAt,
     },
-    ...survey, products: [], surveyFields, surveySources, chatMode, rainwater, waterSaving,
+    ...survey, products: [], surveyFields, surveySources, chatMode, rainwater, waterSaving, lightingOptimization, monitoringPlatform,
   };
 }
 
@@ -171,8 +181,6 @@ function differentValues(a: Record<string, string>, b: Record<string, string>): 
 const transformerSummaryInputs = ["transformerOldModel", "transformerNewModel", "transformerCapacity",
   "transformerLoadPct", "transformerActualKva", "transformerInBaseline"];
 const defaultFormulaInputs = {
-  rainInvestmentEstimateWan: ["rainBaseUnitCost"],
-  waterInvestmentUsed: ["rainBaseUnitCost"],
   benchmarkTimeCorrectionFactor: ["benchmarkAnnualUseHours"],
   correctedEnergyIntensity: ["benchmarkAnnualUseHours"],
   solarMaxDcAcRatio: ["solarHorizontalIrradiation", "solarStorageMode"],
@@ -193,22 +201,32 @@ const defaultFormulaInputs = {
 
 const heatingEstimateInputs = ["heatingInvestmentBasis", ...heatingCostItems.flat(), "heatingIntegrationCost",
   "heatingOtherMeasuresBaseCost", "solarBudgetTotal", "contingencyPct"];
+const solarSiteCapacityInputs = officePvPlacements.map(site => site.capacityField);
+const solarSitePriceInputs = officePvPlacements.map(site => site.priceField);
 const solarCapacityInputs = ["solarAnnualElectricityKwh", "solarDaytimeLoadPct", "solarTargetDaytimeCoveragePct",
-  "solarEquivalentHours", "solarSelfUsePct"];
-const solarInvestmentInputs = [...solarCapacityInputs, "solarMountType"];
+  "solarEquivalentHours", "solarSelfUsePct", ...solarSiteCapacityInputs];
+const solarPlacementInputs = ["solarMountType", ...solarSiteCapacityInputs];
+const solarInvestmentInputs = [...solarCapacityInputs, "solarMountType", ...solarSitePriceInputs];
 const solarFormulaInputs = {
   solarAnnualElectricityUsedKwh: ["solarAnnualElectricityKwh"],
   solarCapacityKw: solarCapacityInputs,
+  solarGenerationCapacity: solarCapacityInputs,
   solarPanelCount: [...solarCapacityInputs, "solarPanelWp"],
   solarGenerationKwh: solarCapacityInputs,
   solarGenerationWan: solarCapacityInputs,
   solarSelfUseKwh: solarCapacityInputs,
   solarSelfUseWan: solarCapacityInputs,
-  solarMountTypeUsed: ["solarMountType"],
-  solarComprehensiveUnitCost: ["solarMountType"],
+  solarMountTypeUsed: solarPlacementInputs,
+  solarComprehensiveUnitCost: [...solarPlacementInputs, ...solarSitePriceInputs],
   solarInvestmentEstimateWan: solarInvestmentInputs,
   solarInvestmentEstimate: solarInvestmentInputs,
   solarInvestmentUsed: solarInvestmentInputs,
+  solarInvestmentUsedWan: solarInvestmentInputs,
+  ...Object.fromEntries(officePvPlacements.flatMap(site => [
+    [`solar${site.suffix}CapacityUsedKw`, [...solarCapacityInputs, "solarMountType"]],
+    [`solar${site.suffix}UnitCostUsed`, [...solarPlacementInputs, site.priceField]],
+    [`solar${site.suffix}Investment`, [...solarCapacityInputs, "solarMountType", site.priceField]],
+  ])),
 };
 
 function withProjectDefaults(values: Record<string, string>) {
@@ -246,9 +264,8 @@ function evaluateEnergy(values: Record<string, string>, financeValues: Record<st
     calculations[id]!.adjustableInputs = ["lightingInstallationUnitCost"];
   }
   calculations.proposalTargetWaterSaving.adjustableInputs = ["waterTargetPct", "waterM3"];
-  for (const id of ["rainDesignSavingCost", "rainDesignPayback"]) {
-    calculations[id]!.adjustableInputs = ["waterTargetPct", "waterM3", "waterPrice"];
-  }
+  calculations.rainDesignSavingCost.adjustableInputs = ["waterTargetPct", "waterM3", "waterPrice"];
+  calculations.rainDesignPayback.adjustableInputs = ["waterTargetPct", "waterM3", "waterPrice", "waterInvestment"];
   calculations.transformerVerifiedLoadPct.adjustableInputs = ["transformerLoadPct", "transformerActualKva", "transformerCapacity"];
   calculations.transformerBaselineBoundaryReview.adjustableInputs = ["transformerInBaseline"];
   calculations.transformerBasisSavingKwh.adjustableInputs = ["transformerLoadPct", "transformerActualKva", "transformerCapacity", "transformerInBaseline"];
@@ -260,7 +277,6 @@ function evaluateEnergy(values: Record<string, string>, financeValues: Record<st
     const adjustableInputs = fields.filter(field => Object.hasOwn(projectDefaults, field));
     if (adjustableInputs.length && calculations[id]) calculations[id].adjustableInputs = adjustableInputs;
   }
-  if (calculations.rainTotalUnits) calculations.rainTotalUnits.adjustableInputs = ["rainBuildings", "rainUnitsPerBuilding"];
   for (const id of ["tableHeatingSavingCoal", "tableHeatingSavingCarbon"]) {
     const metric = calculations[id];
     if (metric?.displayValue && metric.value == null) metric.adjustableInputs = ["measuredBaselineHeatGj"];
@@ -319,12 +335,137 @@ function appendMessage(state: EnergyState, role: "user" | "assistant", text: str
 
 const connectedRoofDefaultSource = "暂估：屋面投影面积的三分之一";
 
+function previousEnergyMeasurement<Result>(operation?: { id: string; result?: Result; previousResult?: { operationId: string; result: Result } }) {
+  return operation?.result ? { operationId: operation.id, result: operation.result } : operation?.previousResult;
+}
+
+function lightingOptimizationStart(snapshot: EnergySnapshot): EnergyLightingOptimizationOperation {
+  const { values } = snapshot.state;
+  const groups = lightingRows.flatMap((defaultName, index) => {
+    const id = `lamp${index + 1}`;
+    const count = parseFinanceNumber(values[`${id}Count`], "盏/支");
+    const beforeW = parseFinanceNumber(values[`${id}BeforeW`], "W");
+    if (!Number.isSafeInteger(count) || count <= 0 || !Number.isFinite(beforeW) || beforeW <= 0) return [];
+    const afterW = parseFinanceNumber(values[`${id}AfterW`], "W");
+    const unitCost = parseFinanceNumber(values[`${id}UnitCost`], "元");
+    const candidates = Number.isFinite(afterW) && afterW > 0 && afterW <= beforeW && Number.isFinite(unitCost) && unitCost >= 0
+      ? [{ id: `${id}-proposal`, name: "方案拟选灯具", afterW, unitCost, quantity: count }] : [];
+    return [{ id, name: values[`${id}Name`]?.trim() || defaultName, count, beforeW, candidates }];
+  });
+  const baseline = snapshot.calculations.lightingRetrofitElectricityKwh?.value;
+  const electricityPrice = snapshot.calculations.basisElectricityPrice?.value;
+  const projectInstallation = parseFinanceNumber(values.lightingInstallationUnitCost, "元/盏");
+  const hasInstallation = Number.isFinite(projectInstallation) && projectInstallation >= 0;
+  const inputs: EnergyLightingOptimizationOperation["inputs"] = {
+    groups, installationUnitCost: hasInstallation ? projectInstallation : defaultLightingInstallationUnitCost,
+  };
+  const sources: Record<string, string> = { installationUnitCost: hasInstallation ? "当前项目 · 安装及配套费用" : "工具默认" };
+  if (groups.length) sources.groups = "当前项目 · 方案灯具清单，请核对计量范围和照明条件";
+  if (groups.length && typeof baseline === "number" && baseline >= 0) {
+    inputs.baselineKwh = baseline;
+    sources.baselineKwh = "当前项目 · 改造范围照明基准电量，请核对计量范围";
+  }
+  if (typeof electricityPrice === "number" && electricityPrice >= 0) {
+    inputs.electricityPrice = electricityPrice;
+    sources.electricityPrice = "当前项目 · 测算电价";
+  }
+  const previousResult = previousEnergyMeasurement(snapshot.lightingOptimization);
+  return { id: randomUUID(), revision: 0, status: "choose", inputs, sources, ...(previousResult && { previousResult }) };
+}
+
+function monitoringPlatformStart(snapshot: EnergySnapshot): EnergyMonitoringPlatformOperation {
+  const value = (id: string) => snapshot.state.values[id]?.trim() || snapshot.linkedValues[id]?.trim() || "";
+  const amount = (id: string): number | undefined => {
+    const number = parseFinanceNumber(value(id), fieldById.get(id)?.unit);
+    return Number.isFinite(number) && number >= 0 ? number : undefined;
+  };
+  const count = (id: string): number | undefined => {
+    const number = amount(id);
+    return Number.isSafeInteger(number) ? number : undefined;
+  };
+  const meterCount = (id: string): number | "na" | undefined => noMeteringPoint(value(id)) ? "na" : count(id);
+  const meters = monitoringMeterRows.map(({ id }) => {
+    const target = meterCount(`${id}Target`);
+    const installed = meterCount(`${id}Installed`);
+    return { id, ...(target !== undefined && { target }), ...(installed !== undefined && { installed }) };
+  });
+  const existingElectric = meterCount("electricMeterCount");
+  const existingWater = meterCount("waterMeterCount");
+  const existingHeat = meterCount("heatMeterCount");
+  const connectedElectric = count("monitorElectricMeters");
+  const connectedWater = count("monitorWaterMeters");
+  const investmentTotal = amount("monitorInvestment");
+  const useDirect = investmentTotal !== undefined && !usesBudgetInvestmentEstimate("monitorInvestment", id => Boolean(value(id)));
+  const inputs: MonitoringPlatformInputs = {
+    meterRows: meters,
+    existingMeters: {
+      ...(existingElectric !== undefined && { electric: existingElectric }), ...(existingWater !== undefined && { water: existingWater }),
+      ...(existingHeat !== undefined && { heat: existingHeat }),
+    },
+    connectedMeters: {
+      ...(connectedElectric !== undefined && { electric: connectedElectric }), ...(connectedWater !== undefined && { water: connectedWater }),
+    },
+    investment: {
+      mode: useDirect ? "direct" : "itemized",
+      ...(investmentTotal !== undefined && { total: investmentTotal }),
+      items: monitorCostItems.map(([id, priceId]) => {
+        const quantity = id === "monitorCable" ? amount(id) : count(id);
+        const unitCost = amount(priceId);
+        return { id, ...(quantity !== undefined && { quantity }), ...(unitCost !== undefined && { unitCost }) };
+      }),
+    },
+  };
+  const sources: Record<string, string> = {};
+  if (meters.some(row => row.target !== undefined || row.installed !== undefined)) sources.meterRows = "当前项目 · 计量点位表";
+  if (Object.keys(inputs.existingMeters).length) sources.existingMeters = "当前项目 · 已核定的表计总数";
+  if (Object.keys(inputs.connectedMeters).length) sources.connectedMeters = "当前项目 · 平台接入点位";
+  if (monitorCostItems.some(([, priceId]) => value(priceId) && !snapshot.state.values[priceId]?.trim() && snapshot.projectDefaults[priceId])) {
+    sources.investment = "当前项目 · 工程量与项目参考单价，请核对报价";
+  } else if (investmentTotal !== undefined || inputs.investment.items.some(item => item.quantity !== undefined || item.unitCost !== undefined)) {
+    sources.investment = "当前项目 · 投资或工程量清单";
+  }
+  const previousResult = previousEnergyMeasurement(snapshot.monitoringPlatform);
+  return { id: randomUUID(), revision: 0, status: "choose", inputs, sources, ...(previousResult && { previousResult }) };
+}
+
+type ReviewedTool<Draft extends object, Input extends Draft, Result, Preview> = {
+  title: string;
+  command: string;
+  errorPrefix: string;
+  revisionField: string;
+  get: (state: EnergyState) => ReviewedEnergyMeasurement<Draft, Result, Preview> | undefined;
+  set: (state: EnergyState, operation: ReviewedEnergyMeasurement<Draft, Result, Preview>) => void;
+  start: (snapshot: EnergySnapshot) => ReviewedEnergyMeasurement<Draft, Result, Preview>;
+  review: (value: unknown) => Input;
+  preview: (inputs: Input) => Preview;
+  calculate: (inputs: Input, signal: AbortSignal) => Result | Promise<Result>;
+};
+
+const lightingOptimizationTool: ReviewedTool<EnergyLightingOptimizationOperation["inputs"], LightingOptimizationInputs,
+  LightingOptimizationResult, ReturnType<typeof previewLightingOptimization>> = {
+  title: "照明系统优化", command: LIGHTING_OPTIMIZATION_TOOL_REQUEST,
+  errorPrefix: "ENERGY_LIGHTING_OPTIMIZATION", revisionField: "lightingOptimizationRevision",
+  get: state => state.lightingOptimization, set: (state, operation) => { state.lightingOptimization = operation; },
+  start: lightingOptimizationStart, review: reviewLightingOptimizationInputs,
+  preview: previewLightingOptimization, calculate: calculateLightingOptimization,
+};
+
+const monitoringPlatformTool: ReviewedTool<MonitoringPlatformInputs, MonitoringPlatformInputs,
+  MonitoringPlatformResult, MonitoringPlatformResult> = {
+  title: "能源监测平台系统", command: MONITORING_PLATFORM_TOOL_REQUEST,
+  errorPrefix: "ENERGY_MONITORING_PLATFORM", revisionField: "monitoringPlatformRevision",
+  get: state => state.monitoringPlatform, set: (state, operation) => { state.monitoringPlatform = operation; },
+  start: monitoringPlatformStart, review: reviewMonitoringPlatformInputs,
+  preview: calculateMonitoringPlatform, calculate: calculateMonitoringPlatform,
+};
+
 function rainwaterStart(snapshot: EnergySnapshot): EnergyRainwaterOperation {
   const inputs = { ...defaultRainwaterInputs };
   const sources: Record<string, string> = Object.fromEntries(Object.keys(inputs).map(key => [key, "内置默认"]));
   const baseline = snapshot.calculations.baselineWater?.value;
   const target = snapshot.state.values.waterTargetPct?.normalize("NFKC").replace(/%\s*$/u, "").trim();
-  const city = snapshot.state.values.projectAddress?.trim();
+  const { projectAddress, projectName } = snapshot.state.values;
+  const city = projectRainfallLocality(projectAddress, projectName) ?? projectAddress?.trim();
   if (typeof baseline === "number" && baseline > 0) {
     inputs.baselineM3 = baseline;
     sources.baselineM3 = "当前项目 · 基准年用水量";
@@ -344,7 +485,8 @@ function rainwaterStart(snapshot: EnergySnapshot): EnergyRainwaterOperation {
   if (inputs.roofProjectedM2 !== undefined && inputs.connectedRoofM2 === undefined) {
     sources.connectedRoofM2 = connectedRoofDefaultSource;
   }
-  return { id: randomUUID(), revision: 0, status: "choose", inputs, sources };
+  return { id: randomUUID(), revision: 0, status: "choose", inputs, sources,
+    previousResult: previousEnergyMeasurement(snapshot.rainwater) };
 }
 
 function reviewRainwaterOperation(operation: EnergyRainwaterOperation, value: unknown): EnergyRainwaterOperation {
@@ -396,7 +538,8 @@ function waterSavingStart(snapshot: EnergySnapshot): EnergyWaterSavingOperation 
     inputs.targetRatePct = target;
     sources.targetRatePct = "当前项目 · 已录入的节水率，请核对本次目标";
   }
-  return { id: randomUUID(), revision: 0, status: "choose", inputs, defaults, sources };
+  return { id: randomUUID(), revision: 0, status: "choose", inputs, defaults, sources,
+    previousResult: previousEnergyMeasurement(snapshot.waterSaving) };
 }
 
 function reviewWaterSavingOperation(operation: EnergyWaterSavingOperation, body: Body): EnergyWaterSavingOperation {
@@ -686,7 +829,10 @@ export class EnergyWorkbench {
   private readonly file: string;
   private readonly surveyStaging: OfficeSurveyStaging;
   private readonly library: OfficeLibrary;
+  private readonly proposalArchive: OfficeLibrary;
   private readonly reportComposition: OfficeReportComposition;
+  readonly products: OfficeProductDatabase;
+  readonly rainfall: RainfallDatabase;
   private latestImport?: { id: string; progress: EnergyImportProgress };
   private latestChat?: { id: string; progress: EnergyChatProgress };
 
@@ -696,6 +842,10 @@ export class EnergyWorkbench {
     this.file = path.join(this.folder, "office.json");
     this.surveyStaging = new OfficeSurveyStaging(path.join(this.folder, "survey-staging"));
     this.library = new OfficeLibrary(path.join(this.folder, "project-library"));
+    this.proposalArchive = new OfficeLibrary(path.join(this.folder, "project-library", "administrator-reports"));
+    const database = path.join(energyWorkspaceFolder(accountHome, workspace), "database");
+    this.products = new OfficeProductDatabase(path.join(database, "products.json"));
+    this.rainfall = new RainfallDatabase(path.join(database, "rainfall.json"), workspace);
     const templateKey = path.basename(energyWorkspaceFolder(accountHome, workspace));
     this.reportComposition = new OfficeReportComposition(path.join(this.folder, "report-composition"),
       path.join(getPlatformHome(), "energy-report-templates", `${templateKey}.json`),
@@ -742,10 +892,12 @@ export class EnergyWorkbench {
     }
   }
 
-  private snapshot({ state, provenance }: StoredEnergy): EnergySnapshot {
-    const { rainwater, waterSaving, ...publicState } = state;
+  private async snapshot({ state, provenance }: StoredEnergy): Promise<EnergySnapshot> {
+    const { rainwater, waterSaving, lightingOptimization, monitoringPlatform, ...publicState } = state;
     return { template: officeTemplate, state: publicState, ...(rainwater ? { rainwater } : {}), ...(waterSaving ? { waterSaving } : {}),
-      ...evaluateEnergy(state.values, state.financeValues), products: energyProducts, surveyFields: officeSurveyFields,
+      ...(lightingOptimization && { lightingOptimization }),
+      ...(monitoringPlatform && { monitoringPlatform }),
+      ...evaluateEnergy(state.values, state.financeValues), products: (await this.products.list()).items, surveyFields: officeSurveyFields,
       surveySources: Object.fromEntries(importFields.flatMap(({ id }) => state.values[id] && provenance[id] ? [[id, provenance[id]]] : [])) };
   }
 
@@ -761,6 +913,79 @@ export class EnergyWorkbench {
 
   async agentWorkflow() {
     return this.workflowState(await this.read()).workflow;
+  }
+
+  private baselineInput({ state, provenance, databaseBaselines }: StoredEnergy) {
+    return { revision: state.revision, values: surveyValues(state.values), provenance,
+      conflicts: state.conflicts.filter(conflict => surveyInputIds.has(conflict.field)), versions: databaseBaselines };
+  }
+
+  async databaseBaseline() {
+    return buildOfficeDatabaseBaseline(this.baselineInput(await this.read()));
+  }
+
+  private projectRainfallTarget({ state }: StoredEnergy): ProjectRainfallOffer | undefined {
+    const { projectAddress, projectName } = state.values;
+    if (state.conflicts.some(conflict => conflict.resolved === undefined && (conflict.field === "projectAddress"
+      || conflict.field === "projectName" && !projectAddress?.trim()))) return;
+    const locality = projectRainfallLocality(projectAddress, projectName);
+    if (!locality) return;
+    return { locality, token: createHash("sha256").update(this.folder + "\0" + locality).digest("hex") };
+  }
+
+  async projectRainfallOffer(signal: AbortSignal): Promise<ProjectRainfallOffer | null> {
+    const offer = this.projectRainfallTarget(await this.read());
+    if (!offer) return null;
+    try {
+      await this.rainfall.read({ city: offer.locality, exactLocation: true }, signal);
+      return null;
+    } catch (error) {
+      if (!(error instanceof MissingRainfallCoverageError)) throw error;
+      return offer;
+    }
+  }
+
+  async acquireProjectRainfall(offerToken: string, ctx: Pick<Context, "signal" | "assertCurrent">,
+    download = downloadHistoricalRainfall) {
+    const activeOffer = async () => {
+      await ctx.assertCurrent();
+      ctx.signal.throwIfAborted();
+      const target = this.projectRainfallTarget(await this.read());
+      if (!target || target.token !== offerToken) {
+        throw new EnergyError("项目地点已更新，请重新核对后再下载降水数据。", 409, "ENERGY_RAINFALL_LOCATION_CHANGED");
+      }
+      return target;
+    };
+    const { locality } = await activeOffer();
+    const lookup = () => this.rainfall.read({ city: locality, exactLocation: true }, ctx.signal);
+    const profile = await lookup().catch(async error => {
+      if (!(error instanceof MissingRainfallCoverageError)) throw error;
+      const data = await download(locality, ctx.signal);
+      if (![data.city, ...data.aliases].some(name => rainfallCityKey(name) === rainfallCityKey(locality))) {
+        throw new EnergyError("下载结果的地点与本次核对的地点不符。", 502, "ENERGY_RAINFALL_SOURCE");
+      }
+      await this.rainfall.upload(data, { signal: ctx.signal, assertCurrent: async () => { await activeOffer(); } });
+      return lookup();
+    });
+    return { status: "loaded" as const, locality, datasetId: profile.datasetId, years: profile.years,
+      label: profile.label, sourceUrl: profile.sourceUrl,
+      message: `已从降水数据库加载「${locality}」的逐日降水数据（${profile.years[0]}–${profile.years.at(-1)} 年）。来源：${profile.label}。` };
+  }
+
+  async confirmDatabaseBaseline(body: Body, ctx: Pick<Context, "signal" | "assertCurrent">) {
+    return withFileTransaction(this.file, async () => {
+      const stored = await this.read();
+      await ctx.assertCurrent();
+      ctx.signal.throwIfAborted();
+      const input = this.baselineInput(stored);
+      const version = approveOfficeDatabaseBaseline(input, body);
+      if (version !== stored.databaseBaselines?.at(-1)) {
+        (stored.databaseBaselines ??= []).push(version);
+        stored.state.revision++;
+        await writeJsonAtomically(this.file, stored);
+      }
+      return buildOfficeDatabaseBaseline(this.baselineInput(stored));
+    });
   }
 
   async confirmAgentWorkflow(body: Body, ctx: Pick<Context, "signal" | "assertCurrent">) {
@@ -795,7 +1020,43 @@ export class EnergyWorkbench {
 
   async composeReport(request: OfficeReportCompositionRequest, ctx: Pick<Context, "signal" | "assertCurrent">) {
     const { state } = await this.read();
-    return this.reportComposition.run(request, state.values, ctx);
+    const result = await this.reportComposition.run(request, state.values, ctx);
+    if (result.status !== "completed") return result;
+    const completed = await this.reportComposition.export(result.id, ctx.signal);
+    const archived = await this.archiveGeneratedReport(this.library, completed, state.values.projectName, ctx);
+    return { ...result, projectDocumentId: archived.id };
+  }
+
+  private async archiveGeneratedReport(library: OfficeLibrary, file: { bytes: Uint8Array; name: string; mimeType: string },
+    projectName: string | undefined, ctx: Pick<Context, "signal" | "assertCurrent">) {
+    const existing = await library.get(officeLibraryId(file.bytes));
+    if (existing) return existing;
+    const project = projectName?.replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "_").trim().slice(0, 90);
+    const name = project && !file.name.startsWith(project) ? `${project}-${file.name}` : file.name;
+    const original = { name, bytes: Buffer.from(file.bytes), extension: ".docx", mimeType: file.mimeType };
+    const content = await extractOfficeLibraryDocument(original, ctx.signal);
+    await ctx.assertCurrent();
+    return library.add({ ...original, ...content }, ctx.signal);
+  }
+
+  private async migrateProjectReports(ctx: Pick<Context, "signal" | "assertCurrent">) {
+    const marker = path.join(this.folder, "project-library", "reports-migration.json");
+    const migrated = () => lstat(marker).then(() => true, error => {
+      if (isMissing(error)) return false;
+      throw error;
+    });
+    if (await migrated()) return;
+    const previous = await this.reportComposition.outputIds();
+    if (!previous.length) return;
+    await withFileTransaction(marker, async () => {
+      if (await migrated()) return;
+      const { state } = await this.read();
+      for (const id of previous) {
+        const file = await this.reportComposition.export(id, ctx.signal);
+        await this.archiveGeneratedReport(this.library, file, state.values.projectName, ctx);
+      }
+      await writeJsonAtomically(marker, { version: 1 });
+    });
   }
 
   exportComposedReport(id: string, signal: AbortSignal) {
@@ -841,7 +1102,7 @@ export class EnergyWorkbench {
     if (section && !allowProposal) throw new EnergyError("仅管理员可以查看编辑方案中的章节。", 403, "ENERGY_ADMIN_REQUIRED");
     if (projectMode) retiredProjectMode();
     const stored = await this.read();
-    const snapshot = this.snapshot(stored);
+    const snapshot = await this.snapshot(stored);
     const { template, state, calculations, linkedValues, surveySources, projectDefaults } = allowProposal ? snapshot : publicEnergySnapshot(snapshot);
     const entries = energyOutlineEntries(template.blocks, state.outline, state.edits).filter(entry => !entry.removed);
     const chapters = entries.flatMap(entry => entry.heading ? [energyHeadingText(entry.heading)] : []);
@@ -872,7 +1133,7 @@ export class EnergyWorkbench {
       surveyVerification: { status: workflow.status,
         fieldsToCheck: workflow.fields.filter(field => field.issue).map(({ label, issue }) => ({ label, issue })),
         conflicts: workflow.conflicts.map(conflict => conflict.label),
-        confirmation: "请在「合同能源 Agent」面板由人工确认调研基础数据。" },
+        confirmation: "需要人工签认时，在当前对话中调用调研数据核验工具。" },
       ...(section && { section: found >= 0 ? energyHeadingText(entries[found]!.heading!) : section,
         text: text.slice(0, 9000), truncated: text.length > 9000, found: found >= 0 }) };
   }
@@ -891,33 +1152,79 @@ export class EnergyWorkbench {
     return { items: await this.library.list() };
   }
 
-  async librarySearch(query: string) {
-    const text = checkedText(query, "检索词", 300);
-    return { results: (await this.library.search(text, { limit: 24 })).map(hit => ({ ...hit, text: hit.text.slice(0, 800) })) };
+  async databaseProjects(ctx: Pick<Context, "signal" | "assertCurrent">, administrator = false) {
+    await this.migrateProjectReports(ctx);
+    const { items } = await this.libraryList();
+    if (administrator) items.push(...await this.proposalArchive.list());
+    return { items: items.sort((a, b) => b.addedAt.localeCompare(a.addedAt) || a.name.localeCompare(b.name)) };
   }
 
-  async libraryAsset(id: string, kind: string) {
+  private async structuredSurvey(stored: StoredEnergy, id: string): Promise<StagedOfficeSurvey | undefined> {
+    const saved = stored.surveyDocuments?.[id];
+    if (saved) return saved;
+    const batch = stored.surveyBatches?.[id];
+    if (batch) return this.surveyStaging.readStructured(batch, id);
+    const legacy = stored.evidence[id];
+    if (legacy) return { facts: extractLabeledFacts(legacy, importFields), notes: surveyNotesFromText(legacy) };
+  }
+
+  async databaseSurveySources(query = "", limit = sourceLimit) {
+    const stored = await this.read();
+    const terms = query.normalize("NFKC").toLowerCase().split(/[\s,，、]+/u).filter(Boolean);
+    const matches = (text: string) => terms.every(term => text.normalize("NFKC").toLowerCase().includes(term));
+    const items = [];
+    for (const source of stored.state.sources.slice().reverse()) {
+      const data = stored.surveyDocuments?.[source.id] ??
+        (source.status === "processed" ? await this.structuredSurvey(stored, source.id) : undefined);
+      const wholeSource = matches(source.name);
+      const facts = (data?.facts ?? []).flatMap(fact => {
+        const field = currentOfficeFieldId(fact.field);
+        if (!surveyInputIds.has(field)) return [];
+        const { label, unit } = fieldById.get(field) ?? { label: field, unit: undefined };
+        if (!wholeSource && !matches(`${source.name}\n${field}\n${label}\n${fact.value}\n${fact.reference ?? ""}`)) return [];
+        return [{ ...fact, field, label, unit }];
+      });
+      const notes = (data?.notes ?? []).filter(note => wholeSource || matches(note));
+      if (wholeSource || facts.length || notes.length) {
+        items.push({ ...source, facts: terms.length ? facts.slice(0, 30) : facts, notes });
+        if (items.length >= limit) break;
+      }
+    }
+    return { items };
+  }
+
+  async librarySearch(query: string, administrator = false, enabledOnly = false) {
+    const text = checkedText(query, "检索词", 300);
+    const options = { limit: 24, enabledOnly };
+    const hits = await this.library.search(text, options);
+    if (administrator) hits.push(...await this.proposalArchive.search(text, options));
+    return { results: hits.slice(0, 24).map(hit => ({ ...hit, text: hit.text.slice(0, 800) })) };
+  }
+
+  async libraryAsset(id: string, kind: string, administrator = false) {
     if (kind !== "original" && kind !== "markdown") throw new EnergyError("请选择原件或 Markdown。");
-    const file = await this.library.asset(id, kind);
-    if (!file) throw new EnergyError("项目知识库资料不存在。", 404);
+    const file = await this.library.asset(id, kind) ?? (administrator ? await this.proposalArchive.asset(id, kind) : undefined);
+    if (!file) throw new EnergyError("项目库资料不存在。", 404);
     return file;
   }
 
-  async libraryRemove(id: unknown, ctx: Context) {
+  async libraryRemove(id: unknown, ctx: Context, administrator = false) {
     const key = checkedText(id, "资料编号", 64);
     await ctx.assertCurrent();
     ctx.signal.throwIfAborted();
-    if (!await this.library.delete(key)) throw new EnergyError("项目知识库资料不存在。", 404);
-    return this.libraryList();
+    if (!await this.library.delete(key) && !(administrator && await this.proposalArchive.delete(key))) throw new EnergyError("项目库资料不存在。", 404);
+    return administrator ? this.databaseProjects(ctx, true) : this.libraryList();
   }
 
-  async libraryToggle(body: Body, ctx: Context) {
+  async libraryToggle(body: Body, ctx: Context, administrator = false) {
     const id = checkedText(body.id, "资料编号", 64);
     if (typeof body.enabled !== "boolean") throw new EnergyError("请选择是否启用该资料。");
     await ctx.assertCurrent();
     ctx.signal.throwIfAborted();
-    if (!await this.library.setEnabled(id, body.enabled)) throw new EnergyError("项目知识库资料不存在。", 404);
-    return this.libraryList();
+    if (!await this.library.setEnabled(id, body.enabled) && !(administrator && await this.proposalArchive.setEnabled(id, body.enabled))) {
+      throw new EnergyError("项目库资料不存在。", 404);
+    }
+    return administrator ? this.databaseProjects(ctx, true) : this.libraryList();
   }
 
   private async archiveLibraryFile(file: SourceUpload, ctx: Context) {
@@ -1067,11 +1374,11 @@ export class EnergyWorkbench {
             : `雨水回用测算结果：${result.city}，最高年回用 ${result.maxAnnualReuseM3.toFixed(2)} m³，距目标还差 ${result.shortfallM3.toFixed(2)} m³。`);
         }
         appendMessage(state, "user", action === "chat" ? checkedText(body.message, "对话内容", 8000) : RAINWATER_TOOL_REQUEST);
-        state.rainwater = rainwaterStart(snapshot());
+        state.rainwater = rainwaterStart(await snapshot());
       } else {
         const revision = body.rainwaterRevision ?? body.revision;
         if (previous?.status === "done" && body.op === "confirm" && body.id === previous.id && revision === previous.revision - 1) {
-          return { ...snapshot(), chatMode: "query" };
+          return { ...await snapshot(), chatMode: "query" };
         }
         if (!previous || body.id !== previous.id || revision !== previous.revision) {
           throw new EnergyError("雨水回用参数卡已更新，请打开当前任务中的最新卡片。", 409, "ENERGY_RAINWATER_REVISION");
@@ -1087,7 +1394,9 @@ export class EnergyWorkbench {
           state.rainwater = { ...previous, status: "cancelled", revision: previous.revision + 1 };
         } else if (body.op === "confirm" && previous.status === "review" && body.inputs === undefined) {
           try {
-            const rainfall = previous.inputs.mode === "simulated" ? await readRainfall(previous.inputs, this.workspace, ctx.signal) : undefined;
+            const locality = projectRainfallLocality(previous.inputs.city);
+            const rainfall = previous.inputs.mode === "simulated" ? await this.rainfall.read({ ...previous.inputs,
+              ...(locality && { city: locality, exactLocation: true }) }, ctx.signal) : undefined;
             const result = calculateRainwater(previous.inputs, rainfall);
             state.rainwater = { ...previous, status: "done", revision: previous.revision + 1, result };
           } catch (error) {
@@ -1100,7 +1409,7 @@ export class EnergyWorkbench {
       await ctx.assertCurrent();
       state.revision++;
       await writeJsonAtomically(this.file, stored);
-      return { ...snapshot(), chatMode: "query" };
+      return { ...await snapshot(), chatMode: "query" };
     });
   }
 
@@ -1121,19 +1430,20 @@ export class EnergyWorkbench {
             : `节水改造比选完成，最高年节水 ${result.annualSavingM3.toFixed(2)} m³，距目标还差 ${result.shortfallM3.toFixed(2)} m³。`);
         }
         appendMessage(state, "user", action === "chat" ? checkedText(body.message, "对话内容", 8000) : WATER_SAVING_TOOL_REQUEST);
-        state.waterSaving = waterSavingStart(snapshot());
+        state.waterSaving = waterSavingStart(await snapshot());
       } else {
         const revision = body.waterSavingRevision;
         const confirmed = body.op === "confirm" && body.inputs === undefined && body.useDefaults === undefined;
         if (previous?.status === "done" && confirmed && body.id === previous.id && revision === previous.revision - 1) {
-          return { ...snapshot(), chatMode: "query" };
+          return { ...await snapshot(), chatMode: "query" };
         }
         if (!previous || body.id !== previous.id || revision !== previous.revision) {
           throw new EnergyError("节水改造参数卡已更新，请打开当前任务中的最新卡片。", 409, "ENERGY_WATER_SAVING_REVISION");
         }
         const { result: _result, preview: _preview, ...parameters } = previous;
         if (body.op === "restart" && (previous.status === "done" || previous.status === "cancelled")) {
-          state.waterSaving = { ...parameters, status: "choose", revision: previous.revision + 1 };
+          state.waterSaving = { ...parameters, status: "choose", revision: previous.revision + 1,
+            previousResult: previousEnergyMeasurement(previous) };
         } else if (previous.status !== "choose" && previous.status !== "review") {
           throw new EnergyError("该次节水改造比选已结束，请重新发起。", 409, "ENERGY_WATER_SAVING_CLOSED");
         } else if (body.op === "review") {
@@ -1156,7 +1466,70 @@ export class EnergyWorkbench {
       await ctx.assertCurrent();
       state.revision++;
       await writeJsonAtomically(this.file, stored);
-      return { ...snapshot(), chatMode: "query" };
+      return { ...await snapshot(), chatMode: "query" };
+    });
+  }
+
+  private async runReviewedMeasurement<Draft extends object, Input extends Draft, Result, Preview>(
+    action: string, body: Body, ctx: Context, tool: ReviewedTool<Draft, Input, Result, Preview>,
+  ): Promise<EnergySnapshot> {
+    return withFileTransaction(this.file, async () => {
+      const stored = await this.read();
+      const { state } = stored;
+      const previous = tool.get(state);
+      await ctx.assertCurrent();
+      ctx.signal.throwIfAborted();
+      if (action === "chat" || body.op === "start") {
+        this.checkRevision(body.revision, state.revision);
+        const message = action === "chat" ? checkedText(body.message, "对话内容", 8000) : tool.command;
+        appendMessage(state, "user", message);
+        tool.set(state, tool.start(await this.snapshot(stored)));
+      } else {
+        const revision = body[tool.revisionField];
+        const confirmed = body.op === "confirm" && body.inputs === undefined;
+        if (previous?.status === "done" && confirmed && body.id === previous.id && revision === previous.revision - 1) {
+          return { ...await this.snapshot(stored), chatMode: "query" };
+        }
+        if (!previous || previous.id !== body.id || previous.revision !== revision) {
+          throw new EnergyError(`${tool.title}参数卡已更新，请打开当前任务中的最新卡片。`, 409, `${tool.errorPrefix}_REVISION`);
+        }
+        const { result: _result, preview: _preview, ...parameters } = previous;
+        const next = { ...parameters, revision: previous.revision + 1 };
+        if (body.op === "restart" && (previous.status === "done" || previous.status === "cancelled")) {
+          const previousResult = previousEnergyMeasurement(previous);
+          tool.set(state, { ...next, status: "choose", ...(previousResult && { previousResult }) });
+        } else if (previous.status !== "choose" && previous.status !== "review") {
+          throw new EnergyError(`该次${tool.title}已结束，请重新发起。`, 409, `${tool.errorPrefix}_CLOSED`);
+        } else if (body.op === "review") {
+          try {
+            const inputs = tool.review(body.inputs);
+            const sources = Object.fromEntries(Object.entries(inputs).map(([key, val]) => [
+              key, isDeepStrictEqual(val, previous.inputs[key as keyof Draft]) ? previous.sources[key] ?? "本次输入" : "本次输入",
+            ]));
+            tool.set(state, { ...next, inputs, sources, status: "review", preview: tool.preview(inputs) });
+          } catch (error) {
+            throw new EnergyError(error instanceof Error ? error.message : `${tool.title}参数无效。`, 400, `${tool.errorPrefix}_INPUT`);
+          }
+        } else if (body.op === "edit" && previous.status === "review") {
+          tool.set(state, { ...next, status: "choose" });
+        } else if (body.op === "cancel") {
+          tool.set(state, { ...next, status: "cancelled" });
+        } else if (confirmed && previous.status === "review") {
+          try {
+            const inputs = tool.review(previous.inputs);
+            const result = await tool.calculate(inputs, ctx.signal);
+            tool.set(state, { ...next, inputs, status: "done", result });
+          } catch (error) {
+            ctx.signal.throwIfAborted();
+            throw new EnergyError(error instanceof Error ? error.message : `${tool.title}测算失败。`, 500, `${tool.errorPrefix}_CALCULATION`);
+          }
+        } else throw new EnergyError(`请先复核${tool.title}参数，再确认测算。`, 400, `${tool.errorPrefix}_CONFIRM`);
+      }
+      ctx.signal.throwIfAborted();
+      await ctx.assertCurrent();
+      state.revision++;
+      await writeJsonAtomically(this.file, stored);
+      return { ...await this.snapshot(stored), chatMode: "query" };
     });
   }
 
@@ -1167,6 +1540,12 @@ export class EnergyWorkbench {
     }
     if (action === "rainwater" || action === "chat" && isRainwaterToolRequest(body.message)) {
       return this.rainwater(action, body, ctx);
+    }
+    if (action === "lighting-optimization" || action === "chat" && isLightingOptimizationToolRequest(body.message)) {
+      return this.runReviewedMeasurement(action, body, ctx, lightingOptimizationTool);
+    }
+    if (action === "monitoring-platform" || action === "chat" && isMonitoringPlatformToolRequest(body.message)) {
+      return this.runReviewedMeasurement(action, body, ctx, monitoringPlatformTool);
     }
     const stored = await this.read();
     const { state } = stored;
@@ -1255,12 +1634,16 @@ export class EnergyWorkbench {
         ctx.signal.throwIfAborted();
         await this.writeImages(staged);
         ctx.signal.throwIfAborted();
+        if (chatMode === "report") {
+          const file = await this.proposalDocument(state, "docx", ctx.signal);
+          await this.archiveGeneratedReport(this.proposalArchive, { ...file, name: file.filename }, state.values.projectName, ctx);
+        }
         state.revision++;
         await writeJsonAtomically(this.file, stored);
       });
       committed = true;
       progress?.({ phase: "completed" });
-      const snapshot = this.snapshot(stored);
+      const snapshot = await this.snapshot(stored);
       return chatMode ? { ...snapshot, chatMode: readOnly ? "query" : chatMode } : snapshot;
     } finally {
       if (!committed) progress?.({ phase: "failed" });
@@ -1295,10 +1678,13 @@ export class EnergyWorkbench {
   }
 
   private async addProduct(state: EnergyState, after: string, productId: unknown, staged: Map<string, Buffer>): Promise<void> {
-    const product = energyProducts.find(item => item.id === productId);
-    if (!product) throw new EnergyError("请从产品库选择灯具。");
-    const bytes = await readFile(path.join(this.webRoot, product.image.slice(1)));
-    state.exhibits.push(this.image(after, `${product.id} ${product.type}（类型示意）`, "image/jpeg", bytes, staged), {
+    const product = (await this.products.list()).items.find(item => item.id === productId);
+    if (!product) throw new EnergyError("请从产品库选择产品。");
+    if (product.image) {
+      const bytes = await readFile(path.join(this.webRoot, product.image.slice(1)));
+      state.exhibits.push(this.image(after, `${product.id} ${product.type}（类型示意）`, "image/jpeg", bytes, staged));
+    }
+    state.exhibits.push({
       id: randomUUID(), after, kind: "table", title: `${product.id} ${product.type}`,
       columns: ["参数", "规格"], rows: [...product.parameters.map(item => [item.label, item.value]), ["适用范围", product.usage], ["来源", product.source]],
     });
@@ -1318,8 +1704,15 @@ export class EnergyWorkbench {
     if (format !== "doc" && format !== "docx" && format !== "pdf") throw new EnergyError("请选择 Word 或 PDF 格式。");
     const { state } = await this.read();
     if (!state.savedAt) throw new EnergyError("请先确认保存当前内容。", 409, "ENERGY_NOT_SAVED");
+    if (subject === "finance") {
+      const { finance } = evaluateEnergy(state.values, state.financeValues);
+      return exportEnergyFinance(finance, { projectName: state.values.projectName, format, signal });
+    }
+    return this.proposalDocument(state, format, signal);
+  }
+
+  private proposalDocument(state: EnergyState, format: "doc" | "docx" | "pdf", signal: AbortSignal) {
     const { calculations, finance, linkedValues } = evaluateEnergy(state.values, state.financeValues);
-    if (subject === "finance") return exportEnergyFinance(finance, { projectName: state.values.projectName, format, signal });
     const templatePath = path.join(this.webRoot, "energy", "office-template.docx");
     const loadImage = (id: string) => readFile(this.imagePath(id));
     return exportEnergyProposal({ templatePath, template: officeTemplate,
@@ -1379,6 +1772,7 @@ export class EnergyWorkbench {
   private async import(stored: StoredEnergy, files: SourceUpload[], batch: string, ctx: Context, progress: ImportProgressUpdate, archive: boolean): Promise<void> {
     const { state } = stored;
     const surveyBatches = stored.surveyBatches ??= {};
+    const surveyDocuments = stored.surveyDocuments ??= {};
     if (state.sources.length + files.length > sourceLimit) throw new EnergyError("当前方案可保留最多 60 份调研资料。");
     appendMessage(state, "user", `导入调研资料：${files.map(file => file.name).join("、")}`);
     let filled = 0;
@@ -1396,7 +1790,7 @@ export class EnergyWorkbench {
         try {
           const item = await this.archiveLibraryFile(file, ctx);
           archivedToLibrary = true;
-          archiveMessages.push(`${file.name}已加入项目知识库。${item.warnings?.length ? ` ${item.warnings.join(" ")}` : ""}`);
+          archiveMessages.push(`${file.name}已加入项目库。${item.warnings?.length ? ` ${item.warnings.join(" ")}` : ""}`);
         } catch (error) {
           ctx.signal.throwIfAborted();
           if (typeof (error as { status?: unknown })?.status === "number") throw error;
@@ -1404,9 +1798,13 @@ export class EnergyWorkbench {
         }
       }
       const prior = state.sources.find(item => item.id === id);
-      const cached = prior?.status === "processed" && !prior.detail && surveyBatches[id]
-        ? await this.surveyStaging.readStructured(surveyBatches[id], id) : undefined;
+      const cached = prior?.status === "processed" && !prior.detail ? await this.structuredSurvey(stored, id) : undefined;
       if (prior && cached) {
+        surveyDocuments[id] = cached;
+        if (!surveyBatches[id]) {
+          await this.surveyStaging.writeStructured(batch, id, cached);
+          surveyBatches[id] = batch;
+        }
         if (archivedToLibrary) prior.archivedToLibrary = true;
         else if (!archive && prior.archivedToLibrary && !await this.library.get(id)) delete prior.archivedToLibrary;
         const missing = cached.facts.filter(fact => !state.values[currentOfficeFieldId(fact.field)]?.trim());
@@ -1457,8 +1855,10 @@ export class EnergyWorkbench {
         } else if (!facts.length) details.push("未找到已填写的标准字段，可配置主模型后重新提取。");
         if (text.length > bounded.length) details.push("已处理前 60,000 字。其余内容可分段上传。");
         ctx.signal.throwIfAborted();
-        await this.surveyStaging.writeStructured(batch, id, { facts: [...new Map(facts.map(fact => [JSON.stringify(fact), fact])).values()],
-          notes: officeSurvey ? [] : [...new Set(notes.length ? notes : surveyNotesFromText(bounded))].slice(0, 48) });
+        const data = { facts: [...new Map(facts.map(fact => [JSON.stringify(fact), fact])).values()],
+          notes: officeSurvey ? [] : [...new Set(notes.length ? notes : surveyNotesFromText(bounded))].slice(0, 48) };
+        await this.surveyStaging.writeStructured(batch, id, data);
+        surveyDocuments[id] = data;
         surveyBatches[id] = batch;
         delete stored.evidence[id];
         filled += this.recordFacts(stored, facts, file.name);
@@ -1481,9 +1881,9 @@ export class EnergyWorkbench {
     return Object.fromEntries((await Promise.all(stored.state.sources.filter(source => source.status === "processed" && !excluded.has(source.id)).map(async ({ id }) => {
       const batch = stored.surveyBatches?.[id];
       if (batch) {
-        const staged = await this.surveyStaging.readStructured(batch, id);
-        if (!staged) throw new EnergyError("临时调研资料未找到，请重新上传对应文件。", 409, "ENERGY_SURVEY_MISSING");
-        return [id, staged] as const;
+        const data = await this.surveyStaging.readStructured(batch, id);
+        if (data) return [id, data] as const;
+        throw new EnergyError("调研资料未找到，请重新上传对应文件。", 409, "ENERGY_SURVEY_MISSING");
       }
       const legacy = stored.evidence[id];
       if (legacy) return [id, { facts: extractLabeledFacts(legacy, importFields), notes: surveyNotesFromText(legacy) }] as const;
@@ -1576,6 +1976,7 @@ export class EnergyWorkbench {
       }
       stored.reportParagraphHashes = { ...hashes, ...Object.fromEntries(Object.entries(result.edits).map(([id, edit]) => [id, officeEditHash(edit)])) };
       for (const id of new Set([...Object.keys(survey), ...disabled])) {
+        if (survey[id]) (stored.surveyDocuments ??= {})[id] = survey[id]!;
         if (stored.surveyBatches) delete stored.surveyBatches[id];
         delete stored.evidence[id];
       }
@@ -1606,7 +2007,7 @@ export class EnergyWorkbench {
     const writableFields = importFields.filter(field => !allowedFields || allowedFields.has(field.id));
     const paragraphTargets = new Map(scope.paragraphs.map(paragraph => [paragraph.id, paragraph]));
     const draft = scope.paragraphs.map(paragraph => ({ id: paragraph.id, text: officeChatParagraphText(paragraph, state.edits[paragraph.id]) }));
-    const catalog = energyProducts.map(({ id, type, parameters, usage }: EnergyProduct) => ({ id, type, parameters, usage }));
+    const catalog = (await this.products.list()).items.map(({ id, type, parameters, usage }) => ({ id, type, parameters, usage }));
     progress?.({ phase: "model" });
     const response = proposalAgentResult.parse(await ask(
       "你是办公楼合同能源管理方案助手。仅修改本次请求明确指定的内容。输出 {reply,fields:[{id,value}],paragraphs:[{id,text}],products:[{after,productId}],graphics:[{after,kind,title,columns,rows}]}。资料须可核验，缺项列为待核。优先填现有输入字段，自动计算通过输入值联动。修改段落时原样保留每个 {{field:字段ID}} 及其原有顺序，相关结果由模块显示，避免写死数字。只返回实际有修改的段落、字段和插图。产品仅用库 ID，图表使用已有数字。",

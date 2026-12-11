@@ -57,6 +57,40 @@ for (const protocol of ["openai-chat", "openai-responses"] as const) {
 
 console.log(`[pass] OpenAI tool_choice translation (${checks} checks, no provider calls)`);
 
+{
+  const reservedNamePattern = "^(?!constructor$|prototype$|__proto__$)[A-Za-z0-9][A-Za-z0-9_-]*$";
+  const fixtureTools = [
+    { name: "FixtureLookaround", input_schema: { type: "object" as const, properties: {
+      names: { type: "object", propertyNames: { pattern: reservedNamePattern } },
+    } } },
+    { name: "FixtureLookbehind", input_schema: { type: "object" as const, properties: {
+      names: { type: "object", patternProperties: { "(?<!-)name": { type: "boolean" } } },
+    } } },
+    { name: "FixtureLiteral", input_schema: { type: "object" as const, properties: {
+      name: { type: "string", pattern: String.raw`^\(\?![A-Z]+\)$` },
+    } } },
+    { name: "EnergyProjectContext", input_schema: { type: "object" as const, properties: {
+      year: { type: "integer" },
+    } } },
+  ];
+  const request = (protocol: "openai-chat" | "openai-responses") => prepareRequest({ id: "test", protocol, model: "test-model" }, {
+    messages: [{ role: "user", content: "Test tool schemas." }], tools: fixtureTools,
+  }).body;
+  const responses = request("openai-responses").tools as { name: string; strict?: boolean; parameters: unknown }[];
+  assert.equal(responses.length, fixtureTools.length);
+  for (const [index, tool] of responses.entries()) {
+    assert.equal(tool.name, fixtureTools[index]!.name);
+    assert.deepEqual(tool.parameters, fixtureTools[index]!.input_schema);
+    assert.equal(tool.strict, tool.name === "FixtureLiteral" ? undefined : false);
+  }
+  const chat = request("openai-chat").tools as { function: { strict?: boolean; parameters: unknown } }[];
+  for (const [index, tool] of chat.entries()) {
+    assert.equal(tool.function.strict, undefined);
+    assert.deepEqual(tool.function.parameters, fixtureTools[index]!.input_schema);
+  }
+  console.log("[pass] Responses opts out of strict mode only for affected schemas and tools");
+}
+
 for (const profile of [
   { id: "vision", protocol: "openai-chat", model: "qwen3.8-omni-flash" },
   { id: "ccagent:vision", protocol: "openai-chat", model: "vision", platformService: "vision", officialUpstreamModel: "qwen3.8-omni-flash" },

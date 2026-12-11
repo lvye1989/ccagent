@@ -205,7 +205,7 @@ export async function extractOfficeLibraryDocument(file: LibraryUpload, signal: 
       : { sections: [], warnings: ["未取得可索引的图片文字，已保留原图。"] };
   } else if ([".mp3", ".wav", ".m4a", ".mp4", ".ogg", ".webm", ".flac"].includes(ext)) {
     result = { sections: [], warnings: ["已保留音频原件。上传转写稿后可检索正文。"] };
-  } else throw new Error("项目知识库暂不支持该文件格式。");
+  } else throw new Error("项目库暂不支持该文件格式。");
   signal.throwIfAborted();
   result.sections = result.sections.filter(({ text }) => text.trim());
   if (result.sections.reduce((length, section) => length + section.text.length, 0) > maxText) {

@@ -20,9 +20,14 @@ test("survey form uses every writable template field once and preserves its unit
 
 test("survey help explains where crucial formula inputs come from", () => {
   const help = (id: string) => surveyById.get(id)?.description ?? "";
-  assert.match(help("rainEffectiveReuseM3"), /回用端水表.*预测值/u);
-  assert.match(help("rainReplaceableDemandM3"), /替代的自来水需求/u);
-  assert.match(help("waterTargetPct"), /有效回用量和可替代需求/u);
+  assert.match(help("rainEffectiveReuseM3"), /归档回用端水表.*预测值/u);
+  assert.match(help("rainReplaceableDemandM3"), /归档可由雨水替代的自来水需求/u);
+  assert.match(help("waterTargetPct"), /基准年用水量乘以该比例.*测算水价/u);
+  assert.match(help("rainTotalUnits"), /核定的设备清单.*总套数/u);
+  assert.match(help("waterInvestment"), /核定的报价或投资清单.*总投资/u);
+  for (const id of ["rainBuildings", "rainUnitsPerBuilding", "rainBaseUnitCost", "rainOtherMeasuresBaseCost"]) {
+    assert(!surveyById.has(id), id);
+  }
   assert.match(help("transformerInBaseline"), /购电表位置.*原损耗已计入购电基准/u);
   assert.match(help("transformerNewLoadW"), /新设备铭牌.*额定负载损耗/u);
   assert.match(help("transformerActualKva"), /这一台原设备.*单台额定容量/u);

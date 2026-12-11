@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { energyHeadingText, energyOutlineEntries } from "../../web/energy-outline.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
@@ -218,5 +218,16 @@ export class OfficeReportComposition {
       throw error;
     });
     return { bytes, name: reportName, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" };
+  }
+
+  async outputIds() {
+    const entries = await readdir(this.outputDirectory, { withFileTypes: true }).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    return entries.flatMap(entry => {
+      const id = path.basename(entry.name, ".docx");
+      return entry.isFile() && entry.name.endsWith(".docx") && outputId.test(id) ? [id] : [];
+    });
   }
 }

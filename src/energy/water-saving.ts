@@ -1,6 +1,5 @@
-import highsLoader, { type Highs, type InitOptions, type LegacyHighsSolution } from "highs";
-
-declare const __CCAGENT_HIGHS_WASM__: string;
+import type { LegacyHighsSolution } from "highs";
+import { getHighs } from "./highs.js";
 
 export type WaterSavingCategory = "toilet" | "faucet" | "leak";
 
@@ -385,28 +384,6 @@ function milp(
     ...(areas.length ? ["Binaries", areas.map((_, i) => ` d${i}`).join("")] : []),
     "End",
   ].join("\n");
-}
-
-let highsPromise: Promise<Highs> | undefined;
-
-function getHighs(): Promise<Highs> {
-  // The package shares CommonJS declarations with its callable ESM loader.
-  const loadHighs = highsLoader as unknown as (options?: InitOptions & {
-    instantiateWasm?: (imports: WebAssembly.Imports, receive: (instance: WebAssembly.Instance) => void) => void;
-  }) => Promise<Highs>;
-  highsPromise ??= loadHighs(typeof __CCAGENT_HIGHS_WASM__ === "string"
-    ? {
-      // The installed Emscripten loader delegates to this hook before looking for an asset on disk.
-      instantiateWasm(imports, receive) {
-        const module = new WebAssembly.Module(Buffer.from(__CCAGENT_HIGHS_WASM__, "base64"));
-        receive(new WebAssembly.Instance(module, imports));
-      },
-    }
-    : undefined).catch(error => {
-    highsPromise = undefined;
-    throw error;
-  });
-  return highsPromise;
 }
 
 function amounts(solution: LegacyHighsSolution, candidates: Candidate[]): number[] {

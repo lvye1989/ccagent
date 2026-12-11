@@ -3,8 +3,11 @@ import { emptyEnergyOutline, energyHeadingText, energyHeadingTitle, energyImageC
 import { createEnergyFinanceUI } from "./energy-finance.js";
 import { renderEnergySurvey } from "./energy-survey.js";
 import { renderEnergyLibrary } from "./energy-library.js";
+import { createEnergyDatabasePanels } from "./energy-database.js";
 import { createEnergyRainwaterCard } from "./energy-rainwater.js";
 import { createEnergyWaterSavingCard } from "./energy-water-saving.js";
+import { createEnergyLightingOptimizationCard } from "./energy-lighting-optimization.js";
+import { createEnergyMonitoringPlatformCard } from "./energy-monitoring-platform.js";
 
 const TYPES = [
   { id: "office", label: "办公楼合同能源管理", icon: "office" },
@@ -35,20 +38,15 @@ const SURVEY_SEARCH_SUGGESTION = "请联网搜索补齐调研报告中的项目�
 const PROMPT_PLACEHOLDER = `上传调研资料后，输入「${REPORT_SUGGESTION}」，或直接修改、查询指定内容`;
 const ADMIN_MESSAGES = { proposal: "仅管理员可以进入编辑方案", finance: "仅管理员可以进入投资运营测算" };
 const ENERGY_TOOLS = [
-  { action: "water-saving", name: "节水改造投资比选", description: "比较冲厕、检漏和节水水嘴改造的工程量、节水量及投资。", pending: "正在打开节水改造参数卡…" },
-  { action: "rainwater", name: "雨水回用测算", description: "根据降雨、汇水面积和用水需求测算年回用量、设备数量及投资。", pending: "正在打开雨水回用参数卡…" },
+  { action: "water-saving", field: "waterSaving", name: "节水改造投资比选", description: "比较冲厕、检漏和节水水嘴改造的工程量、节水量及投资。", pending: "正在打开节水改造参数卡…" },
+  { action: "rainwater", field: "rainwater", name: "雨水回用测算", description: "根据降雨、汇水面积和用水需求测算年回用量、设备数量及投资。", pending: "正在打开雨水回用参数卡…" },
+  { action: "lighting-optimization", field: "lightingOptimization", name: "照明系统优化工具", description: "测算照明改造节电与投资，或求解达到节电目标的最低投资组合。", pending: "正在打开照明优化参数卡…" },
+  { action: "monitoring-platform", field: "monitoringPlatform", name: "能源监测平台系统", description: "复核计量配备率、点位缺口和监测平台投资。", pending: "正在打开监测平台参数卡…" },
 ];
 const ENERGY_REPORT_TOOL = {
   name: "合同能源报告编排工具",
   description: "读取当前任务的调研资料，按报告模板生成方案并提供 Word 下载。",
   command: "请调用合同能源报告编排工具（EnergyReportCompose），根据当前任务的调研资料生成完整报告。",
-};
-const WORKFLOW_STATUS = {
-  "needs-data": "调研数据待补齐或核对",
-  "resolve-conflicts": "有资料冲突待处理",
-  ready: "调研数据可签认",
-  verified: "调研数据已签认",
-  stale: "调研数据已更新，需重新签认",
 };
 const ATTACHMENT_LIMIT = 16 * 1024 * 1024;
 const IMAGE_LIMIT = 8 * 1024 * 1024;
@@ -322,12 +320,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   heading.append(back, element("h1", "", DRAFT_TITLE), newTask, taskPicker);
   const openDrawer = button("编辑方案", "energy-button", () => void openAdminPanel("proposal"), "panel");
   openDrawer.setAttribute("aria-controls", "energy-drawer");
-  const openSurvey = button("调研报告", "energy-button", () => setDrawer(true, "survey"));
-  openSurvey.setAttribute("aria-controls", "energy-drawer");
-  const openLibrary = button("项目知识库", "energy-button", () => setDrawer(true, "library"));
-  openLibrary.setAttribute("aria-controls", "energy-drawer");
-  const openWorkflow = button("合同能源 Agent", "energy-button", showWorkflow);
-  openWorkflow.setAttribute("aria-haspopup", "dialog");
+  const openDatabase = button("数据库", "energy-button", () => setDatabase(databasePage ? null : "survey"));
+  openDatabase.setAttribute("aria-controls", "energy-database");
   const openFinance = button("投资运营测算", "energy-button", () => {
     if (financeOpen) setFinance(false);
     else void openAdminPanel("finance");
@@ -335,7 +329,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   openFinance.setAttribute("aria-controls", "energy-finance");
   openFinance.setAttribute("aria-pressed", "false");
   const barActions = element("div", "energy-bar-actions");
-  barActions.append(openWorkflow, openFinance, openDrawer, openSurvey, openLibrary);
+  barActions.append(openFinance, openDrawer, openDatabase);
   bar.append(heading, barActions);
 
   const work = element("div", "energy-work");
@@ -348,13 +342,19 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const conversation = element("section", "energy-conversation");
   if (agent) conversation.classList.add("energy-native-conversation");
   conversation.setAttribute("aria-label", "合同能源对话");
-  const conversationNav = element("div", "energy-conversation-nav hidden");
-  conversationNav.setAttribute("role", "group");
-  conversationNav.setAttribute("aria-label", "对话记录");
-  const agentTab = button("对话", "energy-button energy-quiet", () => showConversation("agent"));
-  const proposalTab = button("方案与工具", "energy-button energy-quiet", () => showConversation("proposal"));
-  conversationNav.append(agentTab, proposalTab);
   const agentHost = element("div", "energy-agent-host hidden");
+  const activity = element("section", "energy-workbench-activity");
+  activity.setAttribute("aria-label", "任务资料与参数卡");
+  activity.tabIndex = -1;
+  const activityHeader = element("header", "energy-workbench-activity-head");
+  const closeActivity = button("", "energy-icon-button", () => {
+    if (!draft) return;
+    draft.activityOpen = false;
+    syncActivity();
+    agent?.focus();
+  }, "close");
+  closeActivity.setAttribute("aria-label", "关闭任务资料与参数卡");
+  activityHeader.append(element("h2", "", "任务资料与参数卡"), closeActivity);
   const timeline = element("div", "energy-timeline");
   timeline.setAttribute("role", "log");
   timeline.setAttribute("aria-live", "polite");
@@ -406,7 +406,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const archiveChoice = element("input");
   archiveChoice.type = "checkbox";
   archiveChoice.addEventListener("change", () => { if (draft) draft.archiveUploads = archiveChoice.checked; });
-  archiveLabel.append(archiveChoice, document.createTextNode("同时加入项目知识库"));
+  archiveLabel.append(archiveChoice, document.createTextNode("同时加入项目库"));
   const models = element("select", "energy-models");
   models.setAttribute("aria-label", "选择方案模型");
   const send = button("", "energy-send", null, "send");
@@ -421,9 +421,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   controls.append(toolPicker, attach, models, send);
   composer.append(prompt, promptHint, archiveLabel, controls, documents);
   const surveyActions = element("div", "energy-chat-survey-actions");
-  if (agent) surveyActions.append(archiveLabel, attach);
-  dock.append(status, ...(agent ? [surveyActions, documents] : [composer]));
-  conversation.append(conversationNav, timeline, agentHost, dock);
+  if (agent) {
+    surveyActions.append(archiveLabel, attach);
+    activity.append(activityHeader, timeline, surveyActions);
+  }
+  dock.append(status, ...(agent ? [documents] : [composer]));
+  conversation.append(agentHost, agent ? activity : timeline, dock);
 
   const drawer = element("aside", "energy-drawer hidden");
   drawer.id = "energy-drawer";
@@ -440,13 +443,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     historyButton.addEventListener("mousedown", event => event.preventDefault());
   }
   const imageButton = button("插入图片", "energy-button", () => pickImages(selectedPlacement().after), "upload");
-  const productButton = button("产品库", "energy-button", () => showProducts(selectedPlacement().after));
   const editorMenu = button("⋯", "energy-icon-button", event => showContext(event.currentTarget, selectedPlacement()));
   editorMenu.setAttribute("aria-label", "方案编辑操作");
   editorMenu.setAttribute("aria-haspopup", "menu");
   const closeDrawer = button("", "energy-icon-button", () => setDrawer(false), "close");
   closeDrawer.setAttribute("aria-label", "关闭方案编辑");
-  editorActions.append(outline, undo, redo, imageButton, productButton, editorMenu, closeDrawer);
+  editorActions.append(outline, undo, redo, imageButton, editorMenu, closeDrawer);
   editorHeader.append(element("h2", "", "方案编辑"), editorActions);
   const paperScroll = element("div", "energy-paper-scroll");
   const paper = element("article", "energy-paper");
@@ -474,10 +476,41 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const context = element("div", "energy-context hidden");
   context.setAttribute("role", "menu");
   context.setAttribute("aria-label", "方案编辑操作");
-  const surveyHost = element("div", "energy-survey-host hidden");
-  const libraryHost = element("div", "energy-library-host hidden");
-  drawer.append(editorHeader, paperScroll, editorFooter, imageFile, context, surveyHost, libraryHost);
+  drawer.append(editorHeader, paperScroll, editorFooter, imageFile, context);
   work.append(conversation, editorResizer, drawer);
+
+  const database = element("section", "energy-database hidden");
+  database.id = "energy-database";
+  database.setAttribute("aria-label", "合同能源数据库");
+  const databaseNav = element("nav", "energy-database-nav");
+  databaseNav.setAttribute("aria-label", "数据库栏目");
+  const databasePages = [
+    ["survey", "调研报告", "energy-survey-host"],
+    ["library", "项目库", "energy-library-host"],
+    ["products", "产品库", ""],
+    ["baseline", "项目数据包与基线核定", ""],
+    ["rainfall", "降水数据", ""],
+  ];
+  const databaseItems = new Map(databasePages.map(([key, label, className]) => {
+    const host = element("div", `energy-database-host ${className}`.trim());
+    host.id = `energy-database-${key}`;
+    host.hidden = true;
+    const tab = button(label, "energy-button energy-database-nav-item", () => setDatabase(key));
+    tab.setAttribute("aria-controls", host.id);
+    databaseNav.append(tab);
+    return [key, { host, tab }];
+  }));
+  const closeDatabase = button("", "energy-icon-button", () => setDatabase(null), "close");
+  closeDatabase.setAttribute("aria-label", "关闭数据库");
+  const databaseHeader = element("header", "energy-database-header");
+  databaseHeader.append(element("h2", "", "数据库"), closeDatabase);
+  const databaseContent = element("div", "energy-database-content");
+  databaseContent.append(...[...databaseItems.values()].map(({ host }) => host));
+  const databaseBody = element("div", "energy-database-body");
+  databaseBody.append(databaseNav, databaseContent);
+  database.append(databaseHeader, databaseBody);
+  const surveyHost = databaseItems.get("survey").host;
+  const libraryHost = databaseItems.get("library").host;
 
   const modal = element("dialog", "energy-modal");
   modal.setAttribute("aria-labelledby", "energy-modal-title");
@@ -512,7 +545,20 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     },
     onSave() { void mutate("save", { confirm: true }, "正在保存测算…"); },
   });
-  office.append(bar, work, financeUI.panel, taskContext, modal);
+  const databasePanels = createEnergyDatabasePanels({
+    request: (record, resource, params = {}, body) => api(taskURL(record, resource, params, body === undefined),
+      body === undefined ? undefined : { method: "POST", body: JSON.stringify(body) }),
+    openModal,
+    closeModal: form => { if (modalBody.contains(form)) modal.close(); },
+    canInteract: record => currentOffice(record) && !record.pending && !record.loading,
+    afterBaseline: async record => { if (currentOffice(record)) await load(record, true); },
+    onInsert: async (record, after, productId) => {
+      if (!currentOffice(record)) return;
+      setDatabase(null);
+      await mutate("product", { after, productId }, "正在插入产品…");
+    },
+  });
+  office.append(bar, work, database, financeUI.panel, taskContext, modal);
   root.replaceChildren(category, office);
   const refreshEditorSize = bindSplitPane({
     handle: editorResizer,
@@ -528,7 +574,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   });
 
   let draft, view = "category", imagePlacement, lastAnchor, contextOrigin, taskContextOrigin, agentRecord;
-  let drawerOpen = false, financeOpen = false, drawerMode = "proposal";
+  let drawerOpen = false, financeOpen = false, databasePage = null, productPlacement;
   let lastAdminRequest;
   let composing = false;
   const paragraphs = new Map();
@@ -537,8 +583,6 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const anchors = new Map();
   const fieldNodes = new Map();
   const formulaNodes = new Map();
-  let productSearch = "";
-
   function showCategory() {
     disconnectAgent();
     dismissContext();
@@ -548,6 +592,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (modal.open) modal.close();
     if (draft) draft.prompt = prompt.value;
     setFinance(false);
+    setDatabase(null);
     if (drawerOpen) setDrawer(false);
     view = "category";
     category.classList.remove("hidden");
@@ -686,27 +731,29 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return draft === record && view === "office" && (getWorkspace() || "") === record.workspace;
   }
 
-  function showConversation(panel = draft?.conversationPanel || (agent ? "agent" : "proposal")) {
-    if (draft) draft.conversationPanel = panel;
+  function syncActivity() {
     const available = Boolean(draft?.agentConnected);
-    const showingAgent = available && panel === "agent";
-    conversationNav.classList.toggle("hidden", !available);
     agentHost.classList.toggle("hidden", !available);
-    conversation.classList.toggle("energy-show-workbench", available && !showingAgent);
-    surveyActions.hidden = showingAgent;
-    timeline.classList.toggle("hidden", showingAgent);
-    agentTab.setAttribute("aria-pressed", String(showingAgent));
-    proposalTab.setAttribute("aria-pressed", String(!showingAgent));
-    if (showingAgent) {
-      const log = agentHost.querySelector(".timeline");
-      if (log) log.scrollTop = log.scrollHeight;
-    }
+    if (!agent) return;
+    const chatLog = available ? agentHost.querySelector(".timeline") : null;
+    if (chatLog && chatLog.nextElementSibling !== activity) chatLog.after(activity);
+    else if (!chatLog && activity.parentNode !== conversation) conversation.insertBefore(activity, dock);
+    activity.classList.toggle("energy-workbench-activity-docked", Boolean(chatLog));
+    activity.classList.toggle("hidden", available && !draft?.activityOpen);
+    activityHeader.hidden = !available;
+  }
+
+  function revealActivity() {
+    if (!agent || !draft) return;
+    draft.activityOpen = true;
+    syncActivity();
   }
 
   function disconnectAgent() {
     if (!agentRecord) return;
     agentRecord.agentConnected = false;
     agentRecord = undefined;
+    if (activity.parentNode !== conversation) conversation.insertBefore(activity, dock);
     agent?.disconnect();
   }
 
@@ -718,16 +765,20 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       onSession: () => {
         if (!currentOffice(record)) return;
         record.agentConnected = true;
-        showConversation(record.conversationPanel || "agent");
+        syncActivity();
       },
-      onSubmit: () => { if (currentOffice(record)) showConversation("agent"); },
+      onSubmit: () => { if (currentOffice(record)) syncActivity(); },
       onTool: async (reveal = false) => {
         if (!currentOffice(record)) return;
-        if (reveal) showConversation("proposal");
+        if (reveal) revealActivity();
         if (!record.pending) await load(record, true);
+        if (reveal && currentOffice(record) && record.activityOpen) activity.focus({ preventScroll: true });
+        if (databasePage === "library") void refreshLibrary();
       },
       onComplete: () => {
-        if (currentOffice(record) && !record.pending) void load(record, true);
+        if (!currentOffice(record) || record.pending) return;
+        void load(record, true);
+        refreshDatabase();
       },
     });
   }
@@ -735,6 +786,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   async function activateTask(taskId) {
     if (modal.open) modal.close();
     setFinance(false);
+    setDatabase(null);
     selectDraft(taskId);
     setDrawer(false);
     render();
@@ -922,7 +974,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (currentOffice(record)) {
       if (modal.open) modal.close();
       if (financeOpen) setFinance(false);
-      if (drawerOpen && drawerMode === "proposal") {
+      if (drawerOpen) {
         const request = lastAdminRequest;
         setDrawer(false);
         lastAdminRequest = request;
@@ -988,7 +1040,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   }
 
   function canRefreshOpenProposal(record) {
-    return !document.hidden && Boolean(record?.snapshot && record.adminSurface) && currentOffice(record) && (financeOpen || drawerOpen && drawerMode === "proposal")
+    return !document.hidden && Boolean(record?.snapshot && record.adminSurface) && currentOffice(record) && (financeOpen || drawerOpen && !databasePage)
       && !record.pending && !record.loading;
   }
 
@@ -1062,49 +1114,77 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     }
     if (!draft.pending) await load(draft, true);
     syncControls();
-    if (drawerOpen && drawerMode === "library") void refreshLibrary();
+    refreshDatabase();
   }
 
-  function setDrawer(value, mode = "proposal") {
-    if (value && mode === "proposal" && !draft?.adminSurface) return;
-    if (mode !== "proposal" || !value) lastAdminRequest = undefined;
+  function setDrawer(value) {
+    if (value && !draft?.adminSurface) return;
+    if (!value) lastAdminRequest = undefined;
     if (value && financeOpen) setFinance(false);
+    if (value && databasePage) setDatabase(null);
     drawerOpen = value;
-    drawerMode = mode;
-    const surveying = value && mode === "survey";
-    const browsingLibrary = value && mode === "library";
     work.classList.toggle("energy-work-editor", value);
-    refreshEditorSize();
     drawer.classList.toggle("hidden", !value);
-    openDrawer.setAttribute("aria-expanded", String(value && !surveying && !browsingLibrary));
-    openDrawer.classList.toggle("selected", value && !surveying && !browsingLibrary);
-    openSurvey.setAttribute("aria-expanded", String(surveying));
-    openSurvey.classList.toggle("selected", surveying);
-    openLibrary.setAttribute("aria-expanded", String(browsingLibrary));
-    openLibrary.classList.toggle("selected", browsingLibrary);
-    drawer.setAttribute("aria-label", browsingLibrary ? "项目知识库" : surveying ? "调研报告" : "方案编辑");
-    for (const section of [editorHeader, paperScroll, editorFooter]) section.classList.toggle("hidden", surveying || browsingLibrary);
-    surveyHost.classList.toggle("hidden", !surveying);
-    libraryHost.classList.toggle("hidden", !browsingLibrary);
+    syncWorkspaceSurface();
     dismissContext();
-    if (surveying) {
-      syncSurvey();
-      surveyHost.querySelector(".energy-survey-filter")?.focus();
-    } else if (browsingLibrary) {
-      syncLibrary();
-      libraryHost.querySelector(".energy-library-search input")?.focus();
-      void refreshLibrary();
-    } else if (value) closeDrawer.focus();
+    if (value) closeDrawer.focus();
     else openDrawer.focus();
   }
 
+  function syncWorkspaceSurface() {
+    work.classList.toggle("hidden", financeOpen || Boolean(databasePage));
+    database.classList.toggle("hidden", !databasePage);
+    const editing = drawerOpen && !financeOpen && !databasePage;
+    openDrawer.setAttribute("aria-expanded", String(editing));
+    openDrawer.classList.toggle("selected", editing);
+    openDatabase.setAttribute("aria-expanded", String(Boolean(databasePage)));
+    openDatabase.classList.toggle("selected", Boolean(databasePage));
+    if (!financeOpen && !databasePage) refreshEditorSize();
+  }
+
+  function setDatabase(page, after) {
+    if (page && (!databaseItems.has(page) || !draft?.snapshot || !currentOffice(draft))) return;
+    if (page && financeOpen) setFinance(false);
+    const wasOpen = Boolean(databasePage);
+    databasePage = page;
+    productPlacement = page === "products" ? after : undefined;
+    for (const [key, { host, tab }] of databaseItems) {
+      host.hidden = key !== page;
+      tab.classList.toggle("selected", key === page);
+      if (key === page) tab.setAttribute("aria-current", "page");
+      else tab.removeAttribute("aria-current");
+    }
+    syncWorkspaceSurface();
+    dismissContext();
+    if (page) {
+      syncDatabase();
+      refreshDatabase();
+      if (!wasOpen || after) databaseItems.get(page).tab.focus();
+    } else if (wasOpen) openDatabase.focus();
+  }
+
+  function syncDatabase() {
+    if (!draft || !databasePage) return;
+    if (databasePage === "survey") syncSurvey();
+    else if (databasePage === "library") syncLibrary();
+    else databasePanels.show(databasePage, databaseItems.get(databasePage).host, draft, productPlacement);
+  }
+
+  function refreshDatabase() {
+    if (!draft?.snapshot || !currentOffice(draft) || !databasePage) return;
+    if (databasePage === "survey") void refreshSurveySources(draft);
+    else if (databasePage === "library") void refreshLibrary();
+    else void databasePanels.refresh(databasePage, draft);
+  }
+
   function syncSurvey() {
-    if (!draft || !drawerOpen || drawerMode !== "survey") return;
+    if (!draft || databasePage !== "survey") return;
     const record = draft;
     record.busy = Boolean(record.pending || record.loading);
     record.surveySources = record.snapshot?.surveySources || {};
     const panel = renderEnergySurvey({
       record, fields: record.snapshot?.surveyFields || [],
+      progress: record.progressJob?.type === "import" ? importProgressLabel(record.progressJob.progress) : "",
       onUpload: (files, archive) => void importSurveyFiles(files, archive),
       onArchiveChange(value) { record.archiveUploads = archiveChoice.checked = value; },
       onEdit() { record.surveyEditing = true; syncSurvey(); },
@@ -1122,9 +1202,13 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         }
       },
       onClear: () => mutate("survey-clear", {}, "正在清除调研数据…"),
-      onGenerate: agent ? undefined : () => void submitEnergyChat(REPORT_SUGGESTION),
+      onGenerate: () => {
+        setDatabase(null);
+        if (agent) void agent.send(ENERGY_REPORT_TOOL.command);
+        else void submitEnergyChat(REPORT_SUGGESTION);
+      },
       onSearch: agent ? undefined : () => {
-        if (window.matchMedia?.("(max-width: 950px)").matches) setDrawer(false);
+        setDatabase(null);
         if (!prompt.value.trim()) {
           prompt.value = SURVEY_SEARCH_SUGGESTION;
           record.prompt = prompt.value;
@@ -1132,9 +1216,30 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         syncControls();
         prompt.focus();
       },
-      onClose: () => setDrawer(false),
+      onResolveConflicts: () => {
+        setDatabase(null);
+        revealActivity();
+        timeline.querySelector(".energy-conflict-option:not(:disabled)")?.focus();
+      },
+      sourceItems: record.surveySourceItems,
+      sourceError: record.surveySourceError,
     });
     if (surveyHost.firstChild !== panel) surveyHost.replaceChildren(panel);
+  }
+
+  async function refreshSurveySources(record) {
+    const check = (record.surveySourceCheck || 0) + 1;
+    record.surveySourceCheck = check;
+    try {
+      const { items } = await api(taskURL(record, "database/surveys/sources", {}, true));
+      if (record.surveySourceCheck !== check) return;
+      record.surveySourceItems = items;
+      record.surveySourceError = "";
+    } catch (error) {
+      if (record.surveySourceCheck === check) record.surveySourceError = error.message;
+    } finally {
+      if (record.surveySourceCheck === check && currentOffice(record)) syncSurvey();
+    }
   }
 
   function libraryState(record) {
@@ -1142,12 +1247,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   }
 
   function archiveUrl(record, id, kind, page) {
-    const url = taskURL(record, "library/asset", { id, kind }, true);
+    const url = taskURL(record, "database/projects/asset", { id, kind }, true);
     return kind === "original" && Number.isInteger(page) && page > 0 ? `${url}#page=${page}` : url;
   }
 
   function syncLibrary() {
-    if (!draft || !drawerOpen || drawerMode !== "library") return;
+    if (!draft || databasePage !== "library") return;
     const record = draft;
     libraryState(record);
     const panel = renderEnergyLibrary({
@@ -1157,7 +1262,6 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       onDelete: id => void deleteArchive(id),
       onToggle: (id, enabled) => void toggleArchive(id, enabled),
       onGraph: id => void showLibraryGraph(id),
-      onClose: () => setDrawer(false),
       sourceUrl: (id, kind, _locator, page) => archiveUrl(record, id, kind, page),
     });
     if (libraryHost.firstChild !== panel) libraryHost.replaceChildren(panel);
@@ -1183,13 +1287,13 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   }
 
   async function refreshLibrary(query) {
-    return libraryRequest(query ? "正在检索资料…" : "正在读取项目知识库…", async (record, state) => {
+    return libraryRequest(query ? "正在检索资料…" : "正在读取项目库…", async (record, state) => {
       const term = query ?? state.query;
       if (term) {
-        const { results } = await api(taskURL(record, "library/search", { q: term }, true));
+        const { results } = await api(taskURL(record, "database/projects/search", { q: term }, true));
         state.results = results;
       } else {
-        const { items } = await api(taskURL(record, "library", {}, true));
+        const { items } = await api(taskURL(record, "database/projects", {}, true));
         Object.assign(state, { items, results: null });
       }
       state.query = term;
@@ -1200,7 +1304,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return libraryRequest("正在转换 Markdown 并建立索引…", async (record, state) => {
       const packed = await uploadFiles(files, false);
       if ((getWorkspace() || "") !== record.workspace) return;
-      const result = await api(taskURL(record, "library/add"), { method: "POST", body: JSON.stringify({ files: packed }) });
+      const result = await api(taskURL(record, "database/projects/add"), { method: "POST", body: JSON.stringify({ files: packed }) });
       Object.assign(state, { items: result.items, query: "", results: null, graph: null,
         error: (result.errors || []).map(item => `${item.name} · ${item.detail}`).join("\n") });
     });
@@ -1208,14 +1312,14 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   async function deleteArchive(id) {
     return libraryRequest("正在删除归档资料…", async (record, state) => {
-      const result = await api(taskURL(record, "library/delete"), { method: "POST", body: JSON.stringify({ id }) });
+      const result = await api(taskURL(record, "database/projects/delete"), { method: "POST", body: JSON.stringify({ id }) });
       Object.assign(state, { items: result.items, query: "", results: null, graph: null });
     });
   }
 
   async function toggleArchive(id, enabled) {
     return libraryRequest("正在更新资料状态…", async (record, state) => {
-      const result = await api(taskURL(record, "library/toggle"), { method: "POST", body: JSON.stringify({ id, enabled }) });
+      const result = await api(taskURL(record, "database/projects/toggle"), { method: "POST", body: JSON.stringify({ id, enabled }) });
       state.items = result.items;
       if (state.results) state.results = state.results.map(hit => hit.documentId === id ? { ...hit, enabled } : hit);
       state.graph = null;
@@ -1226,7 +1330,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return libraryRequest("正在追踪公式、参数和来源…", async (record, state) => {
       const surface = record.adminSurface;
       try {
-        state.graph = await api(taskURL(record, "library/graph", surface ? { surface } : {}), { method: "POST",
+        state.graph = await api(taskURL(record, "database/projects/graph", surface ? { surface } : {}), { method: "POST",
           body: JSON.stringify({ formulaId, ...(surface && { values: record.values, financeValues: record.financeValues }) }) });
         state.formulaId = formulaId;
       } catch (error) {
@@ -1238,8 +1342,9 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   function setFinance(value) {
     if (value && !draft?.adminSurface) return;
+    if (value && databasePage) setDatabase(null);
     financeOpen = value;
-    work.classList.toggle("hidden", value);
+    syncWorkspaceSurface();
     financeUI.panel.classList.toggle("hidden", !value);
     openFinance.setAttribute("aria-pressed", String(value));
     openFinance.classList.toggle("selected", value);
@@ -1283,9 +1388,9 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     save.disabled = !editable;
     archiveChoice.disabled = !active;
     archiveChoice.checked = !!draft?.archiveUploads;
-    openFinance.disabled = openDrawer.disabled = openSurvey.disabled = openLibrary.disabled = draft?.taskId === null;
-    openWorkflow.disabled = !active;
-    imageButton.disabled = productButton.disabled = editorMenu.disabled = !editable;
+    openFinance.disabled = openDrawer.disabled = draft?.taskId === null;
+    openDatabase.disabled = !draft?.snapshot || draft.taskId === null;
+    imageButton.disabled = editorMenu.disabled = !editable;
     undo.disabled = !editable || draft.undo.length === 0;
     redo.disabled = !editable || draft.redo.length === 0;
     outline.disabled = !editable;
@@ -1324,8 +1429,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       generateFromUpload.disabled = !active;
     }
     for (const action of paper.querySelectorAll(".energy-exhibit-remove, .energy-image-caption-edit")) action.disabled = !editable;
-    syncSurvey();
-    syncLibrary();
+    syncDatabase();
     if (financeOpen) financeUI.setStatus(draft);
   }
 
@@ -1362,7 +1466,10 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   function setProgress(record, job, progress) {
     if (record.progressJob !== job || JSON.stringify(job.progress) === JSON.stringify(progress)) return;
     job.progress = progress;
-    if (draft === record && view === "office") renderStatus();
+    if (draft === record && view === "office") {
+      renderStatus();
+      syncSurvey();
+    }
   }
 
   async function pollProgress(record, job) {
@@ -1382,10 +1489,10 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     const record = draft;
     if (!record?.snapshot || record.pending || record.loading) return false;
     const clearingSurvey = action === "survey-clear";
-    const parameterTool = action === "rainwater" || action === "water-saving";
+    const parameterTool = ENERGY_TOOLS.some(tool => tool.action === action);
     const adminAction = !publicChat && ["save", "chat", "media", "visualize", "product", "remove-exhibit"].includes(action);
     const surface = financeOpen ? "finance" : "proposal";
-    if (parameterTool || ["import", "chat"].includes(action)) showConversation("proposal");
+    if (parameterTool || ["import", "chat"].includes(action)) revealActivity();
     record.pending = pending;
     record.progressJob = job;
     record.error = record.message = "";
@@ -1407,7 +1514,9 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         ...(action === "survey-save" && { values: Object.fromEntries((record.snapshot.surveyFields || [])
           .flatMap(({ id }) => Object.hasOwn(record.values, id) ? [[id, record.values[id]]] : [])) }),
       };
-      const request = api(taskURL(record, action, adminAction ? { surface } : {}), { method: "POST", body: JSON.stringify(body) });
+      const operation = { import: "database/surveys/import", "survey-save": "database/surveys/save",
+        "survey-clear": "database/surveys/clear", resolve: "database/surveys/resolve" }[action] || action;
+      const request = api(taskURL(record, operation, adminAction ? { surface } : {}), { method: "POST", body: JSON.stringify(body) });
       if (job) void pollProgress(record, job);
       let snapshot = await request;
       const chatMode = snapshot.chatMode;
@@ -1461,7 +1570,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       record.pending = "";
       if (draft === record && view === "office") {
         render();
-        if (action === "import" && input.archiveToLibrary && drawerOpen && drawerMode === "library") void refreshLibrary();
+        if (action === "import" || action === "survey-save" || clearingSurvey || action === "resolve") refreshDatabase();
       }
     }
   }
@@ -1470,10 +1579,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     const { messages = [], conflicts = [], sources = [] } = draft.snapshot?.state || {};
     const rainwater = draft.snapshot?.rainwater;
     const waterSaving = draft.snapshot?.waterSaving;
+    const lightingOptimization = draft.snapshot?.lightingOptimization;
+    const monitoringPlatform = draft.snapshot?.monitoringPlatform;
     const previousScroll = timeline.scrollTop;
-    let newWaterSavingCard;
+    let newParameterCard;
     timeline.replaceChildren();
-    if (!messages.length && !sources.length && !rainwater && !waterSaving) {
+    if (!messages.length && !sources.length && !rainwater && !waterSaving && !lightingOptimization && !monitoringPlatform) {
       const empty = element("div", "energy-chat-empty");
       const mark = element("div", "energy-chat-mark");
       mark.append(icon("bolt"));
@@ -1559,16 +1670,52 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
           return mutate("water-saving", { op, id: waterSaving.id, waterSavingRevision: waterSaving.revision, ...extra }, pending[op]);
         });
         record.waterSavingCard = { key, ...card };
-        newWaterSavingCard = card.element;
+        newParameterCard = card.element;
       }
       record.waterSavingCard.setBusy(Boolean(record.pending));
       timeline.append(record.waterSavingCard.element);
     }
-    if (newWaterSavingCard) {
-      timeline.scrollTop += newWaterSavingCard.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
+    if (lightingOptimization) {
+      const key = JSON.stringify([lightingOptimization.id, lightingOptimization.revision, lightingOptimization.status]);
+      const record = draft;
+      if (record.lightingOptimizationCard?.key !== key) {
+        const card = createEnergyLightingOptimizationCard(lightingOptimization, (op, extra) => {
+          if (!currentOffice(record) || record.snapshot.lightingOptimization?.id !== lightingOptimization.id) return;
+          const pending = { review: "正在复核照明优化参数…", edit: "正在打开照明优化参数卡…",
+            confirm: "正在计算照明改造组合…", cancel: "正在取消照明优化…", restart: "正在重新打开照明优化参数卡…" };
+          return mutate("lighting-optimization", {
+            op, id: lightingOptimization.id, lightingOptimizationRevision: lightingOptimization.revision, ...extra,
+          }, pending[op]);
+        });
+        record.lightingOptimizationCard = { key, ...card };
+        newParameterCard = card.element;
+      }
+      record.lightingOptimizationCard.setBusy(Boolean(record.pending));
+      timeline.append(record.lightingOptimizationCard.element);
+    }
+    if (monitoringPlatform) {
+      const key = JSON.stringify([monitoringPlatform.id, monitoringPlatform.revision, monitoringPlatform.status]);
+      const record = draft;
+      if (record.monitoringPlatformCard?.key !== key) {
+        const card = createEnergyMonitoringPlatformCard(monitoringPlatform, (op, extra) => {
+          if (!currentOffice(record) || record.snapshot.monitoringPlatform?.id !== monitoringPlatform.id) return;
+          const pending = { review: "正在复核监测平台参数…", edit: "正在打开监测平台参数卡…",
+            confirm: "正在测算监测点位和投资…", cancel: "正在取消监测平台测算…" };
+          return mutate("monitoring-platform", {
+            op, id: monitoringPlatform.id, monitoringPlatformRevision: monitoringPlatform.revision, ...extra,
+          }, pending[op]);
+        });
+        record.monitoringPlatformCard = { key, ...card };
+        newParameterCard = card.element;
+      }
+      record.monitoringPlatformCard.setBusy(Boolean(record.pending));
+      timeline.append(record.monitoringPlatformCard.element);
+    }
+    if (newParameterCard) {
+      timeline.scrollTop += newParameterCard.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
     } else {
-      const editingWaterSaving = waterSaving?.status === "choose" || waterSaving?.status === "review";
-      timeline.scrollTop = editingWaterSaving ? previousScroll : timeline.scrollHeight;
+      const editingParameters = [waterSaving, lightingOptimization, monitoringPlatform].some(operation => ["choose", "review"].includes(operation?.status));
+      timeline.scrollTop = editingParameters ? previousScroll : timeline.scrollHeight;
     }
   }
 
@@ -1645,7 +1792,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         Object.hasOwn(values, id) ? [[id, values[id]]] : [])),
     };
     try {
-      return await api(taskURL(record, surface ? "calculate" : "survey-calculate", surface ? { surface } : {}),
+      return await api(taskURL(record, surface ? "calculate" : "database/surveys/calculate", surface ? { surface } : {}),
         { method: "POST", body: JSON.stringify(input) });
     } catch (error) {
       if (surface && adminDenied(error)) {
@@ -2070,10 +2217,11 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   function render() {
     modelOptions();
     renderTimeline();
-    showConversation();
+    syncActivity();
     connectAgent(draft);
     renderDocument();
     syncControls();
+    openRainfallOffer(draft);
   }
 
   function anchorOf(node) {
@@ -2133,7 +2281,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       ...(inputs.length ? [[pending && formula?.issues?.length ? "核对参数" : pending && required.length ? "填写所需参数" : "调整参数",
         () => showParameters(inputs, undefined, placement.result)]] : []),
       ["项目参数", () => showParameters()],
-      ["插入产品", () => showProducts(placement.after)],
+      ["插入产品", () => setDatabase("products", placement.after), !placement.after],
       ...(origin === editorMenu && draft.adminSurface ? [["保存为报告模板", showPublishTemplate]] : []),
     ];
     context.replaceChildren(...choices.map(([label, action, disabled]) => {
@@ -2153,124 +2301,70 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (!modal.open) modal.showModal();
   }
 
-  function showWorkflow() {
-    const record = draft;
-    if (!record?.snapshot || record.loading || record.pending || !currentOffice(record)) return;
-    const panel = element("section", "energy-workflow");
-    const status = element("p", "energy-workflow-status");
-    status.setAttribute("role", "status");
-    const details = element("div", "energy-workflow-details");
-    const shortcuts = element("div", "energy-workflow-shortcuts");
-    function exitTo(action) {
-      modal.close();
-      action();
-    }
-    const upload = button("上传调研资料", "energy-button", () => exitTo(() => {
-      showConversation("proposal");
-      documents.click();
-    }));
-    const survey = button("调研报告", "energy-button", () => exitTo(() => setDrawer(true, "survey")));
-    const library = button("项目知识库", "energy-button", () => exitTo(() => setDrawer(true, "library")));
-    const resolve = button("处理资料冲突", "energy-button", () => exitTo(() => {
-      showConversation("proposal");
-      timeline.querySelector(".energy-conflict-option:not(:disabled)")?.focus();
-    }));
-    const refresh = button("重新检查", "energy-button", () => void check());
-    shortcuts.append(upload, survey, library, resolve, refresh);
-    const scope = element("p", "energy-workflow-scope", "签认覆盖本任务的前期调研数据。正式计量与验证（M&V）基线以及节能量核证需另行完成。");
-    panel.append(status, details, shortcuts, scope);
-    openModal("合同能源 Agent", panel);
-    const visible = () => modal.open && modalBody.firstElementChild === panel && currentOffice(record);
-    const route = taskURL(record, "workflow");
-
-    function renderReview(workflow) {
-      status.textContent = WORKFLOW_STATUS[workflow.status];
-      resolve.hidden = !workflow.conflicts.length;
-      const fields = element("dl", "energy-workflow-fields");
-      for (const field of workflow.fields) {
-        const value = field.value ? [field.value, field.unit].filter(Boolean).join(" ") : "待补齐";
-        const result = element("dd");
-        result.append(element("span", "", value));
-        if (field.issue === "invalid") result.append(element("span", "energy-workflow-issue", "需核对"));
-        if (field.source) result.append(element("small", "energy-workflow-source", field.source));
-        fields.append(element("dt", "", !field.value && field.unit ? `${field.label}（${field.unit}）` : field.label), result);
-      }
-      details.replaceChildren(fields);
-      if (workflow.conflicts.length) {
-        details.append(element("p", "energy-workflow-issue", `待处理冲突涉及 ${workflow.conflicts.map(item => item.label).join("、")}`));
-      }
-      if (workflow.review) {
-        const date = new Date(workflow.review.reviewedAt);
-        const stamp = Number.isNaN(date.getTime()) ? workflow.review.reviewedAt : date.toLocaleString("zh-CN");
-        const label = workflow.status === "verified" ? "签认记录" : "上次签认";
-        details.append(element("p", "energy-workflow-review", `${label}　${workflow.review.reviewer} · ${stamp}`));
-      }
-      if (!["ready", "stale"].includes(workflow.status) || workflow.fields.some(field => field.issue) || workflow.conflicts.length) return;
-      const form = element("form", "energy-modal-form energy-workflow-form");
-      const label = element("label", "energy-parameter", "签认人");
-      const reviewer = element("input", "energy-modal-input energy-single-line-input");
-      reviewer.type = "text";
-      reviewer.maxLength = 80;
-      reviewer.required = true;
-      label.append(reviewer);
-      const actions = element("div", "energy-modal-actions");
-      const confirm = button("确认调研数据", "energy-button energy-primary");
-      confirm.type = "submit";
-      confirm.disabled = true;
-      reviewer.addEventListener("input", () => { confirm.disabled = !reviewer.value.trim(); });
-      actions.append(confirm);
-      form.append(label, actions);
-      details.append(form);
-      form.addEventListener("submit", async event => {
-        event.preventDefault();
-        if (!visible() || record.pending || record.loading || !reviewer.value.trim()) return;
-        record.pending = status.textContent = "正在签认调研数据…";
-        confirm.disabled = reviewer.disabled = true;
-        for (const action of shortcuts.children) action.disabled = true;
-        syncControls();
-        try {
-          const result = await api(route, { method: "POST", body: JSON.stringify({ revision: workflow.revision, reviewer: reviewer.value.trim() }) });
-          if (currentOffice(record)) await load(record, true);
-          if (visible()) renderReview(result);
-        } catch (error) {
-          if (!visible()) return;
-          if (error.status === 409) {
-            await load(record, true);
-            if (visible()) await check(error.message);
-          }
-          else status.textContent = error.message;
-        } finally {
-          record.pending = "";
-          if (currentOffice(record)) syncControls();
-          if (visible()) {
-            confirm.disabled = !reviewer.value.trim();
-            reviewer.disabled = false;
-            for (const action of shortcuts.children) action.disabled = false;
-          }
-        }
-      });
-    }
-
-    async function check(message = "") {
-      status.textContent = "正在检查调研数据…";
-      details.replaceChildren();
-      resolve.hidden = true;
-      refresh.disabled = true;
+  function openRainfallOffer(record) {
+    const offer = record?.rainfallOffer;
+    if (!offer || !currentOffice(record) || record.pending || record.loading || modal.open) return;
+    delete record.rainfallOffer;
+    const explanation = element("p", "", `降水数据库中缺少「${offer.locality}」的可用数据。是否搜索并下载该地点的逐日降水数据？`);
+    const scope = element("p", "", "查询使用项目所在地的行政区名和代表坐标。主源不可用时可切换到已配置的国内备用接口，下载结果保存在「降水数据」。");
+    const feedback = element("p");
+    feedback.setAttribute("role", "status");
+    const actions = element("div", "energy-modal-actions");
+    const cancel = button("暂不下载", "energy-button", () => modal.close());
+    const confirm = button("同意并下载", "energy-button energy-primary", async () => {
+      if (!currentOffice(record) || confirm.disabled || !modalBody.contains(actions)) return;
+      confirm.disabled = cancel.disabled = true;
+      feedback.classList.remove("energy-database-error");
+      feedback.textContent = "正在查询并下载降水数据…";
       try {
-        const workflow = await api(route);
-        if (visible()) {
-          renderReview(workflow);
-          if (message) status.append(`。${message}`);
+        const result = await api(taskURL(record, "database/rainfall/acquisition"), {
+          method: "POST",
+          body: JSON.stringify({ offerToken: offer.token, decision: "download" }),
+        });
+        if (!currentOffice(record)) return;
+        record.message = result.message || `已加载「${offer.locality}」的逐日降水数据。`;
+        record.error = "";
+        if (modal.open && modalBody.contains(actions)) {
+          explanation.textContent = record.message;
+          scope.hidden = true;
+          feedback.textContent = "";
+          actions.replaceChildren(button("完成", "energy-button", () => modal.close()),
+            button("查看降水数据", "energy-button energy-primary", () => {
+              modal.close();
+              setDatabase("rainfall");
+              databasePanels.inspectRainfall(record, result);
+            }));
         }
+        renderStatus();
+        refreshDatabase();
       } catch (error) {
-        if (visible()) status.textContent = error.message;
-      } finally {
-        refresh.disabled = false;
+        if (!currentOffice(record) || !modalBody.contains(actions)) return;
+        feedback.classList.add("energy-database-error");
+        feedback.textContent = error.message || "降水数据下载失败，请重试。";
+        confirm.disabled = cancel.disabled = false;
       }
-    }
-
-    void check();
+    });
+    actions.append(cancel, confirm);
+    openModal("补充项目降水数据", explanation, scope, feedback, actions);
   }
+
+  async function checkRainfallOffer(record) {
+    if (!record || !currentOffice(record)) return;
+    const id = (record.rainfallOfferCheck || 0) + 1;
+    record.rainfallOfferCheck = id;
+    try {
+      const { offer } = await api(taskURL(record, "database/rainfall/acquisition", {}, true));
+      if (!currentOffice(record) || record.rainfallOfferCheck !== id) return;
+      record.rainfallOffer = offer;
+      openRainfallOffer(record);
+    } catch {
+      if (!currentOffice(record) || record.rainfallOfferCheck !== id) return;
+      record.message = "调研资料已处理，暂时无法检查降水数据。";
+      renderStatus();
+    }
+  }
+
+  modal.addEventListener("close", () => openRainfallOffer(draft));
 
   function showPublishTemplate() {
     const record = draft;
@@ -2431,6 +2525,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         ["", "按方案判断"],
         ["屋顶", "屋顶"],
         ["地面", "地面"],
+        ["建筑墙面", "建筑墙面"],
       ] : undefined;
       const input = element(mountOptions ? "select" : "textarea", "energy-modal-input");
       if (mountOptions) {
@@ -2649,50 +2744,6 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     input.focus();
   }
 
-  function showProducts(after) {
-    const search = element("input", "energy-product-search");
-    search.type = "search";
-    search.value = productSearch;
-    search.placeholder = "搜索产品编号、类型或参数";
-    search.setAttribute("aria-label", "搜索产品");
-    const list = element("div", "energy-products");
-    const renderProducts = () => {
-      const term = search.value.trim().toLowerCase();
-      const products = (draft.snapshot?.products || []).filter(product => [product.id, product.type, product.usage, ...product.parameters.flatMap(({ label, value }) => [label, value])].some(value => String(value).toLowerCase().includes(term)));
-      productSearch = search.value;
-      list.replaceChildren();
-      if (!products.length) list.append(element("p", "energy-products-empty", "没有匹配的产品"));
-      for (const product of products) {
-        const card = element("article", "energy-product");
-        if (/^\/energy\/[a-z0-9._-]+\.(png|jpe?g|webp)$/i.test(product.image)) {
-          const photo = element("img");
-          photo.src = product.image;
-          photo.alt = product.type;
-          photo.loading = "lazy";
-          card.append(photo);
-        }
-        const detail = element("div", "energy-product-detail");
-        detail.append(element("h3", "", product.type), element("span", "energy-product-id", product.id));
-        const parameters = element("dl", "energy-product-specs");
-        for (const { label, value } of product.parameters) parameters.append(element("dt", "", label), element("dd", "", value));
-        detail.append(parameters, element("p", "energy-product-usage", product.usage));
-        if (product.source) detail.append(element("p", "energy-product-source", product.source));
-        const insert = button("插入方案", "energy-button energy-primary", () => {
-          modal.close();
-          void mutate("product", { after, productId: product.id }, "正在插入产品…");
-        });
-        insert.disabled = !after;
-        detail.append(insert);
-        card.append(detail);
-        list.append(card);
-      }
-    };
-    search.addEventListener("input", renderProducts);
-    renderProducts();
-    openModal("产品库", search, list);
-    search.focus();
-  }
-
   prompt.addEventListener("input", () => { if (draft) draft.prompt = prompt.value; syncControls(); });
   prompt.addEventListener("keydown", event => {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
@@ -2721,15 +2772,18 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   });
   async function importSurveyFiles(files, archiveToLibrary = !!draft?.archiveUploads) {
     if (!files.length) return;
+    const record = draft;
     const totalFiles = files.length;
     const job = { type: "import", id: crypto.randomUUID(), controller: new AbortController(), progress: { phase: "preparing", totalFiles, fileIndex: 1, fileName: files[0].name } };
     const model = agent ? getSelectedModel() : models.value;
-    return mutate("import", { importId: job.id, model: model || undefined, archiveToLibrary }, "正在提取调研资料…", async (record) => {
+    const imported = await mutate("import", { importId: job.id, model: model || undefined, archiveToLibrary }, "正在提取调研资料…", async (record) => {
       const packed = await uploadFiles(files, false, (file, fileIndex) =>
         setProgress(record, job, { phase: "preparing", totalFiles, fileIndex, fileName: file.name }));
       setProgress(record, job, { phase: "uploading", totalFiles });
       return { files: packed };
     }, job);
+    if (imported) await checkRainfallOffer(record);
+    return imported;
   }
   documents.addEventListener("change", () => {
     const files = Array.from(documents.files);
@@ -2848,10 +2902,16 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     composerTools() {
       if (!agent || !draft?.snapshot || !currentOffice(draft)) return [];
       return [
-        { ...ENERGY_REPORT_TOOL, run: () => { showConversation("agent"); void agent.send(ENERGY_REPORT_TOOL.command); } },
-        ...ENERGY_TOOLS.map(tool => ({ ...tool, run: () => void mutate(tool.action, { op: "start" }, tool.pending) })),
-        { name: "上传调研资料", description: "提取资料中的调研字段，可同时归档到项目知识库。", run: () => {
-          showConversation("proposal");
+        { ...ENERGY_REPORT_TOOL, run: () => void agent.send(ENERGY_REPORT_TOOL.command) },
+        ...ENERGY_TOOLS.map(tool => ({ ...tool, run: () => {
+          const current = draft?.snapshot?.[tool.field];
+          if (current && ["choose", "review"].includes(current.status)) {
+            revealActivity();
+            activity.focus({ preventScroll: true });
+          } else void mutate(tool.action, { op: "start" }, tool.pending);
+        } })),
+        { name: "上传调研资料", description: "提取资料中的调研字段，可同时归档到项目库。", run: () => {
+          revealActivity();
           documents.click();
         } },
       ];
@@ -2860,7 +2920,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (view === "office" && draft?.workspace !== (getWorkspace() || "")) {
         if (modal.open) modal.close();
         if (financeOpen) setFinance(false);
-        if (drawerOpen && drawerMode === "proposal") setDrawer(false);
+        if (databasePage) setDatabase(null);
+        if (drawerOpen) setDrawer(false);
         dismissContext();
         void startOffice();
       }

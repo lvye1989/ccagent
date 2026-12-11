@@ -81,7 +81,7 @@ const groupDefinitions: Group[] = [
     numeric("financeIncomeGrowthPct", "收入年变动率", "%", { initial: "0", minimum: -100, maximum: 100 }),
     numeric("financeOperatingGrowthPct", "运营成本年变动率", "%", { initial: "0", minimum: -100, maximum: 100 }),
     linked("annualIncrementalOpexWan", "改造新增年运维费用", "元/年", { required: true }),
-    linked("annualNetSaving", "核定年净节约费用", "元/年", { minimum: -Infinity }),
+    linked("annualNetSaving", "测算年净节约费用", "元/年", { minimum: -Infinity }),
   ] },
   { id: "funding", label: "资金筹措与偿还", fields: [
     numeric("financeEquityPct", "资本金比例", "%", { initial: "100", maximum: 100 }),
@@ -284,7 +284,7 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
   const linkedLineEdited = componentFields.some(field => valueFor(financeValues, field.id));
   const planHasInvestmentAmounts = componentFields.some(({ id }) => hasPlanInput(id) || valueFor(financeValues, id)
     || proposalAmount(proposal, `${id}Used`) > 0);
-  if (sharedEngineering && !(workbook && !solarEstimateApplicable && !planHasInvestmentAmounts && !finite(planLinked))) {
+  if (investmentPending || sharedEngineering && !(workbook && !solarEstimateApplicable && !planHasInvestmentAmounts && !finite(planLinked))) {
     useCalculation("financeEngineering", proposalAmount(proposal, engineeringSource), missing(engineeringSource));
   } else {
     suggest("financeEngineering", first(planLinked, listedSum));
@@ -532,10 +532,9 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
     annualSavings: [
       ["可兑现年节约电费", proposalAmount(proposal, electricitySaving)],
       ["预计年节约水费", proposalAmount(proposal, waterSaving)],
-      ["可兑现年节约水费", proposalAmount(proposal, "annualRealizableWaterSavingCost")],
       ["可兑现年节约热费", proposalAmount(proposal, heatSaving)],
       ["改造新增年运维费用", proposalAmount(proposal, "annualIncrementalOpexUsed")],
-      ["核定年净节约费用", n("annualNetSaving")],
+      ["测算年净节约费用", n("annualNetSaving")],
     ],
   });
   const shownGroups = workbook ? groups.map(group => ({ ...group,

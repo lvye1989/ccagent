@@ -152,22 +152,22 @@ test("the finance net saving uses the section 3.8 realizable amounts and require
   const pending = evaluate(plan, {});
   assert.equal(pending.calculations.annualRealizableNetSaving.value, null);
   assert.deepEqual(field(pending.finance, "annualNetSaving")?.missing, ["annualIncrementalOpexWan"]);
-  assert.deepEqual(row(pending.finance, "investment", "核定年净节约费用"), [null]);
+  assert.deepEqual(row(pending.finance, "investment", "测算年净节约费用"), [null]);
   assert.deepEqual(row(pending.finance, "investment", "可兑现年节约电费"), [200]);
   assert.deepEqual(row(pending.finance, "investment", "预计年节约水费"), [50]);
   assert.deepEqual(row(pending.finance, "investment", "可兑现年节约热费"), [30]);
 
   const zero = evaluate(plan, { annualIncrementalOpexWan: "0" });
   assert.equal(zero.calculations.annualRealizableNetSaving.value, 280);
-  assert.deepEqual(row(zero.finance, "investment", "核定年净节约费用"), [280]);
+  assert.deepEqual(row(zero.finance, "investment", "测算年净节约费用"), [280]);
   const changed = evaluate({ ...plan, annualIncrementalOpexWan: "300" }, {});
   assert.equal(changed.calculations.annualRealizableNetSaving.value, -20);
   assert.deepEqual(row(changed.finance, "investment", "改造新增年运维费用"), [300]);
-  assert.deepEqual(row(changed.finance, "investment", "核定年净节约费用"), [-20]);
+  assert.deepEqual(row(changed.finance, "investment", "测算年净节约费用"), [-20]);
   const unverifiedHeat = evaluate({ ...plan, annualIncrementalOpexWan: "0", heatRealizableSavingWan: "", heatPrice: "75",
     heatBillingMode: "按热量计费", heatQuantityBasis: "热费折算" }, {});
   assert.deepEqual(field(unverifiedHeat.finance, "annualNetSaving")?.missing, ["measuredBaselineHeatGj"]);
-  assert.deepEqual(row(unverifiedHeat.finance, "investment", "核定年净节约费用"), [null]);
+  assert.deepEqual(row(unverifiedHeat.finance, "investment", "测算年净节约费用"), [null]);
 });
 
 test("section 3.8 shares the design water forecast with table 3-4 and the Hui County operating budget", () => {
@@ -184,10 +184,12 @@ test("section 3.8 shares the design water forecast with table 3-4 and the Hui Co
     assert.deepEqual(row(finance, "operating-costs", "节约水费"), [saving * 5.5]);
     close(Number(field(finance, "financeUtilities")?.value), 22137.5 - saving * 5.5);
   }
-  const limited = evaluate({ ...plan, rainEffectiveReuseM3: "10", rainReplaceableDemandM3: "15" }, {});
-  close(limited.calculations.annualRealizableWaterSavingCost.value, 55);
-  close(limited.calculations.rainDesignSavingCost.value, 664.125);
-  close(limited.calculations.rainDesignPayback.value, 11539 / 664.125);
+  const archivedMeasurements = evaluate({ ...plan, rainEffectiveReuseM3: "10", rainReplaceableDemandM3: "15" }, {});
+  close(archivedMeasurements.calculations.annualWaterSavingCost.value, 664.125);
+  close(archivedMeasurements.calculations.rainDesignSavingCost.value, 664.125);
+  close(archivedMeasurements.calculations.rainDesignPayback.value, 11539 / 664.125);
+  assert.equal(archivedMeasurements.finance.sections.find(section => section.id === "investment")?.rows
+    .some(item => item.label === "可兑现年节约水费"), false);
   const omitted = calculateOfficeFields({ waterTargetPct: "0" });
   assert.equal(omitted.rainDesignSavingCost.value, 0);
   assert.equal(omitted.annualWaterSavingCost.value, 0);
@@ -447,9 +449,10 @@ test("finance uses the annual-use PV estimate and keeps configured PV costs pend
   close(metric(ground.finance, "totalInvestment"), 569331);
 });
 
-test("a configured rainwater estimate keeps finance and proposal investment linked to the verified unit cost", () => {
+test("finance and proposal calculations share the entered total rainwater investment", () => {
   const plan = {
-    rainBuildings: "11", rainUnitsPerBuilding: "1", rainOtherMeasuresBaseCost: "353600", waterInvestment: "15500",
+    rainTotalUnits: "11", rainBuildings: "11", rainUnitsPerBuilding: "1", rainOtherMeasuresBaseCost: "353600",
+    rainBaseUnitCost: "1000",
     solarInvestment: "0", solarBudgetTotal: "800000", contingencyPct: "5", lightingInvestment: "114400",
     monitorInvestment: "200000", heatingInvestment: "18500", transformerInvestment: "46400",
   };
@@ -461,28 +464,26 @@ test("a configured rainwater estimate keeps finance and proposal investment link
   assert.equal(field(pending.finance, "financeEngineering")?.value, "");
   assert.equal(metric(pending.finance, "totalInvestment"), null);
 
-  const priorEstimate = evaluate(plan, { ...inputs, financeEngineering, waterInvestment: "15500" });
-  assert.deepEqual(priorEstimate.finance.proposalValues, {});
+  const priorEstimate = evaluate(plan, { ...inputs, financeEngineering });
   assert.equal(metric(priorEstimate.finance, "totalInvestment"), null);
-  assert.ok(priorEstimate.finance.conflicts.some(item => item.id === "waterInvestment" && item.proposal === "待核"));
   for (const { calculations } of [pending, priorEstimate]) {
     for (const result of [calculations.proposalTotalInvestment, calculations.totalInvestment, calculations.staticPayback, calculations.discountedPayback]) {
       assert.equal(result.value, null, result.label);
-      assert.ok(result.missing.includes("rainBaseUnitCost"), result.label);
+      assert.ok(result.missing.includes("waterInvestment"), result.label);
     }
   }
 
-  const verified = evaluate({ ...plan, rainBaseUnitCost: "1049", solarBudgetTotal: "" }, inputs);
+  const verified = evaluate({ ...plan, waterInvestment: "11539", solarBudgetTotal: "" }, inputs);
   assert.equal(field(verified.finance, "waterInvestment")?.value, "11539");
   assert.equal(field(verified.finance, "financeEngineering")?.value, "390839");
   close(metric(verified.finance, "totalInvestment"), 410380.95);
   close(verified.calculations.proposalTotalInvestment.value, 410380.95);
   close(verified.calculations.staticPayback.value, metric(verified.finance, "staticPayback")!);
-  const amendedLegacyBasis = evaluate({ ...plan, rainBaseUnitCost: "1049", rainOtherMeasuresBaseCost: "1" }, inputs);
+  const amendedLegacyBasis = evaluate({ ...plan, waterInvestment: "11539", rainBaseUnitCost: "1", rainOtherMeasuresBaseCost: "1" }, inputs);
   assert.equal(field(amendedLegacyBasis.finance, "waterInvestment")?.value, "11539");
   close(metric(amendedLegacyBasis.finance, "totalInvestment"), 410380.95);
 
-  const revised = evaluate({ ...plan, rainBaseUnitCost: "1000" }, inputs);
+  const revised = evaluate({ ...plan, waterInvestment: "11000" }, inputs);
   assert.equal(field(revised.finance, "waterInvestment")?.value, "11000");
   assert.equal(field(revised.finance, "financeEngineering")?.value, "390300");
   close(metric(revised.finance, "totalInvestment"), 409815);
@@ -592,7 +593,7 @@ test("Hui County workbook views compare current investment and model the source 
   close(totalInvestment[1], 373944.902654867);
   close(totalInvestment[2], 46013.0973451327);
   assert.equal(totalInvestment[3], 419958);
-  assert.deepEqual(row(finance, "investment", "核定年净节约费用"), []);
+  assert.deepEqual(row(finance, "investment", "测算年净节约费用"), []);
   assert.deepEqual(section("plan")?.columns, ["合计", "第1季度", "第2季度"]);
   assert.deepEqual(row(finance, "plan", "投资比例"), [100, 100, 0]);
   assert.deepEqual(row(finance, "plan", "完成投资额合计"), [419958, 419958, 0]);

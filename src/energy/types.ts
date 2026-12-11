@@ -1,6 +1,8 @@
 import type { EnergyFinance } from "./finance.js";
 import type { RainwaterInputs, RainwaterResult } from "./rainwater.js";
 import type { WaterSavingInputs, WaterSavingPreview, WaterSavingResult } from "./water-saving.js";
+import type { LightingOptimizationInputs, LightingOptimizationResult, previewLightingOptimization } from "./lighting-optimization.js";
+import type { MonitoringPlatformInputs, MonitoringPlatformResult } from "./monitoring-platform.js";
 
 export type EnergyField = {
   id: string;
@@ -82,6 +84,7 @@ export type EnergyOption = { value: string; source: string };
 export type EnergyConflict = { id: string; field: string; label: string; options: EnergyOption[]; resolved?: string };
 export type EnergyMessageLink = { url: string; title: string };
 export type EnergyMessage = { id: string; role: "user" | "assistant"; text: string; links?: EnergyMessageLink[]; administratorOnly?: boolean };
+export type CompletedEnergyMeasurement<Result> = { operationId: string; result: Result };
 export type EnergyRainwaterOperation = {
   id: string;
   revision: number;
@@ -89,6 +92,7 @@ export type EnergyRainwaterOperation = {
   inputs: RainwaterInputs;
   sources: Record<string, string>;
   result?: RainwaterResult;
+  previousResult?: CompletedEnergyMeasurement<RainwaterResult>;
 };
 export type EnergyWaterSavingOperation = {
   id: string;
@@ -99,7 +103,25 @@ export type EnergyWaterSavingOperation = {
   sources: Record<string, string>;
   preview?: WaterSavingPreview;
   result?: WaterSavingResult;
+  previousResult?: CompletedEnergyMeasurement<WaterSavingResult>;
 };
+export type ReviewedEnergyMeasurement<Draft, Result, Preview> = {
+  id: string;
+  revision: number;
+  status: "choose" | "review" | "done" | "cancelled";
+  inputs: Draft;
+  sources: Record<string, string>;
+  preview?: Preview;
+  result?: Result;
+  previousResult?: CompletedEnergyMeasurement<Result>;
+};
+export type EnergyLightingOptimizationOperation = ReviewedEnergyMeasurement<
+  Partial<LightingOptimizationInputs> & Pick<LightingOptimizationInputs, "groups" | "installationUnitCost">,
+  LightingOptimizationResult, ReturnType<typeof previewLightingOptimization>
+>;
+export type EnergyMonitoringPlatformOperation = ReviewedEnergyMeasurement<
+  MonitoringPlatformInputs, MonitoringPlatformResult, MonitoringPlatformResult
+>;
 export type EnergyReportCitation = { documentId: string; name: string; locator: string; page?: number; quote: string; marker?: string };
 export type EnergyReportEvidence = { chapterId: string; title: string; sources: EnergyReportCitation[] };
 export type OfficeChatMode = "report" | "edit" | "query" | "survey-search";
@@ -132,6 +154,8 @@ export type EnergyState = {
   financeValues?: Record<string, string>;
   rainwater?: EnergyRainwaterOperation;
   waterSaving?: EnergyWaterSavingOperation;
+  lightingOptimization?: EnergyLightingOptimizationOperation;
+  monitoringPlatform?: EnergyMonitoringPlatformOperation;
 };
 export type EnergyProjectInputDefault = {
   value: string;
@@ -152,4 +176,6 @@ export type EnergySnapshot = {
   chatMode?: OfficeChatMode;
   rainwater?: EnergyRainwaterOperation;
   waterSaving?: EnergyWaterSavingOperation;
+  lightingOptimization?: EnergyLightingOptimizationOperation;
+  monitoringPlatform?: EnergyMonitoringPlatformOperation;
 };

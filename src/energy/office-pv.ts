@@ -14,14 +14,19 @@ export const officePvDefaults = {
 
 const roofMount = /屋顶|屋面/u;
 const groundMount = /地面|落地式/u;
+const wallMount = /墙面|墙体|外墙|立面|幕墙/u;
 
-export function pvMountType(explicit: string, ...contexts: string[]): "屋顶" | "地面" | undefined {
-  const value = explicit || contexts.find(context => roofMount.test(context) || groundMount.test(context)) || "";
-  const roof = roofMount.test(value);
-  const ground = groundMount.test(value);
-  if (roof && ground) return undefined;
-  if (ground) return "地面";
-  if (roof || !explicit) return "屋顶";
+export const officePvPlacements = [
+  { name: "屋顶", suffix: "Roof", capacityField: "solarRoofCapacityKw", priceField: "solarRoofUnitCost", defaultPrice: officePvDefaults.roofUnitCost, match: roofMount },
+  { name: "地面", suffix: "Ground", capacityField: "solarGroundCapacityKw", priceField: "solarGroundUnitCost", defaultPrice: officePvDefaults.groundUnitCost, match: groundMount },
+  { name: "建筑墙面", suffix: "Wall", capacityField: "solarWallCapacityKw", priceField: "solarWallUnitCost", defaultPrice: undefined, match: wallMount },
+] as const;
+
+export function pvMountType(explicit: string, ...contexts: string[]): typeof officePvPlacements[number]["name"] | undefined {
+  const value = explicit || contexts.find(context => officePvPlacements.some(site => site.match.test(context))) || "";
+  const matches = officePvPlacements.filter(site => site.match.test(value));
+  if (matches.length === 1) return matches[0]!.name;
+  if (matches.length === 0 && !explicit) return "屋顶";
 }
 
 function wholeUnits(required: number) {

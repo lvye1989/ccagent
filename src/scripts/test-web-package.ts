@@ -14,11 +14,24 @@ const accountFixture = await startAccountFixture(platformBase);
 await accountFixture.nativeClient.signIn(accountFixture.users[0]!.email, accountFixture.password);
 const home = accountHome(platformBase, accountFixture.users[0]!.id);
 for (const folder of [unpack, home, workspace]) await fs.mkdir(folder, { recursive: true });
-let server: ChildProcess | undefined, datasetId = "", sawEvidence = false, logs = "";
+let server: ChildProcess | undefined, datasetId = "", rainfallId = "", sawEvidence = false, logs = "";
 const mock = createServer(async (req, res) => {
   let text = ""; for await (const b of req) text += b; const body = JSON.parse(text);
   const evidence = body.messages.findLast((m: any) => m.role === "tool");
-  const choice = evidence ? (() => { const parsed = JSON.parse(evidence.content); assert.equal(parsed.primary.sum, 33); sawEvidence = true; return { delta: { content: "PACKED_CLI_ANALYZED_33" }, finish_reason: "stop" }; })() : { delta: { tool_calls: [{ index: 0, id: "packed-call", type: "function", function: { name: "AnalyzeData", arguments: JSON.stringify({ dataset_id: datasetId }) } }] }, finish_reason: "tool_calls" };
+  const rainfall = body.messages.some((message: { role: string; content: unknown }) =>
+    message.role === "user" && JSON.stringify(message.content).includes("PACKED_RAINFALL_QUERY"));
+  let choice;
+  if (evidence) {
+    const parsed = JSON.parse(evidence.content);
+    if (rainfall) assert(parsed.items.some((item: { id: string }) => item.id === rainfallId));
+    else { assert.equal(parsed.primary.sum, 33); sawEvidence = true; }
+    choice = { delta: { content: rainfall ? "PACKED_CLI_RAINFALL_FOUND" : "PACKED_CLI_ANALYZED_33" }, finish_reason: "stop" };
+  } else {
+    choice = { delta: { tool_calls: [{ index: 0, id: "packed-call", type: "function", function: {
+      name: rainfall ? "EnergyProjectContext" : "AnalyzeData",
+      arguments: JSON.stringify(rainfall ? { collection: "rainfall", query: "安装包联调点" } : { dataset_id: datasetId }),
+    } }] }, finish_reason: "tool_calls" };
+  }
   res.writeHead(200, { "content-type": "text/event-stream" }); res.end(`data: ${JSON.stringify({ choices: [{ index: 0, ...choice }] })}\n\ndata: [DONE]\n\n`);
 });
 await new Promise<void>((r) => mock.listen(0, "127.0.0.1", r)); const mockPort = (mock.address() as { port: number }).port;
@@ -34,10 +47,23 @@ async function stopServer() {
   const closed = new Promise<void>(resolve => server!.once("close", () => resolve()));
   server.send?.("ccagent:shutdown", () => {}); const timeout = setTimeout(() => server?.kill(), 6000); await closed; clearTimeout(timeout);
 }
+async function runPackagedPrompt(entry: string, prompt: string) {
+  const cli = spawn(process.execPath, [entry, "--permission-mode", "plan", "--output-format", "json", "-p", prompt],
+    { cwd: workspace, env, windowsHide: true, timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  cli.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+  cli.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  await new Promise<void>((resolve, reject) => {
+    cli.once("error", reject);
+    cli.once("close", code => code === 0 ? resolve() : reject(new Error(stderr)));
+  });
+  return JSON.parse(stdout).result;
+}
 async function checkPackagedApps(origin: string) {
   for (const asset of ["/account-center.js", "/app-catalog.js", "/app-icons.js", "/promotion.js", "/promotion.css",
     "/cadcraft-parking.js", "/parking-cad-runtime.js", "/parking-cad-io.js", "/parking-cad-picker.js", "/parking-cad-layers.js",
-    "/parking-question-card.js", "/parking-gate-input.js", "/parking-level-editor.js", "/parking-worker.js", "/energy-rainwater.js", "/energy-water-saving.js"]) {
+    "/parking-question-card.js", "/parking-gate-input.js", "/parking-level-editor.js", "/parking-worker.js", "/energy-rainwater.js",
+    "/energy-water-saving.js", "/energy-lighting-optimization.js", "/energy-monitoring-platform.js", "/energy-database.js", "/energy-survey-review-card.js"]) {
     const response = await authorizedFetch(origin + asset);
     assert.equal(response.status, 200, asset);
     assert.match(response.headers.get("content-type") ?? "", asset.endsWith(".css") ? /text\/css/ : /(?:text|application)\/javascript/, asset);
@@ -111,11 +137,15 @@ try {
   assert.equal(solvedWaterSaving.waterSaving.result.status, "optimal");
   assert.equal(solvedWaterSaving.waterSaving.result.investment, 3202.5);
   assert.deepEqual(solvedWaterSaving.waterSaving.result.rows.map((row: { category: string; quantity: number }) => [row.category, row.quantity]), [["faucet", 49]]);
+  const uploadedRainfall = await post("/api/energy/database/rainfall" + energyQuery, {
+    city: "安装包联调点", location: "工作区试验站", label: "验证数据", csv: "date,mm\n2026-01-01,8.1",
+  });
+  rainfallId = uploadedRainfall.item.id;
+  assert.equal(await runPackagedPrompt(entry, "PACKED_RAINFALL_QUERY 查询工作区降水数据库。"), "PACKED_CLI_RAINFALL_FOUND");
   const book = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["项目", "区域", "投资"], ["甲", "华东", 11], ["乙", "华南", 22]]), "明细"); const bytes = XLSX.write(book, { type: "buffer", bookType: "xlsx" }) as Buffer;
   const uploaded = await post("/api/files/upload", { name: "安装包 验证.xlsx", base64: bytes.toString("base64") }); const imported = await post("/api/visualization/import", { path: uploaded.path }); datasetId = imported.dataset.id;
   const result = await post("/api/visualization/query", { id: datasetId }); assert.equal(result.analysis.primary.sum, 33); assert.equal(result.analysis.filteredRows, 2);
-  const cli = spawn(process.execPath, [entry, "--permission-mode", "plan", "--output-format", "json", "-p", "Analyze the uploaded dataset"], { cwd: workspace, env, windowsHide: true, timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] }); let stdout = "", stderr = ""; cli.stdout!.setEncoding("utf8").on("data", (b) => { stdout += b; }); cli.stderr!.setEncoding("utf8").on("data", (b) => { stderr += b; });
-  await new Promise<void>((resolve, reject) => { cli.once("error", reject); cli.once("close", (code) => code === 0 ? resolve() : reject(new Error(stderr))); }); assert.equal(JSON.parse(stdout).result, "PACKED_CLI_ANALYZED_33"); assert(sawEvidence);
+  assert.equal(await runPackagedPrompt(entry, "Analyze the uploaded dataset"), "PACKED_CLI_ANALYZED_33"); assert(sawEvidence);
   await stopServer();
   server = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), path.join(root, "src/entrypoint/cli.ts"), "web", "--workspace", workspace, "--port", String(port)], { cwd: workspace, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] }); server.stdout!.on("data", (b) => { logs += b; }); server.stderr!.on("data", (b) => { logs += b; });
   let sourceReady = false; for (let n = 0; n < 100; n++) { try { sourceReady = (await authorizedFetch(base + "/api/health")).ok; if (sourceReady) break; } catch {} if (server.exitCode !== null) throw new Error(logs); await delay(50); } assert(sourceReady, "Source-mode Web starts from a different working folder");

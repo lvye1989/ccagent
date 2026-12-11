@@ -47,6 +47,9 @@ export interface SessionPaths {
 }
 
 export type EnergySessionScope = { taskId: string; projectMode: boolean };
+export type EnergyWorkbenchCard = { tool: "water-saving" | "rainwater" | "lighting-optimization" | "monitoring-platform"; taskId: string; taskTitle?: string; operationId: string; message: string; sequence?: number };
+const energyOperationId = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu;
+export const ENERGY_WORKBENCH_CARD_LIMIT = 20;
 
 export interface SessionMetadata {
   sessionId: string;
@@ -99,6 +102,7 @@ export type TranscriptEntry =
   | { type: "compaction"; timestamp: string; trigger: "auto" | "manual" }
   | { type: "compaction_snapshot"; timestamp: string; trigger: "auto" | "manual"; messages: MessageParam[]; checksum: string; steeringIndexes?: number[] }
   | { type: "execution"; event: ExecutionEvent }
+  | { type: "energy_workbench_card"; timestamp: string; card: EnergyWorkbenchCard }
   | { type: "file_history_snapshot"; timestamp: string; snapshot: FileHistorySnapshotRecord };
 
 export interface RestoredSession {
@@ -111,6 +115,7 @@ export interface RestoredSession {
   fileHistorySnapshots: FileHistorySnapshotRecord[];
   /** Tools with no durable result are shown as unknown; they are never replayed. */
   unknownToolIds: string[];
+  energyWorkbenchCards: EnergyWorkbenchCard[];
 }
 
 function createEmptyUsage(): Usage {
@@ -205,6 +210,19 @@ function parseJsonLine(line: string): TranscriptEntry | null {
       const prompt = parsed.prompt as { id?: unknown; text?: unknown } | undefined;
       return typeof parsed.timestamp === "string" && typeof prompt?.id === "string" && typeof prompt.text === "string"
         ? { type: "steering_queue", timestamp: parsed.timestamp, prompt: { id: prompt.id, text: prompt.text } } : null;
+    }
+
+    if (parsed.type === "energy_workbench_card") {
+      const card = parsed.card as Partial<EnergyWorkbenchCard> | undefined;
+      if (typeof parsed.timestamp !== "string" ||
+        (card?.tool !== "water-saving" && card?.tool !== "rainwater" && card?.tool !== "lighting-optimization" && card?.tool !== "monitoring-platform") ||
+        typeof card.taskId !== "string" || card.taskId !== "default" && !energyOperationId.test(card.taskId) ||
+        typeof card.operationId !== "string" || !energyOperationId.test(card.operationId) ||
+        typeof card.message !== "string" || card.message.length > 1000) return null;
+      return { type: "energy_workbench_card", timestamp: parsed.timestamp,
+        card: { tool: card.tool, taskId: card.taskId, operationId: card.operationId, message: card.message,
+          ...(typeof card.sequence === "number" && Number.isSafeInteger(card.sequence) && card.sequence > 0 && { sequence: card.sequence }),
+          ...(typeof card.taskTitle === "string" && card.taskTitle.length <= 100 && { taskTitle: card.taskTitle }) } };
     }
 
     if (parsed.type === "steering_consumed") {
@@ -734,12 +752,18 @@ export async function restoreSession(cwd: string, sessionId?: string): Promise<R
   // snapshots array stays chronological. Mirrors source's
   // buildFileHistorySnapshotChain.
   const fhMap = new Map<string, FileHistorySnapshotRecord>();
+  const energyCards = new Map<string, EnergyWorkbenchCard>();
   let lastTurn: TurnOutcome = {};
   for (const entry of entries) {
     if (entry.type === "file_history_snapshot") {
       fhMap.set(entry.snapshot.messageId, entry.snapshot);
     } else if (entry.type === "execution") {
       lastTurn = projectTurnEvent(lastTurn, entry.event, meta.sessionId);
+    } else if (entry.type === "energy_workbench_card") {
+      const key = `${entry.card.tool}:${entry.card.taskId}`;
+      if ((energyCards.get(key)?.sequence ?? 0) > (entry.card.sequence ?? 0)) continue;
+      energyCards.delete(key);
+      energyCards.set(key, entry.card);
     } else if (entry.type === "message" && entry.role === "user" && !entry.steeringId && typeof entry.message.content === "string") {
       // A crash can land between saving the user's next prompt and starting its engine turn.
       if (entry.executionScope?.agentSessionId === meta.sessionId && entry.executionScope.step === 0) {
@@ -767,6 +791,7 @@ export async function restoreSession(cwd: string, sessionId?: string): Promise<R
     steeringMessages,
     draftSteering: queuedSteering.filter(prompt => !consumedSteering.has(prompt.id)),
     fileHistorySnapshots: [...fhMap.values()],
+    energyWorkbenchCards: [...energyCards.values()].sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0)).slice(-ENERGY_WORKBENCH_CARD_LIMIT),
     unknownToolIds: [...new Set([...recovered.unknownToolIds, ...executionEvents.reduce(foldUnresolvedExecutions, [] as UnresolvedToolExecution[]).map(item => item.toolUseId)])],
   };
 }

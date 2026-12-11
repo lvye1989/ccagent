@@ -91,14 +91,17 @@
 .energy-work-editor { grid-template-columns: minmax(0, 1fr) 7px minmax(0, var(--energy-editor-width, 64%)); }
 .energy-work:not(.energy-work-editor) > .energy-editor-resizer { display: none; }
 .energy-conversation { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.energy-conversation-nav { display: flex; gap: 6px; justify-content: center; padding: 6px 12px; }
-.energy-conversation-nav button[aria-pressed="true"] { background: #f1f1f1; color: #262626; }
 .energy-agent-host { flex: 1; min-height: 0; }
 .energy-agent-host .thread-view { min-height: 0; }
 .energy-agent-host .thread-head, .energy-agent-host .activity-panel { display: none; }
-.energy-show-workbench .energy-agent-host { flex: 0 0 auto; }
-.energy-show-workbench .energy-agent-host .thread-view { height: auto; }
-.energy-show-workbench .energy-agent-host .timeline { display: none; }
+.energy-workbench-activity { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.energy-workbench-activity.hidden { display: none; }
+.energy-workbench-activity-docked { flex: 0 1 auto; max-height: min(42dvh, 430px); border-top: 1px solid var(--energy-line); background: #fff; }
+.energy-workbench-activity-head { display: flex; justify-content: space-between; align-items: center; padding: 2px max(12px, calc((100% - 690px) / 2)); }
+.energy-workbench-activity-head[hidden] { display: none; }
+.energy-workbench-activity-head h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.energy-workbench-activity-docked .energy-timeline { gap: 12px; padding-block: 6px 12px; }
+.energy-workbench-activity .energy-chat-survey-actions { padding-inline: max(12px, calc((100% - 690px) / 2)); }
 .energy-native-conversation .energy-dock { padding-bottom: 0; }
 .energy-chat-survey-actions { display: flex; justify-content: space-between; margin-bottom: 5px; }
 .energy-chat-survey-actions[hidden] { display: none; }
@@ -153,12 +156,18 @@
 .energy-rainwater-table th, .energy-rainwater-table td { padding: 6px 8px; border-bottom: 1px solid #dce8e7; text-align: right; white-space: nowrap; }
 .energy-rainwater-table th:first-child, .energy-rainwater-table td:first-child { text-align: left; }
 .energy-rainwater-breakdown > summary { cursor: pointer; }
-.energy-water-saving-card { display: grid; gap: 14px; min-width: 0; padding: 16px; border: 1px solid #cddfd5; border-radius: 13px; background: #f7faf8; color: #23382e; }
-.energy-water-saving-card h3, .energy-water-saving-card h4, .energy-water-saving-card p { margin: 0; }
-.energy-water-saving-card h3 { font-size: 16px; }
-.energy-water-saving-card h4 { font-size: 13px; }
-.energy-water-saving-card p, .energy-water-saving-card summary { font-size: 13px; line-height: 1.5; }
-.energy-water-saving-card [hidden] { display: none; }
+:is(.energy-water-saving-card, .energy-lighting-optimization-card, .energy-monitoring-platform-card) { display: grid; gap: 14px; min-width: 0; padding: 16px; border: 1px solid #cddfd5; border-radius: 13px; background: #f7faf8; color: #23382e; }
+.chat-energy-tool-card { --energy-line: #d9e1dd; --energy-accent: #314e40; display: grid; gap: 8px; min-width: 0; }
+.chat-energy-tool-card > p { margin: 0; color: #496353; font-size: 12px; overflow-wrap: anywhere; }
+.chat-energy-tool-card > p:empty { display: none; }
+:is(.energy-water-saving-card, .energy-lighting-optimization-card, .energy-monitoring-platform-card) :is(h3, h4, p) { margin: 0; }
+:is(.energy-water-saving-card, .energy-lighting-optimization-card, .energy-monitoring-platform-card) h3 { font-size: 16px; }
+:is(.energy-water-saving-card, .energy-lighting-optimization-card, .energy-monitoring-platform-card) h4 { font-size: 13px; }
+:is(.energy-water-saving-card, .energy-lighting-optimization-card, .energy-monitoring-platform-card) :is(p, summary) { font-size: 13px; line-height: 1.5; }
+:is(.energy-water-saving-card, .energy-lighting-optimization-card, .energy-monitoring-platform-card) [hidden] { display: none; }
+.energy-lighting-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.energy-lighting-optimization-card .energy-water-saving-section > button { justify-self: start; }
+.energy-lighting-optimization-card .energy-water-saving-details[open] { display: grid; gap: 10px; }
 .energy-water-saving-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .energy-water-saving-form, .energy-water-saving-form-body, .energy-water-saving-rows, .energy-water-saving-input-details { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .energy-water-saving-section, .energy-water-saving-entry { display: grid; gap: 9px; min-width: 0; padding: 11px; border: 1px solid #dce7e0; border-radius: 9px; }
@@ -167,7 +176,14 @@
 .energy-water-saving-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 10px; min-width: 0; }
 .energy-water-saving-form label { display: grid; align-content: start; gap: 4px; min-width: 0; font-size: 12px; }
 .energy-water-saving-form input, .energy-water-saving-form select { width: 100%; min-width: 0; margin: 0; padding: 7px 8px; color: inherit; background: #fff; border: 1px solid #bacdc1; border-radius: 7px; font: inherit; }
-.energy-water-saving-card .energy-water-saving-note { display: block; color: #496353; font-size: 12px; line-height: 1.45; }
+:is(.energy-water-saving-card, .energy-lighting-optimization-card, .energy-monitoring-platform-card) .energy-water-saving-note:not([hidden]) { display: block; color: #496353; font-size: 12px; line-height: 1.45; }
+.energy-monitoring-control { display: grid; gap: 4px; min-width: 72px; }
+.energy-monitoring-platform-card .energy-monitoring-choice { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.energy-monitoring-choice input[type="checkbox"] { width: auto; min-width: auto; margin: 0; padding: 0; }
+.energy-monitoring-platform-card .energy-water-saving-form select { max-width: 18em; }
+.energy-monitoring-platform-card .energy-water-saving-table label { min-width: 72px; text-align: left; }
+.energy-monitoring-details > summary { cursor: pointer; }
+.energy-monitoring-details[open] { display: grid; gap: 10px; }
 .energy-water-saving-details > summary { cursor: pointer; }
 .energy-water-saving-details[open] > summary { margin-bottom: 8px; }
 .energy-water-saving-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); gap: 7px; min-width: 0; }
@@ -217,6 +233,43 @@
 .energy-send svg { width: 16px; height: 16px; }
 
 .energy-drawer { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #fff; }
+.energy-database { flex: 1; display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; background: #fff; }
+.energy-database-header, .energy-database-panel-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 12px 18px; border-bottom: 1px solid var(--energy-line); }
+.energy-database-header h2 { font-size: 17px; }
+.energy-database-body { display: grid; grid-template-columns: minmax(126px, 190px) minmax(0, 1fr); min-height: 0; }
+.energy-database-nav { display: flex; flex-direction: column; align-items: stretch; gap: 5px; overflow: auto; padding: 12px 10px; border-right: 1px solid var(--energy-line); background: #f9f9f9; }
+.energy-database-nav-item { justify-content: flex-start; border-color: transparent; background: transparent; text-align: start; white-space: normal; }
+.energy-database-nav-item[aria-current="page"] { font-weight: 650; }
+.energy-database-content, .energy-database-host { min-width: 0; min-height: 0; }
+.energy-database-content { display: flex; }
+.energy-database-host { display: flex; flex: 1; }
+.energy-database :is([hidden], .hidden) { display: none; }
+.energy-database-panel { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; font-size: 13px; }
+.energy-database-panel-header h2 { font-size: 15px; }
+.energy-database-status { padding: 8px 18px 0; color: var(--energy-muted); }
+.energy-database-scroll { min-height: 0; overflow: auto; padding: 15px 18px 22px; }
+.energy-database-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.energy-database-actions > :is(input, select) { width: min(100%, 310px); }
+.energy-database .energy-product-search { max-width: 360px; }
+.energy-database-muted { color: var(--energy-muted); }
+.energy-database-error, .energy-database-errors { color: #9b3d36; }
+.energy-database-errors { margin: 0; padding-inline-start: 20px; }
+.energy-database-block { display: grid; gap: 10px; margin-bottom: 13px; border: 1px solid var(--energy-line); border-radius: 10px; padding: 12px; min-width: 0; }
+.energy-database-block > summary, .energy-survey-materials > summary { cursor: pointer; font-weight: 650; }
+.energy-database-block > summary ~ * { margin-top: 8px; }
+.energy-database-block h3 { font-size: 14px; }
+.energy-database-block p, .energy-database-evidence input, .energy-product p, .energy-product-specs dd { overflow-wrap: anywhere; }
+.energy-database-form { display: grid; gap: 10px; }
+.energy-database-form-row, .energy-database-evidence { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr)); gap: 8px; min-width: 0; }
+.energy-database-evidence { border: 1px solid var(--energy-line); margin: 0; border-radius: 8px; padding: 7px 9px 9px; }
+.energy-database-field { display: grid; gap: 4px; min-width: 0; }
+.energy-database-rain-list { display: grid; gap: 7px; margin-block: 12px; }
+.energy-database-rain-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; border: 1px solid var(--energy-line); border-radius: 8px; padding: 8px 10px; }
+.energy-database-rain-item h3 { font-size: 14px; }
+.energy-survey-materials { margin-bottom: 12px; padding: 8px 10px; border: 1px solid var(--energy-line); border-radius: 8px; font-size: 12px; }
+.energy-survey-materials-list { display: grid; gap: 8px; margin-top: 8px; overflow-wrap: anywhere; }
+.energy-survey-materials-list details > summary { cursor: pointer; }
+.energy-survey-materials-list details > :not(summary) { margin-top: 5px; }
 .energy-editor-head, .energy-editor-footer { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; flex-shrink: 0; gap: 8px; padding: 10px 12px; background: #fff; }
 .energy-editor-head { border-bottom: 1px solid var(--energy-line); }
 .energy-editor-head h2 { font-size: 14px; font-weight: 650; }
@@ -301,19 +354,22 @@
 .energy-modal-head h2 { font-size: 17px; }
 .energy-modal-body { padding: 16px 17px; }
 .energy-modal-form { display: grid; gap: 13px; }
-.energy-workflow { display: grid; gap: 13px; font-size: 13px; }
-.energy-workflow p { margin: 0; }
-.energy-workflow-status { font-weight: 650; }
-.energy-workflow-details { display: grid; gap: 10px; }
-.energy-workflow-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); margin: 0; }
-.energy-workflow-fields > :is(dt, dd) { margin: 0; padding: 7px 0; border-top: 1px solid var(--energy-line); overflow-wrap: anywhere; }
-.energy-workflow-fields dt { padding-inline-end: 10px; font-weight: 550; }
-.energy-workflow-fields dd .energy-workflow-issue { margin-inline-start: 7px; }
-.energy-workflow-issue { color: #9b3d36; }
-.energy-workflow-source { display: block; color: var(--energy-muted); }
-.energy-workflow-shortcuts { display: flex; flex-wrap: wrap; gap: 6px; }
-.energy-workflow-shortcuts [hidden] { display: none; }
-.energy-workflow-review, .energy-workflow-scope { color: var(--energy-muted); }
+.energy-survey-review-card, .energy-survey-review-dialog {
+  --energy-ink: #282828;
+  --energy-line: #e2e2e2;
+  --energy-muted: #656565;
+  --energy-faint: #f6f6f6;
+  --energy-accent: #344e6a;
+}
+.energy-survey-review-card { align-self: flex-start; display: flex; align-items: center; gap: 14px; padding: 10px 14px; border: 1px solid var(--energy-line); border-radius: 9px; background: var(--energy-faint); color: var(--energy-ink); }
+.energy-survey-review-form { font-size: 14px; }
+.energy-survey-review-form p { margin: 0; }
+.energy-survey-review-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); margin: 0; }
+.energy-survey-review-fields > :is(dt, dd) { margin: 0; padding: 8px 0; border-top: 1px solid var(--energy-line); overflow-wrap: anywhere; }
+.energy-survey-review-fields dt { padding-inline-end: 10px; font-weight: 550; }
+.energy-survey-review-fields small { display: block; color: var(--energy-muted); }
+.energy-survey-review-fields dd .energy-survey-review-issue { margin-inline-start: 7px; }
+.energy-survey-review-issue { color: #9b3d36; }
 .energy-parameters { display: grid; gap: 11px; max-height: min(60vh, 560px); overflow: auto; }
 .energy-parameter { display: grid; gap: 4px; color: var(--energy-muted); font-size: 12px; }
 .energy-parameter .energy-modal-input { min-height: 38px; }
@@ -383,6 +439,9 @@
   .energy-bar { flex-wrap: wrap; gap: 4px 8px; }
   .energy-workspace-heading { flex-basis: 100%; }
   .energy-bar-actions { width: 100%; flex-wrap: wrap; justify-content: flex-start; }
+  .energy-database-body { grid-template-columns: minmax(88px, 24%) minmax(0, 1fr); }
+  .energy-database-nav { padding-inline: 4px; }
+  .energy-database-panel-header, .energy-database-scroll { padding-inline: 8px; }
 }
 @media (max-width: 430px) {
   .energy-workspace-heading > .energy-icon-button { width: 29px; flex-basis: 29px; }

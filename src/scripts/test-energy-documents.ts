@@ -4,7 +4,9 @@ import path from "node:path";
 import { strFromU8, unzipSync } from "fflate";
 import { utils, write } from "xlsx";
 import { exportEnergyProposal, extractEnergySource, rasterizeEnergyPdf, wordReferenceTableId } from "../energy/documents.js";
-import { officeCooperationFeeRows, retiredOfficeProposalParagraphs, reviseOfficeProposalText } from "../energy/office-proposal-revision.js";
+import { calculateEnergyFinance } from "../energy/finance.js";
+import { exportEnergyFinance } from "../energy/finance-export.js";
+import { officeCooperationFeeRows, officePhotovoltaicInvestmentParagraph, retiredOfficeProposalParagraphs, reviseOfficeProposalText } from "../energy/office-proposal-revision.js";
 import { validateEnergyOutline } from "../energy/outline.js";
 import { WORD_NS, parseEnergyXml, wordChildren, wordParagraphText } from "../energy/sourceDocuments.js";
 import { calculateOfficeFields, officeDraftNoteIds, officeTemplate } from "../energy/template.js";
@@ -167,7 +169,12 @@ function proposalContents(document: Document, reference = false) {
       const original = wordText(node);
       const text = reference ? reviseOfficeProposalText(id, original).replace(/\n/gu, "") : original;
       if (!text) return [];
-      return [`p:${style}:${text}`];
+      const paragraphs = [`p:${style}:${text}`];
+      if (reference && id === "p206") {
+        const photovoltaic = reviseOfficeProposalText(officePhotovoltaicInvestmentParagraph, "").replace(/\n/gu, "");
+        paragraphs.push(`p::${photovoltaic}`);
+      }
+      return paragraphs;
     }
     if (node.localName !== "tbl") return [];
     const id = wordReferenceTableId(node) ?? `t${tableIndex++}`;
@@ -229,7 +236,7 @@ const values = {
   solarPanelWp: "500", solarInverterCount: "2", solarInverterKw: "40",
   solarHorizontalIrradiation: "1600", solarStorageMode: "无储能",
   solarBudgetTotal: "143850",
-  waterInvestment: "21000", rainBuildings: "10", rainUnitsPerBuilding: "1", rainBaseUnitCost: "1000", rainOtherMeasuresBaseCost: "55000",
+  waterInvestment: "21000", rainTotalUnits: "10", rainTankVolume: "1",
   monitorInvestment: "7000", heatingInvestment: "3000",
   transformerInvestment: "0", contingencyPct: "5",
 };
@@ -316,26 +323,52 @@ assert.ok(filledParagraphs.some(line => /照明方面：.*表1-5基准年照明�
 assert.ok(filledParagraphs.some(line => /供暖方面：.*基准年供热量为0GJ。$/.test(line)));
 assert.ok(filledParagraphs.some(line => /用电管理方面：.*表1-4的6—8月用电量为45000kWh，占全年45%。$/.test(line)));
 assert.ok(filledParagraphs.some(line => /用水方面：.*基准年总用水10000m³。$/.test(line)));
-assert.ok(filledParagraphs.some(line => /可再生能源利用方面：.*场地面积为700㎡。按适用情况对应第3\.2节。$/.test(line)));
+assert.ok(filledParagraphs.some(line => /可再生能源利用方面：.*可利用屋面面积为700㎡。按适用情况对应第3\.2节。$/.test(line)));
 assert.ok(filledParagraphs.some(line => /供配电系统配置4台变压器，型号为SCB13，总容量1045kVA。/.test(line)));
-assert.ok(filledParagraphs.some(line => /其中绿化浇灌用水2000m³，占20%。/.test(line)));
+assert.match(filledParagraphs.find(line => line.includes("其中绿化浇灌用水")) ?? "", /其中绿化浇灌用水2000\s*m³，占20\s*%。/u);
 assert.ok(filledParagraphs.some(line => /拟改造灯具总输入功率由0\.7kW降至0\.35kW.*预计年节电650kWh/.test(line)));
 assert.ok(filledParagraphs.some(line => /容配比上限1\.5.*直流装机61kWp、交流装机80kW，实际容配比0\.7625/.test(line)));
 assert.ok(filledParagraphs.some(line => /分布式光伏投资估算为115266\.67元，按第3\.2\.4节测算/u.test(line)));
-assert.ok(filledParagraphs.some(line => /项目总投资147280\.00元/.test(line)));
+assert.ok(filledParagraphs.some(line => /项目总投资158830\.00元/.test(line)));
 assert.ok(filledParagraphs.some(line => /照明系统优化：投资5000\.00元，预计年节电约0\.065万kWh，减排【待核】。/.test(line)));
 assert.ok(!filledParagraphs.some(line => /【（自动计算）|待核(?:%|tCO₂|tce|万kWh|m³)/.test(line)));
-assert.ok(filledParagraphs.some(line => /雨水回收桶10套，预计投资1\.00 万元。/u.test(line)));
+assert.ok(filledParagraphs.some(line => /雨水回收投资21000\.00元。/u.test(line)));
 assert.ok(!cooperationChapter(filledParagraphs).outside.some(line => line !== photovoltaicYield &&
-  !/供热气候补偿改造投资按|高牌号取向硅钢/u.test(line) && line.replace("预计投资1.00 万元。", "").includes("万元")));
+  !/供热气候补偿改造投资按|高牌号取向硅钢/u.test(line) && line.includes("万元")));
 const filledTables = wordChildren(filledDocument.getElementsByTagNameNS(WORD_NS, "body")[0]!, "tbl");
 const rowsOf = (table: Element) => wordChildren(table, "tr").map(row => wordChildren(row, "tc").map(wordText));
 const findTable = (name: string) => rowsOf(filledTables.find(table => rowsOf(table)[0]?.includes(name))!);
 assert.equal(findTable("投资估算（元）").find(row => row[0] === "分布式光伏")?.[2], "115266.67");
 assert.equal(findTable("回收期（年）").find(row => row[0] === "分布式光伏")?.[6], "115266.67");
-assert.ok(filledParagraphs.some(line => /雨水回收节水投资10000\.00元。设计节水率为10%，以2024年用水10000m³计，目标节水量为1000m³\/年。.*预计年节水量为1000m³，预计节水率为10%。/u.test(line)));
-assert.equal(findTable("投资估算（元）").find(row => row[0] === "雨水回收节水")?.[2], "10000.00");
-assert.equal(findTable("回收期（年）").find(row => row[0] === "雨水回收节水")?.[6], "10000.00");
+const combinedPvData = {
+  ...values, solarRoofCapacityKw: "40", solarRoofUnitCost: "1.9", solarGroundCapacityKw: "30", solarGroundUnitCost: "2.7",
+  solarWallCapacityKw: "20", solarWallUnitCost: "3.5",
+};
+const combinedPvCalculations = calculateOfficeFields(combinedPvData);
+const combinedPvFinance = calculateEnergyFinance(combinedPvData, combinedPvCalculations);
+const [combinedPvWord, combinedPvFinanceWord] = await Promise.all([
+  exportEnergyProposal({ ...input, template: officeTemplate, state: { ...blankState, values: combinedPvData }, calculations: combinedPvCalculations }, "docx"),
+  exportEnergyFinance(combinedPvFinance, { format: "docx", signal: new AbortController().signal }),
+]);
+const combinedPvDocument = docXml(combinedPvWord.bytes);
+const combinedPvContents = proposalContents(combinedPvDocument);
+assert.match(combinedPvContents.find(line => line.includes("光伏测算采用年均用电量")) ?? "",
+  /装机容量为90\s*kWp.*铺设方式为屋顶、地面、建筑墙面.*光伏投资估算为22\.7\s*万元/u);
+const combinedPvItems = combinedPvContents.find(line => line.includes("分项投资按各铺设方式")) ?? "";
+assert.match(combinedPvItems, /屋顶铺设投资＝.*容量40\s*kWp.*投资76,?000(?:\.00)?\s*元/u);
+assert.match(combinedPvItems, /地面铺设投资＝.*容量30\s*kWp.*投资81,?000(?:\.00)?\s*元/u);
+assert.match(combinedPvItems, /建筑墙面铺设投资＝.*容量20\s*kWp.*投资70,?000(?:\.00)?\s*元/u);
+assert.match(combinedPvItems, /光伏投资合计227,?000(?:\.00)?\s*元/u);
+const combinedPvRows = (document: Document) => wordChildren(document.getElementsByTagNameNS(WORD_NS, "body")[0]!, "tbl").map(rowsOf);
+for (const [heading, column] of [["投资估算（元）", 2], ["回收期（年）", 6]] as const) {
+  const row = combinedPvRows(combinedPvDocument).find(rows => rows[0]?.includes(heading))?.find(row => row[0] === "分布式光伏");
+  assert.equal(Number(row?.[column]?.replaceAll(",", "")), 227000);
+}
+const combinedPvFinanceRows = combinedPvRows(docXml(combinedPvFinanceWord.bytes));
+assert.ok(combinedPvFinanceRows.some(rows => rows.some(row => row[0] === "光伏投资" && row[1] === "元" && Number(row[2]?.replaceAll(",", "")) === 227000)));
+assert.ok(filledParagraphs.some(line => /雨水回收节水投资21000\.00元。设计节水率为10%，以2024年用水10000m³计，目标节水量为1000m³\/年。/u.test(line)));
+assert.equal(findTable("投资估算（元）").find(row => row[0] === "雨水回收节水")?.[2], "21000.00");
+assert.equal(findTable("回收期（年）").find(row => row[0] === "雨水回收节水")?.[6], "21000.00");
 const waterIndicator = (rows: string[][]) => rows.filter(row => row[0] === "年用水量" || row[0] === "人均用水量（考核口径）");
 assert.deepEqual(waterIndicator(findTable("改造后预测值")), [
   ["年用水量", "m³", "10000", "9000", "目标节水率10%"],
@@ -359,16 +392,16 @@ const comparisonValues = {
   electricityKwh: "100000", waterM3: "10000", heatGj: "0", gasM3: "0", gasolineL: "0",
   electricityCarbonFactor: "0.5", heatingTargetPct: "0", waterTargetPct: "3", transformerRetrofitCount: "0",
   rainEffectiveReuseM3: "100", rainReplaceableDemandM3: "100",
-  waterInvestment: "15500", rainBuildings: "11", rainUnitsPerBuilding: "1", rainOtherMeasuresBaseCost: "353600",
+  rainTotalUnits: "11", rainTankVolume: "1", rainOtherMeasuresBaseCost: "353600",
   heatingInvestment: "18500", heatingOtherMeasuresBaseCost: "351600",
   lamp1Count: "0", lamp2Count: "0", lamp3Count: "0", lamp4Count: "0",
   solarCapacityKw: "5", solarEquivalentHours: "1000", solarSelfUsePct: "100", solarCountsForEnergy: "是",
   policy2025CarbonIntensity: "52", policy2025EnergyIntensity: "12.29", policy2025WaterPerPerson: "100",
 };
 const comparisonCalculations = calculateOfficeFields(comparisonValues);
-assert.equal(comparisonCalculations.waterSavingsPct?.value, 1);
+assert.equal(comparisonCalculations.waterSavingsPct?.value, 3);
 const rainParagraphText = "节水率按3%作为设计目标，容积1m³的室外耐候PE回收桶";
-const rainParagraph = [rainParagraphText, { field: "rainTotalUnits" }, "套合计", { field: "rainInvestmentEstimateWan" }, "。"];
+const rainParagraph = [rainParagraphText, { field: "rainTotalUnits" }, "套合计", { field: "waterInvestmentUsed" }, "元。"];
 const comparisonWord = await exportEnergyProposal({
   ...input, template: officeTemplate, state: { ...blankState, values: comparisonValues,
     edits: { p217: rainParagraph } },
@@ -393,7 +426,7 @@ const pricedTransformerWord = await exportEnergyProposal({
 }, "docx");
 assert.ok(proposalContents(docXml(pricedTransformerWord.bytes)).some(line =>
   /单台购置、运输、安装和试验调试基础费用预计为30,?000(?:\.00)?元\/台。按项目预算分摊，本项投资预计为46,?400(?:\.00)?元。$/u.test(line)));
-assert.ok(comparisonContents.some(line => line.endsWith(`:${rainParagraphText}11套合计【待核】。`)));
+assert.match(comparisonContents.find(line => line.includes(rainParagraphText)) ?? "", /11套合计(?:【待核】|待核)(?:元)?。$/u);
 assert.ok(comparisonContents.some(line => /雨水回收节水投资【待核】。设计节水率为3%/u.test(line)));
 const pendingPvYield = comparisonContents.find(line => line.includes("光伏测算采用年均用电量")) ?? "";
 assert.match(pendingPvYield, /年均用电量【待核】。.*估算装机容量为【待核】。.*光伏投资估算为【待核】。.*月均用电待核，.*组件板面待输入，.*逐栋核验待输入及支承条件/u);
@@ -409,13 +442,13 @@ assert.deepEqual(pendingInvestmentTables[1]?.find(row => row[0] === "雨水回�
 assert.deepEqual(pendingInvestmentTables[0]?.find(row => row[0] === "供暖气候补偿")?.slice(2), ["【待核】", "【待核】"]);
 assert.deepEqual(pendingInvestmentTables[1]?.find(row => row[0] === "供暖气候补偿")?.slice(6), ["【待核】", "【待核】"]);
 assert.deepEqual(pendingInvestmentTables[1]?.find(row => row[0] === "分项合计")?.[6], "【待核】");
-const updatedRainValues = { ...comparisonValues, rainUnitsPerBuilding: "2", rainBaseUnitCost: "1049" };
+const updatedRainValues = { ...comparisonValues, rainTotalUnits: "22", waterInvestment: "23078" };
 const updatedRainWord = await exportEnergyProposal({
   ...input, template: officeTemplate, state: { ...blankState, values: updatedRainValues, edits: { p217: rainParagraph } },
   calculations: calculateOfficeFields(updatedRainValues),
 }, "docx");
 const updatedRainDocument = docXml(updatedRainWord.bytes);
-assert.ok(proposalContents(updatedRainDocument).some(line => line.endsWith(`:${rainParagraphText}22套合计2.3078 万元。`)));
+assert.ok(proposalContents(updatedRainDocument).some(line => line.endsWith(`:${rainParagraphText}22套合计23078.00元。`)));
 const updatedRainTables = wordChildren(updatedRainDocument.getElementsByTagNameNS(WORD_NS, "body")[0]!, "tbl").map(rowsOf);
 const rainBudgetRow = updatedRainTables.find(rows => rows[0]?.includes("投资估算（元）"))?.find(row => row[0] === "雨水回收节水");
 assert.match(rainBudgetRow?.[1] ?? "", /22套/u);
@@ -439,16 +472,16 @@ assert.equal(effects.getElementsByTagNameNS(WORD_NS, "br").length, 2);
 const policyParagraph = proposalContents(comparisonDocument).find(line => line.includes("对标结论分别为"));
 assert.ok(policyParagraph);
 assert.match(policyParagraph, /碳排放强度47\.58kgCO₂\/㎡、能耗强度11\.6755kgce\/㎡、人均用水量97m³\/人/);
-assert.match(policyParagraph, /对标结论分别为碳排放强度预计达到参考目标、能耗强度预计达到参考目标、人均用水量预计未达到参考目标/);
+assert.match(policyParagraph, /对标结论分别为碳排放强度预计达到参考目标、能耗强度预计达到参考目标、人均用水量预计达到参考目标/);
 
 const targetWaterValues = {
   waterM3: "4025", waterPrice: "5.5", occupants: "1500", waterTargetPct: "3",
-  rainBuildings: "11", rainUnitsPerBuilding: "1", rainBaseUnitCost: "1049",
+  rainTotalUnits: "11", waterInvestment: "11539",
   heatGj: "6115.2", heatQuantityBasis: "按供热费用折算", heatBillingMode: "面积计费",
   heatingTargetPct: "10", heatCoalFactor: "34.12", heatCarbonFactor: "110", heatingInvestment: "18500",
 };
 const targetWaterCalculations = calculateOfficeFields(targetWaterValues);
-assert.equal(targetWaterCalculations.waterSavingsPct.value, null);
+assert.equal(targetWaterCalculations.waterSavingsPct.value, 3);
 const targetWaterWord = await exportEnergyProposal({
   ...input, template: officeTemplate, state: { ...blankState, values: targetWaterValues }, calculations: targetWaterCalculations,
 }, "docx");
@@ -479,7 +512,7 @@ assert.ok(proposalContents(targetWaterDoc).some(line => /年节热量为611\.52G
 
 const measuredEffectsValues = { ...targetWaterValues, measuredBaselineHeatGj: "6000", waterTargetPct: "4", rainEffectiveReuseM3: "50", rainReplaceableDemandM3: "40" };
 const measuredEffectsCalculations = calculateOfficeFields(measuredEffectsValues);
-assert.equal(measuredEffectsCalculations.annualWaterSaving.value, 40);
+assert.equal(measuredEffectsCalculations.annualWaterSaving.value, 161);
 const measuredEffectsWord = await exportEnergyProposal({
   ...input, template: officeTemplate, state: { ...blankState, values: measuredEffectsValues },
   calculations: measuredEffectsCalculations,

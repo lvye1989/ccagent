@@ -13,6 +13,17 @@ export interface RainfallProfile {
   location: string
   years: number[]
   sourceUrl?: string
+  datasetId?: string
+}
+
+export interface RainfallDataSource {
+  city: string
+  aliases: string[]
+  location: string
+  label: string
+  sourceUrl: string
+  kind: 'installed' | 'bundled'
+  read: (signal?: AbortSignal) => Promise<RainfallProfile>
 }
 
 type PackLocation = {
@@ -31,9 +42,12 @@ interface Pack {
 
 const MS_PER_DAY = 86_400_000
 const DATE_HEADERS = new Set(['date', 'day', '日期'])
-const RAIN_HEADERS = new Set(['mm', 'rainfall_mm', 'precipitation_mm', 'precipitation_sum', '降雨量(mm)', '日降雨量(mm)'])
+const RAIN_HEADERS = new Set([
+  'mm', 'rainfall_mm', 'precipitation_mm', 'precipitation_sum',
+  '降雨量(mm)', '日降雨量(mm)', '降水量(mm)', '日降水量(mm)',
+])
 
-function cityKey(city: string): string {
+export function rainfallCityKey(city: string): string {
   return city.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
 }
 
@@ -42,7 +56,7 @@ function csvField(field: string): string {
   return trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1).trim() : trimmed
 }
 
-function parseDailyRainfall(csv: string, label: string, location: string): RainfallProfile {
+export function parseRainfallRows(csv: string): RainfallDay[] {
   const lines = csv.trim().split(/\r\n|\r|\n/)
   const columns = (lines.shift() ?? '').split(',').map(field => csvField(field).normalize('NFKC').toLowerCase())
   const dateColumn = columns.findIndex(column => DATE_HEADERS.has(column))
@@ -70,23 +84,28 @@ function parseDailyRainfall(csv: string, label: string, location: string): Rainf
 
   const sortedDays = [...days.keys()].sort()
   if (sortedDays.length === 0) throw new Error('逐日降雨 CSV 没有数据行。')
-  const first = sortedDays[0]!
-  const last = sortedDays[sortedDays.length - 1]!
+  return sortedDays.map(date => ({ date, mm: days.get(date)! }))
+}
+
+function parseDailyRainfall(csv: string, label: string, location: string): RainfallProfile {
+  const days = parseRainfallRows(csv)
+  const first = days[0]!.date
+  const last = days.at(-1)!.date
   if (!first.endsWith('-01-01') || !last.endsWith('-12-31')) {
     throw new Error('年度回用量测算需要完整日序列，降雨数据应从 1 月 1 日至最后一年的 12 月 31 日。')
   }
   const firstTimestamp = Date.parse(first)
   const expectedDays = Math.round((Date.parse(last) - firstTimestamp) / MS_PER_DAY) + 1
-  if (sortedDays.length !== expectedDays) {
-    const missingIndex = sortedDays.findIndex((date, index) => Date.parse(date) !== firstTimestamp + index * MS_PER_DAY)
+  if (days.length !== expectedDays) {
+    const missingIndex = days.findIndex(({ date }, index) => Date.parse(date) !== firstTimestamp + index * MS_PER_DAY)
     const missing = new Date(firstTimestamp + missingIndex * MS_PER_DAY).toISOString().slice(0, 10)
     throw new Error(`逐日降雨 CSV 缺少 ${missing}，请补齐实际记录，明确无雨的日期可填写 0。`)
   }
   return {
     label,
     location,
-    days: sortedDays.map(date => ({ date, mm: days.get(date)! })),
-    years: sortedDays.filter(date => date.endsWith('-01-01')).map(date => Number(date.slice(0, 4))),
+    days,
+    years: days.filter(({ date }) => date.endsWith('-01-01')).map(({ date }) => Number(date.slice(0, 4))),
   }
 }
 
@@ -115,7 +134,7 @@ function readManifest(raw: unknown): Pack {
     if (!Array.isArray(aliases) || !aliases.every((alias: unknown): alias is string => typeof alias === 'string' && !!alias.trim())) {
       throw new Error(`降雨数据包地点 ${row.city} 的 aliases 应为非空地名数组。`)
     }
-    for (const name of new Set([row.city, ...aliases].map(cityKey))) {
+    for (const name of new Set([row.city, ...aliases].map(rainfallCityKey))) {
       if (seen.has(name)) throw new Error(`降雨数据包中地名 ${name} 对应多个地点，请使用明确的地区全名。`)
       seen.add(name)
     }
@@ -136,20 +155,14 @@ function readManifest(raw: unknown): Pack {
   }
 }
 
-function findLocation(pack: Pack, city: string): { site: PackLocation; matchLength: number } | undefined {
-  const key = cityKey(city)
-  let longestPrefix = ''
-  let match: PackLocation | undefined
-  for (const site of pack.locations) {
-    for (const name of [site.city, ...site.aliases].map(cityKey)) {
-      if (name === key) return { site, matchLength: key.length }
-      if (name.length > longestPrefix.length && /[市县区旗州盟]$/u.test(name) && key.startsWith(name)) {
-        longestPrefix = name
-        match = site
-      }
-    }
+export function rainfallLocationMatch(site: { city: string; aliases: string[] }, city: string): number {
+  const key = rainfallCityKey(city)
+  let matchLength = 0
+  for (const name of [site.city, ...site.aliases].map(rainfallCityKey)) {
+    if (name === key) return key.length
+    if (name.length > matchLength && /[市县区旗州盟]$/u.test(name) && key.startsWith(name)) matchLength = name.length
   }
-  return match ? { site: match, matchLength: longestPrefix.length } : undefined
+  return matchLength
 }
 
 function fromPackedValues(pack: Pack, location: PackLocation & { mm: unknown[] }): RainfallProfile {
@@ -214,20 +227,39 @@ async function fromPackFile(pack: Pack, location: PackLocation & { file: string 
 
 const bundledPack = readManifest(bundledData)
 
+export async function rainfallDataSources(workspace: string, signal?: AbortSignal): Promise<RainfallDataSource[]> {
+  signal?.throwIfAborted()
+  const installed = await readInstalledPack(workspace, signal)
+  const sources = (pack: Pack, kind: RainfallDataSource['kind'], directory?: string) =>
+    pack.locations.map((site): RainfallDataSource => ({
+      city: site.city,
+      aliases: site.aliases,
+      location: site.location,
+      kind,
+      label: pack.label,
+      sourceUrl: pack.sourceUrl,
+      async read(readSignal) {
+        readSignal?.throwIfAborted()
+        if (site.mm !== undefined) return fromPackedValues(pack, { ...site, mm: site.mm })
+        if (directory) return fromPackFile(pack, { ...site, file: site.file }, directory, readSignal)
+        throw new Error(`内置降雨数据包缺少 ${site.city} 的逐日降雨序列。`)
+      },
+    }))
+  return [
+    ...(installed ? sources(installed.pack, 'installed', installed.directory) : []),
+    ...sources(bundledPack, 'bundled'),
+  ]
+}
+
 export async function readRainfall(input: { city: string; dailyRainCsv?: string }, workspace: string, signal?: AbortSignal): Promise<RainfallProfile> {
   signal?.throwIfAborted()
   const city = input.city.trim()
   if (!city) throw new Error('请填写项目城市或区县。')
   if (input.dailyRainCsv?.trim()) return parseDailyRainfall(input.dailyRainCsv, '项目导入逐日降雨 CSV', city)
 
-  const installed = await readInstalledPack(workspace, signal)
-  const matchingInstalled = installed ? findLocation(installed.pack, city) : undefined
-  const matchingBundled = findLocation(bundledPack, city)
-  if (installed && matchingInstalled && (!matchingBundled || matchingInstalled.matchLength >= matchingBundled.matchLength)) {
-    const { site } = matchingInstalled
-    if (site.mm !== undefined) return fromPackedValues(installed.pack, site)
-    return fromPackFile(installed.pack, site, installed.directory, signal)
-  }
-  if (matchingBundled?.site.mm !== undefined) return fromPackedValues(bundledPack, matchingBundled.site)
+  const sources = await rainfallDataSources(workspace, signal)
+  const best = sources.map(site => ({ site, match: rainfallLocationMatch(site, city) }))
+    .filter(({ match }) => match > 0).sort((left, right) => right.match - left.match)[0]
+  if (best) return best.site.read(signal)
   throw new Error(`离线降雨数据包未覆盖 ${city}，请填写已覆盖的地区名称，或导入该项目的逐日降雨 CSV。`)
 }

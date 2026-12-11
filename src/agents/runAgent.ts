@@ -253,6 +253,13 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
     scopedTools: Object.freeze([...resolved.resolvedTools]),
     officialVisionOnly: params.parentToolContext.officialVisionOnly,
     applicationProtection: params.parentToolContext.applicationProtection,
+    readEnergyProject: params.cwdOverride ? undefined : params.parentToolContext.readEnergyProject,
+    runWaterSavingWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts ? params.parentToolContext.runWaterSavingWorkbench : undefined,
+    runRainwaterWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts ? params.parentToolContext.runRainwaterWorkbench : undefined,
+    runLightingOptimizationWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts
+      ? params.parentToolContext.runLightingOptimizationWorkbench : undefined,
+    runMonitoringPlatformWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts
+      ? params.parentToolContext.runMonitoringPlatformWorkbench : undefined,
     conversationMainModel: params.parentToolContext.conversationMainModel,
     abortSignal,
     defaultModel: params.model,

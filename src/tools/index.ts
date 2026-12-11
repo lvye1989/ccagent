@@ -68,8 +68,11 @@ import { knowledgeSearchTool } from "./knowledgeSearchTool.js";
 import { cadcraftTools } from "./cadcraftTools.js";
 import { waterSavingRetrofitTool } from "./waterSavingRetrofitTool.js";
 import { rainwaterReuseTool } from "./rainwaterReuseTool.js";
+import { lightingOptimizationTool } from "./lightingOptimizationTool.js";
+import { monitoringPlatformTool } from "./monitoringPlatformTool.js";
 import { energyProjectContextTool } from "./energyProjectContextTool.js";
 import { energyReportComposeTool } from "./energyReportComposeTool.js";
+import { energySurveyReviewTool } from "./energySurveyReviewTool.js";
 import type { PermissionMode } from "../permissions/permissions.js";
 
 const BUILTIN_TOOLS: Tool[] = [
@@ -99,8 +102,11 @@ const BUILTIN_TOOLS: Tool[] = [
   ...cadcraftTools,
   waterSavingRetrofitTool,
   rainwaterReuseTool,
+  lightingOptimizationTool,
+  monitoringPlatformTool,
   energyProjectContextTool,
   energyReportComposeTool,
+  energySurveyReviewTool,
   mailTool,
   knowledgeSearchTool,
   markdownToPdfTool,

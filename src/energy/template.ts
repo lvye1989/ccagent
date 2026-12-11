@@ -28,7 +28,7 @@ function fallbackCaption(token: string, text: string, index: number, context: st
 
 function makeParagraph(id: string, style: string, text: string, context: string): EnergyParagraph {
   const paragraph: EnergyParagraph = { kind: "paragraph", id, style: styleOf(id, style, text), parts: [] };
-  if (/^t12-r(?:[1-5]-c[145]|6-c[15])-p0$/u.test(id)) paragraph.fixedText = true;
+  if (/^t12-r(?:[1-5]-c[145]|6-c[15])-p0$/u.test(id) || id === "t14-r2-c2-p0" || id === "t15-r2-c6-p0") paragraph.fixedText = true;
   let cursor = 0, count = 0;
   for (const match of text.matchAll(/【([^】]*)】/gu)) {
     const token = match[1].replace(/^（自动计算）/u, ""), position = match.index;
@@ -69,10 +69,13 @@ const zeroDisplayUnits = new Set([
 ]);
 const zeroDisplayDurations = new Set(["statisticsPeriod", "contractYears", "transferLeadMonths", "warrantyMonths"]);
 const pendingInputs = new Set(["heatingSupplementCoal", "heatingElectricityKwh", "heatingGasM3", "benchmarkAnnualUseHours",
-  "solarBudgetTotal", "solarOtherMeasuresBaseCost", "transformerInputKw", "transformerOutputKw", "transformerActiveKw", "transformerApparentKva"]);
+  "solarBudgetTotal", "solarOtherMeasuresBaseCost", "transformerInputKw", "transformerOutputKw", "transformerActiveKw", "transformerApparentKva",
+  "rainTotalUnits", "rainTankVolume", "waterInvestment"]);
 const investmentPendingResults = new Set([
   "solarAnnualElectricityUsedKwh", "solarCapacityKw", "solarPanelCount", "solarComprehensiveUnitCost", "solarMountTypeUsed",
-  "solarInvestmentEstimate", "solarInvestmentEstimateWan", "solarInvestmentUsed", "rainInvestmentEstimateWan", "waterInvestmentUsed",
+  "solarInvestmentEstimate", "solarInvestmentEstimateWan", "solarInvestmentUsed", "solarInvestmentUsedWan",
+  "solarRoofInvestment", "solarGroundInvestment", "solarWallInvestment", "solarRoofUnitCostUsed", "solarGroundUnitCostUsed", "solarWallUnitCostUsed",
+  "rainInvestmentEstimateWan", "waterInvestmentUsed",
   "monitorInvestmentUsed", "heatingInvestmentUsed", "heatingInvestmentUsedWan", "transformerInvestmentUsed",
   "solarPayback", "waterPayback", "rainDesignPayback", "heatingPayback", "transformerPayback", "staticPayback", "discountedPayback",
   "proposalInvestmentSubtotal", "proposalContingencyCost", "proposalTotalInvestment",
@@ -113,6 +116,7 @@ function createOfficeTemplate(): EnergyTemplate {
     const showZero = !pendingInputs.has(field.id) && (zeroDisplayUnits.has(field.unit ?? "") || zeroDisplayDurations.has(field.id));
     const lightingAmount = /^lamp[1-5](Count|UnitCost)$/u.exec(field.id)?.[1];
     return { ...field, classification: "input", ...(showZero && { emptyDisplay: "0" }),
+      ...(field.id === "rainTotalUnits" && { inputMode: "numeric" }),
       ...(lightingAmount && { inputMode: lightingAmount === "Count" ? "numeric" : "decimal" }) };
   });
   return { title: "合同能源管理项目技术服务方案", fields, blocks };

@@ -1,6 +1,7 @@
 import { investmentRows, officeField as field } from "./office-fields.js";
 import { meteredUse } from "./office-formulas.js";
-import { officeAnnualCostFields, officeBenchmarkDeductionFields, officeCoalNoteFields, transformerTableNoteParts, transformerUnitBasisParts } from "./office-proposal-revision.js";
+import { officeAnnualCostFields, officeBenchmarkDeductionFields, officeCoalNoteFields, officePhotovoltaicInvestmentParagraph,
+  transformerTableNoteParts, transformerUnitBasisParts } from "./office-proposal-revision.js";
 
 const equipmentLedger = field("equipmentLedger", "设备台账名称");
 const mainEnergySystems = field("mainEnergySystems", "主要用能系统");
@@ -62,7 +63,9 @@ export const paragraphFields: Record<string, string[]> = {
   p193: ["lightingEquipmentCost", "lightingInstallationUnitCostUsed", "lightingInstallationCostUsed", "lightingInvestmentUsed"],
   p195: ["lightingBeforeKw", "lightingAfterKw", field("lightingHoursSource", "照明运行时长依据"),
     "lightingSavingKwh", "lightingSavingCoal", "lightingSavingCarbon"],
-  p200: ["buildingCount", field("solarRoofSetup", "拟布置光伏的屋顶或地面"), "solarRoofArea", field("solarGridSource", "光伏接入与配电资料")],
+  p200: ["buildingCount", field("solarRoofSetup", "拟布置光伏的屋顶、地面或建筑墙面", undefined, ["拟布置光伏的屋顶或地面"]),
+    field("solarGridSource", "光伏接入与配电资料"), "solarRoofArea", field("solarGroundArea", "光伏可布置地面面积", "㎡"),
+    field("solarWallArea", "光伏可布置建筑墙面面积", "㎡")],
   p204: ["solarCapacityKw", "solarPanelCount", "solarPanelWp", "solarInverterCount", "solarInverterKw",
     field("solarLinkCount", "光伏接入单元数量"), field("solarSeriesCount", "光伏组件串数", "串"),
     field("solarPanelsPerSeries", "每串组件数量", "块"), field("solarDcCable", "光伏直流电缆长度", "m"),
@@ -71,11 +74,13 @@ export const paragraphFields: Record<string, string[]> = {
     "solarDcCapacity", "solarAcCapacity", "solarDcAcRatio", "solarDcAcRatioCheck", "solarMinAcCapacity", "solarMinInverterCount"],
   p206: ["solarAnnualElectricityUsedKwh", "solarDaytimeLoadPct", "solarTargetDaytimeCoveragePct", "solarEquivalentHours",
     "solarSelfUsePct", "solarCapacityKw", "solarMountTypeUsed",
-    "solarComprehensiveUnitCost", "solarInvestmentEstimateWan", "solarGenerationKwh", "solarGenerationWan", "solarGenerationAnnualUsePct",
+    "solarComprehensiveUnitCost", "solarInvestmentUsedWan", "solarGenerationKwh", "solarGenerationWan", "solarGenerationAnnualUsePct",
     "solarSummerMonthlyElectricityWan", "solarSelfUseWan", "solarCurtailedWan", "solarPanelSurfaceArea", "roofType"],
-  p211: ["baselineWater", "greenWaterM3", "greenWaterPct", "rainReplaceableDemandM3"],
-  p215: ["rainBuildings", "rainUnitsPerBuilding", "rainTankVolume", "rainTotalVolume"],
-  p217: ["waterTargetPct", "rainSavedWater", field("rainSavingsSource", "降雨、集水面积和调蓄利用测算资料"), "rainTotalUnits", "rainInvestmentEstimateWan"],
+  [officePhotovoltaicInvestmentParagraph]: ["solarRoofCapacityUsedKw", "solarRoofUnitCostUsed", "solarRoofInvestment", "solarGroundCapacityUsedKw", "solarGroundUnitCostUsed",
+    "solarGroundInvestment", "solarWallCapacityUsedKw", "solarWallUnitCostUsed", "solarWallInvestment", "solarInvestmentUsed"],
+  p211: ["baselineWater", "greenWaterM3", "greenWaterPct"],
+  p215: ["rainTotalUnits", "rainTankVolume", "rainTotalVolume"],
+  p217: ["waterTargetPct", "rainSavedWater", "waterInvestmentUsed"],
   p222: ["electricMeterCountUsed", "waterMeterCountUsed", "heatMeterCountUsed", field("offlineMeterScope", "未联网计量点及统计缺口")],
   p226: [field("monitorSoftwareCount", "能源监测软件数量", "套"), field("monitorServerCount", "边缘主机及 UPS 数量", "套"),
     "monitorGatewayCount", field("monitorElectricMeters", "平台接入的既有电表", "块"), field("monitorWaterMeters", "平台接入的既有水表", "块"),
@@ -281,11 +286,12 @@ export const paragraphFormulas: Record<string, string[]> = {
   p193: ["lightingInvestmentUsed"],
   p195: ["lightingEquivalentHours", "lightingSavingKwh", "lightingSavingCost"],
   p204: ["solarPanelCount", "solarMaxDcAcRatio", "solarMinAcCapacity", "solarMinInverterCount"],
-  p206: ["solarAnnualElectricityUsedKwh", "solarCapacityKw", "solarMountTypeUsed", "solarComprehensiveUnitCost", "solarInvestmentEstimateWan",
+  p206: ["solarAnnualElectricityUsedKwh", "solarCapacityKw", "solarMountTypeUsed", "solarComprehensiveUnitCost", "solarInvestmentUsedWan",
     "solarGenerationKwh", "solarGenerationWan", "solarGenerationAnnualUsePct", "solarSummerMonthlyElectricityWan", "solarSelfUseKwh", "solarSelfUseWan",
     "solarCurtailedWan"],
+  [officePhotovoltaicInvestmentParagraph]: ["solarRoofInvestment", "solarGroundInvestment", "solarWallInvestment", "solarInvestmentUsed"],
   p215: ["rainTotalVolume"],
-  p217: ["rainTotalUnits", "rainInvestmentEstimateWan"],
+  p217: ["rainSavedWater", "rainDesignSavingCost", "waterInvestmentUsed"],
   p226: ["monitorInvestmentUsed"],
   p241: ["heatingInvestmentUsedWan", "baselineHeat", "heatingSavedGj", "heatingOnlyRetrofitGj", "heatingForecastSavingCoal",
     "heatingForecastSavingCarbon", "heatingMeasuredBaselineReview", "heatingSavingCost"],

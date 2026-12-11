@@ -12,6 +12,11 @@ import { appendUserMessageContent, createComposerTools } from "./composer-tools.
 import { createVisualizationUI } from "./visualization.js";
 import { createCloudTVUI } from "./cloudtv.js";
 import { createEnergyUI, isEnergyTaskLinkId } from "./energy.js";
+import { createEnergySurveyReviewCard } from "./energy-survey-review-card.js";
+import { createEnergyRainwaterCard } from "./energy-rainwater.js";
+import { createEnergyWaterSavingCard } from "./energy-water-saving.js";
+import { createEnergyLightingOptimizationCard } from "./energy-lighting-optimization.js";
+import { createEnergyMonitoringPlatformCard } from "./energy-monitoring-platform.js";
 import { bindSplitPane } from "./split-pane.js";
 import { createWhiteboardUI } from "./whiteboard.js";
 import { createCadcraftUI } from "./cadcraft.js";
@@ -37,6 +42,7 @@ let composerSubmission = null;
 let loadedSteering = [];
 let answeringInteraction = null;
 let parkingInteraction = null;
+let energySurveyInteraction = null;
 let sessionRecoveryTimer = null;
 let sessionRecoveryAttempt = 0;
 const deletingSessions = new Set();
@@ -54,6 +60,31 @@ let activeGatewayTicket;
 const workspaceSessions = new Map();
 const workspaceDrafts = new Map();
 const threadDrafts = new Map();
+const chatEnergyToolCards = new Map();
+let latestChatEnergyToolCard = null;
+let latestChatEnergyToolSequence = 0;
+const energyToolCardTypes = new Map([
+  ["water-saving", {
+    toolName: "WaterSavingRetrofit", title: "节水改造投资比选", label: "节水改造",
+    field: "waterSaving", revisionField: "waterSavingRevision", revisionError: "ENERGY_WATER_SAVING_REVISION",
+    render: createEnergyWaterSavingCard, running: "正在求解节水投资组合…",
+  }],
+  ["rainwater", {
+    toolName: "RainwaterReuse", title: "雨水回用测算", label: "雨水回用",
+    field: "rainwater", revisionField: "rainwaterRevision", revisionError: "ENERGY_RAINWATER_REVISION",
+    render: createEnergyRainwaterCard, running: "正在测算雨水回用量…",
+  }],
+  ["lighting-optimization", {
+    toolName: "LightingOptimization", title: "照明系统优化工具", label: "照明优化",
+    field: "lightingOptimization", revisionField: "lightingOptimizationRevision", revisionError: "ENERGY_LIGHTING_OPTIMIZATION_REVISION",
+    render: createEnergyLightingOptimizationCard, running: "正在计算照明改造组合…",
+  }],
+  ["monitoring-platform", {
+    toolName: "MonitoringPlatform", title: "能源监测平台系统", label: "监测平台",
+    field: "monitoringPlatform", revisionField: "monitoringPlatformRevision", revisionError: "ENERGY_MONITORING_PLATFORM_REVISION",
+    render: createEnergyMonitoringPlatformCard, running: "正在测算监测点位和投资…",
+  }],
+]);
 const STALE_WORKSPACE = "工作区已切换，忽略原项目响应";
 
 function projectUrl(values = {}) {
@@ -926,7 +957,8 @@ const toolLabels = {
   WebSearch: "搜索网页", WebFetch: "读取网页", SearchMcpTools: "搜索插件工具", Task: "调用 Agent", Agent: "调用 Agent",
   WhiteboardRead: "读取画布", WhiteboardDraw: "绘制画布", AskUserQuestion: "询问用户",
   CadCraftParkingQuestions: "确认停车条件", CadCraftParkingPreview: "生成停车预览", CadCraftParkingApply: "应用停车方案",
-  EnergyProjectContext: "读取合同能源项目", WaterSavingRetrofit: "节水改造投资比选", RainwaterReuse: "雨水回用测算",
+  EnergyProjectContext: "检索合同能源数据库", WaterSavingRetrofit: "节水改造投资比选", RainwaterReuse: "雨水回用测算",
+  MonitoringPlatform: "能源监测平台系统",
   EnergyReportCompose: "合同能源报告编排",
 };
 
@@ -990,29 +1022,179 @@ function toolResultDetail(row, detail) {
   disclosure.append(summary, content); row.append(disclosure);
 }
 
-function showEnergyToolHandoff(row, content, live = false) {
+function chatEnergyToolCardKey(tool, receipt) {
+  const { taskId, operationId } = receipt;
+  if (!energyToolCardTypes.has(tool) || !state.sessionId || !isEnergyTaskLinkId(taskId) ||
+      operationId !== undefined && (operationId === "default" || !isEnergyTaskLinkId(operationId))) return null;
+  const embedded = energyThread?.sessionId === state.sessionId ? energyThread : null;
+  if (embedded && embedded.taskId !== taskId) return null;
+  return `${tool}:${taskId}:${operationId ?? ""}`;
+}
+
+function existingChatEnergyToolCard(tool, receipt, key) {
+  const exact = chatEnergyToolCards.get(key);
+  if (exact) return exact;
+  const latest = latestChatEnergyToolCard;
+  if (latest?.tool === tool && latest.taskId === receipt.taskId && (!receipt.operationId || !latest.operationId)) {
+    return latest;
+  }
+}
+
+function updateChatEnergyToolRows(record) {
+  for (const row of record.rows) {
+    const label = row.querySelector(".tool-state");
+    if (label && !row.classList.contains("error")) label.textContent = chatEnergyToolStatus(record);
+    if (record.status === "superseded") row.querySelector(".energy-tool-handoff")?.remove();
+  }
+}
+
+function showChatEnergyToolCard(tool, receipt, native = true) {
+  const key = chatEnergyToolCardKey(tool, receipt);
+  if (!key) return null;
+  const type = energyToolCardTypes.get(tool);
+  const { taskId, operationId } = receipt;
+  const sequence = Number.isSafeInteger(receipt.sequence) && receipt.sequence > 0 ? receipt.sequence : 0;
+  const authoritative = native || sequence > 0;
+  const previous = latestChatEnergyToolCard;
+  const matching = existingChatEnergyToolCard(tool, receipt, key);
+  if (matching) {
+    if (matching === previous && authoritative) {
+      previous.authoritative = true;
+      latestChatEnergyToolSequence = Math.max(sequence, latestChatEnergyToolSequence);
+      previous.operationId ||= operationId;
+      chatEnergyToolCards.set(key, previous);
+    }
+    return matching;
+  }
+  const stale = latestChatEnergyToolSequence > 0 && sequence <= latestChatEnergyToolSequence;
+  if (stale || (!authoritative && previous?.authoritative)) return null;
+  if (previous) {
+    if (previous.status === "done" || previous.status === "cancelled") {
+      for (const button of previous.element.querySelectorAll("button")) button.remove();
+    } else {
+      previous.status = "superseded";
+      previous.element.remove();
+      updateChatEnergyToolRows(previous);
+    }
+  }
+  const element = document.createElement("section");
+  element.className = `chat-energy-tool-card chat-${tool}-card`;
+  element.tabIndex = -1;
+  element.setAttribute("aria-label", `对话中的${type.title}`);
+  const project = document.createElement("p");
+  const taskTitle = typeof receipt.taskTitle === "string" ? receipt.taskTitle.trim() : "";
+  project.textContent = `关联任务：${taskTitle || (taskId === "default" ? "原有任务" : taskId)}`;
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  const content = document.createElement("div");
+  element.append(project, status, content);
+  const record = { key, tool, taskId, element, operationId, authoritative,
+    turnId: state.execution?.id, status: null, rows: new Set() };
+  chatEnergyToolCards.set(key, record);
+  latestChatEnergyToolCard = record;
+  latestChatEnergyToolSequence = sequence;
+  appendTimeline(element);
+
+  const embedded = energyThread?.sessionId === state.sessionId ? energyThread : null;
+  const sessionId = state.sessionId, workspace = state.workspace, epoch = workspaceEpoch;
+  const current = () => element.isConnected && sessionId === state.sessionId && epoch === workspaceEpoch &&
+    latestChatEnergyToolCard === record;
+  const query = new URLSearchParams({ task: taskId });
+  if (workspace) query.set("workspace", workspace);
+
+  function apply(snapshot) {
+    const card = snapshot[type.field];
+    if (!card || record.operationId && card.id !== record.operationId) {
+      content.replaceChildren();
+      status.textContent = `这张${type.label}参数卡已更新。请在当前对话重新发起${type.title}。`;
+      return;
+    }
+    record.operationId = card.id;
+    chatEnergyToolCards.set(chatEnergyToolCardKey(tool, { taskId, operationId: card.id }), record);
+    record.status = card.status;
+    const projectName = snapshot.state?.values?.projectName || taskTitle;
+    if (projectName) project.textContent = `关联项目：${projectName}`;
+    status.textContent = "";
+    const ui = type.render(card, async (op, extra) => {
+      if (!current()) return;
+      status.textContent = op === "confirm" ? type.running : "正在更新参数卡…";
+      try {
+        const updated = await api(`/api/energy/${tool}?${query}`, { method: "POST", body: JSON.stringify({
+          ...extra, op, id: card.id, revision: snapshot.state.revision, [type.revisionField]: card.revision,
+        }) });
+        if (!current()) return;
+        apply(updated);
+        if (embedded && energyThread === embedded) void embedded.onTool();
+      } catch (error) {
+        if (!current()) return;
+        if (error.code === type.revisionError) await load();
+        else status.textContent = error.message;
+      }
+    });
+    content.replaceChildren(ui.element);
+    updateChatEnergyToolRows(record);
+  }
+
+  async function load() {
+    status.textContent = `正在加载${type.label}参数卡…`;
+    try {
+      const snapshot = await api(`/api/energy?${query}`);
+      if (current()) apply(snapshot);
+    } catch (error) {
+      if (!current()) return;
+      status.textContent = error.message;
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "energy-button";
+      retry.textContent = "重新加载参数卡";
+      retry.addEventListener("click", () => { retry.remove(); void load(); });
+      content.replaceChildren(retry);
+    }
+  }
+
+  void load();
+  scrollTimeline();
+  return record;
+}
+
+function chatEnergyToolStatus(record) {
+  if (!record || record.status === "superseded") return "已被替换";
+  return record.status === "done" ? "已完成" : record.status === "cancelled" ? "已取消" : "待复核";
+}
+
+function energyToolHandoff(row, content) {
   const kind = row.querySelector(".tool-name")?.textContent;
-  if (!["WaterSavingRetrofit", "RainwaterReuse"].includes(kind) || typeof content !== "string" || content.length > 8000) return;
+  const match = [...energyToolCardTypes].find(([, type]) => type.toolName === kind);
+  if (!match || row.dataset.energyToolRead || typeof content !== "string" || content.length > 8000) return;
+  const [tool, type] = match;
   let receipt;
   try { receipt = JSON.parse(content); } catch { return; }
-  if (receipt?.status !== "awaiting_confirmation" || row.querySelector(".water-saving-handoff")) return;
-  const embedded = energyThread?.sessionId === state.sessionId && energyThread?.taskId === receipt.taskId ? energyThread : null;
-  if (!embedded && !isEnergyTaskLinkId(receipt.taskId)) return;
+  if (receipt?.status !== "awaiting_confirmation" || row.dataset.energyToolCard) return;
+  const key = chatEnergyToolCardKey(tool, receipt);
+  if (key) return { row, tool, type, receipt, key };
+}
+
+function showEnergyToolHandoff(handoff, live = false) {
+  if (!handoff) return;
+  const { row, tool, type, receipt, key } = handoff;
+  const inChat = existingChatEnergyToolCard(tool, receipt, key) ?? (live ? showChatEnergyToolCard(tool, receipt, false) : null);
+  row.dataset.energyToolCard = inChat?.key ?? key;
+  row.querySelector(".tool-state").textContent = chatEnergyToolStatus(inChat);
+  if (!inChat || inChat.status === "superseded") return;
   const link = document.createElement("a");
-  link.className = "message-link water-saving-handoff";
-  link.href = projectUrl({ view: "energy", ...(isEnergyTaskLinkId(receipt.taskId) && { energyTask: receipt.taskId }) });
-  if (embedded) link.addEventListener("click", event => {
+  link.className = `message-link energy-tool-handoff ${tool}-handoff`;
+  link.href = projectUrl({ view: "energy", energyTask: receipt.taskId });
+  inChat.rows.add(row);
+  link.addEventListener("click", event => {
+    const card = inChat.element;
+    if (!card?.isConnected) return;
     event.preventDefault();
-    if (energyThread === embedded) void embedded.onTool(true);
+    card.scrollIntoView({ block: "nearest" });
+    card.focus({ preventScroll: true });
   });
-  else {
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-  }
-  link.textContent = kind === "WaterSavingRetrofit" ? "打开节水改造参数卡" : "打开雨水回用参数卡";
+  link.textContent = `打开${type.label}参数卡`;
   row.append(link);
-  row.querySelector(".tool-state").textContent = "待复核";
-  if (live && embedded) void embedded.onTool();
+  if (live && energyThread?.sessionId === state.sessionId) energyThread.onSubmit();
 }
 
 function showEnergyReportHandoff(row, content) {
@@ -1027,14 +1209,25 @@ function showEnergyReportHandoff(row, content) {
   if (state.workspace) query.set("workspace", state.workspace);
   const link = document.createElement("a");
   link.className = "message-link energy-report-handoff";
-  link.href = `/api/energy/report-output?${query}`;
+  link.href = `/api/energy/database/projects/report-output?${query}`;
   link.download = "";
   link.textContent = "下载合同能源报告（Word）";
   row.append(link);
 }
 
+function refreshReviewedEnergySurvey(row, content) {
+  if (row.querySelector(".tool-name")?.textContent !== "EnergySurveyReview" || !energyThread?.sessionId ||
+      energyThread.sessionId !== state.sessionId || row.dataset.energySurveyRefreshed || typeof content !== "string") return;
+  let report;
+  try { report = JSON.parse(content); } catch { return; }
+  if ((report?.workflow?.status ?? report?.status) !== "verified") return;
+  row.dataset.energySurveyRefreshed = "true";
+  void energyThread.onTool();
+}
+
 function toolStateLabel(row, status) {
-  return status === "已完成" && row.querySelector(".water-saving-handoff") ? "待复核" : status;
+  return status === "已完成" && row.dataset.energyToolCard
+    ? chatEnergyToolStatus(chatEnergyToolCards.get(row.dataset.energyToolCard)) : status;
 }
 
 function updateTool(tool) {
@@ -1144,7 +1337,7 @@ function syncToolGroup(finish = false) {
   const errors = archived.filter(row => row.classList.contains("error")).length;
   history.hidden = archived.length === 0;
   history.querySelector("summary").textContent = `调用记录 · ${archived.length} 项${errors ? ` · ${errors} 项需关注` : ""}`;
-  if (finish) history.open = archived.some(row => row.querySelector(".water-saving-handoff"));
+  if (finish) history.open = archived.some(row => row.dataset.energyToolCard);
   for (const row of rows) {
     const start = executionTime(row.dataset.startedAt), end = executionTime(row.dataset.completedAt);
     if (start !== null) row.querySelector(".tool-duration").textContent = elapsedLabel((end ?? executionTime(state.execution?.completedAt) ?? Date.now() + state.serverClockOffset) - start);
@@ -1270,15 +1463,19 @@ function appendStream(text) {
   if (streamFlushTimer === null) streamFlushTimer = setTimeout(flushStream, STREAM_FLUSH_MS);
 }
 
-function renderStoredMessages(messages) {
+function renderStoredMessages(messages, energyWorkbenchCards = []) {
   clearInterval(state.executionTimer);
   state.executionTimer = null;
   state.execution = null;
   state.executionNode = null;
   state.toolGroupNode = null;
+  chatEnergyToolCards.clear();
+  latestChatEnergyToolCard = null;
+  latestChatEnergyToolSequence = 0;
   $("timeline").replaceChildren();
   clearStream();
   state.toolNodes.clear();
+  const energyHandoffs = [];
   for (const message of messages) {
     if (message.role === "user") {
       if (Array.isArray(message.content)) {
@@ -1295,7 +1492,8 @@ function renderStoredMessages(messages) {
             row.classList.toggle("error", Boolean(block.is_error) && !handoff);
             if (block.is_error) toolResultDetail(row, detail);
             else {
-              showEnergyToolHandoff(row, block.content);
+              const handoff = energyToolHandoff(row, block.content);
+              if (handoff) energyHandoffs.push(handoff);
               showEnergyReportHandoff(row, block.content);
             }
             syncToolGroup(true);
@@ -1317,10 +1515,17 @@ function renderStoredMessages(messages) {
     if (text) addAssistant(text);
     if (Array.isArray(message.content)) {
       for (const block of message.content) {
-        if (block.type === "tool_use") addTool(block.id, block.name, "结果未记录");
+        if (block.type !== "tool_use") continue;
+        const row = addTool(block.id, block.name, "结果未记录");
+        if (block.input?.operation === "read_result") row.dataset.energyToolRead = "1";
       }
     }
   }
+  const latestNative = energyWorkbenchCards?.findLast(receipt => receipt && chatEnergyToolCardKey(receipt.tool, receipt));
+  const latestLegacy = energyHandoffs.at(-1);
+  if (latestNative) showChatEnergyToolCard(latestNative.tool, latestNative);
+  else if (latestLegacy) showChatEnergyToolCard(latestLegacy.tool, latestLegacy.receipt, false);
+  for (const handoff of energyHandoffs) showEnergyToolHandoff(handoff);
 }
 
 const quotaGuidance = {
@@ -1363,8 +1568,12 @@ function syncThreadProgress() {
     parkingInteraction.card.dispose();
     parkingInteraction = null;
   }
+  if (energySurveyInteraction && energySurveyInteraction.id !== state.pending?.id) {
+    energySurveyInteraction.card.dispose();
+    energySurveyInteraction = null;
+  }
   $("thread-interaction").hidden = !state.pending || !$("interaction-overlay").classList.contains("hidden");
-  $("thread-interaction").textContent = parkingInteraction ? "查看停车条件" : "查看待处理请求";
+  $("thread-interaction").textContent = energySurveyInteraction ? "查看调研数据复核" : parkingInteraction ? "查看停车条件" : "查看待处理请求";
   const recoverSteering = $("thread-steering-drafts");
   recoverSteering.hidden = !state.steeringDrafts?.length || Boolean(loadedSteering.length);
   const label = $("thread-status-label"), detailNode = $("thread-status-detail");
@@ -1522,12 +1731,30 @@ async function refreshModels() {
 
 function showInteraction(pending) {
   if (parkingInteraction?.id === pending.id) return;
+  if (energySurveyInteraction?.id === pending.id) {
+    if (!energySurveyInteraction.card.element.isConnected) $("timeline").append(energySurveyInteraction.card.element);
+    return;
+  }
   state.pending = pending;
   $("interaction-mode-error").hidden = true;
   syncSessionMode();
   syncThreadProgress();
   const request = pending.request;
   const question = pending.kind === "question";
+  if (question && request.energySurveyReview) {
+    $("interaction-overlay").classList.add("hidden");
+    energyThread?.onSubmit();
+    const card = createEnergySurveyReviewCard(request.energySurveyReview, {
+      onSubmit: signer => state.pending?.id === pending.id && answerInteraction(true, signer),
+      onCancel: () => state.pending?.id === pending.id && answerInteraction(false),
+    });
+    energySurveyInteraction = { id: pending.id, card };
+    $("timeline").append(card.element);
+    syncThreadProgress();
+    scrollTimeline();
+    card.open();
+    return;
+  }
   if (question && request.parking) {
     $("interaction-overlay").classList.add("hidden");
     const card = createParkingQuestionCard(request.parking, {
@@ -1577,7 +1804,7 @@ function showInteraction(pending) {
   syncThreadProgress();
 }
 
-async function answerInteraction(allow, parkingOptions) {
+async function answerInteraction(allow, structuredAnswer) {
   const pending = state.pending;
   const sessionId = state.sessionId;
   if (!pending || !sessionId || pending === answeringInteraction || (modeChange && pending.kind === "permission")) return;
@@ -1585,8 +1812,12 @@ async function answerInteraction(allow, parkingOptions) {
   if (pending.kind === "permission") body = { id: pending.id, decision: allow ? "allow_once" : "deny" };
   else if (!allow) body = { id: pending.id, answers: null };
   else if (pending.request.parking) {
-    if (!parkingOptions) return;
-    body = { id: pending.id, answers: { parking: JSON.stringify(parkingOptions) } };
+    if (!structuredAnswer) return;
+    body = { id: pending.id, answers: { parking: JSON.stringify(structuredAnswer) } };
+  }
+  else if (pending.request.energySurveyReview) {
+    if (typeof structuredAnswer !== "string" || !structuredAnswer.trim()) return;
+    body = { id: pending.id, answers: { energySurveyReviewer: structuredAnswer.trim() } };
   }
   else {
     const answers = {};
@@ -1612,7 +1843,8 @@ async function answerInteraction(allow, parkingOptions) {
       $("interaction-overlay").classList.add("hidden");
       syncThreadProgress();
     }
-    toast(error.message);
+    if (energySurveyInteraction?.id === pending.id) energySurveyInteraction.card.setError(error.message);
+    else toast(error.message);
     if ((!error.status || error.status >= 500 || error.status === 409) && !openingSession) void openSession(sessionId, undefined, true);
   } finally {
     if (answeringInteraction === pending) { answeringInteraction = null; syncSessionMode(); }
@@ -1623,6 +1855,14 @@ function handleEvent(event) {
   voiceUI.handleEvent(event);
   browserUI.handleEvent(event);
   switch (event.type) {
+    case "energy_workbench_card": {
+      const previous = latestChatEnergyToolCard;
+      const card = showChatEnergyToolCard(event.tool, event);
+      if (card && card === latestChatEnergyToolCard && card !== previous) {
+        if (energyThread?.sessionId === state.sessionId) energyThread.onSubmit();
+      }
+      break;
+    }
     case "session_deleted":
       if (!deletingSessions.has(state.sessionId)) void onSessionDeleted(state.sessionId);
       break;
@@ -1698,8 +1938,9 @@ function handleEvent(event) {
         const row = state.toolNodes.get(block.tool_use_id);
         if (row?.querySelector(".tool-name")?.textContent === "GenerateImage") addGeneratedImages(block.content);
         if (row) {
-          showEnergyToolHandoff(row, block.content, true);
+          showEnergyToolHandoff(energyToolHandoff(row, block.content), true);
           showEnergyReportHandoff(row, block.content);
+          refreshReviewedEnergySurvey(row, block.content);
         }
       }
       break;
@@ -1787,6 +2028,11 @@ function handleEvent(event) {
       state.pending = null;
       $("interaction-overlay").classList.add("hidden");
       finishStream(); setBusy(false); refreshSessions({ includeProjects: false }); refreshChanges();
+      const card = latestChatEnergyToolCard;
+      if (card?.element.isConnected && card.turnId === state.execution?.id && card.status !== "done" && card.status !== "cancelled") {
+        appendTimeline(card.element);
+        scrollTimeline();
+      }
       syncToolGroup(true);
       if (energyThread?.sessionId === state.sessionId) energyThread.onComplete();
       if (event.reason && event.reason !== "completed") toast({ model_error: "模型回复中断，已完成的操作已保留", delivery_review_failed: "交付前全稿核查未通过，工作稿已保留", output_limit: "模型连续达到单次输出上限", aborted: "已停止", max_turns: "已达执行轮数上限" }[event.reason] || "本轮执行中断，请查看执行记录");
@@ -1847,9 +2093,9 @@ async function openSession(id, initialSnapshot, recovery = false, embeddedEnergy
     customizationUI.setSessionTeam(data.team);
     syncModelSelectors();
     browserUI.restore(data.browserUrl);
-    state.pending = null;
+    state.pending = recovery && energySurveyInteraction && data.pending?.id === energySurveyInteraction.id ? data.pending : null;
     $("interaction-overlay").classList.add("hidden");
-    renderStoredMessages(data.messages);
+    renderStoredMessages(data.messages, data.energyWorkbenchCards);
     for (const file of data.modelFiles || []) addModelFile(file);
     restoreExecution(data.execution, data.serverTime);
     for (const notice of data.recentNotices || []) addNotice(notice.message, notice.tone === "error");
@@ -2026,6 +2272,11 @@ async function submit(text, mode) {
     const sessionId = state.sessionId;
     const steering = inputId === "thread-input" && state.busy;
     const restoredSteering = inputId === "thread-input" && loadedSteering.length ? loadedSteering : undefined;
+    const energySurveyFiles = embedded && prepared.filePaths.length ? prepared.filePaths : undefined;
+    if (steering && energySurveyFiles) {
+      toast("请等当前合同能源对话结束后发送附件。");
+      return false;
+    }
     if (steering) {
       const result = await api(`/api/sessions/${sessionId}/messages`, { method: "POST", body: JSON.stringify({ text: input, steering: true, restoredSteering }) });
       if (current() && result.steering) toast("已追加到当前任务。");
@@ -2033,7 +2284,8 @@ async function submit(text, mode) {
       const cadcraftChannel = await cadcraftUI.prepareTurn();
       if (!current() || sessionId !== state.sessionId) { cadcraftUI.cancelTurn(); return false; }
       try {
-        await api(`/api/sessions/${sessionId}/messages`, { method: "POST", body: JSON.stringify({ text: input, cadcraftChannel, restoredSteering }) });
+        await api(`/api/sessions/${sessionId}/messages`, { method: "POST",
+          body: JSON.stringify({ text: input, cadcraftChannel, restoredSteering, energySurveyFiles }) });
         cadcraftUI.startTurn(cadcraftChannel);
       } catch (error) {
         cadcraftUI.cancelTurn();
@@ -2386,6 +2638,10 @@ function installHandlers() {
   });
   $("thread-interaction").addEventListener("click", () => {
     if (!state.pending) return;
+    if (energySurveyInteraction?.id === state.pending.id) {
+      energySurveyInteraction.card.open();
+      return;
+    }
     if (parkingInteraction?.id === state.pending.id) {
       parkingInteraction.card.element.scrollIntoView({ block: "nearest" });
       parkingInteraction.card.element.querySelector("select, input")?.focus();

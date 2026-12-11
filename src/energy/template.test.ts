@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { calculateEnergyFinance } from "./finance.js";
 import { officeSource } from "./office-source.js";
 import { paragraphFields } from "./office-mapping.js";
 import { isOfficeCalculatedField } from "./office-formulas.js";
@@ -289,13 +290,13 @@ test("proposal estimates share engineering inputs while transformer and heating 
   assert.equal(zero.proposalCarbonSavingsPct.estimate, 0);
 });
 
-test("the proposal water target reads one parameter independently of predicted water savings", () => {
+test("the proposal water target and forecast read the same design rate", () => {
   const dependencies = new Map<string, Set<string>>();
   const result = calculateOfficeFields({
     waterTargetPct: "3", waterM3: "1000", rainEffectiveReuseM3: "10", rainReplaceableDemandM3: "25",
   }, dependencies);
   near(result.proposalWaterTargetPct, 3);
-  near(result.waterSavingsPct, 1);
+  near(result.waterSavingsPct, 3);
   assert.deepEqual([...dependencies.get("proposalWaterTargetPct")!], ["waterTargetPct"]);
   assert.deepEqual(result.proposalWaterTargetPct.directInput, { field: "waterTargetPct", label: "目标节水率" });
   assert.deepEqual(calculateOfficeFields({}).proposalWaterTargetPct.missing, ["waterTargetPct"]);
@@ -316,10 +317,11 @@ test("section 3.8 and table 3-4 use the same design water savings and payback ba
   near(calculated.proposalTargetWaterSaving, 120.75);
   near(calculated.rainDesignPayback, 11539 / (120.75 * 5.5));
   assert.equal(calculated.baselineYearUsed.displayValue, "2025");
-  assert.equal(calculated.rainSavedWater.value, null);
+  near(calculated.rainSavedWater, 120.75);
   const revised = calculateOfficeFields({ ...values, waterTargetPct: "4", rainEffectiveReuseM3: "10", rainReplaceableDemandM3: "15" });
   near(revised.proposalWaterTargetPct, 4);
   near(revised.proposalTargetWaterSaving, 161);
+  near(revised.rainSavedWater, 161);
   near(revised.rainDesignPayback, 11539 / (161 * 5.5));
   assert.equal(calculateOfficeFields({ ...values, waterPrice: "" }).rainDesignPayback.value, null);
 });
@@ -338,14 +340,14 @@ test("table 1-9 links predicted water use and per-person decline to the water ta
   near(results.proposalRetrofitWaterPerPerson, 3904.25 / 1500);
   near(results.proposalWaterPerPersonSavingsPct, 3);
   assert.equal(results.proposalWaterPerPersonSavingsPct.displayValue, "3");
-  assert.equal(results.waterPerPersonSavingsPct.value, null);
+  near(results.waterPerPersonSavingsPct, 3);
   const changed = calculateOfficeFields({ ...values, waterTargetPct: "10", retrofitOccupants: "1250", rainEffectiveReuseM3: "20",
     rainReplaceableDemandM3: "30" });
   near(changed.proposalRetrofitWater, 3622.5);
   near(changed.proposalRetrofitWaterPerPerson, 3622.5 / 1250);
   near(changed.proposalWaterPerPersonSavingsPct, -8);
   assert.equal(changed.proposalWaterPerPersonSavingsPct.displayValue, "-8");
-  near(changed.rainSavedWater, 20);
+  near(changed.rainSavedWater, 402.5);
   assert.deepEqual(calculateOfficeFields({ ...values, waterTargetPct: "" }).proposalRetrofitWaterPerPerson.missing, ["waterTargetPct"]);
   assert.deepEqual(calculateOfficeFields({ ...values, waterTargetPct: "" }).proposalWaterPerPersonSavingsPct.missing, ["waterTargetPct"]);
   assert.equal(calculateOfficeFields({ ...values, waterM3: "0" }).proposalWaterPerPersonSavingsPct.displayValue, "—");
@@ -797,6 +799,57 @@ test("PV daytime coverage and daytime share update capacity, generation, self-us
   }
 });
 
+test("PV prices three independently selectable placements and sums only the selected installation costs", () => {
+  const cases = [
+    { capacity: "solarRoofCapacityKw", price: "solarRoofUnitCost", investment: "solarRoofInvestment", mount: "屋顶", size: "40", quote: "1.9", amount: 76000 },
+    { capacity: "solarGroundCapacityKw", price: "solarGroundUnitCost", investment: "solarGroundInvestment", mount: "地面", size: "30", quote: "2.7", amount: 81000 },
+    { capacity: "solarWallCapacityKw", price: "solarWallUnitCost", investment: "solarWallInvestment", mount: "建筑墙面", size: "20", quote: "3.5", amount: 70000 },
+  ];
+  for (const site of cases) {
+    const values = { [site.capacity]: site.size, [site.price]: site.quote };
+    const result = calculateOfficeFields(values);
+    near(result[site.investment]!, site.amount);
+    near(result.solarInvestmentUsed, site.amount);
+    near(result.solarInvestmentUsedWan, site.amount / 10000);
+    assert.equal(result.solarMountTypeUsed.displayValue, site.mount);
+    for (const other of cases.filter(other => other !== site)) near(result[other.investment]!, 0);
+    const pending = calculateOfficeFields({ [site.capacity]: site.size, solarInvestment: "99999" });
+    assert.equal(pending.solarInvestmentUsed.value, null);
+    assert.ok(pending.solarInvestmentUsed.missing.includes(site.price));
+  }
+
+  const values = {
+    solarAnnualElectricityKwh: "88000", solarInvestment: "198000", solarMountType: "地面",
+    ...Object.fromEntries(cases.flatMap(({ capacity, price, size, quote }) => [[capacity, size], [price, quote]])),
+  };
+  const result = calculateOfficeFields(values);
+  assert.equal(result.solarMountTypeUsed.displayValue, "屋顶、地面、建筑墙面");
+  near(result.solarCapacityKw, 90);
+  near(result.solarInvestmentUsed, 227000);
+  near(result.solarInvestmentUsedWan, 22.7);
+  near(result.solarComprehensiveUnitCost, 227000 / 90000);
+  const finance = calculateEnergyFinance(values, result, { solarInvestment: "123456" });
+  const investmentTable = finance.sections.find(table => table.id === "investment");
+  assert.deepEqual(investmentTable?.rows.find(row => row.label === "光伏投资")?.values, [227000]);
+
+  const excluded = calculateOfficeFields({ ...values, solarWallCapacityKw: "0", solarWallUnitCost: "" });
+  near(excluded.solarWallInvestment, 0);
+  near(excluded.solarInvestmentUsed, 157000);
+  near(calculateOfficeFields({ solarRoofCapacityKw: "0", solarInvestment: "198000" }).solarInvestmentUsed, 0);
+});
+
+test("legacy PV auto-sizing retains existing prices and supports a quoted wall-only installation", () => {
+  const values = { solarAnnualElectricityKwh: "88000", solarMountType: "建筑墙面" };
+  const pending = calculateOfficeFields(values);
+  assert.equal(pending.solarMountTypeUsed.displayValue, "建筑墙面");
+  assert.equal(pending.solarInvestmentUsed.value, null);
+  assert.ok(pending.solarInvestmentUsed.missing.includes("solarWallUnitCost"));
+  const quoted = calculateOfficeFields({ ...values, solarWallUnitCost: "1.9" });
+  assert.equal(quoted.solarMountTypeUsed.displayValue, "建筑墙面");
+  near(quoted.solarWallCapacityUsedKw, 54.6);
+  near(quoted.solarInvestmentUsed, 103740);
+});
+
 test("PV annual-use investment flows into proposal totals, contingency and investment payback", () => {
   const input = {
     solarPanelCount: "160", solarPanelWp: "550", solarInvestment: "367200",
@@ -833,29 +886,25 @@ test("PV annual-use investment flows into proposal totals, contingency and inves
   near(withoutPV.proposalInvestmentSubtotal, 252000);
 });
 
-test("rainwater tank investment stays pending until the base unit cost is verified", () => {
+test("rainwater proposal quantities and investment use the entered totals", () => {
   const input = {
-    rainBuildings: "11", rainUnitsPerBuilding: "1", rainTankVolume: "1", waterInvestment: "15500",
-    rainOtherMeasuresBaseCost: "353600", solarBudgetTotal: "800000", contingencyPct: "5", monitorInvestment: "200000",
+    rainTotalUnits: "11", rainTankVolume: "1", rainBuildings: "20", rainUnitsPerBuilding: "2",
+    rainBaseUnitCost: "1000", rainOtherMeasuresBaseCost: "353600",
   };
   const pending = calculateOfficeFields(input);
-  near(pending.rainTotalUnits, 11);
-  assert.equal(pending.rainInvestmentEstimateWan.value, null);
-  assert.ok(pending.rainInvestmentEstimateWan.missing.includes("rainBaseUnitCost"));
+  near(pending.rainTotalVolume, 11);
+  assert.equal(pending.waterInvestmentUsed.value, null);
+  assert.ok(pending.waterInvestmentUsed.missing.includes("waterInvestment"));
 
-  const verified = { ...input, rainBaseUnitCost: "1049" };
-  const amount = calculateOfficeFields(verified).rainInvestmentEstimateWan;
-  near(amount, 1.1539);
-  assert.equal(amount.displayValue, "1.1539 万元");
-  near(calculateOfficeFields({ ...verified, rainBuildings: "12" }).rainInvestmentEstimateWan, 1.2588);
-  near(calculateOfficeFields({ ...verified, rainBaseUnitCost: "1000" }).rainInvestmentEstimateWan, 1.1);
-  near(calculateOfficeFields({ ...input, rainOtherMeasuresBaseCost: "" }).waterInvestmentUsed, 15500);
+  const confirmed = { ...input, waterInvestment: "15500" };
+  near(calculateOfficeFields(confirmed).waterInvestmentUsed, 15500);
+  near(calculateOfficeFields({ ...confirmed, rainTotalUnits: "12", rainBaseUnitCost: "2000" }).waterInvestmentUsed, 15500);
+  near(calculateOfficeFields({ ...confirmed, waterInvestment: "0" }).waterInvestmentUsed, 0);
 });
 
 test("rainwater investment verification controls proposal totals and investment payback", () => {
   const input = {
-    rainBuildings: "11", rainUnitsPerBuilding: "1", rainTankVolume: "1", waterInvestment: "15500",
-    rainOtherMeasuresBaseCost: "353600", waterNetSavingWan: "1000",
+    rainTotalUnits: "11", rainTankVolume: "1", waterNetSavingWan: "1000",
     solarInvestment: "367200", contingencyPct: "5",
     lightingInvestment: "25000", monitorInvestment: "200000", heatingInvestment: "5000", transformerInvestment: "12000",
     annualNetSaving: "50000",
@@ -867,20 +916,10 @@ test("rainwater investment verification controls proposal totals and investment 
     pending.proposalTotalInvestment, pending.waterPayback, pending.staticPayback,
   ]) {
     assert.equal(result.value, null, result.label);
-    assert.ok(result.missing.includes("rainBaseUnitCost"), result.label);
+    assert.ok(result.missing.includes("waterInvestment"), result.label);
   }
 
-  const inferredFinance = calculateOfficeFields({
-    ...input, _financeEngineeringInvestment: "100000", _financeInitialProject: "100000",
-    _financeProjectCashFlows: "60000,60000", discountPct: "5",
-  });
-  for (const result of [inferredFinance.investmentSubtotal, inferredFinance.totalInvestment,
-    inferredFinance.staticPayback, inferredFinance.discountedPayback]) {
-    assert.equal(result.value, null, result.label);
-    assert.ok(result.missing.includes("rainBaseUnitCost"), result.label);
-  }
-
-  const verified = calculateOfficeFields({ ...input, rainBaseUnitCost: "1049" });
+  const verified = calculateOfficeFields({ ...input, waterInvestment: "11539" });
   near(verified.waterInvestmentUsed, 11539);
   near(verified.proposalInvestmentSubtotal, 620739);
   near(verified.proposalContingencyCost, 31036.95);
@@ -888,7 +927,7 @@ test("rainwater investment verification controls proposal totals and investment 
   near(verified.waterPayback, 11.539);
   near(verified.staticPayback, 651775.95 / 50000);
 
-  const revised = calculateOfficeFields({ ...input, rainBaseUnitCost: "1000" });
+  const revised = calculateOfficeFields({ ...input, waterInvestment: "11000" });
   near(revised.waterInvestmentUsed, 11000);
   near(revised.proposalTotalInvestment, 651210);
   near(revised.waterPayback, 11);
@@ -1012,10 +1051,10 @@ test("separate purchasing, billing and policy intensity boundaries drive Word-fa
   near(result.policy2030CarbonIntensityLimit, 45.75);
   near(result.policy2030WaterPerPersonLimit, 97);
   near(result.baselineWaterPerPerson, 100);
-  near(result.retrofitWaterPerPerson, 9800 / 105);
-  near(result.waterPerPersonSavingsPct, 100 - 9800 / 105);
-  near(result.rainSavedWater, 200);
-  near(result.waterPayback, 20);
+  near(result.retrofitWaterPerPerson, 9700 / 105);
+  near(result.waterPerPersonSavingsPct, 100 - 9700 / 105);
+  near(result.rainSavedWater, 300);
+  near(result.waterPayback, 10000 / 900);
   const unknownWaterOperatingCost = calculateOfficeFields({ ...values, waterIncrementalOpexWan: "" });
   assert.equal(unknownWaterOperatingCost.waterPayback.value, null);
   assert.deepEqual(unknownWaterOperatingCost.waterPayback.missing, ["waterIncrementalOpexWan"]);
@@ -1023,11 +1062,11 @@ test("separate purchasing, billing and policy intensity boundaries drive Word-fa
   near(result.proposalTotalInvestment, 1185450);
   near(result.totalInvestment, 1395450);
   near(calculateOfficeFields({ ...values, baselineYear: "", historyYear3: "2025" }).policy2030WaterPerPersonLimit, 97);
-  const noRecovery = calculateOfficeFields({ ...values, waterIncrementalOpexWan: "800" });
+  const noRecovery = calculateOfficeFields({ ...values, waterIncrementalOpexWan: "1200" });
   assert.equal(noRecovery.waterPayback.value, null);
   assert.equal(noRecovery.waterPayback.displayValue, "—");
   assert.equal(calculateOfficeFields({ ...values, waterM3: "0" }).waterSavingsPct.displayValue, "—");
-  assert.equal(calculateOfficeFields({ ...values, baselineYear: "2024", rainEffectiveReuseM3: "" }).rainSavedWater.value, null);
+  near(calculateOfficeFields({ ...values, baselineYear: "2024", rainEffectiveReuseM3: "" }).rainSavedWater, 300);
   const differentYear = calculateOfficeFields({ ...values, baselineYear: "2024", policy2025EnergyIntensity: "10" });
   near(differentYear.policy2030EnergyIntensityLimit, 9.5);
   assert.equal(differentYear.policy2030CarbonIntensityLimit.value, null);

@@ -162,6 +162,25 @@ function applyOpenAIToolChoice(
   }
 }
 
+function usesRegexLookaround(pattern: string): boolean {
+  // Skip escapes and character classes before looking for group assertions.
+  const tokens = pattern.matchAll(/\\[\s\S]|\[(?:\\[\s\S]|[^\\\]])*\]|\(\?(?:[=!]|<[=!])/gu);
+  for (const [token] of tokens) {
+    if (token.startsWith("(?")) return true;
+  }
+  return false;
+}
+
+function schemaUsesRegexLookaround(schema: unknown): boolean {
+  if (!schema || typeof schema !== "object") return false;
+  return Object.entries(schema).some(([key, value]) => {
+    if (key === "pattern" && typeof value === "string") return usesRegexLookaround(value);
+    if (key === "patternProperties" && value && typeof value === "object" &&
+      Object.keys(value).some(usesRegexLookaround)) return true;
+    return schemaUsesRegexLookaround(value);
+  });
+}
+
 /** Translate Anthropic-shaped params into a ready-to-fetch provider request. */
 export function prepareRequest(profile: ModelProfile, params: StreamRequestParams): PreparedRequest {
   if (profile.protocol === "anthropic") {
@@ -237,11 +256,12 @@ export function prepareRequest(profile: ModelProfile, params: StreamRequestParam
   // Source: doc/CURL_EXAMPLES.md §1–§2.
   const reasoningEffort = resolveOpenAIReasoningEffort(profile, params);
   if (profile.protocol === "openai-responses") {
-    // These forms only send confirmed fields. Without an explicit opt-out,
-    // Responses may make optional geometry and engineering inputs mandatory.
+    // These tools depend on optional arguments. Responses also rejects some
+    // valid JSON Schema regexes in strict mode, including MCP lookarounds.
     if (Array.isArray(body.tools)) {
       body.tools = body.tools.map(tool => tool.type === "function" &&
-        (tool.name === "CadCraftParkingPreview" || tool.name === "CadCraftParkingQuestions")
+        (tool.name === "CadCraftParkingPreview" || tool.name === "CadCraftParkingQuestions" ||
+          tool.name === "EnergyProjectContext" || schemaUsesRegexLookaround(tool.parameters))
         ? { ...tool, strict: false } : tool);
     }
     // Rebuild `input[]` from the universal IR so multi-turn tool calls keep

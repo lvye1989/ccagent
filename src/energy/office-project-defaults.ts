@@ -42,11 +42,6 @@ const huixianWaterTarget: EnergyProjectInputDefault = {
   description: "辉县项目第 3.3.4 节的设计节水率为 3%。第 3.8 节按基准年用水量乘以该比例估算年节水量，再乘以测算水价估算年节约水费。表 3-4 采用同一比例。",
 };
 
-const huixianRainTankCost: EnergyProjectInputDefault = {
-  value: "1049",
-  description: "按项目指定的 1,049 元/套作为雨水回收桶单套基础投资默认值。雨水回收投资按单套基础投资乘总套数计算。",
-};
-
 const huixianHeatDefault: EnergyProjectInputDefault = {
   value: (436_800 / 6_115.2).toFixed(8),
   description: "辉县项目《总技术方案》第 1.2.5 节的基准年应付热费 436,800 元 ÷ 初估供热量 6,115.2 GJ，得等效热价约 71.43 元/GJ。用于按费用折算热量，供热费仍按面积核算，实际节费按合同核定。",
@@ -204,7 +199,6 @@ export function officeProjectInputDefaults(values: Record<string, string>): Reco
     solarHorizontalIrradiation: huixianSolarIrradiation,
     solarStorageMode: huixianSolarStorage,
     waterTargetPct: huixianWaterTarget,
-    rainBaseUnitCost: huixianRainTankCost,
     ...huixianMonitoringDefaults,
     ...huixianHeatingDefaults,
     ...(areaHeatBilling ? { heatRealizableSavingWan: huixianContractHeatingSaving } : {}),

@@ -9,7 +9,8 @@ import { parseFinanceNumber } from "./finance-math.js";
 import { CHART_NS, DRAW_NS, PACKAGE_REL_NS, REL_NS, createOfficeChart, officeText, xmlText } from "./officeChart.js";
 import { WORD_NS, parseEnergyXml, wordChildren } from "./sourceDocuments.js";
 import { paragraphFormulas } from "./office-mapping.js";
-import { officeCooperationFeeRows, retiredOfficeProposalParagraphs, reviseOfficeProposalText } from "./office-proposal-revision.js";
+import { officeCooperationFeeRows, officePhotovoltaicInvestmentParagraph, retiredOfficeProposalParagraphs,
+  reviseOfficeProposalText } from "./office-proposal-revision.js";
 import { officeDraftNoteIds } from "./template.js";
 import type { EnergyCalculations, EnergyExhibit, EnergyGraphic, EnergyParagraph, EnergyParagraphEdit, EnergyParagraphPart, EnergyState, EnergyTemplate } from "./types.js";
 
@@ -485,8 +486,9 @@ async function renderWordTemplate(input: ExportEnergyProposalInput) {
   let previousBlock: Element | undefined;
   const firstBlock = anchors.get(template.blocks[0]?.id ?? "");
   for (const { block, custom, heading } of entries) {
-    if (custom) {
-      const source = snippet(doc, `<w:p><w:pPr><w:pStyle w:val="${heading?.level ?? 1}"/></w:pPr></w:p>`);
+    // This paragraph extends the original Word template without renumbering its fixed anchors.
+    if (custom || block.id === officePhotovoltaicInvestmentParagraph && !anchors.has(block.id)) {
+      const source = custom ? snippet(doc, `<w:p><w:pPr><w:pStyle w:val="${heading?.level ?? 1}"/></w:pPr></w:p>`) : snippet(doc, "<w:p/>");
       if (previousBlock) after(previousBlock, [source]);
       else body.insertBefore(source, firstBlock ?? body.firstChild);
       anchors.set(block.id, source);

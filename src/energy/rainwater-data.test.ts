@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { readRainfall } from './rainwater-data.js'
+import { RainfallDatabase } from './rainfall-database.js'
 
 function dailyCsv(year = 2024): string {
   const lines = ['date,mm']
@@ -102,4 +103,74 @@ test('all mainland provincial centers have complete 2016–2025 bundled profiles
   }
   assert.match((await readRainfall({ city: '湖南省长沙' }, workspace)).location, /^长沙市代表格点/)
   assert.match((await readRainfall({ city: '广东广州市天河区' }, workspace)).location, /^广州市代表格点/)
+})
+
+test('rainfall database exposes the national seed, year summaries and verified daily rows', async (context) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'ccagent-rainfall-database-'))
+  context.after(() => rm(workspace, { recursive: true, force: true }))
+  const database = new RainfallDatabase(path.join(workspace, 'account-rainfall.json'), workspace)
+  const listing = await database.query({ year: 2024 })
+  assert.equal(listing.items?.filter(item => item.kind === 'bundled').length, 32)
+  const result = await database.query({ query: '广东广州市天河区' })
+  const guangzhou = result.items?.find(item => item.city === '广州市')
+  assert(guangzhou)
+  assert.equal(guangzhou.startDate, '2016-01-01')
+  assert.equal(guangzhou.endDate, '2025-12-31')
+  assert.deepEqual(guangzhou.completeYears, guangzhou.years)
+  const detail = await database.query({ id: guangzhou.id, year: '2024', offset: '59', limit: '2' })
+  const profile = await readRainfall({ city: '广州市' }, workspace)
+  assert.equal(detail.totalDays, 366)
+  assert.deepEqual(detail.days, profile.days.filter(day => day.date.startsWith('2024-')).slice(59, 61))
+  assert.deepEqual(detail.annual?.find(row => row.year === 2024), {
+    year: 2024, days: 366, mm: profile.days.filter(day => day.date.startsWith('2024-')).reduce((sum, day) => sum + day.mm, 0),
+    complete: true,
+  })
+  assert.equal((await database.read({ city: '广东省广州市天河区' })).datasetId, guangzhou.id)
+})
+
+test('rainfall uploads are durable and idempotent, and a manual project CSV still takes precedence', async (context) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'ccagent-rainfall-upload-'))
+  context.after(() => rm(workspace, { recursive: true, force: true }))
+  const file = path.join(workspace, 'account-rainfall.json')
+  const database = new RainfallDatabase(file, workspace)
+  const ctx = { signal: new AbortController().signal, assertCurrent: async () => {} }
+  const input = { city: '北京', label: '站点归档', location: '市区雨量站', sourceUrl: 'https://example.com/rain', csv: dailyCsv(2026) }
+  const first = await database.upload(input, ctx)
+  const repeated = await database.upload(input, ctx)
+  assert.deepEqual(repeated, first)
+  assert.deepEqual(first.item.completeYears, [2026])
+  assert.equal(first.item.sourceUrl, input.sourceUrl)
+  const reopened = new RainfallDatabase(file, workspace)
+  assert.equal((await reopened.query({ query: '北京市', year: 2026 })).items?.length, 1)
+  const fromDatabase = await reopened.read({ city: '北京市西城区' })
+  assert.equal(fromDatabase.datasetId, first.item.id)
+  assert.equal(fromDatabase.location, input.location)
+  assert.deepEqual(fromDatabase.years, [2026])
+  assert.equal((await reopened.read({ city: '北京', dailyRainCsv: dailyCsv(2024) })).years[0], 2024)
+
+  const other = new RainfallDatabase(path.join(workspace, 'other-account-rainfall.json'), workspace)
+  assert.equal((await other.query({ query: '北京', year: 2026 })).items?.length, 0)
+  assert.equal((await other.read({ city: '北京市西城区' })).years.at(-1), 2025)
+})
+
+test('rainfall database keeps partial series searchable and rejects invalid or unauthorized updates', async (context) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'ccagent-rainfall-partial-'))
+  context.after(() => rm(workspace, { recursive: true, force: true }))
+  const database = new RainfallDatabase(path.join(workspace, 'catalog.json'), workspace)
+  const ctx = { signal: new AbortController().signal, assertCurrent: async () => {} }
+  const input = { city: '试点市', label: '站点台账', location: '试点站', csv: 'date,mm\n2026-01-01,0\n2026-01-03,2.75' }
+  await assert.rejects(database.upload(input, { ...ctx, assertCurrent: async () => { throw Error('account changed') } }), /account changed/)
+  assert.deepEqual((await database.query({ query: '试点市' })).items, [])
+  await assert.rejects(database.upload({ ...input, csv: `${input.csv}\n2026-01-03,1` }, ctx), /重复日期/)
+  await assert.rejects(database.upload({ ...input, sourceUrl: 'javascript:alert(1)' }, ctx), /HTTP/)
+  const { item } = await database.upload(input, ctx)
+  assert.deepEqual(item.completeYears, [])
+  const detail = await database.query({ id: item.id, year: 2026 })
+  assert.deepEqual(detail.annual, [{ year: 2026, days: 2, mm: 2.75, complete: false }])
+  assert.deepEqual(detail.days, [{ date: '2026-01-01', mm: 0 }, { date: '2026-01-03', mm: 2.75 }])
+  await assert.rejects(database.read({ city: '试点市' }), /没有完整日序列/)
+
+  const complete = await database.upload({ ...input, csv: dailyCsv(2024) }, ctx)
+  assert.equal((await database.read({ city: '试点市' })).datasetId, complete.item.id)
+  assert.equal((await database.query({ query: '试点市' })).items?.length, 2)
 })

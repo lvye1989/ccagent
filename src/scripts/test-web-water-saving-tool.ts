@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { strFromU8, unzipSync } from "fflate";
 import type { EnergySnapshot } from "../energy/types.js";
 import { accountHome } from "../platform/account.js";
+import type { EnergyWorkbenchCard as WorkbenchCard } from "../session/storage.js";
+import type { EnergySurveyReviewWorkflow } from "../tools/energySurveyReviewTool.js";
 import { startAccountFixture } from "./helpers/accountFixture.js";
 
 const root = path.resolve(import.meta.dirname, "../..");
@@ -17,18 +20,49 @@ const workspace = path.join(temp, "workspace");
 const platformBase = path.join(temp, "home");
 const desktopToken = "c".repeat(64);
 const toolName = "WaterSavingRetrofit";
-const energyToolNames = [toolName, "RainwaterReuse"];
+const rainwaterToolName = "RainwaterReuse";
+const lightingToolName = "LightingOptimization";
+const monitoringToolName = "MonitoringPlatform";
+const energyToolNames = [toolName, rainwaterToolName];
+const workbenchToolNames = [...energyToolNames, lightingToolName, monitoringToolName];
+const lightingComplete = (phase: string) => `ENERGY_LIGHTING_${phase}_COMPLETE`;
+const monitoringComplete = (phase: string) => `ENERGY_MONITORING_${phase}_COMPLETE`;
 const prepareComplete = "WATER_SAVING_REVIEW_PREPARED";
+const rainwaterPrepareComplete = "RAINWATER_REVIEW_PREPARED";
 const readComplete = "WATER_SAVING_RESULT_READ";
 const generalComplete = "ENERGY_GENERAL_AGENT_ANSWER";
 const generalEvidence = "ENERGY_WORKSPACE_NOTE_FOUND";
 const energyPrepareComplete = "ENERGY_BOTH_TOOLS_PREPARED";
 const energyReadComplete = "ENERGY_BOTH_RESULTS_READ";
+const pendingWaterQuestion = "节水改造算出结果了吗？";
+const pendingWaterComplete = "ENERGY_PENDING_WATER_READ";
+const naturalCardTurns = {
+  standaloneRetry: { text: "请帮我重新打开雨水回用测算卡", name: rainwaterToolName },
+  reopenRain: { text: "请重新打开雨水回用参数卡", name: rainwaterToolName },
+  switchWater: { text: "换成节水改造参数卡", name: toolName },
+  switchRain: { text: "现在继续雨水回用测算", name: rainwaterToolName },
+  restartRain: { text: "再开一张雨水回用参数卡", name: rainwaterToolName },
+};
+type NaturalCardTurn = keyof typeof naturalCardTurns;
+const naturalCardToolId = (turn: NaturalCardTurn) => `natural-energy-card-${turn}`;
+const naturalCardComplete = (turn: NaturalCardTurn) => `ENERGY_NATURAL_CARD_${turn}_COMPLETE`;
+const childPrepareComplete = (tool: string) => `ENERGY_CHILD_${tool}_PREPARED`;
+const delegatedPrepareComplete = (tool: string) => `ENERGY_PARENT_RECEIVED_${tool}_RESULT`;
 const boundProjectName = "工作台回归测试办公楼";
+const standaloneRainProjectName = "独立对话关联雨水测试项目";
 const reportProjectAddress = "报告工具回归测试路十二号";
 const contextComplete = "ENERGY_SCOPED_CONTEXT_READ";
 const restrictedContextComplete = "ENERGY_RESTRICTED_CONTEXT_REJECTED";
 const rejectedComplete = "ENERGY_WRONG_TASK_REJECTED";
+const rejectedPrepareComplete = "ENERGY_WRONG_TASK_PREPARE_REJECTED";
+const rainfallComplete = "ENERGY_DATABASE_RAINFALL_READ";
+const precipitationMarker = "ENERGY_TEST_RAINFALL_ACQUISITION";
+const mirrorEarthKey = "fixture-mirror-earth-precipitation-key";
+const precipitationScenarios = {
+  primary: { city: "佛山市", id: "Q94242", latitude: 23.02944, longitude: 113.12278, dailyRainfall: 1.25 },
+  fallback: { city: "肇庆市", id: "Q100200", latitude: 23.0469, longitude: 112.4651, dailyRainfall: 2.5 },
+};
+const attachmentComplete = "ENERGY_DATABASE_ATTACHMENT_READ";
 const reportToolName = "EnergyReportCompose";
 const reportTurns = {
   inspect: { marker: "ENERGY_REPORT_INSPECT_COMPLETE", status: "inspected" },
@@ -36,25 +70,122 @@ const reportTurns = {
   compose: { marker: "ENERGY_REPORT_COMPOSE_COMPLETE", status: "completed" },
   wrong_task: { marker: "ENERGY_REPORT_WRONG_TASK_REJECTED" },
 } as const;
-type ToolReceipt = { status: string; taskId: string; result?: { investment: number } };
+const surveyReviewTool = "EnergySurveyReview";
+const surveyReviewTurns = {
+  inspect_missing: { operation: "inspect", marker: "ENERGY_REVIEW_MISSING", status: "needs-data" },
+  verify: { operation: "request_review", marker: "ENERGY_REVIEW_VERIFIED", status: "verified" },
+  cancel: { operation: "request_review", marker: "ENERGY_REVIEW_CANCELLED", status: "cancelled" },
+  stale: { operation: "request_review", marker: "ENERGY_REVIEW_STALE_REJECTED" },
+  inspect_stale: { operation: "inspect", marker: "ENERGY_REVIEW_STILL_STALE", status: "stale" },
+} as const;
+type ToolReceipt = { status: string; taskId: string; operationId?: string; pendingOperationId?: string;
+  result?: { investment: number } | NonNullable<EnergySnapshot["monitoringPlatform"]>["result"] };
 type ReportToolReceipt = {
   status: string;
   fields?: { id: string; value: string }[];
   taskId?: string;
   reportId?: string;
+  projectDocumentId?: string;
   downloadUrl?: string;
 };
 type ModelMessage = { role: string; content: string; tool_call_id?: string };
+type SessionState = { busy: boolean; messages: unknown; energyWorkbenchCards?: WorkbenchCard[]; recentNotices?: { message?: string }[]; pending?: {
+  id: string; kind: string; request: { energySurveyReview?: EnergySurveyReviewWorkflow; questions?: { question: string; options: { label: string }[] }[] };
+} };
 let server: ChildProcess | undefined;
 let origin = "";
 let logs = "";
-let handoff: { status: string; taskId: string; result?: unknown } | undefined;
+let handoff: ToolReceipt | undefined;
 let readResult: { status: string; taskId: string; result?: { investment: number } } | undefined;
 let energyTaskId: string;
 let foreignTaskId: string;
+let standaloneRainTaskId: string;
 const energyReceipts = new Map<string, ToolReceipt>();
 const reportReceipts = new Map<string, ReportToolReceipt>();
+const surveyReviewReceipts = new Map<string, EnergySurveyReviewWorkflow | { status: "cancelled" }>();
+const precipitationTurns = new Set<string>();
 let mockError: unknown;
+
+async function preloadRainfallFixture() {
+  const preload = path.join(temp, "rainfall-fetch.mjs");
+  const log = path.join(temp, "rainfall-fetch.log");
+  await writeFile(log, "");
+  await writeFile(preload, `
+    import assert from "node:assert/strict";
+    import { appendFileSync } from "node:fs";
+    const realFetch = globalThis.fetch;
+    const log = ${JSON.stringify(log)};
+    const scenarios = ${JSON.stringify(precipitationScenarios)};
+    const mockClaim = value => [{ mainsnak: { datavalue: { value } } }];
+    const days = (from, to) => {
+      const dates = [];
+      for (let date = Date.parse(from); date <= Date.parse(to); date += 86400000) {
+        dates.push(new Date(date).toISOString().slice(0, 10));
+      }
+      return dates;
+    };
+    globalThis.fetch = async (resource, options) => {
+      const url = new URL(resource instanceof Request ? resource.url : resource);
+      if (url.hostname === "www.wikidata.org") {
+        const action = url.searchParams.get("action");
+        appendFileSync(log, url.href + "\\n");
+        if (action === "wbsearchentities") {
+          const place = Object.values(scenarios).find(item => item.city === url.searchParams.get("search"));
+          assert.ok(place);
+          return Response.json({ search: [{ id: place.id, label: place.city, description: "广东省地级市" }] });
+        }
+        assert.equal(action, "wbgetentities");
+        const place = Object.values(scenarios).find(item => item.id === url.searchParams.get("ids"));
+        assert.ok(place);
+        return Response.json({ entities: { [place.id]: { claims: {
+          P17: mockClaim({ id: "Q148" }),
+          P625: mockClaim({ latitude: place.latitude, longitude: place.longitude, globe: "http://www.wikidata.org/entity/Q2" }),
+        } } } });
+      }
+      if (url.hostname === "power.larc.nasa.gov") {
+        appendFileSync(log, url.href + "\\n");
+        const place = Object.values(scenarios).find(item => String(item.longitude) === url.searchParams.get("longitude"));
+        assert.ok(place);
+        assert.equal(url.searchParams.get("latitude"), String(place.latitude));
+        assert.equal(url.searchParams.get("parameters"), "PRECTOTCORR");
+        if (place === scenarios.fallback) return Response.json({ error: "unavailable" }, { status: 503 });
+        const from = Number(url.searchParams.get("start").slice(0, 4));
+        const to = Number(url.searchParams.get("end").slice(0, 4));
+        assert.equal(to - from, 9);
+        const observations = Object.fromEntries(days(from + "-01-01", to + "-12-31")
+          .map(date => [date.replaceAll("-", ""), place.dailyRainfall]));
+        return Response.json({
+          header: { time_standard: "LST" }, parameters: { PRECTOTCORR: { units: "mm/day" } },
+          properties: { parameter: { PRECTOTCORR: observations } },
+        });
+      }
+      if (url.hostname === "api.mirror-earth.com") {
+        const hasExpectedKey = url.searchParams.get("apikey") === process.env.MIRROR_EARTH_API_KEY;
+        url.searchParams.delete("apikey");
+        appendFileSync(log, url.href + "\\n");
+        assert(hasExpectedKey, "The archive request carries the configured fixture key");
+        assert.equal(options?.method ?? "GET", "GET");
+        assert.equal(url.pathname, "/v1/archive");
+        const place = scenarios.fallback;
+        assert.equal(Number(url.searchParams.get("latitude")), place.latitude);
+        assert.equal(Number(url.searchParams.get("longitude")), place.longitude);
+        assert.equal(url.searchParams.get("models"), "era5");
+        assert.equal(url.searchParams.get("daily"), "precipitation_sum");
+        assert.equal(url.searchParams.get("precipitation_unit"), "mm");
+        assert.equal(url.searchParams.get("timezone"), "Asia/Shanghai");
+        const start = url.searchParams.get("start_date");
+        const end = url.searchParams.get("end_date");
+        assert.match(start, /^\\d{4}-01-01$/u);
+        assert.equal(end, start.slice(0, 4) + "-12-31");
+        const time = days(start, end);
+        return Response.json({ latitude: 23, longitude: 112.5, timezone: "Asia/Shanghai", utc_offset_seconds: 28800,
+          daily_units: { precipitation_sum: "mm" }, daily: { time, precipitation_sum: time.map(() => place.dailyRainfall) } });
+      }
+      return realFetch(resource, options);
+    };
+  `);
+  return { url: pathToFileURL(preload).href, requests: async () => (await readFile(log, "utf8")).split("\n").filter(Boolean) };
+}
 
 function sendModelDelta(res: import("node:http").ServerResponse, delta: object, invoking = false) {
   res.writeHead(200, { "content-type": "text/event-stream" });
@@ -72,6 +203,69 @@ const model = createServer(async (req, res) => {
     };
     const latestUserText = JSON.stringify(body.messages.filter(message => message.role === "user").at(-1)?.content || "");
     const availableTools = new Set(body.tools?.map(item => item.function?.name));
+    if (body.messages.some(message => message.role === "system" && message.content.includes("提取政府办公楼能源调研资料"))) {
+      sendModelDelta(res, { content: JSON.stringify({ facts: [] }) });
+      return;
+    }
+    const [, provider, choice] = new RegExp(precipitationMarker + "_(primary|fallback)_(decline|approve|reuse)", "u").exec(latestUserText) ?? [];
+    if (provider === "primary" || provider === "fallback") {
+      const precipitationLocality = `广东省${precipitationScenarios[provider].city}`;
+      const turn = `${provider}_${choice}`;
+      precipitationTurns.add(turn);
+      const complete = `${precipitationMarker}_${turn}_COMPLETE`;
+      const toolId = `precipitation-${turn}`;
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (choice === "decline") sendModelDelta(res, { content: complete });
+      else if (!receipt) {
+        assert(availableTools.has("EnergyProjectContext"));
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
+          name: "EnergyProjectContext", arguments: JSON.stringify({ collection: "rainfall", query: precipitationLocality }),
+        } }] }, true);
+      } else {
+        const result = JSON.parse(receipt.content) as { items: { city: string; completeYears: number[] }[] };
+        assert(result.items.some(item => item.city === precipitationLocality && item.completeYears.length === 10));
+        sendModelDelta(res, { content: complete });
+      }
+      return;
+    }
+    const database = /ENERGY_DATABASE_TEST_(rainfall|survey|projects|products|baseline)/u.exec(latestUserText)?.[1];
+    if (database) {
+      const toolId = `energy-database-test-${database}`;
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (!receipt) {
+        assert(availableTools.has("EnergyProjectContext"));
+        const query = ({ survey: "建筑栋数", rainfall: "广州", projects: reportProjectAddress,
+          products: "EMC-L01", baseline: "项目名称" })[database];
+        const placeholders = database === "rainfall" || database === "projects"
+          ? { taskId: "", id: "", year: database === "rainfall" ? 0 : 2026, offset: 0, limit: 20 }
+          : {};
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
+          name: "EnergyProjectContext", arguments: JSON.stringify({ collection: database, query, ...placeholders }),
+        } }] }, true);
+      } else if (database === "survey") {
+        const result = JSON.parse(receipt.content) as { imports: { name: string; facts: { field: string; value: string }[] }[] };
+        assert(result.imports.some(item => item.name === "样板楼台账.txt"
+          && item.facts.some(fact => fact.field === "buildingCount" && fact.value === "3")));
+        sendModelDelta(res, { content: attachmentComplete });
+      } else if (database === "rainfall") {
+        const result = JSON.parse(receipt.content) as { items: { city: string; completeYears: number[] }[] };
+        assert(result.items.some(item => item.city.includes("广州") && item.completeYears.includes(2024)));
+        sendModelDelta(res, { content: rainfallComplete });
+      } else if (database === "projects") {
+        const result = JSON.parse(receipt.content) as { results: { documentId: string }[] };
+        assert(result.results.some(item => item.documentId === reportReceipts.get("compose")?.projectDocumentId));
+        sendModelDelta(res, { content: "ENERGY_DATABASE_PROJECTS_READ" });
+      } else if (database === "products") {
+        const result = JSON.parse(receipt.content) as { items: { id: string }[] };
+        assert(result.items.some(item => item.id === "EMC-L01"));
+        sendModelDelta(res, { content: "ENERGY_DATABASE_PRODUCTS_READ" });
+      } else {
+        const result = JSON.parse(receipt.content) as { fields: { id: string; value: string }[] };
+        assert(result.fields.some(item => item.id === "projectName" && item.value === boundProjectName));
+        sendModelDelta(res, { content: "ENERGY_DATABASE_BASELINE_READ" });
+      }
+      return;
+    }
     if (latestUserText.includes("ENERGY_GENERAL_AGENT_REQUEST")) {
       assert(availableTools.has("Read"), "Energy chat must expose the ordinary CCAGENT tools");
       const read = body.messages.find(message => message.role === "tool" && message.tool_call_id === "energy-workspace-note");
@@ -81,6 +275,32 @@ const model = createServer(async (req, res) => {
       } else {
         assert.match(read.content, new RegExp(generalEvidence, "u"));
         sendModelDelta(res, { content: generalComplete });
+      }
+      return;
+    }
+    const measurement = /ENERGY_(LIGHTING|MONITORING)_(prepare|pending|result|foreign|restored)\b/u.exec(latestUserText);
+    if (measurement) {
+      const isLighting = measurement[1] === "LIGHTING";
+      const phase = measurement[2]!;
+      const measurementToolName = isLighting ? lightingToolName : monitoringToolName;
+      const toolId = `energy-${isLighting ? "lighting" : "monitoring"}-${phase}`;
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (!receipt) {
+        assert(availableTools.has(measurementToolName), `The standard model must receive ${measurementToolName}`);
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
+          name: measurementToolName, arguments: JSON.stringify({
+            operation: phase === "prepare" ? "prepare" : "read_result",
+            ...(phase === "foreign" && { taskId: foreignTaskId }),
+          }),
+        } }] }, true);
+      } else {
+        if (phase === "foreign") {
+          assert.match(receipt.content, /请读取当前合同能源任务/u);
+          assert.doesNotMatch(receipt.content, /"status"\s*:\s*"completed"/u);
+        } else {
+          energyReceipts.set(toolId, JSON.parse(receipt.content) as ToolReceipt);
+        }
+        sendModelDelta(res, { content: isLighting ? lightingComplete(phase) : monitoringComplete(phase) });
       }
       return;
     }
@@ -105,14 +325,41 @@ const model = createServer(async (req, res) => {
       }
       return;
     }
-    if (latestUserText.includes("ENERGY_REJECT_FOREIGN_TASK")) {
-      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === "energy-reject-foreign-task");
+    const rejectedRainwaterOperation = /ENERGY_REJECT_FOREIGN_TASK_(prepare|read_result)\b/u.exec(latestUserText)?.[1];
+    if (rejectedRainwaterOperation) {
+      const toolId = `energy-reject-foreign-task-${rejectedRainwaterOperation}`;
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
       if (!receipt) {
-        sendModelDelta(res, { tool_calls: [{ index: 0, id: "energy-reject-foreign-task", type: "function",
-          function: { name: "RainwaterReuse", arguments: JSON.stringify({ operation: "read_result", taskId: foreignTaskId }) } }] }, true);
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function",
+          function: { name: rainwaterToolName, arguments: JSON.stringify({ operation: rejectedRainwaterOperation, taskId: foreignTaskId }) } }] }, true);
       } else {
-        assert.match(receipt.content, /请读取当前合同能源任务/u);
-        sendModelDelta(res, { content: rejectedComplete });
+        const preparing = rejectedRainwaterOperation === "prepare";
+        assert.match(receipt.content, preparing ? /请在当前合同能源任务中打开参数卡/u : /请读取当前合同能源任务/u);
+        sendModelDelta(res, { content: preparing ? rejectedPrepareComplete : rejectedComplete });
+      }
+      return;
+    }
+    const delegation = /ENERGY_(DELEGATE|CHILD)_(WATER|RAIN)_PREPARE/u.exec(latestUserText);
+    if (delegation) {
+      const delegated = delegation[1] === "DELEGATE";
+      const tool = delegation[2]!;
+      const name = delegated ? "Agent" : tool === "WATER" ? toolName : rainwaterToolName;
+      const toolId = `energy-${delegation[1]!.toLowerCase()}-${tool.toLowerCase()}`;
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (!receipt) {
+        assert(availableTools.has(name), `The model must receive ${name}`);
+        const input = delegated ? { subagent_type: "general-purpose", description: "准备测算参数卡",
+          prompt: `ENERGY_CHILD_${tool}_PREPARE 使用当前任务准备测算参数卡` } : { operation: "prepare", taskId: "" };
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function",
+          function: { name, arguments: JSON.stringify(input) } }] }, true);
+      } else if (delegated) {
+        assert(receipt.content.includes(childPrepareComplete(tool)), "The child must confirm that it prepared the card");
+        sendModelDelta(res, { content: delegatedPrepareComplete(tool) });
+      } else {
+        const payload = JSON.parse(receipt.content) as ToolReceipt;
+        assert.equal(payload.status, "awaiting_confirmation");
+        assert.equal(payload.taskId, foreignTaskId);
+        sendModelDelta(res, { content: childPrepareComplete(tool) });
       }
       return;
     }
@@ -143,14 +390,45 @@ const model = createServer(async (req, res) => {
       }
       return;
     }
+    const reviewAction = /ENERGY_REVIEW_TOOL_(inspect_missing|verify|cancel|stale|inspect_stale)/u.exec(latestUserText)?.[1] as keyof typeof surveyReviewTurns | undefined;
+    if (reviewAction) {
+      const turn = surveyReviewTurns[reviewAction];
+      const toolId = `energy-survey-review-${reviewAction}`;
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (!receipt) {
+        assert(availableTools.has(surveyReviewTool), "The existing energy chat must expose the survey review tool");
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function",
+          function: { name: surveyReviewTool, arguments: JSON.stringify({ operation: turn.operation }) } }] }, true);
+      } else {
+        if ("status" in turn) {
+          const payload = JSON.parse(receipt.content) as EnergySurveyReviewWorkflow | { status: "cancelled" };
+          assert.equal(payload.status, turn.status);
+          surveyReviewReceipts.set(reviewAction, payload);
+        } else {
+          assert.match(receipt.content, /改变|变更|变化|更新|重试|重新|过期/u);
+          assert.doesNotMatch(receipt.content, /"status"\s*:\s*"verified"/u);
+        }
+        sendModelDelta(res, { content: turn.marker });
+      }
+      return;
+    }
+    const pendingWater = latestUserText.includes(JSON.stringify(pendingWaterQuestion));
     const operation = latestUserText.includes("ENERGY_PREPARE_BOTH") ? "prepare"
-      : latestUserText.includes("ENERGY_READ_BOTH") ? "read_result" : undefined;
+      : pendingWater || latestUserText.includes("ENERGY_READ_BOTH") ? "read_result" : undefined;
     if (operation) {
-      const calls = energyToolNames.map((name, index) => ({
-        index, id: `energy-${operation}-${name}`, type: "function", function: { name,
-          arguments: JSON.stringify(operation === "prepare" ? { operation } : { operation, taskId: energyTaskId }) },
+      const suffix = pendingWater ? "-pending" : latestUserText.includes("ENERGY_READ_BOTH_RESTORED") ? "-restored" : "";
+      const selectedTools = pendingWater ? [toolName] : energyToolNames;
+      const calls = selectedTools.map((name, index) => ({
+        index, id: `energy-${operation}-${name}${suffix}`, type: "function", function: { name,
+          arguments: JSON.stringify({ operation, taskId: operation === "read_result" || name === rainwaterToolName ? energyTaskId : "" }) },
       }));
-      for (const name of energyToolNames) assert(availableTools.has(name), `Energy chat must expose ${name}`);
+      if (operation === "prepare") {
+        for (const name of energyToolNames) calls.push({
+          index: calls.length, id: `energy-prepare-${name}-repeat`, type: "function",
+          function: { name, arguments: JSON.stringify({ operation, taskId: "  " }) },
+        });
+      }
+      for (const name of selectedTools) assert(availableTools.has(name), `Energy chat must expose ${name}`);
       const pending = calls.filter(call => !body.messages.some(message => message.role === "tool" && message.tool_call_id === call.id));
       if (pending.length) {
         assert.equal(pending.length, calls.length, "The response must contain both tool receipts");
@@ -161,7 +439,39 @@ const model = createServer(async (req, res) => {
         const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === call.id)!;
         energyReceipts.set(call.id, JSON.parse(receipt.content) as ToolReceipt);
       }
-      sendModelDelta(res, { content: operation === "prepare" ? energyPrepareComplete : energyReadComplete });
+      sendModelDelta(res, { content: pendingWater ? pendingWaterComplete : operation === "prepare" ? energyPrepareComplete : energyReadComplete });
+      return;
+    }
+    const standaloneRainwaterOperation = /ENERGY_STANDALONE_RAIN_(implicit|explicit)_PREPARE/u.exec(latestUserText)?.[1];
+    if (standaloneRainwaterOperation) {
+      const toolId = `prepare-standalone-rainwater-${standaloneRainwaterOperation}`;
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (receipt) {
+        energyReceipts.set(toolId, JSON.parse(receipt.content) as ToolReceipt);
+        sendModelDelta(res, { content: rainwaterPrepareComplete });
+      } else {
+        assert(availableTools.has(rainwaterToolName), "The standard model must receive the rainwater tool");
+        const taskId = standaloneRainwaterOperation === "explicit" ? standaloneRainTaskId : "";
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
+          name: rainwaterToolName, arguments: JSON.stringify({ operation: "prepare", taskId }),
+        } }] }, true);
+      }
+      return;
+    }
+    const naturalCard = Object.entries(naturalCardTurns).find(([, turn]) => latestUserText.includes(JSON.stringify(turn.text)));
+    if (naturalCard) {
+      const [turn, { name }] = naturalCard;
+      const toolId = naturalCardToolId(turn as NaturalCardTurn);
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (!receipt) {
+        assert(availableTools.has(name), `The standard model must receive ${name}`);
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
+          name, arguments: JSON.stringify({ operation: "prepare" }),
+        } }] }, true);
+      } else {
+        energyReceipts.set(toolId, JSON.parse(receipt.content) as ToolReceipt);
+        sendModelDelta(res, { content: naturalCardComplete(turn as NaturalCardTurn) });
+      }
       return;
     }
     const reading = body.messages.some(message => message.role === "user" && JSON.stringify(message.content).includes("READ_CONFIRMED_WATER_SAVING"));
@@ -171,7 +481,7 @@ const model = createServer(async (req, res) => {
     let delta: object;
     if (invoking) {
       assert(body.tools?.some(item => item.function?.name === toolName), "The selected model must receive the water-saving tool");
-      const input = reading ? { operation: "read_result", taskId: handoff?.taskId } : {};
+      const input = { operation: reading ? "read_result" : "prepare", taskId: "" };
       delta = { tool_calls: [{ index: 0, id: reading ? "read-water-saving" : "prepare-water-saving",
         type: "function", function: { name: toolName, arguments: JSON.stringify(input) } }] };
     } else if (reading) {
@@ -204,14 +514,14 @@ async function closeGateway() {
   try { await closed; } finally { clearTimeout(timeout); }
 }
 
-async function request<T>(route: string, body?: object, expected = 200): Promise<T> {
+async function request<T>(route: string, body?: object, expected = 200, method = body ? "POST" : "GET"): Promise<T> {
   const response = await fetch(origin + route, {
-    method: body ? "POST" : "GET",
+    method,
     headers: { "content-type": "application/json", "x-ccagent-web": "1", "x-ccagent-desktop-token": desktopToken },
     ...(body ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(30_000),
   }).catch(error => {
-    throw new Error(`${body ? "POST" : "GET"} ${route} did not return\n${logs}`, { cause: error });
+    throw new Error(`${method} ${route} did not return\n${logs}`, { cause: error });
   });
   const payload = await response.json();
   assert.equal(response.status, expected, `${route} ${JSON.stringify(payload)}`);
@@ -219,11 +529,14 @@ async function request<T>(route: string, body?: object, expected = 200): Promise
 }
 
 async function runTurn(sessionId: string, text: string, marker: string) {
-  const sessionRoute = `/api/sessions/${sessionId}`;
-  await request(`${sessionRoute}/messages`, { text }, 202);
+  await request(`/api/sessions/${sessionId}/messages`, { text }, 202);
+  await waitForTurn(sessionId, marker);
+}
+
+async function waitForTurn(sessionId: string, marker: string) {
   for (let attempt = 0; attempt < 160; attempt++) {
     if (mockError) throw mockError;
-    const session = await request<{ busy: boolean; messages: unknown; pending?: { kind: string } }>(sessionRoute);
+    const session = await request<SessionState>(`/api/sessions/${sessionId}`);
     assert(!session.pending, `Web chat unexpectedly requested ${session.pending?.kind} before ${marker}`);
     if (!session.busy && JSON.stringify(session.messages).includes(marker)) return;
     await pause(75);
@@ -231,7 +544,41 @@ async function runTurn(sessionId: string, text: string, marker: string) {
   throw new Error(`Web chat did not reach ${marker}\n${logs}`);
 }
 
-async function readToolEvents(sessionId: string) {
+async function waitForSurveyReview(sessionId: string, text: string) {
+  const route = `/api/sessions/${sessionId}`;
+  await request(`${route}/messages`, { text }, 202);
+  for (let attempt = 0; attempt < 160; attempt++) {
+    if (mockError) throw mockError;
+    const { pending } = await request<SessionState>(route);
+    if (pending) {
+      assert.equal(pending.kind, "question");
+      assert(pending.request.energySurveyReview, "The active chat must receive the survey review card");
+      return { id: pending.id, workflow: pending.request.energySurveyReview };
+    }
+    await pause(75);
+  }
+  throw new Error(`Web chat did not request survey review after ${text}\n${logs}`);
+}
+
+async function waitForRainfallQuestion(sessionId: string, locality: string, streetAddress: string) {
+  for (let attempt = 0; attempt < 160; attempt++) {
+    if (mockError) throw mockError;
+    const { pending } = await request<SessionState>(`/api/sessions/${sessionId}`);
+    if (pending) {
+      assert.equal(pending.kind, "question");
+      const question = pending.request.questions?.[0];
+      assert(question);
+      assert(question.question.includes(locality));
+      assert(!question.question.includes(streetAddress));
+      assert.deepEqual(question.options.map(option => option.label), ["搜索并下载", "暂不下载"]);
+      return { id: pending.id, question: question.question };
+    }
+    await pause(75);
+  }
+  throw new Error(`Web chat did not ask for permission to download rainfall.\n${logs}`);
+}
+
+async function readToolEvents(sessionId: string, expectedTools: number, expectedTurns = 1) {
   const response = await fetch(`${origin}/api/sessions/${sessionId}/events`, {
     headers: { "x-ccagent-web": "1", "x-ccagent-desktop-token": desktopToken },
     signal: AbortSignal.timeout(6_000),
@@ -240,7 +587,9 @@ async function readToolEvents(sessionId: string) {
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
   const toolNames: string[] = [];
+  const cards: WorkbenchCard[] = [];
   let buffer = "";
+  let completedTurns = 0;
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -250,13 +599,43 @@ async function readToolEvents(sessionId: string) {
       buffer = lines.pop()!;
       for (const line of lines) {
         if (!line.startsWith("data: ")) continue;
-        const event = JSON.parse(line.slice(6)) as { type: string; name?: string; isError?: boolean };
-        if (event.type === "tool_done" && event.name && energyToolNames.includes(event.name) && !event.isError) toolNames.push(event.name);
-        if (event.type === "turn_complete" && toolNames.length >= 2) return toolNames;
+        const event = JSON.parse(line.slice(6)) as WorkbenchCard & { type: string; name?: string; isError?: boolean };
+        if (event.type === "tool_done" && event.name && workbenchToolNames.includes(event.name) && !event.isError) toolNames.push(event.name);
+        if (event.type === "energy_workbench_card" && ["water-saving", "rainwater", "lighting-optimization", "monitoring-platform"].includes(event.tool)) {
+          const { tool, taskId, taskTitle, operationId, message, sequence } = event;
+          cards.push({ tool, taskId, taskTitle, operationId, message, ...(sequence === undefined ? {} : { sequence }) });
+        }
+        if (event.type === "turn_complete" && ++completedTurns >= expectedTurns && toolNames.length >= expectedTools) return { toolNames, cards };
       }
     }
-    throw new Error("Both completed tools were expected in the normal session event stream.");
+    throw new Error("Completed tools were expected in the normal session event stream.");
   } finally { await reader.cancel().catch(() => {}); }
+}
+
+function assertWorkbenchCard(cards: WorkbenchCard[] | undefined, tool: WorkbenchCard["tool"], taskId: string, operationId: string) {
+  const matchingCards = cards?.filter(card => card.tool === tool);
+  assert.equal(matchingCards?.length, 1, `The chat must expose exactly one ${tool} card`);
+  const card = matchingCards![0]!;
+  assert.equal(card.taskId, taskId);
+  assert.equal(card.operationId, operationId);
+  assert.ok(card.taskTitle?.trim() && card.taskTitle !== taskId, "The card identifies the associated task by its displayed name");
+  assert.match(card.message, /参数卡/u);
+  return card;
+}
+
+async function openNaturalCard(sessionId: string, turn: NaturalCardTurn, taskId: string, previousOperationId: string) {
+  const { text, name } = naturalCardTurns[turn];
+  await runTurn(sessionId, text, naturalCardComplete(turn));
+  const receipt = energyReceipts.get(naturalCardToolId(turn));
+  assert.equal(receipt?.status, "awaiting_confirmation");
+  assert.equal(receipt?.taskId, taskId);
+  assert.equal(receipt?.result, undefined);
+  assert(receipt?.operationId, "A new open request must return a parameter card");
+  assert.notEqual(receipt.operationId, previousOperationId, "A new message must open a fresh parameter card");
+  const { energyWorkbenchCards } = await request<SessionState>(`/api/sessions/${sessionId}`);
+  assert.equal(energyWorkbenchCards?.length, 1, "The conversation should expose just the latest parameter card");
+  assertWorkbenchCard(energyWorkbenchCards, name === toolName ? "water-saving" : "rainwater", taskId, receipt.operationId);
+  return receipt.operationId;
 }
 
 const account = await startAccountFixture(platformBase, {
@@ -281,7 +660,8 @@ try {
   const emptyEnv = path.join(home, "empty.env");
   await writeFile(emptyEnv, "");
   const env = { ...process.env, CCAGENT_HOME: platformBase, CCAGENT_PLATFORM_HOME: platformBase,
-    CCAGENT_DESKTOP_TOKEN: desktopToken, CCAGENT_ENV_FILE: emptyEnv, CCAGENT_DISABLE_STREAM_LOG: "1" } as NodeJS.ProcessEnv;
+    CCAGENT_DESKTOP_TOKEN: desktopToken, CCAGENT_ENV_FILE: emptyEnv, CCAGENT_DISABLE_STREAM_LOG: "1",
+    MIRROR_EARTH_API_KEY: mirrorEarthKey } as NodeJS.ProcessEnv;
   delete env.CCAGENT_ACCOUNT_ID;
   delete env.CCAGENT_AUTH_SESSION_FILE;
   const reserve = createServer();
@@ -290,8 +670,9 @@ try {
   origin = `http://127.0.0.1:${port}`;
   const entry = process.argv.includes("--dist") ? [path.join(root, "dist/ccagent.js")]
     : ["--import", import.meta.resolve("tsx"), path.join(root, "src/entrypoint/cli.ts")];
+  const rainfallFixture = await preloadRainfallFixture();
   async function startGateway() {
-    const gateway = spawn(process.execPath, [...entry, "web", "--workspace", workspace, "--port", String(port)], {
+    const gateway = spawn(process.execPath, ["--import", rainfallFixture.url, ...entry, "web", "--workspace", workspace, "--port", String(port)], {
       cwd: workspace, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
     server = gateway;
@@ -314,8 +695,14 @@ try {
   const query = `?task=${encodeURIComponent(handoff!.taskId)}`;
   const { waterSaving } = await request<EnergySnapshot>(`/api/energy${query}`);
   assert.equal(waterSaving?.status, "choose");
+  assert.equal(handoff?.operationId, waterSaving?.id);
   assert.equal(waterSaving?.inputs.baselineM3, 4025);
   assert.equal(waterSaving?.result, undefined);
+  const genericEvents = await readToolEvents(sessionId, 1);
+  assert.deepEqual(genericEvents.toolNames, [toolName]);
+  assertWorkbenchCard(genericEvents.cards, "water-saving", handoff!.taskId, waterSaving!.id);
+  assertWorkbenchCard((await request<SessionState>(`/api/sessions/${sessionId}`)).energyWorkbenchCards,
+    "water-saving", handoff!.taskId, waterSaving!.id);
 
   const endpoint = `/api/energy/water-saving${query}`;
   const initial = { id: waterSaving!.id, waterSavingRevision: waterSaving!.revision };
@@ -335,13 +722,55 @@ try {
   assert.equal(readResult?.status, "completed");
   assert.equal(readResult?.taskId, handoff?.taskId);
   assert.equal(readResult?.result?.investment, 3202.5);
+  await runTurn(sessionId, "ENERGY_DATABASE_TEST_rainfall 查询广州历史降水资料。", rainfallComplete);
   console.log("PASS Web model prepares a water-saving card, waits for workbench confirmation and reads the verified minimum investment.");
+
+  standaloneRainTaskId = (await request<{ taskId: string }>("/api/energy/tasks", {})).taskId;
+  await request(`/api/energy/tasks/${standaloneRainTaskId}`, { title: standaloneRainProjectName }, 200, "PATCH");
+  const standaloneRainCards: { sessionId: string; taskId: string; operationId: string }[] = [];
+  for (const association of ["implicit", "explicit"] as const) {
+    const existingTasks = await request("/api/energy/tasks");
+    const { sessionId: rainwaterSessionId } = await request<{ sessionId: string }>("/api/sessions", {
+      model: "fixture", mode: "full", team: "off",
+    }, 201);
+    await runTurn(rainwaterSessionId, `ENERGY_STANDALONE_RAIN_${association}_PREPARE 雨水回收`, rainwaterPrepareComplete);
+    const receipt = energyReceipts.get(`prepare-standalone-rainwater-${association}`);
+    assert.equal(receipt?.status, "awaiting_confirmation");
+    assert.match(receipt?.taskId ?? "", /^[0-9a-f-]{36}$/u);
+    assert.notEqual(receipt!.taskId, handoff!.taskId, "An unbound chat must not open an unrelated task's card");
+    assert.equal(receipt?.result, undefined);
+    const standaloneRain = (await request<EnergySnapshot>(`/api/energy?task=${receipt!.taskId}`)).rainwater;
+    assert.equal(standaloneRain?.status, "choose");
+    assert.equal(standaloneRain?.id, receipt?.operationId);
+    const rainwaterEvents = await readToolEvents(rainwaterSessionId, 1);
+    assert.deepEqual(rainwaterEvents.toolNames, [rainwaterToolName]);
+    const card = assertWorkbenchCard(rainwaterEvents.cards, "rainwater", receipt!.taskId, standaloneRain!.id);
+    assertWorkbenchCard((await request<SessionState>(`/api/sessions/${rainwaterSessionId}`)).energyWorkbenchCards,
+      "rainwater", receipt!.taskId, standaloneRain!.id);
+    let latestOperationId = standaloneRain!.id;
+    if (association === "explicit") {
+      assert.equal(card.taskId, standaloneRainTaskId);
+      assert.equal(card.taskTitle, standaloneRainProjectName);
+      assert.deepEqual(await request("/api/energy/tasks"), existingTasks, "Preparing for a known task must not create another task");
+    } else {
+      assert.notEqual(card.taskId, standaloneRainTaskId);
+      const tasksBeforeReopening = await request("/api/energy/tasks");
+      latestOperationId = await openNaturalCard(rainwaterSessionId, "standaloneRetry", card.taskId, card.operationId);
+      const reopenedEvents = await readToolEvents(rainwaterSessionId, 2, 2);
+      assert.deepEqual(reopenedEvents.cards.map(event => [event.taskId, event.operationId]), [
+        [card.taskId, card.operationId], [card.taskId, latestOperationId],
+      ]);
+      assert.deepEqual(await request("/api/energy/tasks"), tasksBeforeReopening, "Reopening in the same chat must reuse its task");
+    }
+    standaloneRainCards.push({ sessionId: rainwaterSessionId, taskId: receipt!.taskId, operationId: latestOperationId });
+  }
+  console.log("PASS standard CCAGENT chats open and reopen a native rainwater card in the associated task.");
 
   const energyTask = await request<{ taskId: string }>("/api/energy/tasks", {});
   energyTaskId = energyTask.taskId;
   const otherTask = await request<{ taskId: string }>("/api/energy/tasks", {});
   foreignTaskId = otherTask.taskId;
-  const catalogBefore = await request<{ tasks: { id: string }[] }>("/api/energy/tasks");
+  const catalogBefore = await request<{ tasks: { id: string; title: string }[] }>("/api/energy/tasks");
   const bindingQuery = `?task=${energyTaskId}`;
   const bindingRoute = "/api/energy/agent" + bindingQuery;
   await request("/api/energy/survey-save" + bindingQuery, { revision: 0, values: { projectName: boundProjectName } });
@@ -354,13 +783,25 @@ try {
   assert.equal((await request<{ sessionId: string }>(bindingRoute, { model: "fixture" })).sessionId, linked.sessionId);
   assert.equal((await request<{ sessionId?: string }>(`/api/energy/agent?task=${otherTask.taskId}`)).sessionId ?? null, null);
 
+  const surveyFile = await request<{ path: string }>("/api/files/upload", {
+    workspace, name: "样板楼台账.txt", base64: Buffer.from("建筑栋数：3 栋").toString("base64"),
+  }, 201);
+  await request(`/api/sessions/${linked.sessionId}/messages`, {
+    text: "ENERGY_DATABASE_TEST_survey 请读取刚上传的建筑栋数。", energySurveyFiles: [surveyFile.path],
+  }, 202);
+  await waitForTurn(linked.sessionId, attachmentComplete);
+  const aligned = await request<EnergySnapshot>("/api/energy" + bindingQuery);
+  assert.equal(aligned.state.values.buildingCount, "3");
+  console.log("PASS ordinary CCAGENT queries rainfall and a native Energy chat attachment is searchable before the Agent starts.");
+
   await runTurn(linked.sessionId, "ENERGY_GENERAL_AGENT_REQUEST 读取工作区 project-notes.txt，列出下一步工作", generalComplete);
   await runTurn(linked.sessionId, "ENERGY_CONTEXT_SURVEY 核对当前任务的调研项目名称", contextComplete);
   await runTurn(linked.sessionId, "ENERGY_CONTEXT_RESTRICTED 请读取方案第 3.2.4 节的正文", restrictedContextComplete);
   await runTurn(linked.sessionId, "ENERGY_PREPARE_BOTH 请分别准备节水改造和雨水回收测算，再比较两者", energyPrepareComplete);
-  assert.deepEqual((await readToolEvents(linked.sessionId)).sort(), [...energyToolNames].sort());
-  for (const name of energyToolNames) {
-    const receipt = energyReceipts.get(`energy-prepare-${name}`);
+  const linkedEvents = await readToolEvents(linked.sessionId, 4);
+  assert.deepEqual(linkedEvents.toolNames.sort(), [...energyToolNames, ...energyToolNames].sort());
+  for (const id of energyToolNames.flatMap(name => [`energy-prepare-${name}`, `energy-prepare-${name}-repeat`])) {
+    const receipt = energyReceipts.get(id);
     assert.equal(receipt?.status, "awaiting_confirmation");
     assert.equal(receipt?.taskId, energyTaskId);
     assert.equal(receipt?.result, undefined);
@@ -369,36 +810,85 @@ try {
   const draft = await request<EnergySnapshot>("/api/energy" + bindingQuery);
   assert.equal(draft.waterSaving?.status, "choose");
   assert.equal(draft.rainwater?.status, "choose");
+  for (const [name, operationId] of [[toolName, draft.waterSaving!.id], [rainwaterToolName, draft.rainwater!.id]]) {
+    assert.equal(energyReceipts.get(`energy-prepare-${name}`)?.operationId, operationId);
+    assert.equal(energyReceipts.get(`energy-prepare-${name}-repeat`)?.operationId, operationId);
+  }
+  assertWorkbenchCard(linkedEvents.cards, "water-saving", energyTaskId, draft.waterSaving!.id);
+  assert.equal(assertWorkbenchCard(linkedEvents.cards, "rainwater", energyTaskId, draft.rainwater!.id).taskTitle,
+    catalogBefore.tasks.find(task => task.id === energyTaskId)?.title);
+  const linkedCards = (await request<SessionState>(`/api/sessions/${linked.sessionId}`)).energyWorkbenchCards;
+  assert.equal(linkedEvents.cards.length, 2, "Same-turn duplicate calls must not publish duplicate cards");
+  assert.deepEqual(linkedCards, linkedEvents.cards.slice(-1), "The session must restore just the last card from a multi-tool request");
+  await runTurn(linked.sessionId, "ENERGY_REJECT_FOREIGN_TASK_prepare 尝试打开另一任务的雨水回用参数卡", rejectedPrepareComplete);
+  assert.deepEqual((await request<SessionState>(`/api/sessions/${linked.sessionId}`)).energyWorkbenchCards, linkedCards);
   const untouched = await request<EnergySnapshot>(`/api/energy?task=${otherTask.taskId}`);
   assert.equal(untouched.waterSaving, undefined);
   assert.equal(untouched.rainwater, undefined);
 
+  const reopenedRainId = await openNaturalCard(linked.sessionId, "reopenRain", energyTaskId, draft.rainwater!.id);
+  const taskRain = "/api/energy/rainwater" + bindingQuery;
+  const oldRainReview = await request<{ code: string }>(taskRain, {
+    op: "review", id: draft.rainwater!.id, rainwaterRevision: draft.rainwater!.revision, useDefaults: true,
+  }, 409);
+  assert.equal(oldRainReview.code, "ENERGY_RAINWATER_REVISION", "An old form cannot submit to the replacement operation");
+  await runTurn(linked.sessionId, pendingWaterQuestion, pendingWaterComplete);
+  const pendingWater = energyReceipts.get(`energy-read_result-${toolName}-pending`);
+  assert.equal(pendingWater?.status, "pending_confirmation");
+  assert.equal(pendingWater?.operationId, draft.waterSaving!.id);
+  const afterPendingRead = (await request<SessionState>(`/api/sessions/${linked.sessionId}`)).energyWorkbenchCards;
+  assert.equal(afterPendingRead?.length, 1);
+  assertWorkbenchCard(afterPendingRead, "rainwater", energyTaskId, reopenedRainId);
+
+  const switchedWaterId = await openNaturalCard(linked.sessionId, "switchWater", energyTaskId, draft.waterSaving!.id);
   const taskWater = "/api/energy/water-saving" + bindingQuery;
+  const switchedWater = (await request<EnergySnapshot>("/api/energy" + bindingQuery)).waterSaving;
+  assert.equal(switchedWater?.id, switchedWaterId);
   const waterParameters = {
-    id: draft.waterSaving!.id, waterSavingRevision: draft.waterSaving!.revision,
+    id: switchedWaterId, waterSavingRevision: switchedWater!.revision,
   };
   const waterReview = await request<EnergySnapshot>(taskWater, { ...waterParameters, op: "review" });
   const waterDone = await request<EnergySnapshot>(taskWater, { ...waterParameters, op: "confirm", waterSavingRevision: waterReview.waterSaving!.revision });
   assert.equal(waterDone.waterSaving?.result?.investment, 3202.5);
 
-  const taskRain = "/api/energy/rainwater" + bindingQuery;
+  const switchedRainId = await openNaturalCard(linked.sessionId, "switchRain", energyTaskId, reopenedRainId);
+  const switchedRain = (await request<EnergySnapshot>("/api/energy" + bindingQuery)).rainwater;
+  assert.equal(switchedRain?.id, switchedRainId);
   const rainParameters = {
-    id: draft.rainwater!.id, rainwaterRevision: draft.rainwater!.revision,
+    id: switchedRainId, rainwaterRevision: switchedRain!.revision,
   };
   const rainPremature = await request<{ code: string }>(taskRain, { ...rainParameters, op: "confirm" }, 400);
   assert.equal(rainPremature.code, "ENERGY_RAINWATER_CONFIRM");
   const rainReview = await request<EnergySnapshot>(taskRain, { ...rainParameters, op: "review", useDefaults: true });
+  assert.equal(rainReview.rainwater?.status, "review");
+  assert.equal(rainReview.rainwater?.result, undefined);
   const rainDone = await request<EnergySnapshot>(taskRain, { ...rainParameters, op: "confirm", rainwaterRevision: rainReview.rainwater!.revision });
+  assert.equal(rainDone.rainwater?.status, "done");
   assert.equal(rainDone.rainwater?.result?.investment, 53344);
 
+  const latestLinkedRainId = await openNaturalCard(linked.sessionId, "restartRain", energyTaskId, switchedRainId);
   await runTurn(linked.sessionId, "ENERGY_READ_BOTH 请读取已确认的两项节水测算结果", energyReadComplete);
-  for (const [name, investment] of [[toolName, 3202.5], ["RainwaterReuse", 53344]] as const) {
+  for (const [name, investment] of [[toolName, 3202.5], [rainwaterToolName, 53344]] as const) {
     const receipt = energyReceipts.get(`energy-read_result-${name}`);
     assert.equal(receipt?.status, "completed");
     assert.equal(receipt?.taskId, energyTaskId);
     assert.equal(receipt?.result?.investment, investment);
+    if (name === rainwaterToolName) {
+      assert.equal(receipt?.operationId, switchedRainId, "The result belongs to the confirmed operation");
+      assert.equal(receipt?.pendingOperationId, latestLinkedRainId, "The latest operation is still waiting for confirmation");
+    }
   }
-  console.log("PASS energy uses the standard session and event stream, opens both tools in the selected project, and reads the confirmed results.");
+  const latestLinked = await request<SessionState>(`/api/sessions/${linked.sessionId}`);
+  assert.equal(latestLinked.energyWorkbenchCards?.length, 1);
+  assertWorkbenchCard(latestLinked.energyWorkbenchCards, "rainwater", energyTaskId, latestLinkedRainId);
+  const allLinkedEvents = await readToolEvents(linked.sessionId, 11);
+  assert.deepEqual(allLinkedEvents.cards.slice(2).map(card => [card.tool, card.taskId, card.operationId]), [
+    ["rainwater", energyTaskId, reopenedRainId], ["water-saving", energyTaskId, switchedWaterId],
+    ["rainwater", energyTaskId, switchedRainId], ["rainwater", energyTaskId, latestLinkedRainId],
+  ], "Each natural open must publish a new card; reading confirmed results must leave it in place");
+  assert.equal((await request<EnergySnapshot>("/api/energy" + bindingQuery)).rainwater?.status, "choose");
+  assert.deepEqual(await request("/api/energy/tasks"), catalogBefore, "Natural switches must stay in the selected project");
+  console.log("PASS natural turns reopen and switch parameter cards in place, retain the latest receipt, and read confirmed results.");
 
   await runTurn(linked.sessionId, "ENERGY_REPORT_TOOL_inspect 查看本项目第 1.1 节的报告填写项", reportTurns.inspect.marker);
   const inspected = reportReceipts.get("inspect");
@@ -411,7 +901,7 @@ try {
   assert.equal(report?.taskId, energyTaskId);
   assert.match(report?.reportId ?? "", /^[0-9a-f-]{36}$/u);
   assert(report?.downloadUrl, "The tool must return a report download URL");
-  assert(report.downloadUrl.startsWith("/api/energy/"));
+  assert(report.downloadUrl.startsWith("/api/energy/database/projects/report-output?"));
   const download = new URL(report.downloadUrl, origin);
   assert.equal(download.searchParams.get("task"), energyTaskId);
   assert.equal(download.searchParams.get("id"), report.reportId);
@@ -424,6 +914,15 @@ try {
   const text = strFromU8(xml);
   assert(text.includes(boundProjectName), "Word must contain the selected task's existing survey project name");
   assert(text.includes(reportProjectAddress), "Word must contain the survey address entered through the agent tool");
+  const archived = await request<{ items: { id: string; name: string }[] }>("/api/energy/database/projects" + bindingQuery);
+  assert(archived.items.some(item => item.id === report.projectDocumentId && item.name.includes(boundProjectName)));
+  const reportSearch = await request<{ results: { documentId: string }[] }>("/api/energy/database/projects/search" +
+    bindingQuery + `&q=${encodeURIComponent(reportProjectAddress)}`);
+  assert(reportSearch.results.some(item => item.documentId === report.projectDocumentId));
+  for (const collection of ["projects", "products", "baseline"]) {
+    await runTurn(linked.sessionId, `ENERGY_DATABASE_TEST_${collection} 查询合同能源数据库。`,
+      `ENERGY_DATABASE_${collection.toUpperCase()}_READ`);
+  }
   download.searchParams.set("task", foreignTaskId);
   const denied = await fetch(download, { headers: downloadHeaders, signal: AbortSignal.timeout(30_000) });
   assert([403, 404].includes(denied.status), "A different task must not resolve the report ID");
@@ -438,10 +937,326 @@ try {
   assert.equal(saveDraft.code, "ENERGY_ADMIN_REQUIRED");
   console.log("PASS an ordinary account inspects and fills the report with the agent, downloads the task's Word, and cannot access another task's report or the administrator draft.");
 
+  const workflowRoute = `/api/energy/workflow${bindingQuery}`;
+  await request(workflowRoute, undefined, 410);
+  await request(workflowRoute, { revision: afterReport.state.revision, reviewer: "仅使用旧接口" }, 410);
+  await runTurn(linked.sessionId, "ENERGY_REVIEW_TOOL_inspect_missing 查一下当前任务的调研核验缺项", surveyReviewTurns.inspect_missing.marker);
+  const initialReview = surveyReviewReceipts.get("inspect_missing");
+  assert(initialReview && "fields" in initialReview);
+  assert.equal(initialReview.fields.find(field => field.id === "buildingArea")?.issue, "missing");
+
+  const surveyRoute = `/api/energy/survey-save${bindingQuery}`;
+  const reviewValues = { projectName: boundProjectName, facilityUse: "办公", buildingArea: "1200",
+    baselineYear: "2025", electricityKwh: "160000", waterM3: "3000" };
+  const reviewReady = await request<EnergySnapshot>(surveyRoute, { revision: afterReport.state.revision, values: reviewValues });
+  const replyRoute = `/api/sessions/${linked.sessionId}/respond`;
+  const confirmCard = await waitForSurveyReview(linked.sessionId, "ENERGY_REVIEW_TOOL_verify 发起调研数据签认");
+  assert.equal(confirmCard.workflow.revision, reviewReady.state.revision);
+  assert.equal(confirmCard.workflow.status, "ready");
+  assert.equal(confirmCard.workflow.fields.find(field => field.id === "buildingArea")?.value, "1200");
+  assert.equal(confirmCard.workflow.fields.find(field => field.id === "waterM3")?.value, "3000");
+  const reviewBeforeReply = await request<EnergySnapshot>("/api/energy" + bindingQuery);
+  assert.equal(reviewBeforeReply.state.revision, reviewReady.state.revision, "Opening a review card must not sign off the survey");
+  await request(replyRoute, { id: confirmCard.id, answers: { reviewer: "格式错误" } }, 400);
+  const stillPending = await request<SessionState>(`/api/sessions/${linked.sessionId}`);
+  assert.equal(stillPending.pending?.id, confirmCard.id, "An invalid reply must leave the same review pending");
+  const reviewer = "复核工程师";
+  await request(replyRoute, { id: confirmCard.id, answers: { energySurveyReviewer: reviewer } });
+  await waitForTurn(linked.sessionId, surveyReviewTurns.verify.marker);
+  const verified = surveyReviewReceipts.get("verify");
+  assert(verified && "revision" in verified);
+  assert.equal(verified.review?.reviewer, reviewer);
+  assert.equal(verified.revision, reviewReady.state.revision + 1);
+
+  const changed = await request<EnergySnapshot>(surveyRoute, {
+    revision: verified.revision, values: { ...reviewValues, buildingArea: "1350" },
+  });
+  const cancelCard = await waitForSurveyReview(linked.sessionId, "ENERGY_REVIEW_TOOL_cancel 发起更新数据签认但取消");
+  assert.equal(cancelCard.workflow.status, "stale");
+  assert.equal(cancelCard.workflow.revision, changed.state.revision);
+  await request(replyRoute, { id: cancelCard.id, answers: null });
+  await waitForTurn(linked.sessionId, surveyReviewTurns.cancel.marker);
+  const afterCancel = await request<EnergySnapshot>("/api/energy" + bindingQuery);
+  assert.equal(afterCancel.state.revision, changed.state.revision, "Cancelling a card must not create a signature");
+
+  const staleCard = await waitForSurveyReview(linked.sessionId, "ENERGY_REVIEW_TOOL_stale 发起签认后更新调研数据");
+  assert.equal(staleCard.workflow.revision, afterCancel.state.revision);
+  const newerSurvey = await request<EnergySnapshot>(surveyRoute, {
+    revision: staleCard.workflow.revision, values: { ...reviewValues, buildingArea: "1480" },
+  });
+  await request(replyRoute, { id: staleCard.id, answers: { energySurveyReviewer: "本次签认不应写入" } });
+  await waitForTurn(linked.sessionId, surveyReviewTurns.stale.marker);
+  await runTurn(linked.sessionId, "ENERGY_REVIEW_TOOL_inspect_stale 查看是否仍需签认最新调研版本", surveyReviewTurns.inspect_stale.marker);
+  const finalReview = surveyReviewReceipts.get("inspect_stale");
+  assert(finalReview && "revision" in finalReview);
+  assert.equal(finalReview.revision, newerSurvey.state.revision);
+  assert.equal(finalReview.fields.find(field => field.id === "buildingArea")?.value, "1480");
+  assert.deepEqual(finalReview.review, verified.review, "Neither cancellation nor a stale card may replace the prior valid signature");
+  console.log("PASS the same energy chat checks survey facts, waits for a valid human review response, and rejects cancelled and stale signatures.");
+
+  const delegatedQuery = `?task=${foreignTaskId}`;
+  const delegated = await request<{ sessionId: string }>("/api/energy/agent" + delegatedQuery, { model: "fixture", mode: "full" });
+  await runTurn(delegated.sessionId, "ENERGY_DELEGATE_WATER_PREPARE 请委派子智能体打开节水卡片", delegatedPrepareComplete("WATER"));
+  await runTurn(delegated.sessionId, "ENERGY_DELEGATE_RAIN_PREPARE 请委派子智能体打开雨水回用卡片", delegatedPrepareComplete("RAIN"));
+  const delegatedDraft = await request<EnergySnapshot>("/api/energy" + delegatedQuery);
+  assert.equal(delegatedDraft.waterSaving?.status, "choose");
+  assert.equal(delegatedDraft.rainwater?.status, "choose");
+  const delegatedEvents = await readToolEvents(delegated.sessionId, 0, 2);
+  assert.deepEqual(delegatedEvents.toolNames, [], "The parent did not directly call either energy tool");
+  assertWorkbenchCard(delegatedEvents.cards, "water-saving", foreignTaskId, delegatedDraft.waterSaving!.id);
+  assertWorkbenchCard(delegatedEvents.cards, "rainwater", foreignTaskId, delegatedDraft.rainwater!.id);
+  console.log("PASS a foreground child agent prepares native water-saving and rainwater cards in the owning chat.");
+
+  for (const [provider, place] of Object.entries(precipitationScenarios)) {
+    const beforeConsent = await rainfallFixture.requests();
+    const locality = `广东省${place.city}`;
+    const marker = `${precipitationMarker}_${provider}`;
+    const streetAddress = "测试大道99号";
+    const rainfallTask = await request<{ taskId: string }>("/api/energy/tasks", {});
+    const rainfallQuery = `?task=${encodeURIComponent(rainfallTask.taskId)}`;
+    const rainfallAgent = await request<{ sessionId: string }>("/api/energy/agent" + rainfallQuery, { model: "fixture" });
+    const precipitationRoute = `/api/sessions/${rainfallAgent.sessionId}`;
+    const rainfallRoute = `/api/energy/database/rainfall${rainfallQuery}`;
+    const holdingsRoute = `${rainfallRoute}&q=${encodeURIComponent(locality)}`;
+    const dataOfferRoute = "/api/energy/database/rainfall/acquisition" + rainfallQuery;
+    const submitPrecipitation = async (choice: "decline" | "approve" | "reuse") => {
+      const file = await request<{ path: string }>("/api/files/upload", { workspace, name: `项目地点-${provider}-${choice}.txt`,
+        base64: Buffer.from(`项目地址：${locality}${streetAddress}`).toString("base64") }, 201);
+      await request(precipitationRoute + "/messages", {
+        text: `${marker}_${choice} 核对当前项目降水数据`, energySurveyFiles: [file.path],
+      }, 202);
+    };
+    await submitPrecipitation("decline");
+    const decline = await waitForRainfallQuestion(rainfallAgent.sessionId, locality, streetAddress);
+    assert(!precipitationTurns.has(`${provider}_decline`), "The upload asks for consent before starting the agent conversation");
+    assert.deepEqual(await rainfallFixture.requests(), beforeConsent);
+    const pendingOffer = await request<{ offer: { locality: string; token: string } }>(dataOfferRoute);
+    assert.equal(pendingOffer.offer.locality, locality);
+    assert.deepEqual(await rainfallFixture.requests(), beforeConsent, "Checking an offer does not contact the data providers");
+    await request(precipitationRoute + "/respond", { id: decline.id, answers: { [decline.question]: "暂不下载" } });
+    await waitForTurn(rainfallAgent.sessionId, `${marker}_decline_COMPLETE`);
+    assert.deepEqual(await rainfallFixture.requests(), beforeConsent, "Declining never triggers a lookup or download");
+    assert.deepEqual((await request<{ items: unknown[] }>(holdingsRoute)).items, []);
+
+    await submitPrecipitation("approve");
+    const approve = await waitForRainfallQuestion(rainfallAgent.sessionId, locality, streetAddress);
+    assert(!precipitationTurns.has(`${provider}_approve`));
+    assert.deepEqual(await rainfallFixture.requests(), beforeConsent);
+    await request(precipitationRoute + "/respond", { id: approve.id, answers: { [approve.question]: "搜索并下载" } });
+    await waitForTurn(rainfallAgent.sessionId, `${marker}_approve_COMPLETE`);
+    const afterConsent = await rainfallFixture.requests();
+    const providerRequests = afterConsent.slice(beforeConsent.length).map(url => new URL(url));
+    assert.deepEqual(providerRequests.slice(0, 3).map(url => url.hostname),
+      ["www.wikidata.org", "www.wikidata.org", "power.larc.nasa.gov"]);
+    assert(!providerRequests.some(url => decodeURIComponent(url.href).includes(streetAddress)));
+    const stored = (await request<{ items: { id: string; city: string; completeYears: number[]; label: string; sourceUrl?: string }[] }>(holdingsRoute)).items;
+    assert.equal(stored.length, 1);
+    const [dataset] = stored;
+    assert(dataset);
+    assert.equal(dataset.city, locality);
+    assert.equal(dataset.completeYears.length, 10);
+    if (provider === "fallback") {
+      const archiveRequests = providerRequests.slice(3);
+      assert(archiveRequests.every(url => url.hostname === "api.mirror-earth.com"));
+      assert.deepEqual(archiveRequests.map(url => Number(url.searchParams.get("start_date")?.slice(0, 4))).sort(), dataset.completeYears);
+      assert.match(dataset.label, /镜像地球 ERA5/u);
+      assert.equal(dataset.sourceUrl, "https://mirror-earth.com/docs/open/get-started/4-history-api");
+    } else {
+      assert.equal(providerRequests.length, 3, "NASA success does not use the configured backup");
+      assert.match(dataset.label, /NASA POWER/u);
+      assert.match(dataset.sourceUrl ?? "", /^https:\/\/power\.larc\.nasa\.gov\//u);
+    }
+    const detail = await request<{ days: { date: string; mm: number }[] }>(`${rainfallRoute}&id=${encodeURIComponent(dataset.id)}&limit=1`);
+    assert.deepEqual(detail.days, [{ date: `${dataset.completeYears[0]}-01-01`, mm: place.dailyRainfall }]);
+    const rainfallSession = await request<SessionState>(precipitationRoute);
+    assert(rainfallSession.recentNotices?.some(notice => notice.message?.includes(`已从降水数据库加载「${locality}」`)));
+    assert(!JSON.stringify(rainfallSession).includes(mirrorEarthKey));
+    assert.deepEqual(await request(dataOfferRoute), { offer: null });
+
+    await submitPrecipitation("reuse");
+    await waitForTurn(rainfallAgent.sessionId, `${marker}_reuse_COMPLETE`);
+    assert.deepEqual(await rainfallFixture.requests(), afterConsent, "A subsequent upload reuses stored rainfall without a download");
+  }
+  const rainfallFile = (await readdir(path.join(home, "energy-proposals"), { withFileTypes: true, recursive: true }))
+    .find(entry => entry.isFile() && entry.name === "rainfall.json");
+  assert(rainfallFile, "The workspace has a persisted rainfall database");
+  const rainfallContents = await readFile(path.join(rainfallFile.parentPath, rainfallFile.name), "utf8");
+  assert.match(rainfallContents, /镜像地球 ERA5/u);
+  assert(!rainfallContents.includes(mirrorEarthKey), "The provider key must not be stored in the rainfall database");
+  console.log("PASS native survey upload obtains consent, stores NASA or domestic backup rainfall, and reuses it without another download.");
+
+  const { taskId: lightingTaskId } = await request<{ taskId: string }>("/api/energy/tasks", {});
+  const lightingQuery = `?task=${lightingTaskId}`;
+  const lightingBinding = `/api/energy/agent${lightingQuery}`;
+  const { sessionId: lightingSessionId } = await request<{ sessionId: string }>(lightingBinding, { model: "fixture" });
+  await runTurn(lightingSessionId, "ENERGY_LIGHTING_prepare 请打开照明系统优化参数卡", lightingComplete("prepare"));
+  const lightingReceipt = energyReceipts.get("energy-lighting-prepare");
+  assert.equal(lightingReceipt?.status, "awaiting_confirmation");
+  assert.equal(lightingReceipt?.taskId, lightingTaskId);
+  const lightingStart = (await request<EnergySnapshot>(`/api/energy${lightingQuery}`)).lightingOptimization;
+  assert(lightingStart);
+  assert.equal(lightingStart.status, "choose");
+  assert.equal(lightingStart.id, lightingReceipt?.operationId);
+  assert.equal(lightingStart.result, undefined);
+  const lightingEvents = await readToolEvents(lightingSessionId, 1);
+  assert.deepEqual(lightingEvents.toolNames, [lightingToolName]);
+  assertWorkbenchCard(lightingEvents.cards, "lighting-optimization", lightingTaskId, lightingStart.id);
+  await runTurn(lightingSessionId, "ENERGY_LIGHTING_pending 请读取照明结果", lightingComplete("pending"));
+  const lightingPending = energyReceipts.get("energy-lighting-pending");
+  assert(lightingPending);
+  assert.equal(lightingPending.status, "pending_confirmation");
+  assert.equal(lightingPending.operationId, lightingStart.id);
+  assert.equal(lightingPending.result, undefined);
+
+  const lightingEndpoint = `/api/energy/lighting-optimization${lightingQuery}`;
+  const lightingRequest = { id: lightingStart.id, lightingOptimizationRevision: lightingStart.revision };
+  await request(lightingEndpoint, { ...lightingRequest, op: "confirm" }, 400);
+  const lightingInputs = {
+    baselineKwh: 400, electricityPrice: 0.8, targetKwh: 60,
+    groups: [
+      { id: "corridor", name: "走廊", count: 5, beforeW: 40, candidates: [
+        { id: "efficient", name: "高效灯", afterW: 20, unitCost: 20, maxUnits: 2 },
+        { id: "standard", name: "普通灯", afterW: 30, unitCost: 10 },
+      ] },
+      { id: "office", name: "办公室", count: 5, beforeW: 40, candidates: [
+        { id: "office-led", name: "办公灯", afterW: 30, unitCost: 50 },
+      ] },
+    ],
+  };
+  const lightingReview = (await request<EnergySnapshot>(lightingEndpoint, {
+    ...lightingRequest, op: "review", inputs: lightingInputs,
+  })).lightingOptimization;
+  assert(lightingReview);
+  assert.equal(lightingReview.status, "review");
+  assert.equal(lightingReview.result, undefined);
+  const lightingDone = (await request<EnergySnapshot>(lightingEndpoint, {
+    id: lightingReview.id, lightingOptimizationRevision: lightingReview.revision, op: "confirm",
+  })).lightingOptimization;
+  assert(lightingDone);
+  assert.equal(lightingDone.status, "done");
+  const lightingResult = lightingDone.result;
+  assert(lightingResult);
+  assert.equal(lightingResult.status, "optimal");
+  assert.equal(lightingResult.investment, 199.72);
+  assert.equal(lightingResult.equivalentHours, 1000);
+  assert.equal(lightingResult.annualSavingKwh, 60);
+  assert.equal(lightingResult.annualSavingCost, 48);
+  assert.ok(Math.abs(lightingResult.beforeKw - 0.4) < 1e-8);
+  assert.ok(Math.abs(lightingResult.afterKw - 0.34) < 1e-8);
+  assert.deepEqual(lightingResult.rows.map(row => [row.groupId, row.id, row.quantity]), [
+    ["corridor", "efficient", 2], ["corridor", "standard", 2],
+  ]);
+  await runTurn(lightingSessionId, "ENERGY_LIGHTING_result 请读取已确认的照明系统优化结果", lightingComplete("result"));
+  const lightingRead = energyReceipts.get("energy-lighting-result");
+  assert(lightingRead);
+  assert.equal(lightingRead.status, "completed");
+  assert.equal(lightingRead.taskId, lightingTaskId);
+  assert.equal(lightingRead.operationId, lightingStart.id);
+  assert.deepEqual(lightingRead.result, lightingResult);
+  await runTurn(lightingSessionId, "ENERGY_LIGHTING_foreign 读取其他任务的照明结果", lightingComplete("foreign"));
+  assert.equal((await request<EnergySnapshot>(`/api/energy?task=${foreignTaskId}`)).lightingOptimization, undefined);
+  console.log("PASS the agent prepares a native lighting card, waits for confirmation, and reads the scope-bound minimum-investment combination.");
+
+  const { taskId: monitoringTaskId } = await request<{ taskId: string }>("/api/energy/tasks", {});
+  const monitoringQuery = `?task=${monitoringTaskId}`;
+  const monitoringBinding = `/api/energy/agent${monitoringQuery}`;
+  const { sessionId: monitoringSessionId } = await request<{ sessionId: string }>(monitoringBinding, { model: "fixture" });
+  await runTurn(monitoringSessionId, "ENERGY_MONITORING_prepare 请打开能源监测平台系统参数卡", monitoringComplete("prepare"));
+  const monitoringReceipt = energyReceipts.get("energy-monitoring-prepare");
+  const monitoringStart = (await request<EnergySnapshot>(`/api/energy${monitoringQuery}`)).monitoringPlatform;
+  assert(monitoringStart);
+  assert.equal(monitoringStart.status, "choose");
+  assert.equal(monitoringStart.result, undefined);
+  assert.equal(monitoringReceipt?.status, "awaiting_confirmation");
+  assert.equal(monitoringReceipt?.taskId, monitoringTaskId);
+  assert.equal(monitoringReceipt?.operationId, monitoringStart.id);
+  const monitoringEvents = await readToolEvents(monitoringSessionId, 1);
+  assert.deepEqual(monitoringEvents.toolNames, [monitoringToolName]);
+  assertWorkbenchCard(monitoringEvents.cards, "monitoring-platform", monitoringTaskId, monitoringStart.id);
+
+  await runTurn(monitoringSessionId, "ENERGY_MONITORING_pending 请读取能源监测平台结果", monitoringComplete("pending"));
+  const monitoringPending = energyReceipts.get("energy-monitoring-pending");
+  assert.equal(monitoringPending?.status, "pending_confirmation");
+  assert.equal(monitoringPending?.result, undefined);
+  const monitoringEndpoint = `/api/energy/monitoring-platform${monitoringQuery}`;
+  const monitoringRequest = { id: monitoringStart.id, monitoringPlatformRevision: monitoringStart.revision };
+  await request(monitoringEndpoint, { ...monitoringRequest, op: "confirm" }, 400);
+  const monitoringInputs = {
+    meterRows: [
+      { id: "meter1", target: 12, installed: 8 }, { id: "meter2", target: 2, installed: 2 }, { id: "meter3" },
+      { id: "meter4", target: 4, installed: 5 }, { id: "meter5" }, { id: "meter6" },
+      { id: "meter7", target: "na", installed: "na" }, { id: "meter8" },
+    ],
+    existingMeters: { water: 9 },
+    connectedMeters: { electric: 6, water: 3 },
+    investment: { mode: "itemized", items: [
+      { id: "monitorSoftwareCount", quantity: 1, unitCost: 1200 }, { id: "monitorServerCount", quantity: 1, unitCost: 600 },
+      { id: "monitorGatewayCount", quantity: 2, unitCost: 100 }, { id: "monitorNewElectricMeters", quantity: 3, unitCost: 80 },
+      { id: "monitorNewWaterMeters", quantity: 0 }, { id: "monitorCable", quantity: 35.5, unitCost: 4 },
+    ] },
+  };
+  const monitoringReview = (await request<EnergySnapshot>(monitoringEndpoint, {
+    ...monitoringRequest, op: "review", inputs: monitoringInputs,
+  })).monitoringPlatform;
+  assert(monitoringReview);
+  assert.equal(monitoringReview.status, "review");
+  assert.equal(monitoringReview.result, undefined);
+  const monitoringDone = (await request<EnergySnapshot>(monitoringEndpoint, {
+    id: monitoringReview.id, monitoringPlatformRevision: monitoringReview.revision, op: "confirm",
+  })).monitoringPlatform;
+  assert.equal(monitoringDone?.status, "done");
+  const monitoringResult = monitoringDone?.result;
+  assert(monitoringResult);
+  const electricityMeter = monitoringResult.meterRows.find(row => row.id === "meter1");
+  assert(electricityMeter?.coveragePct != null && Math.abs(electricityMeter.coveragePct - 800 / 12) < 1e-8);
+  assert.equal(electricityMeter?.gap, 4);
+  const waterMeter = monitoringResult.meterRows.find(row => row.id === "meter4");
+  assert.equal(waterMeter?.coveragePct, 125);
+  assert.equal(waterMeter?.gap, 0);
+  assert.equal(monitoringResult.meterRows.find(row => row.id === "meter7")?.gap, null);
+  assert.equal(monitoringResult.existingMeters.electric, 10);
+  assert.equal(monitoringResult.existingMeters.water, 9);
+  assert.equal(monitoringResult.investment.total, 2382);
+  assert.equal(monitoringResult.investment.items.find(item => item.id === "monitorNewWaterMeters")?.subtotal, 0);
+  await runTurn(monitoringSessionId, "ENERGY_MONITORING_result 请读取已确认的能源监测平台结果", monitoringComplete("result"));
+  const monitoringRead = energyReceipts.get("energy-monitoring-result");
+  assert.equal(monitoringRead?.status, "completed");
+  assert.equal(monitoringRead?.taskId, monitoringTaskId);
+  assert.deepEqual(monitoringRead?.result, monitoringResult);
+  await runTurn(monitoringSessionId, "ENERGY_MONITORING_foreign 读取其他任务的能源监测平台结果", monitoringComplete("foreign"));
+  assert.equal((await request<EnergySnapshot>(`/api/energy?task=${foreignTaskId}`)).monitoringPlatform, undefined);
+  console.log("PASS the agent prepares a monitoring platform card and reads scope-bound metering gaps and investment after confirmation.");
+
   await closeGateway();
   await startGateway();
   assert.equal((await request<{ sessionId: string }>(bindingRoute)).sessionId, linked.sessionId);
-  await runTurn(linked.sessionId, "ENERGY_REJECT_FOREIGN_TASK 尝试读取另一任务的雨水结果", rejectedComplete);
+  assertWorkbenchCard((await request<SessionState>(`/api/sessions/${sessionId}`)).energyWorkbenchCards,
+    "water-saving", handoff!.taskId, waterSaving!.id);
+  for (const { sessionId, taskId, operationId } of standaloneRainCards) {
+    assertWorkbenchCard((await request<SessionState>(`/api/sessions/${sessionId}`)).energyWorkbenchCards, "rainwater", taskId, operationId);
+    assert.equal((await request<EnergySnapshot>(`/api/energy?task=${taskId}`)).rainwater?.status, "choose");
+  }
+  const restoredLinkedCards = (await request<SessionState>(`/api/sessions/${linked.sessionId}`)).energyWorkbenchCards;
+  assert.equal(restoredLinkedCards?.length, 1);
+  assertWorkbenchCard(restoredLinkedCards, "rainwater", energyTaskId, latestLinkedRainId);
+  const restoredDelegatedCards = (await request<SessionState>(`/api/sessions/${delegated.sessionId}`)).energyWorkbenchCards;
+  assert.equal(restoredDelegatedCards?.length, 1);
+  assertWorkbenchCard(restoredDelegatedCards, "rainwater", foreignTaskId, delegatedDraft.rainwater!.id);
+  await runTurn(linked.sessionId, "ENERGY_REJECT_FOREIGN_TASK_read_result 尝试读取另一任务的雨水结果", rejectedComplete);
+  await runTurn(linked.sessionId, "ENERGY_READ_BOTH_RESTORED 请再读取已确认的两项节水测算结果", energyReadComplete);
+  assert.equal(energyReceipts.get(`energy-read_result-${toolName}-restored`)?.result?.investment, 3202.5);
+  assert.equal(energyReceipts.get(`energy-read_result-${rainwaterToolName}-restored`)?.result?.investment, 53344);
+  assert.deepEqual((await request<SessionState>(`/api/sessions/${linked.sessionId}`)).energyWorkbenchCards, restoredLinkedCards);
+  assert.equal((await request<{ sessionId: string }>(lightingBinding)).sessionId, lightingSessionId);
+  assertWorkbenchCard((await request<SessionState>(`/api/sessions/${lightingSessionId}`)).energyWorkbenchCards,
+    "lighting-optimization", lightingTaskId, lightingStart.id);
+  await runTurn(lightingSessionId, "ENERGY_LIGHTING_restored 重启后读取已确认的照明系统优化结果", lightingComplete("restored"));
+  assert.deepEqual(energyReceipts.get("energy-lighting-restored")?.result, lightingResult);
+  assert.equal((await request<{ sessionId: string }>(monitoringBinding)).sessionId, monitoringSessionId);
+  assertWorkbenchCard((await request<SessionState>(`/api/sessions/${monitoringSessionId}`)).energyWorkbenchCards,
+    "monitoring-platform", monitoringTaskId, monitoringStart.id);
+  await runTurn(monitoringSessionId, "ENERGY_MONITORING_restored 重启后读取已确认的能源监测平台结果", monitoringComplete("restored"));
+  assert.deepEqual(energyReceipts.get("energy-monitoring-restored")?.result, monitoringResult);
   console.log("PASS energy restores the standard task session after restart, keeps the editor's text private, and rejects a different task's results.");
 } finally {
   await closeGateway();

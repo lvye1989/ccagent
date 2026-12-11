@@ -11,7 +11,7 @@ export function enableEnergyReportComposeTool(): void {
 
 export const energyReportComposeTool: Tool = {
   name: "EnergyReportCompose",
-  description: "合同能源报告编排工具。用户希望按调研资料生成或更新合同能源报告时调用。inspect 读取最新报告模板的章节、待输入字段和当前值，可用 section 和 offset 缩小范围。按资料核对字段 ID 和单位，使用 set_fields 保存经确认的填写内容，再用 compose 生成可下载的 Word。已有公式在生成时联动计算，请勿将计算值写入待输入字段。资料缺失时向用户询问或保留待输入。该工具处理当前任务的报告成果。",
+  description: "合同能源报告编排工具。用户希望按调研资料生成或更新合同能源报告时调用。inspect 读取最新报告模板的章节、待输入字段和当前值，可用 section 和 offset 缩小范围。按资料核对字段 ID 和单位，使用 set_fields 保存经确认的填写内容，再用 compose 生成可下载的 Word。已有公式在生成时联动计算，请勿将计算值写入待输入字段。需要用户在不同方案或数据口径间选择时，可调用 AskUserQuestion 在当前对话提供选项。资料缺失时向用户询问或保留待输入。用户要求签认调研数据时，使用 EnergySurveyReview 发起核验卡片。",
   inputSchema: {
     type: "object",
     properties: {

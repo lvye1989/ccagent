@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { isRainwaterToolRequest } from "./office-chat-intent.js";
+import { projectRainfallLocality } from "./rainfall-locality.js";
 import { EnergyWorkbench } from "./workbench.js";
 
 const request = "请采用雨水回用测算工具";
@@ -14,6 +15,62 @@ async function fixture(run: (home: string) => Promise<void>) {
   try { await run(home); }
   finally { await rm(home, { recursive: true, force: true }); }
 }
+
+test("survey precipitation lookup extracts only an administrative locality", () => {
+  assert.equal(projectRainfallLocality("广东省佛山市南海区桂城街道XX大道88号"), "广东省佛山市南海区");
+  assert.equal(projectRainfallLocality("上海市浦东新区张江路100号"), "上海市浦东新区");
+  assert.equal(projectRainfallLocality("陕西省西安市市辖区某街道"), "陕西省西安市");
+  assert.equal(projectRainfallLocality("浙江省台州市路桥区"), "浙江省台州市路桥区");
+  assert.equal(projectRainfallLocality("佛山"), "佛山");
+  assert.equal(projectRainfallLocality("紫金小区"), undefined);
+  assert.equal(projectRainfallLocality("科技大道206号", "西安市政府合同能源管理项目"), "西安市");
+  assert.equal(projectRainfallLocality("运维办公大楼201室"), undefined);
+});
+
+test("survey import prepares a location-scoped offer and loads the approved daily rainfall series", async () => {
+  await fixture(async home => {
+    const workbench = new EnergyWorkbench(home, home, home);
+    assert.equal(await workbench.projectRainfallOffer(context.signal), null);
+    const address = "陕西省西安市碑林区长安北路18号";
+    const files = [{ name: "项目地址.txt", data: Buffer.from(`项目地址：${address}`).toString("base64") }];
+    await workbench.mutate("import", { revision: 0, files }, context);
+    const offer = await workbench.projectRainfallOffer(context.signal);
+    assert.equal(offer?.locality, "陕西省西安市碑林区", "municipal data does not count as an exact district series");
+    await assert.rejects(workbench.rainfall.read({ city: offer!.locality, exactLocation: true }), /未覆盖/u);
+    const dates = Array.from({ length: 366 }, (_, day) =>
+      new Date(Date.UTC(2024, 0, day + 1)).toISOString().slice(0, 10) + ",4");
+    let downloads = 0;
+    const download = async (locality: string) => {
+      downloads++;
+      assert.equal(locality, "陕西省西安市碑林区");
+      return { city: "西安市碑林区", aliases: [locality], location: "碑林区数据点", label: "测试降水",
+        sourceUrl: "https://example.test/daily", csv: ["date,mm", ...dates].join("\n") };
+    };
+    const loaded = await workbench.acquireProjectRainfall(offer!.token, context, download);
+    assert.equal(downloads, 1);
+    assert.match(loaded.datasetId ?? "", /^uploaded-/u);
+    assert.deepEqual(loaded.years, [2024]);
+    assert.equal(await workbench.projectRainfallOffer(context.signal), null);
+    assert.deepEqual((await workbench.rainfall.read({ city: offer!.locality, exactLocation: true })).years, [2024]);
+    const started = await workbench.mutate("rainwater", { op: "start", revision: (await workbench.view()).state.revision }, context);
+    assert.equal(started.rainwater?.inputs.city, offer!.locality);
+    assert.equal(started.rainwater?.inputs.mode, "simulated");
+    const reviewed = await workbench.mutate("rainwater", { op: "review", id: started.rainwater!.id,
+      rainwaterRevision: started.rainwater!.revision }, context);
+    const calculated = await workbench.mutate("rainwater", { op: "confirm", id: reviewed.rainwater!.id,
+      rainwaterRevision: reviewed.rainwater!.revision }, context);
+    assert.equal(calculated.rainwater?.result?.rainfall?.datasetId, loaded.datasetId);
+    const reopened = new EnergyWorkbench(home, home, home);
+    assert.equal((await reopened.acquireProjectRainfall(offer!.token, context, download)).datasetId, loaded.datasetId);
+    assert.equal(downloads, 1, "An available series is not downloaded again");
+
+    const revision = (await reopened.view()).state.revision;
+    await reopened.mutate("survey-save", { revision, values: { projectAddress: "陕西省西安市" } }, context);
+    assert.equal(await reopened.projectRainfallOffer(context.signal), null, "the bundled city is already available");
+    await assert.rejects(reopened.acquireProjectRainfall(offer!.token, context, download), { code: "ENERGY_RAINFALL_LOCATION_CHANGED" });
+    assert.equal(downloads, 1);
+  });
+});
 
 test("only an explicit tool request enters the energy rainwater flow", () => {
   assert.equal(isRainwaterToolRequest(request), true);
@@ -114,5 +171,37 @@ test("review distinguishes the one-third default, actual connected area, cancell
     assert.equal(calculated.rainwater?.inputs.connectedRoofM2, 450);
     assert.equal(calculated.rainwater?.result?.annualReuseM3, 9);
     assert.equal(calculated.rainwater?.result?.investment, 3334);
+  });
+});
+
+test("rainwater simulation uses the workspace database and records the selected dataset", async () => {
+  await fixture(async home => {
+    const workspace = path.join(home, "weather");
+    const uploader = new EnergyWorkbench(home, workspace, "");
+    const workbench = new EnergyWorkbench(home, workspace, "", "e46dfa47-b328-442b-8c54-99258f776151");
+    const csv = ["日期,日降水量(mm)", ...Array.from({ length: 365 }, (_, index) => {
+      const date = new Date(Date.UTC(2026, 0, index + 1)).toISOString().slice(0, 10);
+      return `${date},${index === 0 ? 20 : 0}`;
+    })].join("\n");
+    const { item } = await uploader.rainfall.upload({
+      city: "测试地点市", location: "项目附近站点", label: "站点实际记录", csv,
+    }, context);
+
+    const start = (await workbench.mutate("chat", { revision: 0, message: request }, context)).rainwater!;
+    const reviewed = (await workbench.mutate("rainwater", {
+      op: "review", id: start.id, rainwaterRevision: start.revision,
+      inputs: { mode: "simulated", city: "测试地点市", baselineM3: 100, targetRatePct: 5,
+        roofProjectedM2: 900, connectedRoofM2: 450, runoffCoefficient: 1, firstFlushM3: 0,
+        tankM3: 10, dailyDemandM3: 10, unitCost: 3334, maxUnits: 12 },
+    }, context)).rainwater!;
+    const done = await workbench.mutate("rainwater", {
+      op: "confirm", id: reviewed.id, rainwaterRevision: reviewed.revision,
+    }, context);
+    assert.deepEqual(done.rainwater?.result?.rainfall, {
+      label: "站点实际记录", location: "项目附近站点", years: [2026], datasetId: item.id,
+    });
+    assert.equal(done.rainwater?.result?.annualReuseM3, 9);
+    const other = new EnergyWorkbench(home, path.join(home, "other-workspace"), "");
+    assert.deepEqual((await other.rainfall.query({ query: "测试地点市" })).items, []);
   });
 });

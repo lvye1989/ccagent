@@ -12,7 +12,7 @@ import { EnergyWorkbench } from "./workbench.js";
 
 const attachments = { name: "办公楼雨水回用调研.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" };
 const temporary = { name: "未归档的现场调研.txt", mimeType: "text/plain", text: "照明改造投资：36000 元" };
-const title = "项目知识库流程验证办公楼";
+const title = "项目库流程验证办公楼";
 const tableNumber = "表 3-2";
 const archiveOnlyFact = "已核验的雨水计量台账由运维组按月归档。";
 const selectedParagraphs = new Map([["p92", "p117"], ["p166", "p170"], ["p182", "p217"], ["p272", "p275"]]);
@@ -67,7 +67,7 @@ function reportModel(options: { archived: boolean; afterCleanup?: boolean; rejec
       assert(![...paragraphs, ...reference].some(paragraph => paragraph.text.includes(archiveOnlyFact)));
     }
     if (chapter.id !== "p182") return { paragraphs: [{ id: target.id, text: `已核对项目信息。${target.text}` }], missing: [] };
-    assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 30);
+    assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 42);
     assert(target.text.includes("{{field:rainSavedWater}}"));
     const source = archive.find(item => item.locator === tableNumber && item.name === attachments.name && item.text.includes("rainEffectiveReuseM3"));
     if (!options.archived) {
@@ -117,8 +117,8 @@ test("office upload opt-in connects durable archives to report citations and the
     }],
   }, context);
   assert.equal(imported.state.values.projectName, title);
-  assert.equal(imported.calculations.rainWaterValue?.value, 120);
-  assert.match(imported.state.messages.at(-1)?.text ?? "", /办公楼雨水回用调研\.docx已加入项目知识库/u);
+  assert.equal(imported.calculations.rainWaterValue?.value, 168);
+  assert.match(imported.state.messages.at(-1)?.text ?? "", /办公楼雨水回用调研\.docx已加入项目库/u);
   assert.deepEqual((await workbench.libraryList()).items.map(({ id, name }) => ({ id, name })), [{ id: archiveId, name: attachments.name }]);
 
   const original = await workbench.libraryAsset(archiveId, "original");
@@ -135,14 +135,17 @@ test("office upload opt-in connects durable archives to report citations and the
   await assert.rejects(other.libraryRemove(archiveId, context), { status: 404 });
 
   const graph = await workbench.libraryGraph({ formulaId: "rainWaterValue" });
-  assert.equal(graph.formula.value, 120);
-  const reused = graph.parameters.find(param => param.id === "rainEffectiveReuseM3");
-  assert.equal(reused?.value, "30");
-  assert(reused?.via?.length, "The graph must traverse the intermediate water-savings formula");
-  assert(reused.sources.some(source => source.documentId === archiveId && source.locator === tableNumber));
-  const withChangedValue = await workbench.libraryGraph({ formulaId: "rainWaterValue", values: { ...imported.state.values, rainEffectiveReuseM3: "29" } });
-  assert.equal(withChangedValue.formula.value, 116);
-  assert.deepEqual(withChangedValue.parameters.find(param => param.id === "rainEffectiveReuseM3")?.sources, []);
+  assert.equal(graph.formula.value, 168);
+  const designRate = graph.parameters.find(param => param.id === "waterTargetPct");
+  assert.equal(designRate?.value, "3");
+  assert(designRate?.via?.length, "The graph must traverse the intermediate design water-savings formula");
+  assert(designRate.sources.some(source => source.documentId === archiveId && source.locator === tableNumber));
+  assert(!graph.parameters.some(parameter => ["rainEffectiveReuseM3", "rainReplaceableDemandM3"].includes(parameter.id)));
+  const changedEvidence = await workbench.libraryGraph({ formulaId: "rainWaterValue", values: { ...imported.state.values, rainEffectiveReuseM3: "29" } });
+  assert.equal(changedEvidence.formula.value, 168);
+  const changedRate = await workbench.libraryGraph({ formulaId: "rainWaterValue", values: { ...imported.state.values, waterTargetPct: "2" } });
+  assert.equal(changedRate.formula.value, 112);
+  assert.deepEqual(changedRate.parameters.find(param => param.id === "waterTargetPct")?.sources, []);
 
   const normalized = path.resolve(workspace);
   const workspaceHash = createHash("sha256").update(process.platform === "win32" ? normalized.toLowerCase() : normalized).digest("hex");
@@ -171,7 +174,7 @@ test("office upload opt-in connects durable archives to report citations and the
 
   const saved = await workbench.mutate("save", { revision: first.state.revision, confirm: true }, context);
   const paragraphs = await docxParagraphs(workbench);
-  assert(paragraphs.some(paragraph => paragraph.includes("预计年节水30m³") && paragraph.includes(archiveOnlyFact) && paragraph.includes(cited.marker!)));
+  assert(paragraphs.some(paragraph => paragraph.includes("预计年节水42m³") && paragraph.includes(archiveOnlyFact) && paragraph.includes(cited.marker!)));
   assert(paragraphs.some(paragraph => paragraph.includes(cited.marker!) && paragraph.includes(attachments.name) && paragraph.includes("表3-2")));
   assert(!paragraphs.some(paragraph => paragraph.includes("〔资料99〕")));
 
@@ -196,7 +199,7 @@ test("office upload opt-in connects durable archives to report citations and the
   await assert.rejects(reopened.libraryAsset(archiveId, "original"), { status: 404 });
   await assert.rejects(reopened.libraryAsset(archiveId, "markdown"), { status: 404 });
   const deletedGraph = await reopened.libraryGraph({ formulaId: "rainWaterValue" });
-  assert.equal(deletedGraph.formula.value, 120);
+  assert.equal(deletedGraph.formula.value, 168);
   assert(deletedGraph.parameters.every(parameter => parameter.sources.length === 0));
 
   const deletedBeforeReport = await other.mutate("import", {

@@ -3,6 +3,28 @@ import type { EnergyParagraph, EnergyState, EnergyTemplate, OfficeChatMode } fro
 
 export const RAINWATER_TOOL_REQUEST = "请采用雨水回用测算工具";
 export const WATER_SAVING_TOOL_REQUEST = "请使用节水改造投资比选工具";
+export const LIGHTING_OPTIMIZATION_TOOL_REQUEST = "请使用照明系统优化工具";
+export const MONITORING_PLATFORM_TOOL_REQUEST = "请使用能源监测平台系统工具";
+
+export function isMonitoringPlatformToolRequest(request: unknown): request is string {
+  if (typeof request !== "string") return false;
+  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
+  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
+  if (/^能源监测平台(?:系统)?(?:工具|测算工具|计算器)$/u.test(command)) return true;
+  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
+  if (/^(?:采用|使用|用|调用|启动|(?:重新)?打开|重开|运行|执行|启用|切换到)能源监测平台(?:系统)?(?:工具|测算工具|计算器|参数卡)(?:进行测算|测算一下|测算|算一下|吧)?$/u.test(clause)) return true;
+  return /^(?:测算|计算|估算)(?:(?:本|该|这个|当前)项目的?)?能源监测平台(?:系统)?(?:投资|计量配备率|点位缺口|工程量)(?:一下|吧)?$/u.test(clause);
+}
+
+export function isLightingOptimizationToolRequest(request: unknown): request is string {
+  if (typeof request !== "string") return false;
+  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
+  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
+  if (/^照明(?:系统)?(?:优化|改造)(?:工具|比选工具|测算工具|计算器)$/u.test(command)) return true;
+  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
+  if (/^(?:采用|使用|用|调用|启动|打开|重开|运行|执行|启用|切换到)照明(?:系统)?(?:优化|改造)(?:工具|比选工具|测算工具|计算器)(?:进行测算|测算一下|测算|算一下|吧)?$/u.test(clause)) return true;
+  return /^(?:测算|计算|估算|比选)(?:(?:本|该|这个|当前)项目的?)?照明(?:系统)?(?:改造|优化)(?:节电量|投资|组合|方案|效果)?(?:一下|吧)?$/u.test(clause);
+}
 
 export function isWaterSavingToolRequest(request: unknown): boolean {
   if (typeof request !== "string") return false;

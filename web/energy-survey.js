@@ -60,9 +60,10 @@ function createPanel(callbacks) {
   });
   const upload = button("上传调研报告", () => files.click());
   const searchWeb = button("联网补齐", () => callbacks.onSearch?.());
+  const resolve = button("处理资料冲突", () => callbacks.onResolveConflicts?.());
   const close = button("×", () => callbacks.onClose?.(), "energy-icon-button");
   close.setAttribute("aria-label", "关闭调研报告");
-  actions.append(upload, searchWeb, close, files);
+  actions.append(upload, searchWeb, resolve, close, files);
   header.append(element("h2", "", "调研报告"), actions);
 
   const toolbar = element("div", "energy-survey-toolbar");
@@ -75,13 +76,17 @@ function createPanel(callbacks) {
   const archiveChoice = element("input");
   archiveChoice.type = "checkbox";
   archiveChoice.addEventListener("change", () => callbacks.onArchiveChange?.(archiveChoice.checked));
-  archiveLabel.append(archiveChoice, document.createTextNode("同时加入项目知识库"));
+  archiveLabel.append(archiveChoice, document.createTextNode("同时加入项目库"));
   toolbar.append(filter, count, archiveLabel);
   const content = element("div", "energy-survey-content");
+  const sourceList = element("details", "energy-survey-materials");
+  const sourceTitle = element("summary", "", "已上传资料");
+  const sourceRows = element("div", "energy-survey-materials-list");
+  sourceList.append(sourceTitle, sourceRows);
   const groups = element("div", "energy-survey-groups");
   const empty = element("p", "energy-survey-empty", "没有找到匹配的参数。");
   empty.hidden = true;
-  content.append(groups, empty);
+  content.append(sourceList, groups, empty);
 
   const footer = element("footer", "energy-survey-footer");
   const status = element("span", "energy-survey-status");
@@ -258,6 +263,36 @@ function createPanel(callbacks) {
     applyFilter();
   }
 
+  let displayedSources, displayedSourceError;
+
+  function updateSources(items, error) {
+    if (items === displayedSources && error === displayedSourceError) return;
+    displayedSources = items;
+    displayedSourceError = error;
+    sourceTitle.textContent = items?.length ? `已上传资料（${items.length}）` : "已上传资料";
+    sourceRows.replaceChildren();
+    if (error) sourceRows.append(element("p", "energy-database-error", error));
+    else if (!items?.length) sourceRows.append(element("p", "", "当前任务暂无上传资料。"));
+    for (const item of items ?? []) {
+      const details = element("details");
+      const count = item.facts?.length || 0;
+      const status = item.status === "failed" ? "处理失败" : `已对齐 ${count} 个字段`;
+      details.append(element("summary", "", `${item.name}，${status}`));
+      if (item.detail) details.append(element("p", "", item.detail));
+      if (count) {
+        const facts = element("dl", "energy-workflow-fields");
+        for (const fact of item.facts) {
+          const value = element("dd", "", [fact.value, fact.unit].filter(Boolean).join(" "));
+          if (fact.reference) value.append(element("small", "energy-workflow-source", fact.reference));
+          facts.append(element("dt", "", fact.label || fact.field), value);
+        }
+        details.append(facts);
+      }
+      for (const note of item.notes ?? []) details.append(element("p", "", note));
+      sourceRows.append(details);
+    }
+  }
+
   function update(options) {
     callbacks = options;
     record = options.record;
@@ -272,6 +307,8 @@ function createPanel(callbacks) {
     archiveChoice.disabled = upload.disabled;
     archiveChoice.checked = !!record.archiveUploads;
     searchWeb.hidden = !callbacks.onSearch;
+    resolve.hidden = !callbacks.onResolveConflicts || !record.snapshot?.state?.conflicts?.some(conflict => conflict.resolved === undefined);
+    resolve.disabled = busy;
     generate.hidden = !callbacks.onGenerate;
     searchWeb.disabled = busy || !record.snapshot;
     close.hidden = !callbacks.onClose;
@@ -279,8 +316,9 @@ function createPanel(callbacks) {
     edit.disabled = busy || editing || !record.snapshot;
     generate.textContent = callbacks.generateLabel || "生成报告";
     generate.disabled = busy || !record.snapshot;
-    status.textContent = editing ? "正在编辑" : record.snapshot?.state?.surveySavedAt ? "已保存" :
-      record.snapshot && record.surveyClearedRevision === record.snapshot.state.revision ? "调研数据已清除" : "";
+    status.textContent = record.error || callbacks.progress || record.pending || (editing ? "正在编辑" : record.snapshot?.state?.surveySavedAt ? "已保存" :
+      record.snapshot && record.surveyClearedRevision === record.snapshot.state.revision ? "调研数据已清除" : "");
+    updateSources(callbacks.sourceItems, callbacks.sourceError);
     for (const [id, { input, defaultButton, source }] of rows) {
       const value = record.values?.[id] ?? "";
       if (input.value !== value) input.value = value;

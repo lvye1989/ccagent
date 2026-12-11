@@ -17,7 +17,7 @@ const simulationFields = [
   { id: "tankM3", label: "单套水箱有效容积（m³）", required: true, min: 0.000001 },
   { id: "dailyDemandM3", label: "本组日可替代自来水需求（m³）", required: true },
   { id: "pumpM3PerDay", label: "本组日供水上限（m³）" },
-  { id: "dailyRainCsv", label: "逐日降雨 CSV", type: "textarea", hint: "可粘贴日期和毫米雨量。留空时按项目市县查找内置降雨数据。" },
+  { id: "dailyRainCsv", label: "逐日降雨 CSV", type: "textarea", hint: "可粘贴日期和毫米雨量。留空时按项目市县查找降水数据库。" },
 ];
 
 const decimal = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4 });

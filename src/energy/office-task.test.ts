@@ -364,6 +364,54 @@ test("opening an existing draft restores linked transformer summaries and archiv
   }
 });
 
+test("a saved rainwater draft retains confirmed investment and archives retired sizing and price inputs", async () => {
+  const { account, folder, open } = await fixture();
+  try {
+    await open().use(null, true, async workbench => {
+      const values = { waterM3: "4025", waterTargetPct: "3", waterPrice: "5.5", waterInvestment: "15500",
+        rainTankVolume: "1", rainEffectiveReuseM3: "70", rainReplaceableDemandM3: "90" };
+      await workbench.mutate("save", { revision: 0, values, confirm: true }, context);
+      const file = path.join(folder(), "office.json");
+      const stored = JSON.parse(await readFile(file, "utf8"));
+      const retired = { rainBuildings: "11", rainUnitsPerBuilding: "1", rainBaseUnitCost: "1049", rainOtherMeasuresBaseCost: "353600" };
+      const formerSetup = ["按", { field: "rainBuildings" }, "栋建筑每栋楼下设置", { field: "rainUnitsPerBuilding" },
+        "套、", { field: "rainTankVolume" }, "m³ 室外耐候 PE 回收桶估算，公称总容积", { field: "rainTotalVolume" },
+        "m³。现场核对落水管。"];
+      const formerSavings = [
+        "基准年用水量取表1-3同范围数据。按基准年用水量×目标节水率、有效雨水回用量、可替代自来水需求三者的较小值，预计年节水",
+        { field: "rainSavedWater" }, "m³。有效回用量依据", { field: "rainSavingsSource" },
+        "核定。年节约水费（元）＝核定替代水量（m³）×适用水价（元/m³）。雨水回收桶",
+        { field: "rainTotalUnits" }, "套，预计投资", { field: "rainInvestmentEstimateWan" }, "。保留回用端计量要求。",
+      ];
+      stored.templateVersion = 36;
+      stored.state.values = { ...values, ...retired };
+      stored.state.edits = { p215: formerSetup, p217: formerSavings, p264: ["可兑现年节约水费", { field: "annualRealizableWaterSavingCost" }, "元。"] };
+      await writeFile(file, JSON.stringify(stored));
+
+      const migrated = await workbench.view();
+      assert.deepEqual(migrated.state.values, values);
+      assert.equal(migrated.calculations.rainTotalVolume?.value, null);
+      assert.equal(migrated.calculations.waterInvestmentUsed?.value, 15500);
+      assert.equal(migrated.calculations.rainSavedWater?.value, 120.75);
+      assert.deepEqual(migrated.state.edits.p215, ["本项目拟配置", { field: "rainTotalUnits" }, "套室外耐候 PE 回收桶，单套公称容积",
+        { field: "rainTankVolume" }, "m³，公称总容积", { field: "rainTotalVolume" }, "m³。现场核对落水管。"]);
+      assert.deepEqual(migrated.state.edits.p217, [
+        "基准年用水量取表1-3同范围数据，乘以设计节水率后，预计年节水", { field: "rainSavedWater" },
+        "m³。预计年节约水费按设计节水量乘以测算水价计算。雨水回收投资",
+        { field: "waterInvestmentUsed" }, "元。保留回用端计量要求。",
+      ]);
+      assert.deepEqual(migrated.state.edits.p264, ["预计年节约水费", { field: "annualWaterSavingCost" }, "元。"]);
+      await workbench.mutate("save", { revision: migrated.state.revision, confirm: true }, context);
+      const archived = JSON.parse(await readFile(file, "utf8")).retiredTemplateData;
+      assert.deepEqual(archived.values, retired);
+      assert.deepEqual(archived.edits.p215, formerSetup);
+      assert.deepEqual(archived.edits.p217, formerSavings);
+    });
+  } finally {
+    await rm(account, { recursive: true, force: true });
+  }
+});
+
 test("Hui County design defaults drive the target, benchmarking and photovoltaic sizing checks", async () => {
   const { account, open } = await fixture();
   try {
@@ -372,26 +420,25 @@ test("Hui County design defaults drive the target, benchmarking and photovoltaic
         projectName: "辉县市市委政府大院", baselineYear: "2025", waterM3: "4025", waterPrice: "5.5", occupants: "1500",
         applicableBenchmark: "DB41/T 1960.1—2020",
         historyElectricityKwh1: "132000", historyElectricityKwh2: "140000", historyElectricityKwh3: "148000",
-        solarInverterCount: "2", solarInverterKw: "50", rainBuildings: "11", rainUnitsPerBuilding: "1",
+        solarInverterCount: "2", solarInverterKw: "50", rainTotalUnits: "11", rainTankVolume: "1",
       };
       const { calculations, linkedValues, projectDefaults, finance } = await workbench.calculate({ values });
       assert.equal(linkedValues.waterTargetPct, "3");
       assert.equal(calculations.proposalWaterTargetPct?.value, 3);
       assert.equal(calculations.proposalTargetWaterSaving?.value, 120.75);
-      assert.equal(projectDefaults.rainBaseUnitCost?.value, "1049");
-      assert.equal(linkedValues.rainBaseUnitCost, "1049");
-      assert.equal(calculations.waterInvestmentUsed?.value, 11539);
-      assert.equal(calculations.rainInvestmentEstimateWan?.displayValue, "1.1539 万元");
-      assert.deepEqual(calculations.rainInvestmentEstimateWan?.adjustableInputs, ["rainBaseUnitCost"]);
-      assert.deepEqual(calculations.rainTotalUnits?.adjustableInputs, ["rainBuildings", "rainUnitsPerBuilding"]);
-      assert.equal(finance.groups.flatMap(group => group.fields).find(field => field.id === "waterInvestment")?.value, "11539");
-      assert.equal(calculations.rainSavedWater?.value, null);
-      assert.equal(calculations.rainWaterValue?.value, null);
+      assert.equal(projectDefaults.rainBaseUnitCost, undefined);
+      assert.equal(linkedValues.rainBaseUnitCost, undefined);
+      assert.equal(calculations.waterInvestmentUsed?.value, null);
+      assert.deepEqual(calculations.waterInvestmentUsed?.directInput, { field: "waterInvestment", label: "雨水回收投资总额" });
+      assert.equal(calculations.rainTotalVolume?.value, 11);
+      assert.equal(finance.groups.flatMap(group => group.fields).find(field => field.id === "waterInvestment")?.value, "");
+      assert.equal(calculations.rainSavedWater?.value, 120.75);
+      assert.equal(calculations.rainWaterValue?.value, 120.75 * 5.5);
       assert.equal(calculations.waterPayback?.value, null);
-      assert.equal(calculations.rainDesignPayback?.value, 11539 / (120.75 * 5.5));
-      assert.deepEqual(calculations.rainDesignPayback?.adjustableInputs, ["waterTargetPct", "waterM3", "waterPrice"]);
-      assert.deepEqual(calculations.rainDesignSavingCost?.adjustableInputs, calculations.rainDesignPayback?.adjustableInputs);
-      assert.deepEqual(calculations.policy2030WaterPerPersonComparison?.missing, ["rainEffectiveReuseM3", "rainReplaceableDemandM3"]);
+      assert.equal(calculations.rainDesignPayback?.value, null);
+      assert.deepEqual(calculations.rainDesignPayback?.adjustableInputs, ["waterTargetPct", "waterM3", "waterPrice", "waterInvestment"]);
+      assert.deepEqual(calculations.rainDesignSavingCost?.adjustableInputs, ["waterTargetPct", "waterM3", "waterPrice"]);
+      assert.equal(calculations.policy2030WaterPerPersonComparison?.displayValue, "预计达到参考目标");
       assert.equal(linkedValues.benchmarkAnnualUseHours, "2500");
       assert.equal(calculations.benchmarkTimeCorrectionFactor?.value, 1);
       assert.deepEqual(calculations.benchmarkTimeCorrectionFactor?.adjustableInputs, ["benchmarkAnnualUseHours"]);
@@ -404,7 +451,8 @@ test("Hui County design defaults drive the target, benchmarking and photovoltaic
       assert.equal(calculations.solarMaxDcAcRatio?.value, 1.8);
       assert.deepEqual(calculations.solarMaxDcAcRatio?.adjustableInputs, ["solarHorizontalIrradiation", "solarStorageMode"]);
 
-      const overrides = await workbench.calculate({ values: { ...values, waterTargetPct: "4", benchmarkAnnualUseHours: "3500", solarHorizontalIrradiation: "1500", rainBaseUnitCost: "1000" } });
+      const overrides = await workbench.calculate({ values: { ...values, waterTargetPct: "4", benchmarkAnnualUseHours: "3500",
+        solarHorizontalIrradiation: "1500", waterInvestment: "11000" } });
       assert.equal(overrides.calculations.proposalTargetWaterSaving?.value, 161);
       assert.equal(overrides.calculations.rainDesignPayback?.value, 11000 / (161 * 5.5));
       assert.equal(overrides.calculations.annualWaterSavingCost?.value, 161 * 5.5);

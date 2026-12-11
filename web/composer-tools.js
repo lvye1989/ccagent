@@ -396,9 +396,11 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
         return `${officeExcerptHeader(file.path)}\n${content.slice(0, 12000)}${content.length > 12000 ? "\n（摘录已截断）" : ""}\n${OFFICE_EXCERPT_END}`;
       });
       const input = `${text}${references.length ? `\n\n${FILE_REFERENCES_START}\n${references.join("\n")}\n${FILE_REFERENCES_END}` : ""}${office.length ? `\n\n${office.join("\n\n")}` : ""}${submittedSearch ? `\n\n${SEARCH_REQUEST}` : ""}`.trim();
-      return { input, consume() {
-        draft.files = draft.files.filter(file => !submittedFiles.includes(file));
-        if (submittedSearch) draft.search = false;
+      return { input, filePaths: submittedFiles.map(file => file.path), consume() {
+        // First send can open a session and restore the same attachments into a new draft.
+        const current = drafts.get(id);
+        current.files = current.files.filter(file => !submittedFiles.includes(file));
+        if (submittedSearch) current.search = false;
         render(id);
       } };
     },

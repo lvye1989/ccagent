@@ -477,8 +477,8 @@ test("saves manually entered survey values independently, generates a report wit
   assert.equal(surveySaved.surveySources.rainEffectiveReuseM3, "手动填写");
   assert.deepEqual(surveySaved.state.sources, []);
   assert.equal((await workbench.view()).state.surveySavedAt, timestamp);
-  assert.equal(surveySaved.calculations.rainSavedWater?.value, 30);
-  assert.equal(surveySaved.calculations.rainWaterValue?.value, 120);
+  assert.equal(surveySaved.calculations.rainSavedWater?.value, 42);
+  assert.equal(surveySaved.calculations.rainWaterValue?.value, 168);
   await assert.rejects(workbench.export("docx", context.signal), { code: "ENERGY_NOT_SAVED" });
 
   const chatId = randomUUID();
@@ -493,7 +493,7 @@ test("saves manually entered survey values independently, generates a report wit
       assert.equal(progress?.phase, "model");
       assert.equal(progress.totalChapters, 4);
       if (chapter.id === "p182") {
-        assert.equal(String(fields.find(field => field.id === "rainSavedWater")?.value), "30");
+        assert.equal(String(fields.find(field => field.id === "rainSavedWater")?.value), "42");
         assert.match(paragraphs.find(paragraph => paragraph.id === "p217")?.text ?? "", /\{\{field:rainSavedWater\}\}/u);
       }
     }),
@@ -504,7 +504,7 @@ test("saves manually entered survey values independently, generates a report wit
   assert.equal(workbench.chatProgress(chatId)?.phase, "completed");
   assert.equal(workbench.chatProgress(chatId)?.completedChapters, 4);
   assert.equal(report.state.surveySavedAt, timestamp);
-  assert.equal(report.calculations.rainSavedWater?.value, 30);
+  assert.equal(report.calculations.rainSavedWater?.value, 42);
   assert.match(report.state.messages.at(-1)?.text ?? "", /已按模板整理报告初稿，可在侧栏预览/u);
   assert.equal(Object.keys(report.state.edits).length, 4);
 
@@ -517,7 +517,7 @@ test("saves manually entered survey values independently, generates a report wit
     Array.from(paragraph.getElementsByTagNameNS(WORD_NS, "t"), node => node.textContent).join("").replace(/\s+/gu, ""));
   assert(paragraphs.some(paragraph => paragraph.includes(project)));
   const rainParagraph = paragraphs.find(paragraph => paragraph.startsWith(reviewed + "设计节水目标"));
-  assert.match(rainParagraph ?? "", /预计年节水30m³。/u);
+  assert.match(rainParagraph ?? "", /预计年节水42m³。/u);
   assert(!paragraphs.some(paragraph => paragraph.includes("{{field:")));
 });
 
@@ -577,7 +577,7 @@ test("keeps generated report figures linked when the same quote changes in propo
   const values = {
     projectName: project, contractYears: "10", contingencyPct: "5",
     lightingInvestment: "0", solarInvestment: "0", monitorInvestment: "200000", heatingInvestment: "0", transformerInvestment: "0",
-    rainBuildings: "11", rainUnitsPerBuilding: "1", rainBaseUnitCost: "1049",
+    rainTotalUnits: "11", rainTankVolume: "1", waterInvestment: "11539",
   };
   const survey = await workbench.mutate("survey-save", { revision: 0, values }, context);
   let attempts = 0;
@@ -588,7 +588,7 @@ test("keeps generated report figures linked when the same quote changes in propo
       const chapter = payload as ReportPrompt;
       if (chapter.chapter.id !== "p182") return generate(system, payload, limit);
       const paragraph = chapter.paragraphs.find(({ id }) => id === "p217")!;
-      assert.match(paragraph.text, /\{\{field:rainInvestmentEstimateWan\}\}/u);
+      assert.match(paragraph.text, /\{\{field:waterInvestmentUsed\}\}/u);
       assert.equal(chapter.fields.find(({ id }) => id === "waterInvestmentUsed")?.value, 11539);
       if (++attempts === 1) return { paragraphs: [{ ...paragraph, text: `雨水回收投资为11539元。${paragraph.text}` }] };
       assert.match(system, /11539.*新增数字或引用缺少依据/u);
@@ -596,9 +596,10 @@ test("keeps generated report figures linked when the same quote changes in propo
     },
   });
   assert.equal(attempts, 2);
-  assert.equal(report.calculations.rainInvestmentEstimateWan?.displayValue, "1.1539 万元");
+  assert.equal(report.calculations.rainTotalVolume?.value, 11);
+  assert.equal(report.calculations.waterInvestmentUsed?.value, 11539);
   const saved = await workbench.mutate("save", {
-    revision: report.state.revision, values: { ...report.state.values, rainBaseUnitCost: "1000" }, confirm: true,
+    revision: report.state.revision, values: { ...report.state.values, waterInvestment: "11000" }, confirm: true,
   }, context);
   assert.equal(saved.calculations.waterInvestmentUsed?.value, 11000);
   assert.deepEqual(saved.state.edits.p217, report.state.edits.p217);
@@ -611,7 +612,9 @@ test("keeps generated report figures linked when the same quote changes in propo
     .map(row => wordChildren(row, "tc").map(cell => cell.textContent?.replace(/[\s,]/gu, "")))
     .filter(row => row[0] === label);
   const proposalDoc = xml(proposal.bytes);
-  assert.match(proposalDoc.documentElement?.textContent ?? "", /已依据本项目的调研数据核查。设计节水目标.*预计投资1\.10 万元/u);
+  const rainParagraph = Array.from(proposalDoc.getElementsByTagNameNS(WORD_NS, "p"), node => node.textContent ?? "")
+    .find(text => text.startsWith(reviewed + "设计节水目标"));
+  assert.match(rainParagraph ?? "", /雨水回收投资11,?000(?:\.00)?元/u);
   const proposalAmounts = rows(proposalDoc, "雨水回收节水").map(row => Number(row[row.length === 4 ? 2 : 6]));
   assert.deepEqual(proposalAmounts, [11000, 11000]);
   assert.ok(rows(xml(finance.bytes), "雨水回收投资").some(row => row.some(cell => Number(cell) === 11000)));
@@ -636,15 +639,15 @@ test("generates directly from a structured survey uploaded through the chat path
   }] }, context);
   assert.equal(imported.state.sources[0]?.status, "processed");
   assert.equal(imported.state.values.projectName, project);
-  assert.equal(imported.calculations.rainSavedWater?.value, 30);
+  assert.equal(imported.calculations.rainSavedWater?.value, 42);
 
   const report = await workbench.mutate("chat", { revision: imported.state.revision, message: reportCommand }, {
     ...context,
     ask: reportModel(({ chapter, fields }) => {
-      if (chapter.id === "p182") assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 30);
+      if (chapter.id === "p182") assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 42);
     }),
   });
-  assert.equal(report.calculations.rainSavedWater?.value, 30);
+  assert.equal(report.calculations.rainSavedWater?.value, 42);
   assert.match(report.state.messages.at(-1)?.text ?? "", /报告初稿，可在侧栏预览/u);
   assert.equal(Object.keys(report.state.edits).length, 4);
 });
@@ -702,20 +705,21 @@ test("imports and archives the three-column survey by full field label without i
   assert.equal(imported.calculations.weightedWaterPrice?.value, 42432 / 7715);
   assert.equal(imported.state.values.previousYearWaterM3, undefined);
   assert.equal(imported.state.values.greenWaterM3, undefined);
-  assert.equal(imported.calculations.rainSavedWater?.value, 30);
-  assert.equal(imported.calculations.rainWaterValue?.value, 120);
+  assert.equal(imported.calculations.rainSavedWater?.value, 42);
+  assert.equal(imported.calculations.rainWaterValue?.value, 168);
   const graph = await workbench.libraryGraph({ formulaId: "rainWaterValue" });
-  const reuse = graph.parameters.find(parameter => parameter.id === "rainEffectiveReuseM3");
-  assert(reuse?.sources.some(source => source.name === file.name && source.locator === "表 3-2"));
+  const designRate = graph.parameters.find(parameter => parameter.id === "waterTargetPct");
+  assert(designRate?.sources.some(source => source.name === file.name && source.locator === "表 3-2"));
+  assert(!graph.parameters.some(parameter => ["rainEffectiveReuseM3", "rainReplaceableDemandM3"].includes(parameter.id)));
   const priceGraph = await workbench.libraryGraph({ formulaId: "weightedElectricityPrice" });
   assert(priceGraph.parameters.find(parameter => parameter.id === "historyElectricityKwh1")?.sources.some(source => source.name === file.name));
   const report = await workbench.mutate("chat", { revision: imported.state.revision, message: reportCommand }, {
     ...context,
     ask: reportModel(({ chapter, fields }) => {
-      if (chapter.id === "p182") assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 30);
+      if (chapter.id === "p182") assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 42);
     }),
   });
-  assert.equal(report.calculations.rainWaterValue?.value, 120);
+  assert.equal(report.calculations.rainWaterValue?.value, 168);
   assert.match(report.state.messages.at(-1)?.text ?? "", /报告初稿，可在侧栏预览/u);
   await workbench.mutate("save", { revision: report.state.revision, confirm: true }, context);
   const proposal = await workbench.export("docx", context.signal);

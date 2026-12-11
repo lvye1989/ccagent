@@ -25,6 +25,7 @@ export interface RainwaterRainfall {
   location: string;
   years: number[];
   sourceUrl?: string;
+  datasetId?: string;
 }
 
 interface RainwaterItem {
@@ -300,7 +301,8 @@ function simulatedResult(inputs: RainwaterInputs, target: number, rainfall: Rain
     ...result(inputs, target, lower, selected.average, largest.average),
     annualBreakdown: selected.annual,
     rainfall: { label: rainfall.label, location: rainfall.location, years: selected.annual.map(entry => entry.year),
-      ...(rainfall.sourceUrl ? { sourceUrl: rainfall.sourceUrl } : {}) },
+      ...(rainfall.sourceUrl ? { sourceUrl: rainfall.sourceUrl } : {}),
+      ...(rainfall.datasetId ? { datasetId: rainfall.datasetId } : {}) },
   };
 }
 

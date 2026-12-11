@@ -50,13 +50,13 @@ const groups = [
   },
   {
     id: "pv", name: "分布式光伏", section: /^3\.2/u,
-    match: /^(?:roofUtilization|solar(?:AnnualElectricityKwh|DaytimeLoadPct|TargetDaytimeCoveragePct|MountType|RoofArea|ActualKwh|TheoryKwh|CountsForEnergy|MeasureName))$/u,
-    evidence: "按屋顶或地面勘测、并网接入资料、设备清单或发电测算填写，注明方案版本和计量点。",
+    match: /^(?:roofUtilization|solar(?:AnnualElectricityKwh|DaytimeLoadPct|TargetDaytimeCoveragePct|MountType|ActualKwh|TheoryKwh|CountsForEnergy|MeasureName|(?:Roof|Ground|Wall)(?:Area|CapacityKw|UnitCost)))$/u,
+    evidence: "依据屋顶、地面和建筑墙面的勘测资料、分项报价、并网接入资料、设备清单或发电测算填写，注明方案版本和计量点。",
   },
   {
     id: "rain", name: "雨水回收与实际回用", section: /^3\.3/u,
-    match: /^(?:rain(?:EffectiveReuseM3|BaseUnitCost|OtherMeasuresBaseCost)|waterMeasureName)$/u,
-    evidence: "以回用水表、水量平衡、设备清单或各用途的替代需求台账核对，注明计量点与年份。",
+    match: /^(?:rain(?:EffectiveReuseM3|ReplaceableDemandM3|TotalUnits|TankVolume|SavingsSource)|water(?:MeasureName|TargetPct|Investment))$/u,
+    evidence: "按项目设计、核定的设备清单和报价填写方案数据，实测记录注明计量点与年份。",
   },
   {
     id: "meter", name: "计量设备与能源监测平台", section: /^3\.4/u,
@@ -247,9 +247,17 @@ const fieldHelp: Record<string, string> = {
   lightingHoursSource: "说明照明运行时长由回路计量、开关台账、运营排班还是核定假设得出。",
   solarAnnualElectricityKwh: "填同一计量边界内已核定的年均用电量。留空时，方案根据三个完整年度的用电账单取平均。",
   solarDaytimeLoadPct: "填白天用电量占全年用电量的比例。可根据分时电表或配电负荷记录核对，留空采用默认值。",
-  solarTargetDaytimeCoveragePct: "填计划用光伏自用电量覆盖的白天用电比例。调整该目标会重新估算装机容量、年发电量、年自用电量和投资，留空采用默认值。",
-  solarMountType: "按方案填写“屋顶”或“地面”，投资估算据此采用对应的综合单价。",
+  solarTargetDaytimeCoveragePct: "填计划用光伏自用电量覆盖的白天用电比例。分项装机均留空时，用该目标自动估算装机容量及对应的发电量、自用电量和投资。留空采用默认值。",
+  solarMountType: "采用单一方式自动估算时填写“屋顶”“地面”或“建筑墙面”。录入任一方式的分项装机容量后，按填写的各项容量分别计价并汇总。",
+  solarRoofCapacityKw: "填屋顶方案核定的组件直流总装机容量。分项容量有任一项已填时，本项留空或填零表示不采用。",
+  solarGroundCapacityKw: "填地面方案核定的组件直流总装机容量。分项容量有任一项已填时，本项留空或填零表示不采用。",
+  solarWallCapacityKw: "填建筑墙面方案核定的组件直流总装机容量。分项容量有任一项已填时，本项留空或填零表示不采用。",
+  solarRoofUnitCost: "填屋顶光伏每瓦装机的含税综合单价，核对组件、逆变器、屋面支架、固定防水、电气及安装费用。共用费用只归入一个分项。屋顶分项容量大于零时须填单价，仅单一方式自动估算可采用默认单价。",
+  solarGroundUnitCost: "填地面光伏每瓦装机的含税综合单价，核对组件、逆变器、地面支架、基础、电气及安装费用。共用费用只归入一个分项。地面分项容量大于零时须填单价，仅单一方式自动估算可采用默认单价。",
+  solarWallUnitCost: "填建筑墙面光伏每瓦装机的含税综合单价，按附墙式或建筑一体化方案核对组件、逆变器、龙骨或锚固、电气及安装费用。共用费用只归入一个分项。采用建筑墙面铺设时需提供核定报价。",
   solarRoofArea: "填扣除检修通道、遮挡、防火要求和结构限制后可布置的屋面面积，注明适用楼栋。",
+  solarGroundArea: "填扣除建筑、树木等遮挡及排水、道路、检修和用地限制后可净布置的地面面积，注明位置和用地条件。",
+  solarWallArea: "填扣除门窗、消防限制、遮挡及面层或主体承载限制后可布置的外墙净面积，按楼栋和朝向记录。",
   solarPanelSurfaceArea: "按拟安装组件的总板面面积填报。面积不含屋面排间距、消防及检修通道。",
   solarEquivalentHours: "留空采用方案默认值。已有所在地和系统配置的发电模拟资料时，填写已核定的年等效满发小时数。",
   solarSelfUsePct: "留空采用方案默认值。已有核定数据时，填写同一计量边界内光伏发电量中自发自用的比例。",
@@ -262,7 +270,7 @@ const fieldHelp: Record<string, string> = {
   solarInverterCount: "填写设计接入的逆变器台数，与采购工程量及电气接线图核对。",
   solarInverterKw: "填写同型号单台逆变器的交流额定功率，配合台数计算逆变器容量。",
   roofUtilization: "说明屋面当前占用、荷载、防水、遮挡和接入点负荷条件，附查勘、鉴定或配电依据。",
-  solarRoofSetup: "列出拟安装光伏的屋顶或地面位置，注明可布置范围、承载条件、遮挡和既有设施。",
+  solarRoofSetup: "按屋顶、地面、建筑墙面列出拟安装位置，注明可布置范围、承载或基础条件、朝向、遮挡和既有设施。",
   solarGridSource: "注明并网申请、配电图或供电方接入意见，记录接入位置、容量和计量方案。",
   solarLinkCount: "按并网方案统计独立接入单元的数量，对照接入点和电气图。",
   solarSeriesCount: "填写设计中组件串数，和组件总数及单串组件数核对。",
@@ -273,15 +281,13 @@ const fieldHelp: Record<string, string> = {
   solarBudgetTotal: "填用于分摊的项目总预算，含基本预备费和单列能源监测平台投资。以预算依据为准。",
   solarOtherMeasuresBaseCost: "填写旧版光伏分摊底稿中其他措施基础成本合计，注明原底稿版本和涉及措施。",
   solarInvestmentBasis: "填写光伏报价、工程量清单、铺设位置、估算版本及费用范围。",
-  rainBuildings: "仅统计安装本措施雨水回收设施的楼栋数。各栋设备套数不同时应按实核对设施规模。",
-  rainUnitsPerBuilding: "填每栋实际拟安装的回收设备套数，用于计算设备总套数。",
+  rainTotalUnits: "按核定的设备清单填写项目雨水回收设备总套数，注明设备清单版本。",
   rainTankVolume: "填单套设备的公称容积，用于测算调蓄设施规模。",
-  waterTargetPct: "填写雨水回收的设计节水率。基准年用水量乘以该比例得到设计年节水量，再乘以测算水价得到预计年节约水费。实际节水效益另按有效回用量和可替代需求核定。",
-  rainEffectiveReuseM3: "填写一年内实际有效回用的雨水量，优先采用回用端水表或计量记录。拟建项目可填明确标注的预测值，提供降雨、集水、调蓄、损失和使用时段依据。",
-  rainReplaceableDemandM3: "填同一年度内可用雨水替代的自来水需求量，按经确认的用途和季节需求核算。",
+  waterTargetPct: "填写雨水回收的设计节水率。基准年用水量乘以该比例得到设计年节水量，再乘以测算水价得到预计年节约水费。",
+  rainEffectiveReuseM3: "归档回用端水表或计量记录中的年有效回用量，并标注统计周期。拟建项目可归档有依据的预测值。",
+  rainReplaceableDemandM3: "归档可由雨水替代的自来水需求记录，注明经确认的用途、季节和统计周期。",
   rainSavingsSource: "记录回用端水表及台账位置，或附降雨、有效集水面积、调蓄、设备运行损失和用水需求的测算资料。",
-  rainBaseUnitCost: "按工程量清单或同口径报价填报每套回收桶的基础投资，投资按该单价乘以总套数计算。",
-  rainOtherMeasuresBaseCost: "仅用于识别旧版概算中的雨水分项估算，该值不计入现行雨水回收投资。",
+  waterInvestment: "按核定的报价或投资清单填写雨水回收项目总投资，注明设备、施工和配套费用的含税口径。",
   meteringMethod: "说明现场表计数据通过人工抄报、网关采集或平台接口获得，注明读数周期和覆盖范围。",
   monitorGatewayCount: "依据监测平台拓扑和网络规划核对采集网关台数，注明所接计量点。",
   offlineMeterScope: "列出未联网的表计、所在楼栋或回路，以及缺失的统计数据和拟补点。",
@@ -446,6 +452,11 @@ function getSubgroup(id: string, group: Group["id"]) {
   if (group === "electric" && /^electricityMonth\d/u.test(id)) return "同一年度 1—12 月用电量";
   if (group === "water" && /^waterMonth\d/u.test(id)) return "同一年度 1—12 月用水量";
   if (group === "lighting" && /^lamp[1-5]/u.test(id)) return `拟改造灯具第 ${id[4]} 类`;
+  if (group === "pv") {
+    if (/^solarRoof(?:Area|CapacityKw|UnitCost)$/u.test(id)) return "屋顶铺设";
+    if (/^solarGround(?:Area|CapacityKw|UnitCost)$/u.test(id)) return "地面铺设";
+    if (/^solarWall(?:Area|CapacityKw|UnitCost)$/u.test(id)) return "建筑墙面铺设";
+  }
   if (group === "meter" && /^meter\d/u.test(id)) return "分类计量设备应装与已装";
   if (group === "benchmark" && /^benchmark\d/u.test(id)) return "项目适用的定额限值、参考值和目标值";
   if (group === "finance" && /(?:IncrementalOpexWan|NetSavingWan)$/u.test(id)) return "分项运维成本和净收益";

@@ -22,6 +22,7 @@ const template = {
     { id: "total", label: "年度用电量", unit: "kWh", automatic: true, classification: "calculated" },
     { id: "waterTargetPct", label: "雨水回收目标节水率", unit: "%", classification: "input" },
     { id: "proposalWaterTargetPct", label: "节水率目标", unit: "%", automatic: true, classification: "calculated" },
+    { id: "solarMountType", label: "光伏铺设位置", classification: "input" },
   ],
   blocks: [
     paragraph("p0", "title", ["合同能源管理项目前期方案"]),
@@ -46,7 +47,11 @@ const products = [{ id: "EX-L01", type: "LED 筒灯", image: "/energy/product-ex
 const snapshots = new Map();
 const archivedDocuments = new Map();
 const taskCatalogs = new Map();
-const workflowReviews = new Map();
+const productCatalogs = new Map();
+const rainfallCatalog = [];
+const rainfallOffer = { locality: "福建省宁德市", token: "fixture-rainfall-offer" };
+let rainfallDownloadFailed = false;
+const baselineHistory = new Map();
 const addedTask = "4e614d31-d03f-425b-ba4c-87428edc54ea";
 const freshTask = "a018069f-48b5-4d69-98fe-1abd591d2a98";
 const calls = [];
@@ -141,7 +146,7 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
     const { pathname } = url;
     const surface = url.searchParams.get("surface");
     url.searchParams.delete("surface");
-    calls.push({ route: url.pathname + url.search, body, workspace, method, surface });
+    calls.push({ route: pathname + url.search, body, workspace, method, surface });
     const taskId = url.searchParams.get("task") || "default";
     if (pathname === "/api/energy/tasks") {
       if (!taskCatalogs.has(workspace)) taskCatalogs.set(workspace, [{ id: "default", title: "原有任务" }]);
@@ -162,7 +167,6 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         tasks.splice(index, 1);
         snapshots.delete(taskScope(id));
         archivedDocuments.delete(taskScope(id));
-        workflowReviews.delete(taskScope(id));
       }
       return { tasks: structuredClone(tasks) };
     }
@@ -172,18 +176,61 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
     const privateSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults) });
     const publicSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults), products: undefined, template: { ...current.template, blocks: [] },
       state: { ...state, edits: {}, exhibits: [], outline: undefined, financeValues: undefined } });
-    if (pathname === "/api/energy/workflow") {
-      const scope = taskScope(taskId);
-      const fields = [{ id: "area", label: "建筑面积", unit: "㎡", value: state.values.area,
-        ...(state.values.area ? { source: "核验台账.pdf第 4 页" } : { issue: "missing" }) }];
+    if (pathname === "/api/energy/database/surveys/sources") {
+      return { items: state.sources.map(source => ({ ...source,
+        facts: source.status === "processed" ? [{ field: "area", label: "建筑面积", value: "800", unit: "㎡", reference: "第 1 页" }] : [], notes: [] })) };
+    }
+    if (pathname === "/api/energy/database/products") {
+      if (!productCatalogs.has(workspace)) productCatalogs.set(workspace, { items: structuredClone(products), revision: 0 });
+      const catalog = productCatalogs.get(workspace);
       if (method === "POST") {
-        assert.deepEqual(body, { revision: state.revision, reviewer: "张工" });
-        assert(state.values.area);
-        workflowReviews.set(scope, { reviewer: body.reviewer, reviewedAt: "2026-12-11T00:00:00.000Z" });
-        state.revision++;
+        assert.equal(body.revision, catalog.revision);
+        if (body.operation === "create") catalog.items.push({ ...body.product, id: body.product.id ?? "added-light" });
+        else if (body.operation === "update") catalog.items[catalog.items.findIndex(item => item.id === body.id)] = body.product;
+        else catalog.items = catalog.items.filter(item => item.id !== body.id);
+        catalog.revision++;
       }
-      const review = workflowReviews.get(scope);
-      return { revision: state.revision, status: review ? "verified" : state.values.area ? "ready" : "needs-data", fields, conflicts: [], review };
+      return structuredClone(catalog);
+    }
+    if (pathname === "/api/energy/database/baseline") {
+      const scope = taskScope(taskId);
+      if (body) {
+        assert.equal(body.revision, state.revision);
+        state.revision++;
+        baselineHistory.set(scope, [{ version: 1, reviewer: body.reviewer,
+          periodStart: body.periodStart, periodEnd: body.periodEnd, boundary: body.boundary,
+          reviewedAt: "2026-12-11T00:00:00.000Z" }]);
+      }
+      const history = baselineHistory.get(scope) ?? [];
+      return { revision: state.revision, status: history.length ? "approved" : "ready", history,
+        periodStart: "2025-01-01", periodEnd: "2025-12-31", issues: [],
+        projectData: { fields: [{ id: "area", label: "建筑面积", value: "735", unit: "㎡", kind: "actual" }], conflicts: [] },
+        metrics: [{ id: "buildingArea", label: "建筑面积", value: 735, unit: "㎡", source: "核验台账", required: true }] };
+    }
+    if (pathname === "/api/energy/database/rainfall/acquisition") {
+      if (!body) return { offer: state.sources.some(source => source.status === "processed") ? rainfallOffer : null };
+      assert.deepEqual(body, { offerToken: rainfallOffer.token, decision: "download" });
+      if (!rainfallDownloadFailed) {
+        rainfallDownloadFailed = true;
+        throw new Error("降水数据来源暂不可用。");
+      }
+      rainfallCatalog.push({ id: "downloaded-rainfall", city: "福建省宁德市", location: "宁德市代表点", label: "公开降水数据",
+        kind: "uploaded", startDate: "2025-08-01", endDate: "2025-08-01", years: [2025], days: 1 });
+      return { status: "loaded", locality: rainfallOffer.locality, datasetId: "downloaded-rainfall", years: [2025],
+        message: "福建省宁德市降水数据已入库并加载。" };
+    }
+    if (pathname === "/api/energy/database/rainfall") {
+      const id = url.searchParams.get("id");
+      if (body) {
+        assert.match(body.csv, /2025-08-01,10/);
+        const item = { id: "test-rainfall", city: body.city, location: body.location, label: body.label, kind: "uploaded",
+          startDate: "2025-08-01", endDate: "2025-08-01", years: [2025], days: 1, completeYears: [] };
+        rainfallCatalog.push(item);
+        return { item };
+      }
+      if (id) return { item: rainfallCatalog.find(item => item.id === id), annual: [{ year: 2025, days: 1, mm: 10, complete: false }],
+        days: [{ date: "2025-08-01", mm: 10 }], offset: 0, totalDays: 1 };
+      return { items: rainfallCatalog.filter(item => !url.searchParams.get("query") || item.city.includes(url.searchParams.get("query"))) };
     }
     if (pathname === "/api/energy/admin" || surface) {
       if (cloudLoginExpired) throw Object.assign(new Error("CCAGENT 云端登录已失效，请联网重新登录后再试。"), { status: 401, code: "cloud_session_required" });
@@ -210,6 +257,93 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         else {
           assert.equal(body.op, "confirm");
           Object.assign(card, { status: "done", result: { status: "infeasible", targetM3: 120.75, annualSavingM3: 0, savingRatePct: 0, shortfallM3: 120.75 } });
+        }
+      }
+      state.revision++;
+      return publicSnapshot();
+    }
+    if (pathname === "/api/energy/lighting-optimization") {
+      assert.equal(body.revision, state.revision);
+      assert.equal(body.values, undefined);
+      assert.equal(body.edits, undefined);
+      if (body.op === "start") {
+        current.lightingOptimization = { id: "menu-lighting", revision: 0, status: "choose",
+          inputs: { baselineKwh: 4000, electricityPrice: 0.7, installationUnitCost: 34.93,
+            groups: [{ id: "office", name: "办公区", count: 100, beforeW: 40, candidates: [] }] },
+          sources: { baselineKwh: "当前项目照明台账" } };
+      } else {
+        const card = current.lightingOptimization;
+        assert.equal(body.id, card.id);
+        assert.equal(body.lightingOptimizationRevision, card.revision);
+        card.revision++;
+        if (body.op === "review") {
+          assert.equal(card.status, "choose");
+          card.inputs = structuredClone(body.inputs);
+          const { targetKwh } = card.inputs;
+          const [group] = card.inputs.groups;
+          const [candidate] = group.candidates;
+          assert.equal(candidate.unitCost, 80);
+          const row = { groupName: group.name, name: candidate.name, beforeW: 40, afterW: 20, equivalentHours: group.baselineKwh / 4,
+            maxUnits: 80, quantity: candidate.quantity, unitAnnualSavingKwh: 20, unitInvestment: 114.93 };
+          Object.assign(card, { status: "review", preview: { beforeKw: 4, equivalentHours: 1000, targetKwh, rows: [row] } });
+        } else if (body.op === "confirm") {
+          assert.equal(card.status, "review");
+          assert.equal(body.inputs, undefined);
+          const { targetKwh, rows: [row] } = card.preview;
+          const quantity = row.quantity ?? 80;
+          Object.assign(card, { status: "done", result: { status: targetKwh === undefined ? "estimate" : "infeasible",
+            beforeKw: 4, afterKw: 4 - quantity * 0.02, reducedKw: quantity * 0.02, equivalentHours: 1000,
+            replacedCount: quantity, annualSavingKwh: quantity * 20, annualSavingCost: quantity * 14,
+            deviceCost: quantity * 80, installationCost: quantity * 34.93, investment: quantity * 114.93,
+            targetKwh, shortfallKwh: targetKwh === undefined ? undefined : targetKwh - quantity * 20,
+            rows: [{ ...row, quantity, annualSavingKwh: quantity * 20, subtotal: quantity * 114.93 }] } });
+        } else {
+          assert.equal(body.op, "restart");
+          assert.equal(card.status, "done");
+          card.previousResult = { result: card.result, operationId: card.id };
+          card.status = "choose";
+          delete card.result;
+        }
+      }
+      state.revision++;
+      return publicSnapshot();
+    }
+    if (pathname === "/api/energy/monitoring-platform") {
+      assert.equal(body.revision, state.revision);
+      assert.equal(body.values, undefined);
+      if (body.op === "start") {
+        current.monitoringPlatform = { id: "menu-monitoring", revision: 0, status: "choose",
+          inputs: { meterRows: [{ id: "meter1", target: 8, installed: 6 }], existingMeters: {}, connectedMeters: {},
+            investment: { mode: "itemized", items: [{ id: "monitorGatewayCount", quantity: 2, unitCost: 450 }] } },
+          sources: { meterRows: "当前项目计量台账", investment: "当前项目配置及报价" } };
+      } else {
+        const card = current.monitoringPlatform;
+        assert.equal(body.id, card.id);
+        assert.equal(body.monitoringPlatformRevision, card.revision);
+        card.revision++;
+        if (body.op === "review") {
+          assert.equal(card.status, "choose");
+          const direct = body.inputs.investment.mode === "direct";
+          Object.assign(card, { status: "review", inputs: body.inputs, preview: {
+            meterRows: [
+              { id: "meter1", label: "分户电表", target: 8, installed: 6, coveragePct: 75, gap: 2 },
+              { id: "meter8", label: "燃气表", target: null, installed: 1, coveragePct: null, gap: null },
+            ],
+            existingMeters: { electric: 7, water: 0, heat: 0 }, connectedMeters: body.inputs.connectedMeters,
+            investment: { mode: body.inputs.investment.mode, total: direct ? 1200 : null, items: [
+              { id: "monitorGatewayCount", label: "采集网关", unit: "台", quantity: 2, unitCost: 450, subtotal: 900 },
+              { id: "monitorCable", label: "通信线缆", unit: "m", quantity: 12.5, unitCost: null, subtotal: null },
+            ] },
+            missing: direct ? [] : ["通信线缆含税单价"],
+          } });
+        } else if (body.op === "edit") {
+          assert.equal(card.status, "review");
+          card.status = "choose";
+        } else {
+          assert.equal(body.op, "confirm");
+          assert.equal(body.inputs, undefined);
+          assert.equal(card.status, "review");
+          Object.assign(card, { status: "done", result: card.preview });
         }
       }
       state.revision++;
@@ -257,21 +391,21 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       }
       return structuredClone(current);
     }
-    if (pathname === "/api/energy/library") return { items: structuredClone(archives(taskId)) };
-    if (pathname === "/api/energy/library/search") return { results: archives(taskId).map(archiveHit) };
-    if (pathname === "/api/energy/library/add") {
+    if (pathname === "/api/energy/database/projects") return { items: structuredClone(archives(taskId)) };
+    if (pathname === "/api/energy/database/projects/search") return { results: archives(taskId).map(archiveHit) };
+    if (pathname === "/api/energy/database/projects/add") {
       archives(taskId).push(...body.files.map(file => ({ id: "new-archive", name: file.name, size: 100, sectionCount: 2, enabled: true })));
       return { items: structuredClone(archives(taskId)), errors: [] };
     }
-    if (pathname === "/api/energy/library/delete") {
+    if (pathname === "/api/energy/database/projects/delete") {
       archivedDocuments.set(taskScope(taskId), archives(taskId).filter(item => item.id !== body.id));
       return { items: structuredClone(archives(taskId)) };
     }
-    if (pathname === "/api/energy/library/toggle") {
+    if (pathname === "/api/energy/database/projects/toggle") {
       archives(taskId).find(item => item.id === body.id).enabled = body.enabled;
       return { items: structuredClone(archives(taskId)) };
     }
-    if (pathname === "/api/energy/library/graph") {
+    if (pathname === "/api/energy/database/projects/graph") {
       if (!surface) assert.deepEqual(Object.keys(body), ["formulaId"]);
       const values = surface ? body.values : state.values;
       const formula = { id: body.formulaId, ...calculations(values)[body.formulaId] };
@@ -279,7 +413,7 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         { id: "area", label: "建筑面积", value: values.area, unit: "㎡", sources: archives(taskId).filter(item => item.enabled).map(archiveHit) },
       ] };
     }
-    if (pathname === "/api/energy/survey-calculate") {
+    if (pathname === "/api/energy/database/surveys/calculate") {
       assert.deepEqual(Object.keys(body), ["values"]);
       assert(Object.keys(body.values).every(id => current.surveyFields.some(field => field.id === id)));
       return projectCalculation(body.values, current.projectDefaults);
@@ -319,7 +453,7 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       }
       return { progress: null };
     }
-    if (pathname === "/api/energy/survey-clear") {
+    if (pathname === "/api/energy/database/surveys/clear") {
       assert.equal(method, "POST");
       assert.equal(body.revision, state.revision);
       const surveyFields = new Set(current.surveyFields.map(field => field.id));
@@ -363,7 +497,7 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       if (body.outline) state.outline = body.outline;
       for (const item of state.exhibits) if (item.kind === "image" && Object.hasOwn(body.imageCaptions || {}, item.id)) item.title = body.imageCaptions[item.id];
       state.savedAt = null;
-      const action = pathname.split("/").at(-1);
+      const action = pathname === "/api/energy/database/surveys/save" ? "survey-save" : pathname.split("/").at(-1);
       if (action === "import") {
         assert.equal(body.files[0].name, "调研.docx");
         assert.match(body.importId, /^[\da-f-]{36}$/);
@@ -406,6 +540,15 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
 
 const byText = (selector, text) => [...root.querySelectorAll(selector)].find(node => node.textContent.trim() === text);
 const button = text => byText("button", text);
+const databaseTab = label => byText(".energy-database-nav button", label);
+function openDatabasePage(label) {
+  if (root.querySelector("#energy-database").classList.contains("hidden")) button("数据库").click();
+  const tab = databaseTab(label);
+  if (tab.getAttribute("aria-current") !== "page") tab.click();
+}
+function closeDatabase() {
+  if (!root.querySelector("#energy-database").classList.contains("hidden")) root.querySelector('[aria-label="关闭数据库"]').click();
+}
 const field = id => root.querySelector(`[data-energy-field="${id}"]`);
 const fieldSlot = id => field(id).parentElement;
 const anchor = id => root.querySelector(`[data-energy-anchor="${id}"]`);
@@ -449,13 +592,7 @@ input.focus();
 assert.equal(tab(input), true);
 assert.equal(input.value, "");
 assert.equal(suggestionHint.hidden, true);
-button("合同能源 Agent").click();
-await wait(1);
-const workflowModal = root.querySelector("dialog.energy-modal[open]");
-assert.match(workflowModal.textContent, /调研数据待补齐或核对/);
-assert.match(workflowModal.textContent, /建筑面积.*待补齐/);
-assert.equal(workflowModal.querySelector("form"), null);
-workflowModal.querySelector('[aria-label="关闭对话框"]').click();
+assert.equal(button("合同能源 Agent"), undefined);
 button("编辑方案").click();
 await wait(1);
 assert(!root.querySelector("#energy-drawer").classList.contains("hidden"));
@@ -619,7 +756,25 @@ const progressPolls = importProgressCalls();
 finishImport.resolve();
 await wait(1);
 assert.equal(root.querySelector(".energy-source strong").textContent, "调研.docx");
-assert.equal(calls.findLast(call => call.route === "/api/energy/import").body.archiveToLibrary, true);
+assert.equal(calls.findLast(call => call.route === "/api/energy/database/surveys/import").body.archiveToLibrary, true);
+const rainfallConsent = () => root.querySelector("dialog.energy-modal[open]");
+const rainfallDownloadCalls = () => calls.filter(call => call.route === "/api/energy/database/rainfall/acquisition" && call.method === "POST");
+assert.match(rainfallConsent().textContent, /福建省宁德市.*是否搜索并下载/u);
+assert.equal(rainfallDownloadCalls().length, 0, "Import checks the local catalog before asking for a download.");
+button("同意并下载").click();
+await wait(1);
+assert.equal(rainfallDownloadCalls().length, 1);
+assert.match(rainfallConsent().textContent, /降水数据来源暂不可用/u);
+assert.equal(button("同意并下载").disabled, false, "An unavailable data source can be retried.");
+button("同意并下载").click();
+await wait(1);
+assert.equal(rainfallDownloadCalls().length, 2);
+assert.match(rainfallConsent().textContent, /降水数据已入库并加载/u);
+button("查看降水数据").click();
+await wait(1);
+assert.match(root.querySelector("#energy-database-rainfall").textContent, /宁德市代表点日降水量/u);
+root.querySelector('[aria-label="关闭数据库"]').click();
+assert.equal(rainfallConsent(), null);
 assert.equal(root.querySelector(".energy-status progress"), null);
 await wait(1050);
 assert.equal(importProgressCalls(), progressPolls);
@@ -664,7 +819,10 @@ for (const kind of ["table", "chart"]) {
 }
 assert.equal(root.querySelectorAll(".energy-chart-bar").length, 2);
 
-button("产品库").click();
+assert.equal(byText(".energy-editor-actions button", "产品库"), undefined);
+root.querySelector('.energy-editor-actions [aria-label="方案编辑操作"]').click();
+byText(".energy-context button", "插入产品").click();
+await wait(1);
 assert.equal(root.querySelector(".energy-product img").getAttribute("src"), products[0].image);
 assert.match(root.querySelector(".energy-product").textContent, /EX-L01.*功率.*10 W.*办公走廊/);
 button("插入方案").click();
@@ -781,9 +939,13 @@ assert.equal(field("area"), null, "The proposal stays private until its administ
 assert.equal(root.querySelectorAll(".energy-exhibit").length, 0);
 assert(!byText("a", "下载 PDF").hasAttribute("href"));
 
-button("调研报告").click();
+openDatabasePage("调研报告");
 const survey = root.querySelector("#energy-survey");
-assert(survey && root.querySelector(".energy-paper-scroll").classList.contains("hidden"));
+assert(survey && root.querySelector(".energy-work").classList.contains("hidden"));
+assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
+  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "降水数据"]);
+assert.equal(byText(".energy-bar-actions button", "调研报告"), undefined);
+assert.equal(byText(".energy-bar-actions button", "项目知识库"), undefined);
 const formButton = title => [...survey.querySelectorAll("button")].find(node => node.textContent.trim() === title);
 assert(formButton("上传调研报告"));
 const surveyInput = survey.querySelector('input[id$="area"], input[aria-label^="建筑面积"]');
@@ -798,12 +960,13 @@ assert.equal(surveyInput.readOnly, false);
 setInput(surveyInput, "735");
 formButton("保存").click();
 await wait(1);
-assert.equal(calls.findLast(call => call.route === "/api/energy/survey-save").body.values.area, "735");
+assert.equal(calls.findLast(call => call.route === "/api/energy/database/surveys/save").body.values.area, "735");
 assert(surveyInput.readOnly);
 formButton("联网补齐").click();
 assert.match(input.value, /联网搜索补齐调研报告/);
 root.querySelector(".energy-send").click();
 await wait(1);
+openDatabasePage("调研报告");
 assert.equal(survey.querySelector("#energy-survey-field-factor").value, "20");
 assert.equal(survey.querySelector(".energy-survey-source a").href, "https://example.gov.cn/survey");
 assert.equal(root.querySelector(".energy-message-links a").href, "https://example.gov.cn/survey");
@@ -818,17 +981,17 @@ for (const question of ["为什么不能生成完整报告？", "只修改第3�
 assert.equal(root.querySelector("[aria-label='按项目生成方案']"), null);
 assert.equal(root.querySelector(".energy-quick-toggle"), null);
 
-const libraryButton = button("项目知识库");
+const libraryButton = databaseTab("项目库");
 assert.equal(libraryButton.previousElementSibling.textContent.trim(), "调研报告");
-libraryButton.click();
+openDatabasePage("项目库");
 await wait(1);
 const library = root.querySelector("#energy-library");
 const libraryAction = label => byText("#energy-library button", label);
-assert.equal(libraryButton.getAttribute("aria-expanded"), "true");
+assert.equal(libraryButton.getAttribute("aria-current"), "page");
 assert.match(library.querySelector(".energy-library-count").textContent, /暂无归档资料/);
 addFile('#energy-library input[type="file"]', new File(["内容"], "核验台账.pdf", { type: "application/pdf" }));
 await wait(1);
-assert.equal(calls.findLast(call => call.route === "/api/energy/library/add").body.files[0].name, "核验台账.pdf");
+assert.equal(calls.findLast(call => call.route === "/api/energy/database/projects/add").body.files[0].name, "核验台账.pdf");
 assert.match(library.querySelector(".energy-library-card").textContent, /核验台账.pdf.*Markdown/);
 assert.match(library.querySelector(".energy-library-card a").href, /kind=original/);
 assert.match(library.querySelectorAll(".energy-library-card a")[1].href, /kind=markdown/);
@@ -841,7 +1004,7 @@ assert.match(library.querySelector(".energy-library-locator").textContent, /第 
 assert.match(library.querySelector(".energy-library-card a").href, /#page=4$/);
 library.querySelector('[role="switch"]').click();
 await wait(1);
-assert.equal(calls.findLast(call => call.route === "/api/energy/library/toggle").body.enabled, false);
+assert.equal(calls.findLast(call => call.route === "/api/energy/database/projects/toggle").body.enabled, false);
 assert.equal(library.querySelector('[role="switch"]').checked, false);
 assert.match(library.querySelector(".energy-library-card").textContent, /已停用/);
 
@@ -851,7 +1014,7 @@ formulaChoice.value = "total";
 formulaChoice.dispatchEvent(new Event("change", { bubbles: true }));
 library.querySelector(".energy-library-graph-form").requestSubmit();
 await wait(1);
-assert.equal(calls.findLast(call => call.route === "/api/energy/library/graph").body.formulaId, "total");
+assert.equal(calls.findLast(call => call.route === "/api/energy/database/projects/graph").body.formulaId, "total");
 assert.match(library.querySelector(".energy-library-parameter-node").textContent, /建筑面积735 ㎡/);
 assert.equal(library.querySelector(".energy-library-source-node"), null);
 
@@ -870,7 +1033,7 @@ library.querySelector(".energy-library-remove").click();
 assert.match(library.querySelector("dialog[open]").textContent, /删除《核验台账.pdf》/);
 libraryAction("确认删除").click();
 await wait(1);
-assert.equal(calls.findLast(call => call.route === "/api/energy/library/delete").body.id, "new-archive");
+assert.equal(calls.findLast(call => call.route === "/api/energy/database/projects/delete").body.id, "new-archive");
 assert.match(library.querySelector(".energy-library-count").textContent, /暂无归档资料/);
 
 const newTask = button("新任务");
@@ -903,25 +1066,6 @@ await wait(1);
 assert.equal(snapshot(addedTask).state.values.area, "140");
 assert.equal(snapshot().state.values.area, "825");
 assert.equal(new URL(byText("a", "下载 DOCX").href).searchParams.get("task"), addedTask);
-setField(field("area"), "145");
-button("合同能源 Agent").click();
-await wait(1);
-assert.match(taskModal().textContent, /调研数据可签认.*140 ㎡核验台账\.pdf第 4 页/);
-const reviewButton = modalAction("确认调研数据");
-assert(reviewButton.disabled);
-setInput(taskModal().querySelector(".energy-workflow-form input"), " 张工 ");
-assert(!reviewButton.disabled);
-const beforeReview = snapshot(addedTask).state.revision;
-taskModal().querySelector(".energy-workflow-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-await wait(1);
-assert.match(taskModal().textContent, /调研数据已签认.*签认记录.*张工/);
-assert.deepEqual(calls.findLast(call => call.method === "POST" && call.route.startsWith("/api/energy/workflow")), {
-  route: `/api/energy/workflow?task=${addedTask}`, body: { revision: beforeReview, reviewer: "张工" }, workspace, method: "POST", surface: null,
-});
-assert.equal(snapshot(addedTask).state.revision, beforeReview + 1);
-assert.equal(field("area").textContent, "145", "Signing off saved survey data must preserve unsaved editor changes.");
-taskModal().querySelector('[aria-label="关闭对话框"]').click();
-setField(field("area"), "140");
 
 taskPicker.click();
 const contextMenu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 55 });
@@ -1092,6 +1236,8 @@ button("确认保存").click();
 await wait(1);
 context("p155");
 byText(".energy-context button", "项目参数").click();
+const solarMountSelect = taskModal().querySelector("select#energy-parameter-solarMountType");
+assert.deepEqual([...solarMountSelect.options].map(option => option.value), ["", "屋顶", "地面", "建筑墙面"]);
 const factorInput = taskModal().querySelector("#energy-parameter-factor");
 const factorRow = factorInput.closest(".energy-parameter");
 const factorDefault = factorRow.querySelector("button[aria-expanded]");
@@ -1377,11 +1523,13 @@ archives().push({ id: "survey-archive", name: "调研.docx", size: 99, sectionCo
 energy.open();
 button("办公楼合同能源管理").click();
 await wait(1);
-button("调研报告").click();
+openDatabasePage("调研报告");
 const clearPanel = root.querySelector("#energy-survey");
+await wait(1);
+assert.match(clearPanel.querySelector(".energy-survey-materials").textContent, /调研\.docx.*已对齐 1 个字段.*建筑面积800 ㎡第 1 页/u);
 const surveyAction = label => byText("#energy-survey button", label);
 const clearDialog = () => clearPanel.querySelector("dialog[open]");
-const clearCalls = () => calls.filter(call => call.route === "/api/energy/survey-clear");
+const clearCalls = () => calls.filter(call => call.route === "/api/energy/database/surveys/clear");
 const surveyField = id => clearPanel.querySelector(`#energy-survey-field-${id}`);
 const clearCount = clearPanel.querySelector(".energy-survey-count");
 const clearButton = surveyAction("清除数据");
@@ -1422,7 +1570,7 @@ energy.close();
 energy.open();
 button("办公楼合同能源管理").click();
 await wait(1);
-button("调研报告").click();
+openDatabasePage("调研报告");
 assert.equal(root.querySelector("#energy-survey-field-area").value, "");
 assert.match(root.querySelector(".energy-survey-count").textContent, /已填 0 \/ 3 项/u);
 
@@ -1649,15 +1797,15 @@ assert.match(root.querySelector(".energy-status").textContent, /云端登录已�
 assert(root.querySelector("#energy-drawer").classList.contains("hidden"));
 cloudLoginExpired = false;
 
-button("调研报告").click();
+openDatabasePage("调研报告");
 const liveSurveyButton = label => byText("#energy-survey button", label);
 liveSurveyButton("编辑").click();
 setInput(root.querySelector("#energy-survey-field-area"), "42");
 await wait(330);
-assert.deepEqual(calls.findLast(call => call.route === "/api/energy/survey-calculate").body.values, { area: "42" });
+assert.deepEqual(calls.findLast(call => call.route === "/api/energy/database/surveys/calculate").body.values, { area: "42" });
 liveSurveyButton("保存").click();
 await wait(1);
-const savedSurvey = calls.findLast(call => call.route === "/api/energy/survey-save");
+const savedSurvey = calls.findLast(call => call.route === "/api/energy/database/surveys/save");
 assert.equal(savedSurvey.body.values.area, "42");
 assert(!Object.hasOwn(savedSurvey.body, "edits"));
 const reportRequests = () => calls.filter(call => call.route === "/api/energy/chat").length;
@@ -1666,9 +1814,9 @@ liveSurveyButton("生成报告").click();
 await wait(1);
 assert.equal(reportRequests(), previousReports);
 assert.match(root.querySelector(".energy-status").textContent, /仅管理员可以进入编辑方案/u);
-root.querySelector('[aria-label="关闭调研报告"]').click();
+closeDatabase();
 
-button("项目知识库").click();
+openDatabasePage("项目库");
 await wait(1);
 byText("#energy-library button", "公式图谱").click();
 const publicFormula = root.querySelector(".energy-library-graph-form select");
@@ -1679,7 +1827,7 @@ await wait(1);
 assert.deepEqual(calls.at(-1).body, { formulaId: "total" });
 assert.equal(calls.at(-1).surface, null);
 assert.match(root.querySelector(".energy-library-parameter-node").textContent, /建筑面积42 ㎡/u);
-root.querySelector('#energy-library [aria-label="关闭项目知识库"]').click();
+closeDatabase();
 
 chooseTool("节水改造投资比选");
 await wait(1);
@@ -1692,6 +1840,89 @@ button("确认并求解").click();
 await wait(1);
 assert.equal(waterToolCard().dataset.waterSavingStatus, "done");
 assert.match(waterToolCard().textContent, /当前施工条件下无法达到目标/u);
+
+chooseTool("照明系统优化工具");
+await wait(1);
+const lightingCard = () => root.querySelector(".energy-lighting-optimization-card");
+const lightingCalls = () => calls.filter(call => new URL(call.route, window.location.href).pathname === "/api/energy/lighting-optimization");
+const lightingField = (field, scope = lightingCard()) => scope.querySelector(`input[name="${field}"]`);
+const lightingAction = label => [...lightingCard().querySelectorAll("button")].find(control => control.textContent === label);
+assert.equal(lightingCard().dataset.lightingOptimizationStatus, "choose");
+assert.equal(lightingField("installationUnitCost").value, "34.93");
+assert.match(lightingCard().textContent, /当前项目照明台账/u);
+lightingAction("添加候选灯具").click();
+const candidate = lightingCard().querySelector(".energy-water-saving-entry");
+setInput(lightingField("name", candidate), "办公面板灯 A");
+setInput(lightingField("afterW"), "20");
+setInput(lightingField("unitCost"), "80");
+setInput(lightingField("maxUnits"), "80");
+setInput(lightingField("quantity"), "10");
+setInput(lightingField("baselineKwh", lightingCard().querySelector(".energy-water-saving-section")), "4000");
+setInput(lightingField("targetKwh"), "1800");
+assert.equal(lightingField("quantity").disabled, true);
+lightingCard().querySelector("form").requestSubmit();
+await wait(1);
+assert.equal(lightingCard().dataset.lightingOptimizationStatus, "review");
+assert.deepEqual(lightingCalls().map(call => call.body.op), ["start", "review"]);
+assert.equal(Object.hasOwn(lightingCalls().at(-1).body.inputs.groups[0].candidates[0], "quantity"), false);
+assert.equal(lightingCalls().at(-1).body.inputs.groups[0].baselineKwh, 4000);
+assert.match(lightingCard().textContent, /年等效运行时间1,000 h\/年/u);
+assert.match(lightingCard().querySelector("tbody").textContent, /1,000 h\/年/u);
+lightingAction("确认并求解").click();
+await wait(1);
+assert.equal(lightingCard().dataset.lightingOptimizationStatus, "done");
+assert.match(lightingCard().textContent, /最高可达年节电量1,600 kWh\/年/u);
+assert.match(lightingCard().textContent, /年节电量缺口200 kWh\/年/u);
+lightingAction("修改参数并重新测算").click();
+await wait(1);
+assert.match(lightingCard().textContent, /上次测算结果/u);
+setInput(lightingField("targetKwh"), "");
+assert.equal(lightingField("quantity").disabled, false);
+setInput(lightingField("quantity"), "10");
+lightingCard().querySelector("form").requestSubmit();
+await wait(1);
+assert.equal(Object.hasOwn(lightingCalls().at(-1).body.inputs, "targetKwh"), false);
+assert.equal(lightingCalls().at(-1).body.inputs.groups[0].candidates[0].quantity, 10);
+lightingAction("确认并测算").click();
+await wait(1);
+assert.match(lightingCard().textContent, /已完成指定组合测算.*预计年节电量200 kWh\/年/u);
+assert.deepEqual(lightingCalls().map(call => call.body.op), ["start", "review", "confirm", "restart", "review", "confirm"]);
+
+chooseTool("能源监测平台系统");
+await wait(1);
+const monitorCard = () => root.querySelector(".energy-monitoring-platform-card");
+const monitorCalls = () => calls.filter(call => new URL(call.route, window.location.href).pathname === "/api/energy/monitoring-platform");
+const monitorField = name => monitorCard().querySelector(`[name="${name}"]`);
+const monitorAction = label => [...monitorCard().querySelectorAll("button")].find(control => control.textContent === label);
+assert.equal(monitorCard().dataset.monitoringPlatformStatus, "choose");
+assert.equal(monitorField("meter1Target").value, "8");
+assert.match(monitorCard().textContent, /当前项目计量台账/u);
+setInput(monitorField("meter8Installed"), "1");
+monitorField("meter8TargetNa").click();
+assert.equal(monitorField("meter8Target").disabled, true);
+setInput(monitorField("existingelectric"), "7");
+setInput(monitorField("connectedElectric"), "5");
+setInput(monitorField("monitorCableQuantity"), "12.5");
+monitorCard().querySelector("form").requestSubmit();
+await wait(1);
+assert.equal(monitorCard().dataset.monitoringPlatformStatus, "review");
+assert.match(monitorCard().textContent, /分户电表8675%2.*燃气表—1——.*待补参数 通信线缆含税单价/u);
+assert.deepEqual(monitorCalls().at(-1).body.inputs.meterRows[7], { id: "meter8", target: "na", installed: 1 });
+assert.equal(monitorCalls().at(-1).body.inputs.investment.items[5].quantity, 12.5);
+monitorAction("返回修改").click();
+await wait(1);
+monitorField("investmentMode").value = "direct";
+monitorField("investmentMode").dispatchEvent(new Event("change", { bubbles: true }));
+assert.equal(monitorField("monitorCableQuantity").disabled, true);
+setInput(monitorField("investmentTotal"), "1200");
+monitorCard().querySelector("form").requestSubmit();
+await wait(1);
+assert.match(monitorCard().textContent, /核定投资总额1,200.00 元/u);
+monitorAction("确认并测算").click();
+await wait(1);
+assert.equal(monitorCard().dataset.monitoringPlatformStatus, "done");
+assert.match(monitorCard().textContent, /拟接入既有电表5.*核定投资总额1,200.00 元/u);
+assert.deepEqual(monitorCalls().map(call => call.body.op), ["start", "review", "edit", "review", "confirm"]);
 
 isAdmin = true;
 button("编辑方案").click();
@@ -1716,5 +1947,64 @@ assert.equal(root.querySelector(".energy-status").textContent, "仅管理员可�
 assert.equal(waterToolCard().dataset.waterSavingStatus, "done", "Role changes preserve tool history.");
 
 energy.close();
+workspace = "C:\\能源数据库验收";
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+openDatabasePage("产品库");
+await wait(1);
+const productPanel = () => root.querySelector("#energy-database-products");
+const databaseField = (scope, label) => [...scope.querySelectorAll(".energy-database-field")]
+  .find(node => node.firstChild.nodeValue === label)?.querySelector("input, textarea, select");
+button("新增产品").click();
+setInput(databaseField(taskModal(), "产品编号"), "added-light");
+setInput(databaseField(taskModal(), "产品名称或类型"), "调光面板");
+setInput(databaseField(taskModal(), "参数（每行填写 参数名称=参数值）"), "光效=110 lm/W");
+taskModal().querySelector("form").requestSubmit();
+await wait(1);
+setInput(productPanel().querySelector('[aria-label="搜索产品"]'), "110 lm/w");
+assert.equal(productPanel().querySelectorAll(".energy-product").length, 1);
+assert.match(productPanel().textContent, /调光面板.*110 lm\/W/u);
+byText("#energy-database-products button", "编辑").click();
+setInput(databaseField(taskModal(), "产品名称或类型"), "升级调光面板");
+taskModal().querySelector("form").requestSubmit();
+await wait(1);
+assert.match(productPanel().textContent, /升级调光面板/u);
+byText("#energy-database-products button", "删除").click();
+modalAction("确认删除").click();
+await wait(1);
+assert.match(productPanel().textContent, /没有匹配的产品/u);
+assert.deepEqual(calls.filter(call => call.route === "/api/energy/database/products" && call.method === "POST")
+  .map(call => call.body.operation), ["create", "update", "delete"]);
+
+openDatabasePage("项目数据包与基线核定");
+await wait(1);
+const baselinePanel = root.querySelector("#energy-database-baseline");
+assert.match(baselinePanel.textContent, /待工程师核定/u);
+setInput(databaseField(baselinePanel, "核定人"), "张工");
+setInput(databaseField(baselinePanel, "计量边界"), "办公楼总表");
+setInput(databaseField(baselinePanel, "来源日期"), "2025-12-31");
+databaseField(baselinePanel, "数据性质").value = "actual";
+baselinePanel.querySelector("form").requestSubmit();
+await wait(1);
+assert.match(baselinePanel.textContent, /基线已核定.*核定版本记录.*张工/u);
+assert.deepEqual(calls.findLast(call => call.route === "/api/energy/database/baseline" && call.method === "POST").body.evidence,
+  { buildingArea: { source: "核验台账", date: "2025-12-31", kind: "actual" } });
+
+openDatabasePage("降水数据");
+await wait(1);
+button("上传降水数据").click();
+setInput(databaseField(taskModal(), "城市"), "辉县");
+setInput(databaseField(taskModal(), "站点或覆盖地点"), "办公楼站点");
+setInput(databaseField(taskModal(), "数据来源名称"), "气象站台账");
+addFile('dialog.energy-modal[open] input[type="file"]', new File(["date,mm\n2025-08-01,10\n"], "雨量.csv", { type: "text/csv" }));
+taskModal().querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+await wait(6);
+const rainfallPanel = root.querySelector("#energy-database-rainfall");
+assert.match(rainfallPanel.textContent, /办公楼站点.*气象站台账.*2025-08-01/u);
+assert.equal(calls.findLast(call => call.route === "/api/energy/database/rainfall" && call.method === "POST").body.city, "辉县");
+closeDatabase();
+
+energy.close();
 await window.happyDOM.close();
-console.log("Energy UI passed: office task creation, switching, renaming and removal, proposal editing, linked lighting table, survey workspace and clearing, administrator access, tool menu, archive search and controls, formula provenance, progress, exports, and confirmed rainwater calculations.");
+console.log("Energy UI passed: office tasks and proposal editing, database navigation, survey field alignment, project archives, product CRUD, baseline approval, rainfall upload and lookup, permissions, and lighting and monitoring tool card review and results.");

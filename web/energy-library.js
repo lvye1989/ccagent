@@ -57,10 +57,10 @@ function createPanel(initialOptions) {
   let lastItems, lastResults, lastGraph, lastCalculations;
   const panel = element("section", "energy-library");
   panel.id = "energy-library";
-  panel.setAttribute("aria-label", "项目知识库");
+  panel.setAttribute("aria-label", "项目库");
 
   const header = element("header", "energy-library-header");
-  const heading = element("h2", "", "项目知识库");
+  const heading = element("h2", "", "项目库");
   const actions = element("div", "energy-library-actions");
   const files = element("input");
   files.type = "file";
@@ -75,7 +75,7 @@ function createPanel(initialOptions) {
   });
   const upload = button("上传并归档", () => files.click());
   const close = button("×", () => options.onClose?.(), "energy-icon-button");
-  close.setAttribute("aria-label", "关闭项目知识库");
+  close.setAttribute("aria-label", "关闭项目库");
   actions.append(upload, close, files);
   header.append(heading, actions);
 
@@ -96,7 +96,7 @@ function createPanel(initialOptions) {
   search.type = "search";
   search.maxLength = 180;
   search.placeholder = "检索文件名、内容或参数";
-  search.setAttribute("aria-label", "检索项目知识库");
+  search.setAttribute("aria-label", "检索项目库");
   const submitSearch = element("button", "energy-button", "搜索");
   submitSearch.type = "submit";
   const resetSearch = button("清除", () => {
@@ -317,7 +317,7 @@ function createPanel(initialOptions) {
     const { record } = options;
     const { items, results, query = "", formulaId, graph: graphData, error, loading, pending } = record.library ?? {};
     const busy = Boolean(loading || pending || record.pending);
-    const updates = error || pending || (loading ? "正在加载项目知识库…" : "");
+    const updates = error || pending || (loading ? "正在加载项目库…" : "");
     if (status.textContent !== updates) status.textContent = updates;
     status.classList.toggle("energy-library-error", Boolean(error));
     upload.disabled = Boolean(busy || record.loading);
