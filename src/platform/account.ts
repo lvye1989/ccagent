@@ -160,12 +160,18 @@ export function hasApplicationMaintenancePermissions(permissions: readonly strin
   return ["admin.read", "roles.write", "settings.write"].every(permission => permissions.includes(permission));
 }
 
+/** Read the current cloud permissions for the account that owns this worker. */
+export async function requireCurrentPlatformAccess() {
+  const session = await requirePlatformScope(0);
+  const access = await (await getPlatformAccountClient()).accountAccess();
+  if (access.user.id !== session.user.id) throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
+  return access;
+}
+
 /** No cached/admin hint from a browser or model can authorize application maintenance. */
 export async function canMaintainApplication(): Promise<boolean> {
   try {
-    const session = await requirePlatformScope(0);
-    const access = await (await getPlatformAccountClient()).accountAccess();
     // Require the existing administrative write capabilities, not dashboard read access alone.
-    return access.user.id === session.user.id && hasApplicationMaintenancePermissions(access.permissions);
+    return hasApplicationMaintenancePermissions((await requireCurrentPlatformAccess()).permissions);
   } catch { return false; } // Offline, expired, revoked and switched accounts fail closed.
 }

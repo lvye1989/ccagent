@@ -1,5 +1,15 @@
 export const emptyEnergyOutline = () => ({ added: [], removed: [] });
 
+export function isEnergyReportRequest(message) {
+  const text = message.normalize("NFKC").replace(/\s+/gu, "");
+  if (/\?|不要|不用|无需|先别|只读|(?:只|仅)(?:查询|修改|说明)|如何|为什么|是否|怎么/u.test(text)) return false;
+  const clauses = text.replace(/[。.!]+$/u, "").split(/[,;。!]/u).filter(Boolean);
+  const command = (clauses.at(-1) || "")
+    .replace(/^(?:请|麻烦)?(?:让AI|用AI|AI|帮我|帮忙)?/iu, "")
+    .replace(/^(?:根据|依据|按照?|结合|基于|使用)(?:我|本次|已|最新|补充|上传|现有|当前|确认|的)*(?:调研资料|调研数据|调查资料|资料|数据|模板)/u, "");
+  return /^(?:重新|直接|自动|开始|确认)*(?:生成|编制|撰写|完成)(?:一份|完整的?|整份|全部|本项目的?|项目|办公楼合同能源管理|合同能源管理|前期)*(?:报告|方案|整稿|全文|正文)(?:全文|正文|初稿)?(?:吧)?$/u.test(command);
+}
+
 export function energyHeadingTitle(value) {
   return value.trim().replace(/^(?:\d+(?:[.．]\d+)*[.．、]?\s+|\d+(?:[.．]\d+)*[、．]\s*|[一二三四五六七八九十]+[、．]\s*)/u, "");
 }

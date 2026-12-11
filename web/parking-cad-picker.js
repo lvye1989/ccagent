@@ -72,7 +72,10 @@ export function createParkingGatePicker({ stage, canvas, notice, status, cancelB
   function gateFor(task, pointer) {
     const projection = task.projection;
     if (!pointer || !projection?.contains(pointer)) return undefined;
-    return snapParkingGate(task.source.boundary, projection.unproject(pointer), task.widthMeters / task.source.metersPerUnit,
+    const boundary = task.rangeStart
+      ? [task.source.boundary[task.rangeStart.edge], task.source.boundary[(task.rangeStart.edge + 1) % task.source.boundary.length]]
+      : task.source.boundary;
+    return snapParkingGate(boundary, projection.unproject(pointer), task.range ? 0 : task.widthMeters / task.source.metersPerUnit,
       SNAP_PIXELS / projection.scale, task.selected);
   }
 
@@ -125,9 +128,10 @@ export function createParkingGatePicker({ stage, canvas, notice, status, cancelB
     if (task.pointer && projection.contains(task.pointer)) {
       const gate = gateFor(task, task.pointer);
       const color = gate && !gate.overlaps ? "#67e8bd" : "#ffc278";
-      if (gate) gateLine(gate, color);
+      if (gate) gateLine(task.rangeStart ? { start: task.rangeStart.center, end: gate.center } : gate, color);
       circle(context, gate ? project(gate.center) : task.pointer, color);
     }
+    if (task.rangeStart) circle(context, project(task.rangeStart.center), "#67e8bd");
     context.restore();
   }
 
@@ -145,20 +149,22 @@ export function createParkingGatePicker({ stage, canvas, notice, status, cancelB
   }
 
   function prompt(task, text) {
-    status.textContent = text ?? `在边界上单击每个出入口的中心 · ${task.selected.length - task.existingCount}/${task.count}`;
+    status.textContent = text ?? (task.range
+      ? task.rangeStart ? "在同一条边界上点选允许开口边段的终点" : "点选允许开口边段的起点"
+      : `在边界上单击每个出入口的中心 · ${task.selected.length - task.existingCount}/${task.count}`);
   }
 
   function pick(options = {}) {
     if (!readBoundary || !getView || !context) return Promise.reject(new Error("当前 CAD 未启用点选出入口。"));
     if (active) return Promise.reject(new Error("已开始点选出入口，请完成或取消后重试。"));
-    const { widthMeters = 7, count = 1, direction = "both", signal, existing = [], ...boundaryOptions } = options;
+    const { widthMeters = 7, count = 1, direction = "both", signal, existing = [], range = false, ...boundaryOptions } = options;
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("已取消出入口点选。", "AbortError"));
     if (!DIRECTIONS.has(direction) || !Array.isArray(existing) || !Number.isInteger(count) || count < 1 || existing.length + count > 24
         || !Number.isFinite(widthMeters) || widthMeters <= 0 || widthMeters > 1000) {
       return Promise.reject(new Error("请设置有效的出入口方向、净宽及点选数量。"));
     }
     return new Promise((resolve, reject) => {
-      const task = { resolve, reject, widthMeters, count, direction, signal, selected: [], existingCount: existing.length, focus: document.activeElement,
+      const task = { resolve, reject, widthMeters, count, direction, range, signal, selected: [], existingCount: existing.length, focus: document.activeElement,
         controller: new AbortController(), abort: () => cancel() };
       active = task;
       signal?.addEventListener("abort", task.abort, { once: true });
@@ -206,6 +212,17 @@ export function createParkingGatePicker({ stage, canvas, notice, status, cancelB
     const task = active;
     if (!task?.projection || event.detail === 0) return;
     const gate = gateFor(task, coordinates(event, stage));
+    if (task.range) {
+      if (!gate) { prompt(task, "请在同一条直线边界上选择端点。"); return; }
+      if (!task.rangeStart) { task.rangeStart = gate; prompt(task); draw(task); return; }
+      const start = task.rangeStart.center, end = gate.center;
+      if (Math.hypot(end[0] - start[0], end[1] - start[1]) * task.source.metersPerUnit + 1e-8 < task.widthMeters) {
+        prompt(task, "请选择更远的终点，使边段能容纳完整净宽。");
+        return;
+      }
+      finish(task, [{ start, end, widthMeters: task.widthMeters, direction: task.direction }]);
+      return;
+    }
     if (!gate || gate.overlaps) {
       prompt(task, gate?.overlaps ? "此开口与已选开口重叠，请换一个位置。" : "请点选靠近场地边界、且能够放下所设净宽的位置。");
       return;

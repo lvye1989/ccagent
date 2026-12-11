@@ -1,5 +1,7 @@
 import { createParkingGatePicker } from "./parking-cad-picker.js";
-import { toCenterGate } from "./parking-gate-input.js";
+import { formatParkingRanges, parseParkingRanges, toCenterGate } from "./parking-gate-input.js";
+import { mountParkingLevelEditor } from "./parking-level-editor.js";
+import { parkingFloorLabel } from "./parking-cad-io.js";
 
 const PREFIX = "cadcraft-parking-";
 const VEHICLES = {
@@ -25,6 +27,14 @@ const MISSING_LABELS = {
   rampLayer: "坡道中心线", siteSlopePercent: "场地坡度", accessibleAnchor: "无障碍目的地", evAnchor: "充电优先区",
   housingType: "北京住宅类型", directBuild: "北京直接建设选项", largePublicBuilding: "大型公共建筑配建选项", chargerEquipment: "充电设备尺寸",
 };
+const CURB_REVIEW_REASONS = {
+  tangent: "相切长度受限",
+  blocked: "边界、出入口或保留区受限",
+  drive: "车道净宽或车辆扫掠受限",
+  maneuver: "进出车位空间受限",
+  outline: "圆弧与路面轮廓无法拼合",
+};
+const COMPARISON_LABELS = { capacity: "保容量", "internal-curbs": "保圆角" };
 const STYLES = {
   green: ["绿化", "#64c887", "#2b8d5954"],
   road: ["车道与回车区", "#89a5c1", "#52719040"],
@@ -128,11 +138,13 @@ function textItem(value) {
   return li;
 }
 
-function addMetric(list, label, value, unit = "") {
-  if (!Number.isFinite(value)) return;
+function addMetric(list, label, value, unit = "", description) {
+  const numeric = Number.isFinite(value);
+  if (!numeric && typeof value !== "string") return;
   const term = document.createElement("dt"), detail = document.createElement("dd");
   term.textContent = label;
-  detail.textContent = `${decimal.format(value)}${unit}`;
+  if (description) term.title = description;
+  detail.textContent = numeric ? `${decimal.format(value)}${unit}` : value;
   list.append(term, detail);
 }
 
@@ -153,7 +165,7 @@ function addSource(source) {
 }
 
 export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, getView, onInvalidate, onVisibility,
-  onReadGateBoundary, getGateView, onCandidateSelect, onDiscard }) {
+  onReadGateBoundary, getGateView, onCandidateSelect, onFloorSelect, onDiscard }) {
   const el = id => document.getElementById(`${PREFIX}${id}`);
   const trigger = document.getElementById("cadcraft-parking");
   const stage = document.getElementById("cadcraft-stage");
@@ -161,6 +173,7 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
   const context = canvas.getContext("2d");
   const picker = createParkingGatePicker({ stage, canvas: el("gate-canvas"), notice: el("gate-notice"),
     status: el("gate-status"), cancelButton: el("gate-cancel"), readBoundary: onReadGateBoundary, getView: getGateView });
+  const floorEditor = mountParkingLevelEditor(el("level-editor"));
   el("layouts").replaceChildren(...Object.entries(LAYOUT_LABELS).map(([id, name]) => option(id, name)));
   const vehicleInputs = new Map(Object.entries(VEHICLES).map(([vehicle, name]) => {
     const label = document.createElement("label"), input = document.createElement("input");
@@ -171,7 +184,7 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
     el("vehicle-counts").append(label);
     return [vehicle, input];
   }));
-  let ready = false, inspecting = 0, drawing, result, selectedId, busy, cancelled = false, applied = false;
+  let ready = false, inspecting = 0, drawing, result, selectedId, selectedFloor, busy, cancelled = false, applied = false;
   let timer, readingView = false, redrawToken = "";
   let pickedSource;
   let greenChoiceEdited = false;
@@ -191,6 +204,7 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
   function clearChangedPicks() {
     if (pickedSource && pickedSource !== gateSource()) {
       el("entrances").value = "";
+      el("entrance-ranges").value = "";
       pickedSource = undefined;
       setStatus("边界或图纸单位已更改，请重新点选出入口中心。");
     }
@@ -202,10 +216,11 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
     trigger.disabled = !ready;
     root.setAttribute("aria-busy", String(Boolean(busy)));
     for (const input of form.elements) input.disabled = !ready || Boolean(busy) || Boolean(input.closest("[hidden]"));
-    if (!onReadGateBoundary || !getGateView) el("gate-pick").disabled = true;
+    if (!onReadGateBoundary || !getGateView) el("gate-pick").disabled = el("range-pick").disabled = true;
     el("cancel").hidden = busy !== "preview" || !onCancel;
     el("cancel").disabled = cancelled;
-    el("apply").disabled = !ready || Boolean(busy) || applied || !candidate();
+    el("apply").disabled = !ready || Boolean(busy) || applied || !candidate() || (candidate().metrics?.shortfall?.total ?? 0) > 0;
+    el("floor-preview").disabled = !ready || Boolean(busy);
     el("discard").hidden = !onDiscard || !result?.nativeLayers || applied;
     el("discard").disabled = !ready || Boolean(busy);
     for (const button of el("compare").querySelectorAll("button")) button.disabled = Boolean(busy);
@@ -214,14 +229,16 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
   function syncFields() {
     const scene = el("scene").value;
     const city = el("city").value, use = el("use").value;
-    const underground = scene === "underground";
+    const underground = scene === "underground", multi = underground && floorEditor.active();
     const outdoor = scene === "outdoor";
     if (!greenChoiceEdited) el("green").checked = outdoor && el("project").value === "new";
     el("region-field").hidden = !(/上海|shanghai/i.test(city) && use === "public");
     el("beijing-fields").hidden = !(/北京|beijing/i.test(city) && use === "residential" && el("project").value === "new");
     el("large-public-field").hidden = !use || ["residential", "fleet", "park"].includes(use);
     el("elevation").hidden = !scene;
-    el("underground-fields").hidden = !underground;
+    el("underground-fields").hidden = !underground || multi;
+    el("multilevel-fields").hidden = !underground;
+    el("range-fields").hidden = !outdoor;
     el("ramp-radius-field").hidden = el("ramp-shape").value !== "curved";
     el("green-field").hidden = !outdoor;
     el("curb-field").hidden = !outdoor;
@@ -240,6 +257,8 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
       greenChoiceEdited = false;
       pickedSource = undefined;
       for (const id of ["units", "entrances", "curb-radius", "internal-curb-radius", "accessible-anchor", "ev-anchor", "fixed-handles", "fixed-tags"]) el(id).value = "";
+      el("entrance-ranges").value = "";
+      floorEditor.clear();
     }
     const layers = (config.layers || []).map(layer => typeof layer === "string" ? layer : layer.name).filter(Boolean);
     for (const [id, [key, blank]] of Object.entries(LAYER_FIELDS)) {
@@ -280,12 +299,15 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
     const counts = Object.fromEntries([...vehicleInputs].filter(([, control]) => control.value !== "").map(([vehicle, control]) => [vehicle, control.valueAsNumber]));
     const underground = value("scene") === "underground";
     const outdoor = value("scene") === "outdoor";
-    const entrances = parseEntrances(value("entrances") || "");
+    const building = underground ? floorEditor.read() : {};
+    const entrances = building.levels ? [] : parseEntrances(value("entrances") || "");
+    const entranceRanges = outdoor ? parseParkingRanges(value("entrance-ranges") || "") : [];
+    if (entrances.length + entranceRanges.length > 24) throw new Error("最多可指定 24 个出入口。");
     const fixedTags = parseFixedTags(value("fixed-tags") || "");
     const fixedHandles = [...new Set([...(value("fixed-handles") || "").split(/[,，、\s]+/).filter(Boolean).map(handle => handle.toUpperCase()), ...fixedTags.map(tag => tag.handle)])];
     if (fixedHandles.some(handle => !HANDLE.test(handle))) throw new Error("保留车位图元句柄须为十六进制，例如 1A。");
     const layoutIds = selection("layouts");
-    const wantsRamp = underground && ["ramp-layer", "ramp-slope", "ramp-width", "ramp-radius", "ramp-buffer"].some(value);
+    const wantsRamp = underground && !building.levels && ["ramp-layer", "ramp-slope", "ramp-width", "ramp-radius", "ramp-buffer"].some(value);
     const ramp = wantsRamp ? {
       slopePercent: number("ramp-slope"), clearWidth: number("ramp-width"),
       minInnerRadius: value("ramp-shape") === "curved" ? number("ramp-radius") : undefined,
@@ -303,6 +325,7 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
       largePublicBuilding: el("large-public-field").hidden ? undefined : yesNo("large-public"),
       boundaryLayer: value("boundary"), entranceLayer: value("entrance-layer"), entranceDirection: value("entrance-direction"),
       entrances: entrances.length ? entrances : undefined,
+      entranceRanges: entranceRanges.length ? entranceRanges : undefined, ...building,
       entranceCurbRadius: outdoor ? number("curb-radius") : undefined,
       internalCurbRadius: outdoor ? number("internal-curb-radius") : undefined,
       columnLayer: value("columns"), gridLayer: value("grid"), fixedLayer: value("fixed-layer"), fixedHandles: fixedHandles.length ? fixedHandles : undefined,
@@ -426,9 +449,11 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
   function select(id) {
     selectedId = id;
     const current = candidate();
-    const metrics = current?.metrics || {};
+    const floor = current?.floors?.find(row => row.floor === selectedFloor);
+    const metrics = floor?.metrics ?? current?.metrics ?? {};
     const measures = el("metrics");
     measures.replaceChildren();
+    if (floor) addMetric(measures, "当前楼层", parkingFloorLabel(floor.floor));
     addMetric(measures, "总车位", metrics.total, " 位");
     addMetric(measures, "新增车位", metrics.newCount, " 位");
     addMetric(measures, "原位保留", metrics.retainedCount, " 位");
@@ -445,18 +470,54 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
         addMetric(measures, "其中新增周界绿带", current.perimeterGreenBelt.netArea, " ㎡");
     }
     if (Number.isFinite(metrics.canopyRatio)) addMetric(measures, "树冠覆盖估算", metrics.canopyRatio * 100, "%");
-    addMetric(measures, "行车距离", metrics.routeLength, " 米");
+    addMetric(measures, "车道中心线总长", metrics.routeLength, " 米");
+    const circulation = metrics.circulation;
+    if (circulation?.measuredStalls > 0) {
+      const accessDescription = current.floors?.length
+        ? "由车库对外入口驶入，经泊位前方车道驶向对外出口，按各层车道中心线和层间坡道长度估算。"
+        : "从允许驶入的入口，经新增车位临车道，到允许驶出的出口，按车道中心线估算。";
+      addMetric(measures, "平均进出路径", circulation.averageAccessMeters, " 米", accessDescription);
+      addMetric(measures, "最长进出路径", circulation.maxAccessMeters, " 米", accessDescription);
+      if (circulation.measuredStalls !== metrics.newCount) {
+        addMetric(measures, "纳入路径统计的新增车位", circulation.measuredStalls, " 位");
+      }
+    }
+    const topology = metrics.topology;
+    if (topology) {
+      addMetric(measures, "强连通分量", topology.stronglyConnectedComponents, " 组", "组内的有向车道可以按允许的转向相互到达。");
+      addMetric(measures, "可绕行区域", topology.loopRegions, " 处", floor
+        ? "可由本层车行接口抵达并离开，环行过程无需倒车或原路掉头。"
+        : "可从出入口抵达并离开，环行过程无需倒车或原路掉头。");
+      addMetric(measures, "可参与环行的车道长度", topology.loopLaneMeters, " 米");
+      for (const [index, point] of (topology.exampleAnchors ?? []).entries()) {
+        addMetric(measures, `环路 ${index + 1} 定位点`, `(${point.map(value => Number(value.toFixed(4))).join(", ")})`,
+          "", "代表路线上的一点，使用当前图纸坐标和单位。");
+      }
+    }
     addMetric(measures, "最窄车道", metrics.minAisleWidth, " 米");
+    for (const [index, gate] of (current?.entrances ?? []).entries()) {
+      const direction = { entry: "仅进", exit: "仅出", both: "双向" }[gate.direction];
+      addMetric(measures, `开口 ${index + 1}`, `(${gate.center.map(value => Number(value.toFixed(4))).join(", ")}) · ${decimal.format(gate.widthMeters)} 米 · ${direction}`);
+    }
     const fillets = current?.interiorFillets;
     if (fillets) {
       addMetric(measures, "场内交接处已倒圆", fillets.junctions, " 处");
       addMetric(measures, "车道尽端已倒圆", fillets.ends, " 处");
+      if (fillets.radii?.length) addMetric(measures, "内部路缘圆角半径", `${fillets.radii.map(value => decimal.format(value)).join(" / ")} 米`);
       if (fillets.unresolved) addMetric(measures, "受限转角待复核", fillets.unresolved, " 处");
+      for (const [index, review] of (fillets.reviews ?? []).entries()) {
+        const position = `(${review.point.map(value => Number(value.toFixed(4))).join(", ")})`;
+        const role = review.role === "end" ? "尽端" : "交接";
+        addMetric(measures, `复核 ${index + 1} · ${role}`, `${position} · ${CURB_REVIEW_REASONS[review.reason] ?? "转角受限"}`);
+      }
     }
-    if (result?.requestedTotal != null) addMetric(measures, "距目标还差", metrics.shortfall?.total ?? 0, " 位");
+    if (result?.requestedTotal != null || (current?.metrics.shortfall?.total ?? 0) > 0) {
+      addMetric(measures, "距全场目标还差", current?.metrics.shortfall?.total ?? 0, " 位");
+    }
     const missing = (result?.missing || []).map(item => MISSING_LABELS[item] || item);
     const messages = [...(result?.diagnostics || []), ...(current?.diagnostics || [])]
       .map(item => typeof item === "string" ? item : item?.message).filter(Boolean);
+    if ((current?.metrics.shortfall?.total ?? 0) > 0) messages.push("此方案供参考。确认调整目标车位数并重新预览后，可应用方案。");
     el("diagnostics").replaceChildren(...(missing.length ? [textItem(`待补充：${missing.join("、")}`)] : []), ...[...new Set(messages)].map(textItem));
 
     const labels = new Set();
@@ -474,7 +535,8 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
 
     for (const button of el("compare").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.id === id));
     el("apply").hidden = !current;
-    el("apply").textContent = result?.nativeLayers ? "应用方案并按类型分层" : "应用所选方案";
+    el("apply").textContent = (current?.metrics.shortfall?.total ?? 0) > 0 ? "调整目标后重新预览"
+      : result?.nativeLayers ? "应用方案并按类型分层" : "应用所选方案";
     el("overlay-setting").hidden = !current || Boolean(result?.nativeLayers);
     setAvailability();
     clearCanvas();
@@ -499,22 +561,52 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
 
   function setResult(output) {
     result = output;
+    selectedFloor = undefined;
     busy = undefined;
     applied = cancelled = false;
     show();
     const candidates = output?.candidates || [];
+    const floors = [...new Set(candidates.flatMap(candidate => candidate.floors?.map(item => item.floor) ?? []))].sort((a, b) => b - a);
+    el("floor-preview-field").hidden = !floors.length;
+    el("floor-preview").replaceChildren(option("", "全部楼层"), ...floors.map(floor => option(floor, parkingFloorLabel(floor))));
+    el("floor-preview").value = "";
     const recommended = candidates.find(item => item.id === output.recommendedId);
+    const capacity = candidates.find(item => item.comparisonRole === "capacity");
     const choices = candidates.map((item, index) => {
       const button = document.createElement("button"), heading = document.createElement("strong"), detail = document.createElement("span");
       button.type = "button";
       button.className = "cadcraft-parking-choice";
       button.dataset.id = item.id;
-      heading.textContent = `方案 ${index + 1}${item === recommended ? " · 推荐" : ""}`;
+      heading.textContent = [COMPARISON_LABELS[item.comparisonRole] ?? `方案 ${index + 1}`,
+        item === recommended && "推荐", (item.metrics?.shortfall?.total ?? 0) > 0 && "待确认目标"].filter(Boolean).join(" · ");
       const layouts = (item.layoutIds || []).map(layout => (LAYOUT_LABELS[layout] || layout)
         + (item.layoutCounts?.[layout] ? ` ${item.layoutCounts[layout]} 位` : ""));
-      const comparable = [Number.isFinite(item.metrics?.total) && `${decimal.format(item.metrics.total)} 位`,
+      const circulation = item.metrics?.circulation;
+      const traffic = circulation?.measuredStalls > 0 && circulation.measuredStalls === item.metrics.newCount
+        ? `${decimal.format(circulation.averageAccessMeters)} 米平均进出路径`
+        : Number.isFinite(item.metrics?.routeLength) && `${decimal.format(item.metrics.routeLength)} 米车道`;
+      const rounds = item.interiorFillets;
+      const comparison = [];
+      const tradeoff = [];
+      if (item.comparisonRole && rounds) {
+        if (Number.isFinite(item.metrics?.minAisleWidth)) comparison.push(`最窄车道 ${decimal.format(item.metrics.minAisleWidth)} 米`);
+        comparison.push(`${decimal.format(rounds.junctions + rounds.ends)} 处已倒圆`, `${decimal.format(rounds.unresolved)} 处待复核`);
+        if (item.comparisonRole === "internal-curbs" && capacity?.interiorFillets) {
+          const fewerBays = capacity.metrics.total - item.metrics.total;
+          const fewerReviews = capacity.interiorFillets.unresolved - rounds.unresolved;
+          if (fewerBays > 0) tradeoff.push(`比保容量少 ${decimal.format(fewerBays)} 位`);
+          if (fewerReviews > 0) tradeoff.push(`少 ${decimal.format(fewerReviews)} 处待复核`);
+        }
+      }
+      const facilityCounts = item.comparisonRole ? [
+        item.metrics?.evReady > 0 && `充电及预留 ${decimal.format(item.metrics.evReady)} 位`,
+        item.metrics?.accessible > 0 && `无障碍 ${decimal.format(item.metrics.accessible)} 位`,
+      ] : [];
+      const comparable = [...comparison, Number.isFinite(item.metrics?.total) && `${decimal.format(item.metrics.total)} 位`,
+        ...facilityCounts, ...tradeoff,
+        traffic, Number.isFinite(item.metrics?.topology?.loopRegions) && `${decimal.format(item.metrics.topology.loopRegions)} 处可绕行区域`,
         Number.isFinite(item.metrics?.greenArea) && `${decimal.format(item.metrics.greenArea)} ㎡绿化`,
-        Number.isFinite(item.metrics?.routeLength) && `${decimal.format(item.metrics.routeLength)} 米行车`, ...layouts];
+        ...layouts];
       detail.textContent = comparable.filter(Boolean).join(" · ");
       button.append(heading, detail);
       button.addEventListener("click", () => void selectPreview(item.id));
@@ -522,7 +614,17 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
     });
     el("compare").replaceChildren(...choices);
     const ranking = { local: "本地校验排序", jev: "Jev 综合比较" }[output?.recommendation] || output?.recommendation;
-    el("recommendation").textContent = recommended ? [`推荐方案 ${candidates.indexOf(recommended) + 1}`, ranking].filter(Boolean).join(" · ") : "";
+    el("recommendation").textContent = recommended ? [
+      `推荐${COMPARISON_LABELS[recommended.comparisonRole] ?? `方案 ${candidates.indexOf(recommended) + 1}`}`, ranking,
+    ].filter(Boolean).join(" · ") : "";
+    const search = output?.search;
+    const count = search?.baselineBest;
+    el("search-note").hidden = !search || !candidates.length;
+    el("search-note").textContent = search ? [
+      count && `基线 ${count.total} 位${count.reviewOnly ? "（参考）" : ""}`,
+      `新增 ${search.evaluated} 次试算`,
+      search.evaluated > 0 && `种子 ${search.seed}`,
+    ].filter(Boolean).join(" · ") : "";
     const missing = (output?.missing || []).map(item => MISSING_LABELS[item] || item);
     const review = output?.engineeringReview || [];
     el("review").hidden = !review.length;
@@ -540,6 +642,7 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
 
   function clearResult(message) {
     result = selectedId = undefined;
+    selectedFloor = undefined;
     applied = false;
     el("result").hidden = true;
     setAvailability();
@@ -590,21 +693,22 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
     }
   }
 
-  async function pickFromForm() {
+  async function pickFromForm(range = false) {
     try {
-      const field = el("entrances");
+      const field = el(range ? "entrance-ranges" : "entrances");
       const metersPerUnit = el("units").valueAsNumber || drawing?.metersPerUnit;
-      const existing = parseEntrances(field.value).map(gate => toCenterGate(gate, metersPerUnit));
-      const count = el("gate-count").valueAsNumber;
-      if (existing.length + count > 24) throw new Error("最多可指定 24 个出入口。");
+      const entrances = parseEntrances(el("entrances").value).map(gate => toCenterGate(gate, metersPerUnit));
+      const ranges = parseParkingRanges(el("entrance-ranges").value);
+      const count = range ? 1 : el("gate-count").valueAsNumber;
+      if (entrances.length + ranges.length + count > 24) throw new Error("最多可指定 24 个出入口。");
       const source = gateSource();
       const gates = await pickGates({ boundaryLayer: el("boundary").value || undefined,
-        metersPerUnit, existing, count, widthMeters: el("gate-width").valueAsNumber, direction: el("gate-role").value });
+        metersPerUnit, existing: range ? [] : entrances, count, range, widthMeters: el("gate-width").valueAsNumber, direction: el("gate-role").value });
       if (source !== gateSource()) throw new Error("边界或图纸单位已更改，请重新点选出入口中心。");
-      field.value = formatCenterGates([...existing, ...gates]);
+      field.value = range ? formatParkingRanges([...ranges, ...gates]) : formatCenterGates([...entrances, ...gates]);
       pickedSource = source;
       invalidate();
-      setStatus(`已添加 ${gates.length} 个出入口。`);
+      setStatus(range ? "已添加允许开口的边段。" : `已添加 ${gates.length} 个出入口。`);
     } catch (error) { setStatus(statusText(error, "无法点选出入口。"), error.name !== "AbortError"); }
   }
 
@@ -613,6 +717,26 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
   el("reload").addEventListener("click", () => void refresh());
   el("lock-selection").addEventListener("click", () => void lockSelection());
   el("gate-pick").addEventListener("click", () => void pickFromForm());
+  el("range-pick").addEventListener("click", () => void pickFromForm(true));
+  el("floor-preview").addEventListener("change", async () => {
+    if (busy) return;
+    const floor = el("floor-preview").value ? Number(el("floor-preview").value) : undefined;
+    const source = result;
+    busy = "selection";
+    setAvailability();
+    try {
+      await onFloorSelect?.(floor);
+      if (source === result) { selectedFloor = floor; select(selectedId); }
+    } catch (error) {
+      if (source === result) {
+        el("floor-preview").value = selectedFloor ?? "";
+        showError(error);
+      }
+    } finally {
+      busy = undefined;
+      setAvailability();
+    }
+  });
   el("overlay-enabled").addEventListener("change", syncTimer);
   el("cancel").addEventListener("click", () => {
     cancelled = true;
@@ -620,11 +744,12 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
     onCancel?.();
   });
   form.addEventListener("input", event => {
-    if (event.target === el("entrances")) pickedSource = undefined;
+    if (event.target === el("entrances") || event.target === el("entrance-ranges")) pickedSource = undefined;
     syncFields();
     invalidate();
     clearChangedPicks();
   });
+  el("level-editor").addEventListener("change", () => { syncFields(); invalidate(); });
   form.addEventListener("submit", async event => {
     event.preventDefault();
     if (!ready || busy) return;
@@ -639,7 +764,7 @@ export function createParkingPanel({ onPreview, onApply, onCancel, onInspect, ge
   });
   el("apply").addEventListener("click", async () => {
     const id = candidate()?.id;
-    if (!ready || busy || applied || !id || !result?.planId) return;
+    if (!ready || busy || applied || !id || !result?.planId || (candidate().metrics?.shortfall?.total ?? 0) > 0) return;
     busy = "apply";
     setAvailability();
     setStatus("正在写入当前图纸…");

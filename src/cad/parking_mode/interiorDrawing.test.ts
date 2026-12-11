@@ -6,11 +6,12 @@ import { containsRing, locate, rectangle, signedArea, type Ring } from "./geomet
 
 const boundary = rectangle(-10, -10, 55, 50);
 const elbow: Ring = [[0,0],[20,0],[20,6],[6,6],[6,20],[0,20]];
-function round(polygon: Ring, features: ParkingDrawingFeature[] = [], drive: Ring[] = [], holes?: Ring[]) {
+function round(polygon: Ring, features: ParkingDrawingFeature[] = [], drive: Ring[] = [], holes?: Ring[],
+  treatment: { radius?: number; trialRadii: number[] } = { radius: 2, trialRadii: [3,2,1] }) {
   const road: ParkingDrawingFeature = { id: "aisle", kind: "road", polygon, holes };
   const report: InteriorReport = { ends: 0, junctions: 0, unresolved: 0 };
   const curbs = drawParkingInterior([road], features, { input: { boundary, entrances: [] },
-    protection: { drive, maneuvers: [] }, radius: 2, trialRadii: [3,2,1], report });
+    protection: { drive, maneuvers: [] }, ...treatment, report });
   return { road, curbs, report };
 }
 
@@ -32,6 +33,30 @@ test("reports a specified internal radius blocked by a protected island without 
   assert.equal(report.unresolved, 1);
   assert.equal(report.reviews?.[0]?.role, "junction");
   assert.deepEqual(report.reviews?.[0]?.point, [6,6]);
+  assert.equal(report.reviews?.[0]?.reason, "blocked");
+});
+
+test("fits a tangent radius between sampled values on a bounded beveled junction", () => {
+  const bevel: Ring = [[0,0],[8.2,0],[8.2,3],[4.9,3],[3,4.9],[3,8.2],[0,8.2]];
+  const { road, curbs, report } = round(bevel, [], [], undefined, { trialRadii: [6,1] });
+  const arcs = curbs.flatMap(c => c.strokes ?? []).filter(s => "center" in s);
+  assert.equal(report.junctions, 1);
+  assert.equal(report.unresolved, 0);
+  assert.equal(arcs.length, 1);
+  assert(arcs[0]!.radius > 1.9 && arcs[0]!.radius <= 5.2);
+  assert.equal(locate([3.2,5], road.polygon), 1);
+});
+
+test("protects the surveyed opening from a long tangent arc beyond the original corner", () => {
+  const road: ParkingDrawingFeature = { id: "aisle", kind: "road", polygon: elbow };
+  const report: InteriorReport = { ends: 0, junctions: 0, unresolved: 0 };
+  const curbs = drawParkingInterior([road], [], {
+    input: { boundary, entrances: [{ id: "out", start: [9,6], end: [11,6], direction: "exit" }] },
+    protection: { drive: [elbow], maneuvers: [] }, radius: 6, trialRadii: [3,2,1], report,
+  });
+  assert.equal(curbs.length, 0);
+  assert.equal(report.reviews?.[0]?.reason, "outline");
+  assert.deepEqual(road.polygon, elbow);
 });
 
 test("rounds an aisle head around its complete protected reverse sweep", () => {

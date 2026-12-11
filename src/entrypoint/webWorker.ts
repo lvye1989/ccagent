@@ -29,6 +29,7 @@ import {
   deleteStoredSession,
   restoreSession,
   type FileHistorySnapshotRecord,
+  type EnergySessionScope,
   type TranscriptEntry,
 } from "../session/storage.js";
 import { configureFileHistory, restoreFileHistorySnapshots } from "../session/fileHistory.js";
@@ -92,7 +93,7 @@ import { browseWorkspaceFiles, previewWorkspaceFile, serveWorkspaceFile, saveWor
 import { handleVisualization } from "./webVisualization.js";
 import { getAllUserCommands } from "../commands/userCommands/registry.js";
 import { isBuiltinCommandName, isTimedTurn } from "../commands/builtinCommandNames.js";
-import { requirePlatformScope, withVerifiedPlatformRequest } from "../platform/account.js";
+import { requireCurrentPlatformAccess, requirePlatformScope, withVerifiedPlatformRequest } from "../platform/account.js";
 import { AccountError } from "../platform/accountClient.js";
 import { readServiceConfiguration } from "../platform/serviceState.js";
 import { changeWebApp, webAppsView } from "./webApps.js";
@@ -111,13 +112,89 @@ import { createWhiteboardDesignManager, WhiteboardDesignError } from "./webWhite
 import { getDesignImageConfig, saveDesignImageConfig, DesignImageError } from "../services/images/designImageProvider.js";
 import { bootstrapWorkfriendScheduler, clearWorkfriendTimers } from "../workfriend/scheduler.js";
 import { sanitizeToolProgress, toolProgressSummary } from "../tools/toolProgress.js";
-import { ENERGY_DRAFT_LIMIT, ENERGY_IMPORT_REQUEST_TIMEOUT_MS, ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS, ENERGY_REQUEST_LIMIT, EnergyError, EnergyWorkbench } from "../energy/workbench.js";
+import { ENERGY_DRAFT_LIMIT, ENERGY_IMPORT_REQUEST_TIMEOUT_MS, ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS, ENERGY_REQUEST_LIMIT, EnergyError, OfficeEnergyTasks, publicEnergySnapshot } from "../energy/workbench.js";
+import type { EnergySnapshot } from "../energy/types.js";
+import { isRainwaterToolRequest, isWaterSavingToolRequest, officeChatMode } from "../energy/office-chat-intent.js";
+import { isOfficeSurveySearchRequest } from "../energy/office-survey-search.js";
+import { enableWaterSavingRetrofitTool, type WaterSavingToolRequest } from "../tools/waterSavingRetrofitTool.js";
+import { enableRainwaterReuseTool, type RainwaterToolRequest } from "../tools/rainwaterReuseTool.js";
+import { enableEnergyProjectContextTool, type EnergyProjectContextRequest } from "../tools/energyProjectContextTool.js";
+import { enableEnergyReportComposeTool, type EnergyReportComposeRequest } from "../tools/energyReportComposeTool.js";
 import { energyAsk } from "../energy/agent.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 64 * 1024;
 
+function isWebPermissionMode(value: unknown): value is PermissionMode {
+  return value === "default" || value === "plan" || value === "auto" || value === "full";
+}
 
+type EnergyAdminSurface = "proposal" | "finance";
+const energyAdminError = (surface: EnergyAdminSurface) => new EnergyError(
+  surface === "finance" ? "仅管理员可以进入投资运营测算" : "仅管理员可以进入编辑方案", 403, "ENERGY_ADMIN_REQUIRED");
+const retiredEnergyProject = () => new EnergyError("按项目生成方案功能已停用，请使用标准方案。", 410, "ENERGY_PROJECT_RETIRED");
+const protectedEnergyHistory = () => new EnergyError("仅管理员可以进入编辑方案", 403, "ENERGY_PROTECTED_HISTORY");
+
+async function hasEnergyAdminAccess(): Promise<boolean> {
+  try {
+    return (await requireCurrentPlatformAccess()).permissions.includes("admin.read");
+  } catch (error) {
+    if (!(error instanceof AccountError)) throw error;
+    if (error.code === "cloud_session_required") {
+      throw new EnergyError("CCAGENT 云端登录已失效，请联网重新登录后再试。", 401, error.code);
+    }
+    if (error.status === 401) throw error;
+    throw new EnergyError("暂时无法核验 CCAGENT 管理员权限，请稍后重试。", 503, "ENERGY_ADMIN_UNAVAILABLE");
+  }
+}
+
+async function requireEnergyAdmin(surface: EnergyAdminSurface): Promise<void> {
+  if (!await hasEnergyAdminAccess()) throw energyAdminError(surface);
+}
+
+const publicEnergyInputs: Readonly<Record<string, readonly string[]>> = {
+  import: ["importId", "files", "archiveToLibrary", "model"],
+  "survey-save": ["values"],
+  "survey-clear": [],
+  resolve: ["conflictId", "value"],
+  chat: ["chatId", "message", "model"],
+  rainwater: ["op", "id", "rainwaterRevision", "inputs", "useDefaults"],
+  "water-saving": ["op", "id", "waterSavingRevision", "inputs", "useDefaults"],
+};
+
+function validatePublicEnergyBody(action: string, body: Record<string, unknown>): void {
+  const allowed = publicEnergyInputs[action]!;
+  if (Object.keys(body).some(key => key !== "revision" && !allowed.includes(key))) throw energyAdminError("proposal");
+}
+
+function containsEnergyProposalHistory(messages: readonly MessageParam[]): boolean {
+  const chapterCalls = new Set<string>();
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block.type === "tool_use" && block.name === "EnergyProjectContext") {
+        if ((block.input as EnergyProjectContextRequest | null)?.section) chapterCalls.add(block.id);
+      }
+      if (block.type === "tool_result" && !block.is_error && chapterCalls.has(block.tool_use_id)) return true;
+    }
+  }
+  return false;
+}
+
+async function checkEnergySessionHistory(scope: EnergySessionScope | undefined, messages: readonly MessageParam[]) {
+  if (scope?.projectMode) throw retiredEnergyProject();
+  const containsProposal = Boolean(scope && containsEnergyProposalHistory(messages));
+  if (containsProposal) await requireEnergyProposalHistoryAccess();
+  return containsProposal;
+}
+
+async function requireEnergyProposalHistoryAccess(): Promise<void> {
+  const allowed = await hasEnergyAdminAccess().catch(error => {
+    if (error instanceof EnergyError || error instanceof AccountError) return false;
+    throw error;
+  });
+  if (!allowed) throw protectedEnergyHistory();
+}
 type GitChange = { status: string; path: string; displayPath: string; previousPath?: string };
 
 async function listGitChanges(workspace: string): Promise<GitChange[]> {
@@ -161,6 +238,8 @@ type WebSession = {
   temporary: boolean;
   scheduled: boolean;
   team: string;
+  energyScope?: EnergySessionScope;
+  energyProposalHistory?: boolean;
   engine: QueryEngine;
   busy: boolean;
   liveTurn?: LiveTurnInput;
@@ -488,9 +567,115 @@ export async function runWebWorker(args: string[]): Promise<void> {
   const gisPoi = createGisPoiService(fetch, async () => JSON.parse(await readFile(path.join(webRoot, "gis-shichahai.json"), "utf8")) as GisPilot);
   const amap = createAmapService();
   let activeCadcraftToken: string | undefined;
-  const energy = new EnergyWorkbench(getCCAgentPath(), workspace, webRoot);
+  const energyTasks = new OfficeEnergyTasks(getCCAgentPath(), workspace, webRoot);
+  enableWaterSavingRetrofitTool();
+  enableRainwaterReuseTool();
+  enableEnergyProjectContextTool();
+  enableEnergyReportComposeTool();
   // Source-mode entrypoints and the packaged binary have different parents.
   const chartsPath = path.join(webRoot, "../dist/charts.js");
+
+  type WorkbenchTool = "water-saving" | "rainwater";
+  type WorkbenchToolCard<Result> = { status: "choose" | "review" | "done" | "cancelled"; result?: Result };
+  type WorkbenchToolReply<Result> = { taskId: string } & (
+    { status: "awaiting_confirmation" | "not_started" | "cancelled"; message: string } | { status: "completed"; result: Result }
+  );
+  const preparedEnergyTools = new WeakMap<WebSession, { turnId: string; tasks: Map<WorkbenchTool, Promise<string>> }>();
+
+  function energyToolTurn(session: WebSession, signal: AbortSignal) {
+    const turnId = session.execution?.id;
+    if (session.scheduled || !turnId) throw new EnergyError("请在交互式对话中调用合同能源工具。");
+    const assertCurrent = async () => {
+      signal.throwIfAborted();
+      if (deletedSessions.has(session.id) || !session.busy || session.execution?.id !== turnId || shuttingDown) {
+        throw new EnergyError("当前对话已结束，请重新调用合同能源工具。", 409);
+      }
+      await requirePlatformScope(0);
+    };
+    return { turnId, assertCurrent, signal };
+  }
+
+  async function readEnergyProject(session: WebSession, request: EnergyProjectContextRequest, signal = new AbortController().signal) {
+    const scope = session.energyScope;
+    if (!scope) throw new EnergyError("请在合同能源管理模块的任务对话中读取项目资料。");
+    if (scope.projectMode) throw retiredEnergyProject();
+    const { assertCurrent } = energyToolTurn(session, signal);
+    await assertCurrent();
+    if (request.section) {
+      await requireEnergyAdmin("proposal");
+      throw new EnergyError("请打开编辑方案查看正式方案章节。", 409, "ENERGY_USE_PROPOSAL_EDITOR");
+    }
+    const data = await energyTasks.use(scope.taskId, false, workbench => workbench.agentContext(false, request, false));
+    await assertCurrent();
+    return data;
+  }
+
+  async function composeEnergyReport(session: WebSession, request: EnergyReportComposeRequest, signal = new AbortController().signal) {
+    const scope = session.energyScope;
+    if (!scope) throw new EnergyError("请打开办公楼合同能源管理的任务对话，再编排合同能源报告。");
+    if (scope.projectMode) throw retiredEnergyProject();
+    const context = energyToolTurn(session, signal);
+    await context.assertCurrent();
+    const result = await energyTasks.use(scope.taskId, request.operation !== "inspect", workbench => workbench.composeReport(request, context));
+    await context.assertCurrent();
+    if (result.status !== "completed") return result;
+    const query = new URLSearchParams({ task: scope.taskId, id: result.id });
+    return { status: "completed", taskId: scope.taskId, reportId: result.id, name: result.name,
+      generatedAt: result.generatedAt, templateVersion: result.templateVersion, missingFields: result.missingFields,
+      downloadUrl: `/api/energy/report-output?${query}` };
+  }
+
+  async function runEnergyWorkbench<Result>(
+    session: WebSession, action: WorkbenchTool, request: WaterSavingToolRequest | RainwaterToolRequest,
+    card: (snapshot: EnergySnapshot) => WorkbenchToolCard<Result> | undefined, signal = new AbortController().signal,
+  ): Promise<WorkbenchToolReply<Result>> {
+    const context = energyToolTurn(session, signal);
+    const { assertCurrent, turnId } = context;
+    const scope = session.energyScope;
+    if (scope?.projectMode) throw retiredEnergyProject();
+    const title = action === "water-saving" ? "节水改造比选" : "雨水回用测算";
+    const awaiting = (taskId: string): WorkbenchToolReply<Result> => ({
+      status: "awaiting_confirmation", taskId,
+      message: scope ? `请在当前合同能源任务中打开「${title}」参数卡，复核并确认后再读取结果。`
+        : `请使用工具卡的打开按钮进入合同能源工作台，复核「${title}」参数并确认，再读取结果。`,
+    });
+    await assertCurrent();
+    if (request.operation === "read_result") {
+      if (scope && request.taskId && request.taskId !== scope.taskId) throw new EnergyError("请读取当前合同能源任务的测算结果。", 403);
+      const taskId = scope?.taskId ?? request.taskId;
+      if (!taskId) throw new EnergyError("请指定工具卡返回的合同能源任务编号。");
+      const current = card(await energyTasks.use(taskId, false, workbench => workbench.view()));
+      await assertCurrent();
+      if (current?.status === "done" && current.result) return { status: "completed", taskId, result: current.result };
+      if (!current) return { status: "not_started", taskId, message: `该任务还没有${title}。` };
+      if (current.status === "cancelled") return { status: "cancelled", taskId, message: `该次${title}已取消。` };
+      return awaiting(taskId);
+    }
+
+    let prepared = preparedEnergyTools.get(session);
+    if (prepared?.turnId !== turnId) {
+      prepared = { turnId, tasks: new Map() };
+      preparedEnergyTools.set(session, prepared);
+    }
+    const previous = prepared.tasks.get(action);
+    if (previous) return awaiting(await previous);
+    const task = scope ? energyTasks.use(scope.taskId, true, async workbench => {
+      const snapshot = await workbench.view();
+      const current = card(snapshot);
+      if (current?.status !== "choose" && current?.status !== "review") {
+        await workbench.mutate(action, { op: "start", revision: snapshot.state.revision }, context);
+      }
+      return scope.taskId;
+    }) : energyTasks.create(assertCurrent, signal, {
+      title, async initialize(workbench) { await workbench.mutate(action, { op: "start", revision: 0 }, context); },
+    }).then(({ taskId }) => taskId);
+    prepared.tasks.set(action, task);
+    try { return awaiting(await task); }
+    catch (error) {
+      if (prepared.tasks.get(action) === task) prepared.tasks.delete(action);
+      throw error;
+    }
+  }
 
   async function deliverModelFile(session: WebSession, filePath: string, projectDirectory: string): Promise<void> {
     if (deletedSessions.has(session.id)) return;
@@ -522,12 +707,16 @@ export async function runWebWorker(args: string[]): Promise<void> {
   async function openSession(id: string): Promise<WebSession> {
     if (deletedSessions.has(id)) throw new Error("Session not found");
     const existing = sessions.get(id);
-    if (existing) return existing;
+    if (existing) {
+      if (existing.energyProposalHistory) await requireEnergyProposalHistoryAccess();
+      return existing;
+    }
     const sessionWorkspace = workspace;
     const restored = await restoreSession(sessionWorkspace, id).catch(error => {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT" || (error instanceof Error && error.message === "No saved session found for this project.")) throw new Error("Session not found");
       throw error;
     });
+    const energyProposalHistory = await checkEnergySessionHistory(restored.summary.energyScope, restored.messages);
     const savedModel = restored.summary.model === envMain && !localModelRuntime()?.main ? effectiveModelHandle(model) : restored.summary.model;
     let session!: WebSession;
     const engine = new QueryEngine({
@@ -535,6 +724,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
       toolContext: {
         cwd: sessionWorkspace, sessionId: id,
         controlCadcraft: (operation, turnId, signal) => cadcraft.command(activeCadcraftToken, id, turnId, operation, signal),
+        runWaterSavingWorkbench: (request, signal) => runEnergyWorkbench(session, "water-saving", request, snapshot => snapshot.waterSaving, signal),
+        runRainwaterWorkbench: (request, signal) => runEnergyWorkbench(session, "rainwater", request, snapshot => snapshot.rainwater, signal),
+        readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
+        composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         recordExecutionEvent: observeExecution(() => session, createExecutionRecorder(sessionWorkspace, id)),
         findUnresolvedExecutions: createExecutionReplayFence(sessionWorkspace, id),
         get executionScope() { return session?.execution ? { turnId: session.execution.id, step: 0, agentSessionId: id } : undefined; },
@@ -552,6 +745,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
     });
     session = {
       id, model: savedModel, temporary: false, scheduled: false, team: await readSessionTeam(sessionWorkspace, id), engine, busy: false,
+      energyScope: restored.summary.energyScope,
+      energyProposalHistory,
       restoredSnapshots: restored.fileHistorySnapshots, lastTurn: restored.lastTurn,
       steeringMessages: restored.steeringMessages, draftSteering: restored.draftSteering,
       modelFiles: await modelFiles.list(id),
@@ -566,7 +761,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     return session;
   }
 
-  async function createSession(mode?: PermissionMode, selectedModel = model, temporary = false, scheduled = false, team = "off"): Promise<WebSession> {
+  async function createSession(mode?: PermissionMode, selectedModel = model, temporary = false, scheduled = false, team = "off", energyScope?: EnergySessionScope): Promise<WebSession> {
     const local = localModelRuntime();
     if (local && selectedModel === envMain) selectedModel = local.previousMain ?? (model === envMain ? DEFAULT_MODEL : model);
     await sessionTeamInstructions(team);
@@ -575,7 +770,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     let persistenceUnavailable = false;
     if (!temporary) {
       try {
-        await retrySessionWrite(() => initSessionStorage({ sessionId: id, cwd: workspace, startedAt: now, updatedAt: now, model: selectedModel }));
+        await retrySessionWrite(() => initSessionStorage({ sessionId: id, cwd: workspace, startedAt: now, updatedAt: now, model: selectedModel, energyScope }));
       } catch (error) {
         if (!isSessionStorageError(error)) throw error;
         persistenceUnavailable = true;
@@ -591,6 +786,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
       toolContext: {
         cwd: workspace, sessionId: id, temporaryChat: temporary,
         controlCadcraft: (operation, turnId, signal) => cadcraft.command(activeCadcraftToken, id, turnId, operation, signal),
+        runWaterSavingWorkbench: (request, signal) => runEnergyWorkbench(session, "water-saving", request, snapshot => snapshot.waterSaving, signal),
+        runRainwaterWorkbench: (request, signal) => runEnergyWorkbench(session, "rainwater", request, snapshot => snapshot.rainwater, signal),
+        readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
+        composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         findUnresolvedExecutions: journal.findUnresolvedExecutions,
         recordExecutionEvent: observeExecution(() => session, journal.recordExecutionEvent),
         get executionScope() { return session?.execution ? { turnId: session.execution.id, step: 0, agentSessionId: id } : undefined; },
@@ -604,7 +803,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       permissionSettings: permissions,
       onPermissionRequest: (request) => waitForPermission(session, request),
     });
-    session = { id, model: selectedModel, temporary, scheduled, team, engine, busy: false, lastTurn: {}, restoredSnapshots: [],
+    session = { id, model: selectedModel, temporary, scheduled, team, energyScope, engine, busy: false, lastTurn: {}, restoredSnapshots: [],
       steeringMessages: new WeakSet(), draftSteering: [], clients: new Set(), events: [], interactions: [], approvalRevision: 0, nextEventId: 1, persistenceUnavailable };
     if (!temporary) await saveSessionTeam(workspace, id, team);
     registerSession(session);
@@ -1048,56 +1247,211 @@ export async function runWebWorker(args: string[]): Promise<void> {
       }
       if (route === "/api/energy" || route.startsWith("/api/energy/")) {
         const action = route.slice("/api/energy/".length);
-        if (req.method === "GET" && route === "/api/energy") return json(res, 200, await energy.view());
-        if (req.method === "GET" && action === "import-progress") {
-          res.setHeader("cache-control", "no-store");
-          return json(res, 200, { progress: energy.importProgress(url.searchParams.get("id")) });
+        if (action === "project-plan" || action === "project-generate" || url.searchParams.get("mode") === "project") {
+          throw retiredEnergyProject();
         }
-        if (req.method === "GET" && action === "chat-progress") {
-          res.setHeader("cache-control", "no-store");
-          return json(res, 200, { progress: energy.chatProgress(url.searchParams.get("id")) });
+        if (action === "tasks") {
+          if (req.method === "GET") return json(res, 200, await energyTasks.list());
+          if (req.method !== "POST") return json(res, 405, { error: "不支持此任务操作。" });
+          const controller = new AbortController();
+          res.once("close", () => controller.abort());
+          await readJson(req, 2048);
+          const created = await energyTasks.create(async () => {
+            await requirePlatformScope(0);
+            if (energyTurn) throw new EnergyError("请等待当前合同能源任务完成后再新建任务。", 409, "ENERGY_BUSY");
+          }, controller.signal);
+          return json(res, 200, created);
         }
-        const controller = new AbortController();
-        res.once("close", () => controller.abort());
-        const requestTimeout = action === "import" ? ENERGY_IMPORT_REQUEST_TIMEOUT_MS : action === "chat" ? 480_000 : 240_000;
-        const deadline = AbortSignal.timeout(requestTimeout);
-        const signal = AbortSignal.any([controller.signal, deadline]);
-        if (req.method === "GET" && (action === "export" || action === "finance/export" || action === "image")) {
-          const file = action === "image" ? await energy.imageAsset(url.searchParams.get("id") ?? "")
-            : await energy.export(url.searchParams.get("format") ?? "", signal, action === "finance/export" ? "finance" : "proposal");
-          await requirePlatformScope(0);
-          signal.throwIfAborted();
-          const disposition = "filename" in file && typeof file.filename === "string" ? `attachment; filename*=UTF-8''${encodeURIComponent(file.filename).replaceAll("'", "%27")}` : "inline";
-          res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length, "content-disposition": disposition,
-            "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'", "cache-control": "no-store" });
-          return res.end(file.bytes);
+        const task = /^tasks\/([^/]+)$/u.exec(action)?.[1];
+        if (task) {
+          if (req.method !== "PATCH" && req.method !== "DELETE") return json(res, 405, { error: "不支持此任务操作。" });
+          if (req.headers["x-ccagent-web"] !== "1") return json(res, 403, { error: "Missing local request header" });
+          const controller = new AbortController();
+          res.once("close", () => controller.abort());
+          const assertCurrent = async () => { await requirePlatformScope(0); };
+          if (req.method === "DELETE" && activeTurn && sessions.get(activeTurn)?.energyScope?.taskId === task) {
+            throw new EnergyError("请等待当前合同能源对话结束后再删除任务。", 409, "ENERGY_BUSY");
+          }
+          const result = req.method === "DELETE"
+            ? await energyTasks.delete(task, assertCurrent, controller.signal, () => requireEnergyAdmin("proposal"))
+            : await energyTasks.rename(task, (await readJson(req, 2048)).title, assertCurrent, controller.signal);
+          return json(res, 200, result);
         }
-        const supported = ["calculate", "save", "chat", "import", "media", "visualize", "resolve", "product", "remove-exhibit"];
-        if (req.method !== "POST" || !supported.includes(action)) return json(res, 404, { error: "未知的方案操作。" });
-        const body = await readJson(req, ["import", "media"].includes(action) ? ENERGY_REQUEST_LIMIT : ENERGY_DRAFT_LIMIT);
-        if (action === "calculate") return json(res, 200, await energy.calculate(body));
-        const assertCurrent = async () => { await requirePlatformScope(0); };
-        const modelOperation = ["chat", "import", "visualize"].includes(action);
-        if (!modelOperation) return json(res, 200, await energy.mutate(action, body, { signal, assertCurrent }));
-        if (activeTurn || scheduleDispatching || pluginMutationBusy || teamOwner || getActiveTeam() || getRunningAsyncAgents().length) throw new EnergyError("请等待当前任务完成后再操作合同能源方案。", 409, "ENERGY_BUSY");
-        const owner = randomUUID();
-        energyTurn = activeTurn = owner;
-        try {
-          const selected = effectiveModelHandle(typeof body.model === "string" && body.model ? body.model : model);
-          const allowed = (await webModels()).find(item => item.id === selected && item.available && item.mainModelSelectable);
-          const local = Boolean(allowed?.localGateway || allowed?.localEndpoint);
-          const modelContext = allowed && (action === "import" ? { importModel: { label: allowed.model, local,
-            timeoutMs: local ? ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS : 240_000,
-            ask: (modelSignal: AbortSignal) => energyAsk(selected, modelSignal, local ? ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS : undefined) } }
-            : { ask: energyAsk(selected, signal) });
-          return json(res, 200, await energy.mutate(action, body, { signal, assertCurrent, ...modelContext }));
-        } catch (error) {
-          if (action === "import" && deadline.aborted && !controller.signal.aborted) throw new EnergyError("读取调研资料超时，请分批上传后重试。", 504, "ENERGY_IMPORT_TIMEOUT");
-          throw error;
-        } finally {
-          if (activeTurn === owner) activeTurn = null;
-          energyTurn = null;
-        }
+        const write = req.method === "POST" && !["calculate", "survey-calculate", "library/graph"].includes(action);
+        const requestedSurface = url.searchParams.get("surface");
+        const surface = requestedSurface === "finance" ? "finance" : "proposal";
+        return await energyTasks.use(url.searchParams.get("task"), write, async energy => {
+          if (res.destroyed) return;
+          if (req.method === "GET" && route === "/api/energy") return json(res, 200, publicEnergySnapshot(await energy.view()));
+          if (req.method === "GET" && action === "admin") {
+            await requireEnergyAdmin(surface);
+            const snapshot = await energy.view();
+            await requireEnergyAdmin(surface);
+            return json(res, 200, { ...snapshot, canAdmin: true });
+          }
+          if (action === "agent" && (req.method === "GET" || req.method === "POST")) {
+            const taskId = url.searchParams.get("task") ?? "default";
+            const find = async (id: string | null) => {
+              if (!id) return null;
+              const session = await openSession(id).catch(error => {
+                if (error instanceof Error && error.message === "Session not found") return null;
+                if (error instanceof EnergyError && error.code === "ENERGY_PROTECTED_HISTORY") return null;
+                throw error;
+              });
+              return session?.energyScope?.taskId === taskId && !session.energyScope.projectMode ? session : null;
+            };
+            if (req.method === "GET") {
+              const session = await find(await energy.agentSessionId(false));
+              return json(res, 200, { sessionId: session?.id ?? null });
+            }
+            const body = await readJson(req, 2048);
+            const modeOverride = body.mode;
+            if (modeOverride !== undefined && !isWebPermissionMode(modeOverride)) return json(res, 400, { error: "无效的权限模式。" });
+            if (body.model !== undefined && (typeof body.model !== "string" || !(await validateWebModel(body.model)))) {
+              return json(res, 400, { error: "所选模型未配置或不可用。" });
+            }
+            const sessionId = await energy.agentSessionId(false, async id => {
+              const existing = await find(id);
+              if (existing) return existing.id;
+              if (pluginMutationBusy) throw new EnergyError("工作区配置正在切换，请稍后再打开对话。", 409, "ENERGY_BUSY");
+              await requirePlatformScope(0);
+              return (await createSession(modeOverride, typeof body.model === "string" ? body.model : model,
+                false, false, "off", { taskId, projectMode: false })).id;
+            });
+            return json(res, 200, { sessionId });
+          }
+          if (req.method === "GET" && action === "sync") return json(res, 200, { token: await energy.syncToken() });
+          if (req.method === "GET" && action === "import-progress") {
+            res.setHeader("cache-control", "no-store");
+            return json(res, 200, { progress: energy.importProgress(url.searchParams.get("id")) });
+          }
+          if (req.method === "GET" && action === "chat-progress") {
+            const progress = energy.chatProgress(url.searchParams.get("id"));
+            if (progress && progress.mode !== "survey-search") await requireEnergyAdmin("proposal");
+            res.setHeader("cache-control", "no-store");
+            return json(res, 200, { progress });
+          }
+          const controller = new AbortController();
+          res.once("close", () => controller.abort());
+          const requestTimeout = ["import", "library/add"].includes(action) ? ENERGY_IMPORT_REQUEST_TIMEOUT_MS
+            : ["chat", "survey-search"].includes(action) ? 480_000 : 240_000;
+          const deadline = AbortSignal.timeout(requestTimeout);
+          const signal = AbortSignal.any([controller.signal, deadline]);
+          const assertCurrent = async () => { await requirePlatformScope(0); };
+          if (action === "workflow" && (req.method === "GET" || req.method === "POST")) {
+            res.setHeader("cache-control", "no-store");
+            if (req.method === "GET") return json(res, 200, await energy.agentWorkflow());
+            return json(res, 200, await energy.confirmAgentWorkflow(await readJson(req, 2048), { signal, assertCurrent }));
+          }
+          if (req.method === "POST" && action === "report-template") {
+            const authorize = () => requireEnergyAdmin("proposal");
+            await authorize();
+            const body = await readJson(req, 2048);
+            if (!Number.isSafeInteger(body.revision) || Object.keys(body).some(key => key !== "revision")) {
+              throw new EnergyError("请先保存方案编辑器中的模板。");
+            }
+            return json(res, 200, await energy.publishReportTemplate(body.revision as number, { signal, assertCurrent: authorize }));
+          }
+          if (req.method === "GET" && action === "report-output") {
+            const file = await energy.exportComposedReport(url.searchParams.get("id") ?? "", signal);
+            await assertCurrent();
+            signal.throwIfAborted();
+            res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length,
+              "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name).replaceAll("'", "%27")}`,
+              "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'", "cache-control": "no-store" });
+            return res.end(file.bytes);
+          }
+          if (req.method === "GET" && action === "library") return json(res, 200, await energy.libraryList());
+          if (req.method === "GET" && action === "library/search") return json(res, 200, await energy.librarySearch(url.searchParams.get("q") ?? ""));
+          if (req.method === "GET" && action === "library/asset") {
+            const file = await energy.libraryAsset(url.searchParams.get("id") ?? "", url.searchParams.get("kind") ?? "");
+            await assertCurrent();
+            signal.throwIfAborted();
+            const view = file.mimeType === "application/pdf" ? "inline" : "attachment";
+            res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length,
+              "content-disposition": `${view}; filename*=UTF-8''${encodeURIComponent(file.name).replaceAll("'", "%27")}`,
+              "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'", "cache-control": "no-store" });
+            return res.end(file.bytes);
+          }
+          if (req.method === "POST" && action === "library/graph") {
+            const body = await readJson(req, ENERGY_DRAFT_LIMIT);
+            if (requestedSurface === "proposal" || requestedSurface === "finance") {
+              await requireEnergyAdmin(surface);
+              const graph = await energy.libraryGraph(body);
+              await requireEnergyAdmin(surface);
+              return json(res, 200, graph);
+            }
+            if (Object.keys(body).some(key => key !== "formulaId")) throw energyAdminError("proposal");
+            const snapshot = publicEnergySnapshot(await energy.view());
+            if (typeof body.formulaId !== "string" || !Object.hasOwn(snapshot.calculations, body.formulaId)) throw energyAdminError("proposal");
+            const graph = await energy.libraryGraph(body, false, false);
+            const fields = new Set(snapshot.surveyFields.map(field => field.id));
+            return json(res, 200, { formula: graph.formula, parameters: graph.parameters.filter(parameter => fields.has(parameter.id)) });
+          }
+          if (req.method === "POST" && ["library/add", "library/delete", "library/toggle"].includes(action) && energyTurn) {
+            throw new EnergyError("请等待当前合同能源任务完成后再修改项目知识库。", 409, "ENERGY_BUSY");
+          }
+          if (req.method === "POST" && action === "library/add") return json(res, 200, await energy.libraryAdd(await readJson(req, ENERGY_REQUEST_LIMIT), { signal, assertCurrent }));
+          if (req.method === "POST" && action === "library/delete") return json(res, 200, await energy.libraryRemove((await readJson(req, ENERGY_DRAFT_LIMIT)).id, { signal, assertCurrent }));
+          if (req.method === "POST" && action === "library/toggle") return json(res, 200, await energy.libraryToggle(await readJson(req, ENERGY_DRAFT_LIMIT), { signal, assertCurrent }));
+          if (req.method === "GET" && (action === "export" || action === "finance/export" || action === "image")) {
+            const target = action === "finance/export" ? "finance" : "proposal";
+            await requireEnergyAdmin(target);
+            const file = action === "image" ? await energy.imageAsset(url.searchParams.get("id") ?? "")
+              : await energy.export(url.searchParams.get("format") ?? "", signal, target);
+            await requireEnergyAdmin(target);
+            signal.throwIfAborted();
+            const disposition = "filename" in file && typeof file.filename === "string" ? `attachment; filename*=UTF-8''${encodeURIComponent(file.filename).replaceAll("'", "%27")}` : "inline";
+            res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length, "content-disposition": disposition,
+              "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'", "cache-control": "no-store" });
+            return res.end(file.bytes);
+          }
+          const supported = ["calculate", "survey-calculate", "save", "survey-save", "survey-clear", "chat", "survey-search", "rainwater", "water-saving", "import", "media", "visualize", "resolve", "product", "remove-exhibit"];
+          if (req.method !== "POST" || !supported.includes(action)) return json(res, 404, { error: "未知的方案操作。" });
+          const body = await readJson(req, ["import", "media"].includes(action) ? ENERGY_REQUEST_LIMIT : ENERGY_DRAFT_LIMIT);
+          if (action === "calculate") {
+            await requireEnergyAdmin(surface);
+            return json(res, 200, await energy.calculate(body));
+          }
+          if (action === "survey-calculate") {
+            if (Object.keys(body).some(key => key !== "values")) throw energyAdminError("proposal");
+            return json(res, 200, energy.calculateSurvey(body));
+          }
+          if (action === "chat" && body.quick !== undefined) throw retiredEnergyProject();
+          const chat = action === "chat" || action === "survey-search";
+          const toolRequest = chat && (isRainwaterToolRequest(body.message) || isWaterSavingToolRequest(body.message));
+          const surveySearch = chat && typeof body.message === "string" && officeChatMode(body.message) !== "report"
+            && isOfficeSurveySearchRequest(body.message) && !toolRequest;
+          if (action === "survey-search" && !surveySearch) throw new EnergyError("请输入调研资料联网查询指令。");
+          const isPublic = chat ? toolRequest || surveySearch : Object.hasOwn(publicEnergyInputs, action);
+          const operation = chat ? "chat" : action;
+          const authorize = isPublic ? assertCurrent : () => requireEnergyAdmin(surface);
+          if (isPublic) validatePublicEnergyBody(operation, body);
+          else await authorize();
+          const sendSnapshot = (snapshot: EnergySnapshot) => json(res, 200,
+            isPublic ? publicEnergySnapshot(snapshot) : { ...snapshot, canAdmin: true });
+          const modelOperation = !toolRequest && ["chat", "import", "visualize"].includes(operation);
+          if (!modelOperation) return sendSnapshot(await energy.mutate(operation, body, { signal, assertCurrent: authorize }));
+          if (activeTurn || scheduleDispatching || pluginMutationBusy || teamOwner || getActiveTeam() || getRunningAsyncAgents().length) throw new EnergyError("请等待当前任务完成后再操作合同能源方案。", 409, "ENERGY_BUSY");
+          const owner = randomUUID();
+          energyTurn = activeTurn = owner;
+          try {
+            const selected = effectiveModelHandle(typeof body.model === "string" && body.model ? body.model : model);
+            const allowed = (await webModels()).find(item => item.id === selected && item.available && item.mainModelSelectable);
+            const local = Boolean(allowed?.localGateway || allowed?.localEndpoint);
+            const modelContext = allowed && (action === "import" ? { importModel: { label: allowed.model, local,
+              timeoutMs: local ? ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS : 240_000,
+              ask: (modelSignal: AbortSignal) => energyAsk(selected, modelSignal, local ? ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS : undefined) } }
+              : { ask: energyAsk(selected, signal), model: selected });
+            return sendSnapshot(await energy.mutate(operation, body, { signal, assertCurrent: authorize, ...modelContext }));
+          } catch (error) {
+            if (action === "import" && deadline.aborted && !controller.signal.aborted) throw new EnergyError("读取调研资料超时，请分批上传后重试。", 504, "ENERGY_IMPORT_TIMEOUT");
+            throw error;
+          } finally {
+            if (activeTurn === owner) activeTurn = null;
+            energyTurn = null;
+          }
+        });
       }
       if (route.startsWith("/api/customize/")) {
         const resource = route.slice("/api/customize/".length);
@@ -1295,6 +1649,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         const id = memorySessionMatch[1]!;
         if (req.method === "GET") {
           const restored = await restoreSession(workspace, id);
+          await checkEnergySessionHistory(restored.summary.energyScope, restored.messages);
           return json(res, 200, { summary: restored.summary, messages: restored.messages });
         }
         if (req.method === "POST") {
@@ -1644,14 +1999,14 @@ export async function runWebWorker(args: string[]): Promise<void> {
         if (pluginMutationBusy) return json(res, 409, { error: "工作区或配置正在切换，请稍后再创建对话。" });
         const body = await readJson(req);
         const mode = body.mode;
-        if (mode !== undefined && !["default", "plan", "auto", "full"].includes(String(mode))) return json(res, 400, { error: "Invalid mode" });
+        if (mode !== undefined && !isWebPermissionMode(mode)) return json(res, 400, { error: "Invalid mode" });
         const requestedModel = body.model;
         if (body.temporary !== undefined && typeof body.temporary !== "boolean") return json(res, 400, { error: "temporary must be a boolean" });
         if (requestedModel !== undefined && (typeof requestedModel !== "string" || !(await validateWebModel(requestedModel)))) {
           return json(res, 400, { error: "Model profile is not configured or available" });
         }
         if (body.team !== undefined && typeof body.team !== "string") throw new Error("Invalid team selection.");
-        const session = await createSession(mode as PermissionMode | undefined, requestedModel as string | undefined, body.temporary === true, false, typeof body.team === "string" ? body.team : "off");
+        const session = await createSession(mode, requestedModel as string | undefined, body.temporary === true, false, typeof body.team === "string" ? body.team : "off");
         return json(res, 201, { sessionId: session.id, model: session.engine.getState().model, temporary: session.temporary, team: session.team, snapshot: sessionSnapshot(session) });
       }
 
@@ -1698,6 +2053,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         }
         if (req.method === "POST" && action === "messages") {
           const body = await readJson(req);
+          if (session.energyScope) await energyTasks.use(session.energyScope.taskId, false, async () => undefined);
           if (sessions.get(session.id) !== session) return json(res, 404, { error: "聊天记录已删除或工作文件夹已切换。" });
           if ("resumeTurnId" in body && (typeof body.resumeTurnId !== "string" || body.resumeTurnId !== terminalState(session).resumableTurnId)) {
             return json(res, 409, { code: "STALE_RESUME", error: "任务状态已更新，正在重新载入执行记录。" });
@@ -1787,7 +2143,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         if (req.method === "POST" && action === "mode") {
           const body = await readJson(req);
           if (sessions.get(session.id) !== session) return json(res, 404, { error: "聊天记录已删除或工作文件夹已切换。" });
-          if (body.mode !== "default" && body.mode !== "plan" && body.mode !== "auto" && body.mode !== "full") return json(res, 400, { error: "Invalid permission mode" });
+          if (!isWebPermissionMode(body.mode)) return json(res, 400, { error: "Invalid permission mode" });
           session.engine.selectSessionPermissionMode(body.mode);
           return json(res, 200, { mode: body.mode });
         }

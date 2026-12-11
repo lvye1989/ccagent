@@ -8,6 +8,7 @@ import { createCadcraftBridge, openCadcraftFile, saveCadcraftFile } from "../ent
 import { prepareRequest } from "../services/api/providers/providerStream.js";
 import { toolToApiParam } from "../tools/Tool.js";
 import { cadcraftTools, type CadcraftOperation } from "../tools/cadcraftTools.js";
+import { parseParkingQuestionAnswer } from "../cad/parking_mode/questions.js";
 
 type ProviderSchema = { description?: string; properties?: Record<string, ProviderSchema>; items?: ProviderSchema | ProviderSchema[] | boolean };
 type ProviderTool = { name: string; parameters: ProviderSchema; strict?: boolean };
@@ -34,6 +35,18 @@ for (const protocol of ["openai-chat", "openai-responses"] as const) {
   assert.deepEqual(entrance.properties?.center, coordinateSchema);
   assert.deepEqual(Object.keys(entrance.properties ?? {}).sort(), ["center", "direction", "widthMeters"]);
   assert.deepEqual(inquiry.entrances?.items, preview.entrances?.items);
+  const range = preview.entranceRanges?.items;
+  assert(range && typeof range === "object" && !Array.isArray(range));
+  assert.deepEqual(range.properties?.start, coordinateSchema);
+  assert.deepEqual(range.properties?.end, coordinateSchema);
+  const ramp = preview.rampLinks?.items;
+  assert(ramp && typeof ramp === "object" && !Array.isArray(ramp));
+  assert.deepEqual(ramp.properties?.from?.properties?.center, coordinateSchema);
+  assert.deepEqual(ramp.properties?.to?.properties?.center, coordinateSchema);
+  assert.deepEqual(inquiry.rampLinks?.items, preview.rampLinks?.items);
+  const level = preview.levels?.items;
+  assert(level && typeof level === "object" && !Array.isArray(level));
+  assert.deepEqual(level.properties?.evacuationExits?.items, coordinateSchema);
   for (const key of ["accessibleAnchor", "evAnchor"]) {
     const anchor: ProviderSchema | undefined = preview[key];
     assert(anchor?.description);
@@ -102,6 +115,20 @@ try {
   const responseOptions = { ...parkingOptions, boundaryLayer: undefined, boundaryHandles: ["100"],
     entrances: [{ center: [-21, 0], widthMeters: 9, direction: "both" }],
     boundaryScope: "site", metersPerUnit: 1, total: 100, evReady: 20 };
+  const ranges = { ...responseOptions, entrances: undefined, entranceRanges: [{ start: [0, 0], end: [30, 0], widthMeters: 8, direction: "both" }] };
+  assert.deepEqual(parseParkingQuestionAnswer(JSON.stringify(ranges)).entranceRanges, ranges.entranceRanges);
+  const levels = {
+    ...parkingProject, scene: "underground", metersPerUnit: 1,
+    levels: [
+      { floor: -1, boundaryLayer: "B1", entrances: [{ center: [6, 0], widthMeters: 8, direction: "both" }] },
+      { floor: -2, boundaryLayer: "B2" },
+    ],
+    rampLinks: [{ id: "R1", from: { floor: -1, center: [15, 2] }, to: { floor: -2, center: [29, 4] },
+      direction: "both", clearWidth: 7, clearHeight: 2.4, slopePercent: 8, shape: "straight" }],
+  };
+  assert.deepEqual(parseParkingQuestionAnswer(JSON.stringify(levels)), levels);
+  assert.throws(() => parseParkingQuestionAnswer(JSON.stringify({ ...levels,
+    rampLinks: [{ ...levels.rampLinks[0]!, to: { floor: -3, center: [29, 4] } }] })), /两个已确认的不同楼层/);
   const scan = { id: "drawing-3", title: "Drawing3", layers: ["0"], metersPerUnit: 0.0254,
     unitsLabel: "英寸", boundaryCandidates: [{ handle: "100", layer: "0", vertexCount: 5, bounds: [[0, 0], [140, 180]] }],
     suggestions: { boundaryHandles: ["100"] } };

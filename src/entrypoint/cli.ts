@@ -37,6 +37,12 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (process.argv[2] === "rainwater") {
+    const { runRainwaterCommand } = await import("../energy/rainwater-cli.js");
+    process.exitCode = await runRainwaterCommand(process.argv.slice(3));
+    return;
+  }
+
   if (process.argv[2] === "web-worker") {
     if (!process.send || !/^[a-f0-9]{64}$/.test(process.env.CCAGENT_WEB_WORKER_TOKEN ?? "")) throw new Error("This is a private account worker.");
     const { requirePlatformScope } = await import("../platform/account.js");
@@ -55,6 +61,7 @@ Usage:
   ccagent init [--skip-test]   Create user settings, store keys, test models
   ccagent account             Email login, registration and account settings
   ccagent web [--port 4173]   Start the local web interface
+  ccagent rainwater          Calculate rainwater reuse without opening the energy workbench
 
 Options:
   -v, --version               Print version and exit

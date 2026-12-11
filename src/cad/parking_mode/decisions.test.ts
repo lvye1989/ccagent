@@ -52,3 +52,44 @@ test("recommendation is limited to validated candidate IDs and failure uses loca
   assert.deepEqual(await decideParking({ ...input, preference: "internal-curbs", candidates: [nearCapacity.candidates[0]!, complete] },
     undefined, async () => assert.fail("completion priority resolves locally")), { source: "local", candidateId: "complete" });
 });
+
+test("circulation recommendations pass the permitted access distances and their coverage to Jev", async () => {
+  const metrics = { total: 10, newCount: 8, retainedCount: 2, byVehicle: { small: 10 }, accessible: 1,
+    evInstalled: 0, evReady: 1, evFast: 0, greenArea: 55, routeLength: 102, minAisleWidth: 6 };
+  const input = parkingDecisionPayload.parse({ stage: "recommend", preference: "circulation", candidates: [
+    { id: "shorter", layoutIds: ["perpendicular-double"], metrics: { ...metrics,
+      circulation: { measuredStalls: 8, averageAccessMeters: 95, maxAccessMeters: 125 } } },
+    { id: "compact", layoutIds: ["angled-45-single"], metrics: { ...metrics, routeLength: 90,
+      circulation: { measuredStalls: 8, averageAccessMeters: 110, maxAccessMeters: 135 } } },
+  ] });
+  const mock: typeof callOpenRouterJev = async request => {
+    assert.deepEqual(request.state, input);
+    assert.match(request.questions.candidate!.instructions ?? "", /全部新增泊位.*平均路径.*最长路径/);
+    return { model: "mock", answers: { candidate: { type: "choice", choice: "shorter" } } };
+  };
+  assert.deepEqual(await decideParking(input, undefined, mock), { source: "jev", candidateId: "shorter" });
+});
+
+test("recommendations pass loop measurements while keeping drawing coordinates out of Jev state", async () => {
+  const topology = { stronglyConnectedComponents: 2, loopRegions: 1, loopLaneMeters: 52 };
+  const metrics = { total: 10, newCount: 10, retainedCount: 0, byVehicle: { small: 10 }, accessible: 1,
+    evInstalled: 0, evReady: 1, evFast: 0, greenArea: 35, routeLength: 70, minAisleWidth: 6 };
+  const draft = { stage: "recommend", preference: "balanced", candidates: [
+    { id: "ring", layoutIds: ["perpendicular-double"], metrics: { ...metrics, topology } },
+    { id: "older", layoutIds: ["angled-45-single"], metrics },
+  ] };
+  const input = parkingDecisionPayload.parse(draft);
+  const mock: typeof callOpenRouterJev = async request => {
+    assert.deepEqual(request.state, input);
+    assert.match(request.questions.candidate!.instructions ?? "", /loopRegions.*loopLaneMeters/);
+    return { model: "mock", answers: { candidate: { type: "choice", choice: "ring" } } };
+  };
+  assert.deepEqual(await decideParking(input, undefined, mock), { source: "jev", candidateId: "ring" });
+  const invalid = { ...draft, candidates: [
+    { id: "ring", layoutIds: ["perpendicular-double"], metrics: {
+      ...metrics, topology: { ...topology, exampleAnchors: [[10, 20]], examples: [[[10, 20], [30, 40]]] },
+    } },
+    draft.candidates[1],
+  ] };
+  assert.equal(parkingDecisionPayload.safeParse(invalid).success, false);
+});

@@ -52,15 +52,18 @@ function ownedLayer(layers, state, candidate, allowMissing = false) {
   return layer;
 }
 
-export async function createParkingPreviewLayers(execute, planId, candidates, selectedId, guard = () => {}) {
+export async function createParkingPreviewLayers(execute, planId, candidates, selectedId, guard = () => {}, replace) {
   const dxf = parkingCandidateDxf(planId, candidates);
-  if (!dxf.candidates.some(candidate => candidate.id === selectedId) || dxf.candidates.some(candidate => !candidate.count)) {
+  if (selectedId != null && !dxf.candidates.some(candidate => candidate.id === selectedId) || dxf.candidates.some(candidate => !candidate.count)) {
     throw new Error("请提供有可绘制图元的停车预览方案。");
   }
   const existing = await listLayers(execute, guard);
-  if (dxf.layers.some(layer => existing.has(layer))) throw new Error("停车预览图层名称已存在，请重新生成方案。");
+  const removal = replace ? await previewRemovals(execute, replace, existing, guard) : [];
+  const owned = new Set(removal.map(({ layer }) => upper(layer.name)));
+  if (dxf.layers.some(layer => existing.has(layer) && !owned.has(layer))) throw new Error("停车预览图层名称已存在，请重新生成方案。");
 
   return groupEdits(execute, guard, async change => {
+    await removePreviewLayers(change, removal);
     const imported = await change("import", { name: "parking-preview.dxf", data: dxf.data, at: [0, 0], scale: 1 });
     const handles = new Set((imported?.handles ?? []).map(upper));
     if (imported?.imported !== dxf.count || handles.size !== dxf.count) throw new Error("停车预览的导入图元数与预期不一致。");
@@ -81,7 +84,7 @@ export async function createParkingPreviewLayers(execute, planId, candidates, se
 
 export async function selectParkingPreviewLayer(execute, state, selectedId, guard = () => {}) {
   const selected = state.candidates.find(candidate => candidate.id === selectedId);
-  if (!selected) throw new Error("请从停车预览中选择有效的方案。");
+  if (selectedId != null && !selected) throw new Error("请从停车预览中选择有效的方案。");
   if (selectedId === state.selectedId) return state;
   const existing = await listLayers(execute, guard);
   const changes = state.candidates.filter(candidate => ownedLayer(existing, state, candidate).on !== (candidate.id === selectedId));
@@ -91,8 +94,7 @@ export async function selectParkingPreviewLayer(execute, state, selectedId, guar
   return { ...state, selectedId };
 }
 
-export async function deleteParkingPreviewLayers(execute, state, guard = () => {}) {
-  const existing = await listLayers(execute, guard);
+async function previewRemovals(execute, state, existing, guard) {
   const removal = [];
   for (const candidate of state.candidates) {
     const layer = ownedLayer(existing, state, candidate, true);
@@ -116,17 +118,27 @@ export async function deleteParkingPreviewLayers(execute, state, guard = () => {
     } while (handles.size < expected);
     removal.push({ layer, handles: [...handles] });
   }
+  return removal;
+}
+
+async function removePreviewLayers(change, removal) {
+  for (const { layer, handles } of removal) {
+    if (layer.locked) await change("layer.set", { name: layer.name, locked: false });
+    for (let i = 0; i < handles.length; i += 500) {
+      const batch = handles.slice(i, i + 500);
+      const result = await change("erase", { handles: batch });
+      if (result?.erased !== batch.length) throw new Error(`无法完整移除停车预览图层 ${layer.name} 上的图元。`);
+    }
+    await change("layer.delete", { name: layer.name });
+  }
+}
+
+export async function deleteParkingPreviewLayers(execute, state, guard = () => {}) {
+  const existing = await listLayers(execute, guard);
+  const removal = await previewRemovals(execute, state, existing, guard);
   if (!removal.length) return;
   await groupEdits(execute, guard, async change => {
-    for (const { layer, handles } of removal) {
-      if (layer.locked) await change("layer.set", { name: layer.name, locked: false });
-      for (let i = 0; i < handles.length; i += 500) {
-        const batch = handles.slice(i, i + 500);
-        const result = await change("erase", { handles: batch });
-        if (result?.erased !== batch.length) throw new Error(`无法完整移除停车预览图层 ${layer.name} 上的图元。`);
-      }
-      await change("layer.delete", { name: layer.name });
-    }
+    await removePreviewLayers(change, removal);
     const remaining = await listLayers(execute, guard);
     if (removal.some(({ layer }) => remaining.has(upper(layer.name)))) throw new Error("停车预览图层未完整移除。");
   });

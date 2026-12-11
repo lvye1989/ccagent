@@ -3,6 +3,7 @@ import type { EnergyExhibit, EnergyOutline, EnergyParagraphEdit, EnergyTemplate 
 export type EnergyHeadingDisplay = { title: string; number: string; level: number };
 export type EnergyOutlineEntry = { block: EnergyTemplate["blocks"][number]; custom: boolean; removed: boolean; heading?: EnergyHeadingDisplay };
 export function emptyEnergyOutline(): EnergyOutline;
+export function isEnergyReportRequest(message: string): boolean;
 export function energyHeadingTitle(value: string): string;
 export function energyOutlineEntries(blocks: EnergyTemplate["blocks"], outline?: EnergyOutline, edits?: Record<string, EnergyParagraphEdit>): EnergyOutlineEntry[];
 export function energyHeadingText(heading: EnergyHeadingDisplay): string;

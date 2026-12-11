@@ -13,6 +13,8 @@ import { buildSystemPrompt, renderSystemPrompt } from "../context/systemPrompt.j
 import { clearOutputStyles, setActiveOutputStyle, setCustomOutputStyles } from "../styles/registry.js";
 import { resetSettingsCache } from "../config/sources.js";
 import { _resetHooksSettingsCache } from "../hooks/runHooks.js";
+import { browseWorkspaceFiles, resolveWorkspaceFile, saveWorkspaceAttachment } from "../entrypoint/webFiles.js";
+import { listWorkspaceDocuments, resolveWorkspaceDocument } from "../entrypoint/webLibrary.js";
 
 const previous = { ...process.env };
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccagent-protection-"));
@@ -62,6 +64,17 @@ try {
   assert.ok(await check("PowerShell", { command: "npm run build" }));
   assert.equal(await check("Read", { file_path: applicationFile }), undefined);
   assert.equal(await check("PowerShell", { command: `Get-Content -LiteralPath '${applicationFile}'` }), undefined);
+  const energyDraft = path.join(home, "energy-proposals", "task", "office.json");
+  assert.ok(await check("Read", { file_path: energyDraft }, project));
+  assert.ok(await check("Edit", { file_path: energyDraft }, project));
+  assert.ok(await check("PowerShell", { command: `Get-Content -LiteralPath '${energyDraft}'` }, project));
+  await fs.mkdir(path.dirname(energyDraft), { recursive: true });
+  await fs.writeFile(energyDraft, '{"edits":{}}');
+  assert.ok(!(await browseWorkspaceFiles(home, "", "", false)).entries.some(entry => entry?.name === "energy-proposals"));
+  await assert.rejects(resolveWorkspaceFile(path.dirname(energyDraft), "office.json"));
+  await assert.rejects(saveWorkspaceAttachment(path.dirname(energyDraft), "notes.txt", "WA=="));
+  await assert.rejects(resolveWorkspaceDocument(path.dirname(energyDraft), "office.json"));
+  assert.deepEqual(await listWorkspaceDocuments(path.dirname(energyDraft)), []);
   assert.equal(await check("PowerShell", { command: `Set-Content -LiteralPath '${path.join(project, "notes.txt")}' -Value hello` }), undefined);
   assert.equal(await check("PowerShell", { command: "python generate_report.py" }, project), undefined);
   assert.equal(await check("Write", { file_path: path.join(project, "site-analysis.md"), content: "# 场地分析" }, project), undefined);

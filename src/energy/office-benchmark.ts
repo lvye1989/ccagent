@@ -18,6 +18,10 @@ function normalized(value: string) {
   return value.normalize("NFKC").replace(/\s+/gu, "").toUpperCase();
 }
 
+export function isOfficeBenchmarkStandard(standard: string): boolean {
+  return /\bDB41\/T1960\.1[-‐‑–—−]2020(?!\d)/u.test(normalized(standard));
+}
+
 function heatGroup(value: string): HeatClass | undefined {
   const heat = normalized(value).replace(/类$/u, "");
   if (/^(?:A(?:[、,/／]B1)?|B1|市政集中供[暖热]|燃气锅炉独立供暖)$/u.test(heat)) return "A/B1";
@@ -32,7 +36,7 @@ export function officeBenchmark(
   heatClass: string,
   size: string,
 ): Limits | undefined {
-  if (!/\bDB41\/T1960\.1[-‐‑–—−]2020(?!\d)/u.test(normalized(standard))) return;
+  if (!isOfficeBenchmarkStandard(standard)) return;
   const region = normalized(climate).replace(/(?:地区|区)$/u, "");
   if (region !== "寒冷" && region !== "夏热冬冷") return;
   const group = heatGroup(heatClass);

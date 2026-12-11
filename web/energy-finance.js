@@ -1,6 +1,11 @@
 const numberFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4 });
 const moneyFormat = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+function pendingFields(finance) {
+  return finance.groups.flatMap(group => group.fields)
+    .filter(field => field.error || !field.value && (field.required || field.missing?.length));
+}
+
 function node(tag, className, label) {
   const element = document.createElement(tag);
   if (className) element.className = className;
@@ -55,7 +60,7 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
 
   const fields = new Map();
   const openGroups = new Set();
-  let shape = "", sectionShape = "", current, record, workspace, initializedGroups = false;
+  let shape = "", sectionShape = "", current, record, taskScope, initializedGroups = false;
 
   function buildFields(finance) {
     fields.clear();
@@ -67,13 +72,36 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
       box.addEventListener("toggle", () => { if (box.open) openGroups.add(group.id); else openGroups.delete(group.id); });
       box.append(node("summary", "", group.label));
       const list = node("div", "energy-finance-fields");
+      if (group.help) list.append(node("p", "energy-finance-label energy-finance-group-help", group.help));
       for (const field of group.fields) {
-        const label = node("label", "energy-finance-field");
-        const description = node("span", "energy-finance-label", field.label);
+        const wrapper = node("div", "energy-finance-field");
+        const name = node("div", "energy-finance-field-name");
+        const label = node("label", "energy-finance-label", field.label);
         const row = node("span", "energy-finance-control");
         const choices = field.choices ?? field.options;
         const input = node(Array.isArray(choices) ? "select" : "input", "energy-finance-input");
         input.name = field.id;
+        input.id = `energy-finance-field-${field.id}`;
+        label.htmlFor = input.id;
+        const detail = node("div", "energy-default-detail energy-finance-default-detail");
+        detail.id = `${input.id}-default`;
+        detail.hidden = true;
+        const source = node("p");
+        const badge = button("默认值", () => {
+          detail.hidden = !detail.hidden;
+          badge.setAttribute("aria-expanded", String(!detail.hidden));
+        });
+        badge.className = "energy-default-label";
+        badge.setAttribute("aria-controls", detail.id);
+        badge.setAttribute("aria-expanded", "false");
+        const reset = button("采用默认值", () => {
+          if (input.readOnly || input.disabled || !Object.hasOwn(record.financeValues, field.id)) return;
+          input.value = "";
+          onInput(field.id, "", input);
+          badge.focus();
+        });
+        reset.className = "energy-default-label";
+        detail.append(source, reset);
         if (Array.isArray(choices)) {
           const empty = node("option", "", "请选择");
           empty.value = "";
@@ -89,7 +117,9 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
           input.maxLength = 1000;
           input.autocomplete = "off";
         }
-        input.addEventListener("input", () => onInput(field.id, input.value, input));
+        input.addEventListener("input", () => {
+          if (!input.readOnly) onInput(field.id, input.value, input);
+        });
         input.addEventListener("blur", () => {
           onBlur(input);
           if (current && record && !input.value && !Object.hasOwn(record.financeValues, field.id)) {
@@ -99,9 +129,10 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
         });
         row.append(input);
         if (field.unit) row.append(node("span", "energy-finance-unit", field.unit));
-        label.append(description, row);
-        list.append(label);
-        fields.set(field.id, { input, label });
+        name.append(label, badge);
+        wrapper.append(name, row, detail);
+        list.append(wrapper);
+        fields.set(field.id, { input, wrapper, badge, source, detail, reset });
       }
       box.append(list);
       groups.append(box);
@@ -114,6 +145,7 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
     sheet.replaceChildren();
     const section = current?.sections.find(item => item.id === schedules.value);
     if (!section) return;
+    const pending = pendingFields(current).length > 0;
     const table = node("table", "energy-finance-table");
     table.setAttribute("aria-label", section.label);
     const headings = table.createTHead().insertRow();
@@ -133,7 +165,7 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
         const value = row.values[index];
         const cell = item.insertCell();
         const unit = row.unit || (/（元）$/u.test(section.columns[index]) ? "元" : "");
-        cell.textContent = text(value, unit);
+        cell.textContent = (pending || row.pending) && value === null ? "【待核】" : text(value, unit);
         if (typeof value === "number" && value < 0) cell.classList.add("energy-finance-negative");
       });
     }
@@ -146,8 +178,9 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
   function update(draft) {
     record = draft;
     current = record?.snapshot?.finance;
-    if (record?.workspace !== workspace) {
-      workspace = record?.workspace;
+    const scope = record && [record.workspace, record.taskId].join("\0");
+    if (scope !== taskScope) {
+      taskScope = scope;
       shape = sectionShape = "";
       scroll.scrollTop = 0;
     }
@@ -161,22 +194,41 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
       shape = sectionShape = "";
       return;
     }
-    const nextShape = JSON.stringify(current.groups.map(group => [group.id, group.label, group.fields.map(field => [field.id, field.label, field.unit, field.choices ?? field.options])]));
+    const nextShape = JSON.stringify(current.groups.map(group => [group.id, group.label, group.help, group.fields.map(field => [field.id, field.label, field.unit, field.choices ?? field.options])]));
     if (shape !== nextShape) { shape = nextShape; buildFields(current); }
+    const pending = pendingFields(current).length > 0;
+    const proposalFields = new Map((record.snapshot.template?.fields ?? []).map(field => [field.id, field.label]));
+    const currentFields = new Map(current.groups.flatMap(group => group.fields).map(field => [field.id, field]));
     for (const group of current.groups) for (const field of group.fields) {
-      const { input, label } = fields.get(field.id);
-      const override = record.financeValues[field.id];
+      const { input, wrapper, badge, source, detail, reset } = fields.get(field.id);
+      const override = field.calculated ? undefined : record.financeValues[field.id];
       const fallback = field.proposalValue ?? field.value ?? "";
-      if (document.activeElement !== input) input.value = override ?? field.value ?? "";
-      input.placeholder = field.required && !fallback ? "待填" : "";
+      input.readOnly = Boolean(field.calculated);
+      if (field.calculated || document.activeElement !== input) input.value = override ?? field.value ?? "";
+      input.placeholder = (field.calculated || field.missing?.length) && !fallback ? "【待核】" : field.required && !fallback ? "待填" : "";
       input.setAttribute("aria-invalid", String(Boolean(field.conflict || field.error)));
-      label.classList.toggle("energy-finance-conflict", Boolean(field.conflict));
-      label.classList.toggle("energy-finance-required", Boolean(field.required && !input.value));
-      input.title = field.error || (field.conflict ? `方案 ${text(field.proposalValue)}` : "");
+      wrapper.classList.toggle("energy-finance-conflict", Boolean(field.conflict));
+      wrapper.classList.toggle("energy-finance-required", Boolean(field.required && !input.value));
+      const sources = field.missing?.map(id => proposalFields.get(id) ?? currentFields.get(id)?.label).filter(Boolean);
+      input.title = field.error || (sources?.length ? `待核 ${sources.join("、")}`
+        : field.calculated ? "按共享参数和公式自动计算" : field.conflict ? `方案 ${text(field.proposalValue)}` : "");
+      const usingDefault = Boolean(field.usingDefault && override === undefined);
+      const defaultValue = field.defaultValue ?? (usingDefault ? field.value : "");
+      badge.hidden = !usingDefault && !defaultValue && !field.defaultSource;
+      if (badge.hidden) {
+        detail.hidden = true;
+        badge.setAttribute("aria-expanded", "false");
+      }
+      badge.textContent = usingDefault ? "默认值" : "查看默认值";
+      badge.setAttribute("aria-label", `查看${field.label}的默认值依据${usingDefault ? "，当前已采用默认值" : ""}`);
+      const choice = (field.choices ?? field.options)?.find(item => item.value === defaultValue);
+      const defaultText = defaultValue ? `${choice?.label ?? defaultValue}${field.unit ? ` ${field.unit}` : ""}` : "";
+      source.textContent = [defaultText, field.defaultSource].filter(Boolean).join("。 ");
+      reset.hidden = !defaultValue || override === undefined || input.readOnly;
     }
     summary.replaceChildren(...current.metrics.map(metric => {
       const card = node("div", "energy-finance-metric");
-      const result = node("strong", "", text(metric.value, metric.unit));
+      const result = node("strong", "", pending && metric.value === null ? "【待核】" : text(metric.value, metric.unit));
       if (metric.value != null && metric.unit) result.append(node("span", "", metric.unit));
       card.append(node("span", "", metric.label), result);
       return card;
@@ -187,7 +239,8 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
       content.append(node("strong", "", conflict.label), node("span", "", `方案 ${text(conflict.proposal)}　测算 ${text(conflict.finance)}`));
       const actions = node("div", "energy-finance-conflict-actions");
       if (Object.hasOwn(record.financeValues, conflict.id)) actions.append(button("采用方案值", () => onResolve(conflict, "proposal")));
-      const linked = current.groups.flatMap(group => group.fields).find(field => field.id === conflict.id)?.proposalField;
+      const field = currentFields.get(conflict.id);
+      const linked = field?.calculated ? undefined : field?.proposalField;
       if (linked) actions.append(button("采用测算值", () => onResolve({ ...conflict, proposalField: linked }, "finance")));
       card.append(content, actions);
       return card;
@@ -209,7 +262,10 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
   function setStatus(record) {
     const active = Boolean(record?.snapshot?.finance && !record.loading && !record.pending);
     save.disabled = !active;
-    for (const { input } of fields.values()) input.disabled = !active;
+    for (const { input, reset } of fields.values()) {
+      input.disabled = !active;
+      reset.disabled = !active;
+    }
     for (const option of conflicts.querySelectorAll("button")) option.disabled = !active;
     saveStatus.textContent = record?.error || record?.pending || (record?.dirty ? "待保存" : record?.snapshot?.state.savedAt ? "已保存" : "");
     saveStatus.classList.toggle("energy-error", Boolean(record?.error));
@@ -217,6 +273,7 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
       if (active && record.snapshot.state.savedAt && !record.dirty) {
         const query = new URLSearchParams({ format });
         if (record.workspace) query.set("workspace", record.workspace);
+        if (record.taskId && record.taskId !== "default") query.set("task", record.taskId);
         link.href = `/api/energy/finance/export?${query}`;
         link.download = "";
         link.removeAttribute("aria-disabled");

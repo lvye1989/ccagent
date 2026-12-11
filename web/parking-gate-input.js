@@ -1,6 +1,27 @@
 const isPoint = value => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
 const isPositive = value => Number.isFinite(value) && value > 0;
 const directions = new Set(["entry", "exit", "both"]);
+const rangeDirections = { 双向: "both", 仅进: "entry", 仅出: "exit" };
+
+export function formatParkingRanges(ranges) {
+  return ranges.map(({ start, end, widthMeters, direction }) =>
+    `${start.join(",")} → ${end.join(",")}  ${widthMeters} 米  ${Object.keys(rangeDirections).find(label => rangeDirections[label] === direction) ?? direction}`).join("\n");
+}
+
+export function parseParkingRanges(raw) {
+  return (raw.match(/[^\r\n]+/g) ?? []).map(line => line.trim()).filter(Boolean).map((line, index) => {
+    const label = /(?:双向|仅进|仅出|both|entry|exit)$/i.exec(line)?.[0];
+    const direction = rangeDirections[label] ?? label?.toLowerCase();
+    const values = line.slice(0, label ? -label.length : undefined).replace(/(?:米|m)\s*$/i, "")
+      .split(/->|→|[\s,，]+/).filter(Boolean);
+    const numbers = values.map(Number);
+    if (numbers.length !== 5 || !numbers.every(Number.isFinite) || !directions.has(direction) || !(numbers[4] > 0 && numbers[4] <= 1000))
+      throw new Error(`第 ${index + 1} 行请填写可开口边段的两端坐标、净宽（米）和方向。`);
+    const [x1, y1, x2, y2, widthMeters] = numbers;
+    if (x1 === x2 && y1 === y2) throw new Error(`第 ${index + 1} 个可开口边段需要两个不同的端点。`);
+    return { start: [x1, y1], end: [x2, y2], widthMeters, direction };
+  });
+}
 
 /** Centers use the drawing's coordinates. The clear width is always in metres. */
 export function toCenterGate(gate, metersPerUnit) {
@@ -54,5 +75,28 @@ export function resolveParkingGates(entries, boundary, metersPerUnit) {
     // The engine still verifies those drawings against the boundary and vehicle rules.
     const { start, end } = "center" in entry ? snapped : entry;
     return { start, end, direction: gate.direction };
+  });
+}
+
+/** A proposed opening must fit within the chosen part of one straight edge. */
+export function resolveParkingEntranceRanges(ranges, boundary, metersPerUnit) {
+  const tolerance = .025 / metersPerUnit;
+  if (!isPositive(metersPerUnit)) throw new Error("请先确认每图纸单位对应的米数。");
+  return ranges.map((range, index) => {
+    const { direction, widthMeters, start, end } = range;
+    if (!directions.has(direction) || !isPositive(widthMeters) || !isPoint(start) || !isPoint(end))
+      throw new Error(`请核对第 ${index + 1} 段可开口边段的端点、净宽和方向。`);
+    let best;
+    for (const [i, first] of boundary.entries()) {
+      const last = boundary[(i + 1) % boundary.length];
+      const length = Math.hypot(last[0] - first[0], last[1] - first[1]);
+      if (length < widthMeters / metersPerUnit) continue;
+      const points = [start, end].map(point => snapParkingGate([first, last], point, 0, tolerance)?.center);
+      if (points.some(point => !point) || Math.hypot(points[0][0] - points[1][0], points[0][1] - points[1][1]) + 1e-8 < widthMeters / metersPerUnit) continue;
+      const gap = points.reduce((sum, point, j) => sum + Math.hypot(point[0] - [start, end][j][0], point[1] - [start, end][j][1]), 0);
+      if (!best || gap < best.gap) best = { points, gap };
+    }
+    if (!best) throw new Error(`第 ${index + 1} 段可开口边段须落在同一条边界上，并容纳完整开口净宽。`);
+    return { start: best.points[0], end: best.points[1], widthMeters, direction };
   });
 }

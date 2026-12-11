@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { joinParkingPaths, parkingCadPath, parkingLayerSuggestions, parkingPlanDxf, parkingCandidateDxf } from "../web/parking-cad-io.js";
-import { resolveParkingGates, toCenterGate } from "../web/parking-gate-input.js";
+import { parseParkingRanges, resolveParkingEntranceRanges, resolveParkingGates, toCenterGate } from "../web/parking-gate-input.js";
 import { createParkingPreviewLayers, selectParkingPreviewLayer, deleteParkingPreviewLayers } from "../web/parking-cad-layers.js";
 
 const root = path.join(import.meta.dirname, "..");
@@ -39,15 +39,36 @@ test("a center on a rotated drawing yields two jambs half its metric clear width
   assert.throws(() => resolveParkingGates([{ ...gate, widthMeters: 55 }], boundary, .001), /净宽/);
 });
 
-test("bulk DXF omits retained stalls and shares edges within a layer", () => {
+test("resolve approved opening intervals on a single boundary edge", () => {
+  const boundary = [[0, 0], [40, 0], [40, 40], [0, 40]];
+  const [range] = parseParkingRanges("10,0.01 → 35,0  7 米  仅进");
+  assert.deepEqual(resolveParkingEntranceRanges([range], boundary, 1), [{ start: [10, 0], end: [35, 0], widthMeters: 7, direction: "entry" }]);
+  assert.throws(() => resolveParkingEntranceRanges([{ ...range, end: [40, 15] }], boundary, 1), /边界/);
+  assert.throws(() => resolveParkingEntranceRanges([{ ...range, start: [32, 0] }], boundary, 1), /净宽/);
+});
+
+test("DXF separates formal detail layers by floor while candidate layers stay single", () => {
+  const features = [-1, -2].map(floor => ({ ...alternative[0].features[0], floor, vehicle: "small" }));
+  const dxf = parkingPlanDxf(planId, features);
+  assert.deepEqual(dxf.layers.sort(), [
+    "PK_612E7CF64B1C_B1_STALL", "PK_612E7CF64B1C_B1_STALL_CODE", "PK_612E7CF64B1C_B2_STALL", "PK_612E7CF64B1C_B2_STALL_CODE",
+  ]);
+  assert.match(atob(dxf.data), /B1-P001/);
+  assert.match(atob(dxf.data), /B2-P001/);
+  assert.equal(parkingCandidateDxf(planId, [{ id: "one", features }]).layers.length, 1);
+});
+
+test("bulk DXF numbers retained bays while omitting their existing geometry and sharing new edges", () => {
   const dxf = parkingPlanDxf(planId, [
     { kind: "stall", polygon: [[100, 50], [102, 50], [102, 55], [100, 55]] },
     { kind: "stall", polygon: [[102, 50], [104, 50], [104, 55], [102, 55]] },
-    { kind: "stall", retained: true, polygon: [[104, 50], [106, 50], [106, 55], [104, 55]] },
+    { kind: "fixed", retained: true, polygon: [[104, 50], [106, 50], [106, 55], [104, 55]] },
   ]);
-  assert.equal(dxf.count, 7);
-  assert.deepEqual(dxf.layers, ["PK_612E7CF64B1C_STALL"]);
-  assert.doesNotMatch(atob(dxf.data), /\n106\n/);
+  assert.equal(dxf.count, 10);
+  assert.deepEqual(dxf.layers, ["PK_612E7CF64B1C_STALL_CODE", "PK_612E7CF64B1C_STALL"]);
+  const text = atob(dxf.data);
+  assert.doesNotMatch(text, /\n106\n/);
+  assert.match(text, /\n105\n20\n52\.5\n30\n0\n40\n0\.44\n1\nP003\n/);
 });
 
 test("road DXF preserves the boundary of an inner island", () => {
@@ -97,9 +118,9 @@ test("a perimeter belt exports its outer edge and interior void as closed contou
 
 test("preview DXF uses one CAD layer per alternative even when geometries coincide", () => {
   const dxf = parkingCandidateDxf(planId, alternative);
-  assert.equal(dxf.count, 8);
+  assert.equal(dxf.count, 9);
   assert.deepEqual(dxf.layers, ["PP_612E7CF64B1C42B1B958BBEEC412FFC3_1", "PP_612E7CF64B1C42B1B958BBEEC412FFC3_2"]);
-  assert.deepEqual(dxf.candidates.map(({ id, count }) => [id, count]), [["first", 4], ["second", 4]]);
+  assert.deepEqual(dxf.candidates.map(({ id, count }) => [id, count]), [["first", 5], ["second", 4]]);
   assert.match(atob(dxf.data), /PP_612E7CF64B1C42B1B958BBEEC412FFC3_2\n62\n4\n10/);
 });
 
@@ -136,37 +157,54 @@ test("gate and internal returns remain native arcs in one preview layer and sepa
   } finally { await client.close(); }
 });
 
-test("CAD labels keep numbered bays, charging readiness and accessibility together in rotated drawing units", () => {
+test("CAD bay codes and specialty notes have separate layers and spatially separated text in rotated drawing units", () => {
   const angle = Math.PI / 6, point = ([x, y]) => [
     30000 + 1000 * (x * Math.cos(angle) - y * Math.sin(angle)), 10000 + 1000 * (x * Math.sin(angle) + y * Math.cos(angle)),
   ];
-  const polygon = [[-2.5, -1.25], [2.5, -1.25], [2.5, 1.25], [-2.5, 1.25]].map(point);
+  const polygon = offset => [[-2.5, -1.25], [2.5, -1.25], [2.5, 1.25], [-2.5, 1.25]].map(([x, y]) => point([x + offset, y]));
   const features = [
-    { kind: "evReady", vehicle: "small", charging: "ready", accessible: true, polygon },
-    { kind: "accessible", polygon }, // transfer strip
-    { kind: "ev", vehicle: "small", charging: "installed", polygon },
-    { kind: "stall", vehicle: "small", polygon },
-    { kind: "evFast", vehicle: "small", retained: true, charging: "fast", polygon },
+    { kind: "evReady", vehicle: "small", charging: "ready", accessible: true, polygon: polygon(0) },
+    { kind: "accessible", polygon: polygon(5) }, // transfer strip
+    { kind: "ev", vehicle: "small", charging: "installed", polygon: polygon(10) },
+    { kind: "stall", vehicle: "small", polygon: polygon(15) },
+    { kind: "evFast", vehicle: "small", retained: true, charging: "fast", polygon: polygon(20) },
   ];
   const applied = parkingPlanDxf(planId, features);
-  assert(applied.layers.includes("PK_612E7CF64B1C_LABEL"));
+  assert(applied.layers.includes("PK_612E7CF64B1C_STALL_CODE"));
   const preview = parkingCandidateDxf(planId, [{ id: "a", features }, { id: "b", features }]);
   assert.equal(preview.layers.length, 2);
-  for (const [data, layer] of [[applied.data, "PK_612E7CF64B1C_LABEL"], [preview.data, preview.layers[1]]]) {
-    const contents = atob(data);
-    const labels = [...contents.matchAll(/0\nTEXT\n8\n([^\n]+)\n(?:62\n\d+\n)?10\n([^\n]+)\n20\n([^\n]+)\n30\n0\n40\n([^\n]+)\n1\n([^\n]+)\n50\n([^\n]+)\n/g)]
-      .filter(match => match[1] === layer);
-    assert.deepEqual(labels.map(match => match[5]), ["P001 EV-READY / A", "P002 EV", "P003"]);
-    assert(labels.every(([, , x, y, height, , theta]) => +x === 30000 && +y === 10000 && +height > 200 && +height < 600 && +theta === 30));
-  }
+  const texts = data => [...atob(data).matchAll(/0\nTEXT\n8\n([^\n]+)\n(?:62\n\d+\n)?10\n([^\n]+)\n20\n([^\n]+)\n30\n0\n40\n([^\n]+)\n1\n([^\n]+)\n50\n([^\n]+)\n/g)]
+    .map(([, layer, x, y, height, text, theta]) => ({ layer, x: +x, y: +y, height: +height, text, theta: +theta }));
+  const detail = texts(applied.data);
+  const codes = detail.filter(label => label.layer.endsWith("_STALL_CODE"));
+  const notes = detail.filter(label => label.layer.endsWith("_LABEL"));
+  assert.deepEqual(codes.map(label => label.text), ["P001", "P002", "P003", "P004"]);
+  assert.deepEqual(notes.map(label => label.text), ["EV-READY / A", "EV", "EV-FAST"]);
+  assert(detail.every(({ height, theta }) => height > 200 && height < 600 && theta === 30));
+  assert(codes[0].x < 30000 && codes[0].y > 10000);
+  assert(notes[0].x > 30000 && notes[0].y < 10000);
+  assert(Math.hypot(codes[0].x - notes[0].x, codes[0].y - notes[0].y) > (codes[0].height + notes[0].height) / 2);
+  assert.deepEqual(texts(preview.data).filter(label => label.layer === preview.layers[1]).map(label => label.text),
+    ["P001", "EV-READY / A", "P002", "EV", "P003", "P004", "EV-FAST"]);
   if (existsSync(cli) && existsSync(drawing)) {
     const response = execFileSync(cli, ["run", drawing, "--cmd", `import ${JSON.stringify({ name: "parking-labels.dxf", data: applied.data, at: [0, 0], scale: 1 })}`,
-      "--cmd", 'entities {"layer":"PK_612E7CF64B1C_LABEL","limit":8}'], { encoding: "utf8", windowsHide: true });
+      "--cmd", 'entities {"layer":"PK_612E7CF64B1C_STALL_CODE","limit":8}'], { encoding: "utf8", windowsHide: true });
     const info = JSON.parse(response.trim().split(/\r?\n/).at(-1));
-    assert.equal(info.count, 3);
+    assert.equal(info.count, 4);
     assert(info.entities.every(entity => entity.geometry.type.toLowerCase() === "text"));
-    assert(JSON.stringify(info.entities).includes("P001 EV-READY / A"));
+    assert(JSON.stringify(info.entities).includes("P004"));
   }
+});
+
+test("an irregular retained bay has its code inside the footprint without redrawing the original outline", () => {
+  const output = parkingPlanDxf(planId, [{ kind: "fixed", retained: true,
+    polygon: [[0, 0], [6, 0], [6, 1], [1, 1], [1, 6], [0, 6]] }]);
+  assert.equal(output.count, 1);
+  assert.deepEqual(output.layers, ["PK_612E7CF64B1C_STALL_CODE"]);
+  const [match] = [...atob(output.data).matchAll(/0\nTEXT\n8\n[^\n]+\n10\n([^\n]+)\n20\n([^\n]+)\n30\n0\n40\n[^\n]+\n1\nP001\n/g)];
+  assert(match);
+  const [, x, y] = match.map(Number);
+  assert((x > 0 && x < 6 && y > 0 && y < 1) || (x > 0 && x < 1 && y > 0 && y < 6));
 });
 
 test("real CADCraft previews switch visibility, reject unknown geometry and commit safely", { skip: !existsSync(cli) }, async () => {
@@ -187,6 +225,12 @@ test("real CADCraft previews switch visibility, reject unknown geometry and comm
     assert.deepEqual((await previews()).map(layer => [layer.on, layer.locked, layer.plot]), [[true, true, false], [false, true, false]]);
     state = await selectParkingPreviewLayer(execute, state, "second");
     assert.deepEqual((await previews()).map(layer => layer.on), [false, true]);
+    const cropped = [{ ...alternative[0], features: [{ ...alternative[0].features[0], polygon: [[50, 0], [52, 0], [52, 4], [50, 4]] }] }, alternative[1]];
+    const earlierHandles = state.handles;
+    state = await createParkingPreviewLayers(execute, planId, cropped, "second", undefined, state);
+    assert.equal((await previews()).length, 2);
+    assert.deepEqual((await previews()).map(layer => layer.on), [false, true]);
+    assert([...state.handles].every(handle => !earlierHandles.has(handle)));
 
     const layer = state.candidates[0].layer;
     await execute("layer.set", { name: layer, locked: false, on: true });
@@ -194,7 +238,7 @@ test("real CADCraft previews switch visibility, reject unknown geometry and comm
     const additional = await execute("line", { points: [[-20, 0], [-10, 0]] });
     await execute("layer.current", { name: "0" });
     await assert.rejects(deleteParkingPreviewLayers(execute, state), /已改变|未经确认/);
-    assert.equal((await execute("entities", { layer })).count, 5);
+    assert.equal((await execute("entities", { layer })).count, 6);
     await execute("erase", { handles: additional.handles });
 
     await deleteParkingPreviewLayers(execute, state);
@@ -224,8 +268,9 @@ test("real CADCraft fixture retains georeferenced coordinates and supports one u
   assert.equal(ring.points.length, 5);
   const [x, y] = ring.points[0];
   const output = parkingPlanDxf(planId, [{ kind: "stall", polygon: [[x, y], [x + 2.5, y], [x + 2.5, y + 5], [x, y + 5]] }]);
+  const stalls = output.layers.find(layer => layer.endsWith("_STALL"));
   const [imported, drawn, , undone, original] = run(`import ${JSON.stringify({ name: "parking-mode.dxf", data: output.data, at: [0, 0], scale: 1 })}`,
-    query(output.layers[0]), "undo {}", query(output.layers[0]), query("P-EDGE"));
+    query(stalls), "undo {}", query(stalls), query("P-EDGE"));
   assert.equal(imported.imported, output.count);
   assert.equal(drawn.entities[0].geometry.a.x, x);
   assert.equal(drawn.entities[0].geometry.a.y, y);

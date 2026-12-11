@@ -1,5 +1,6 @@
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { isEnergyDataPath } from "../permissions/applicationProtection.js";
 
 const DOCUMENT_TYPES: Record<string, { kind: string; mime: string; text: boolean }> = {
   ".md": { kind: "文档", mime: "text/markdown", text: true },
@@ -35,6 +36,9 @@ function classify(relativePath: string) {
 }
 
 export async function listWorkspaceDocuments(workspace: string, query = "", kind = "all"): Promise<WebDocument[]> {
+  const resolvedRoot = await realpath(workspace).catch(() => null);
+  if (!resolvedRoot || await isEnergyDataPath(resolvedRoot)) return [];
+  const root = resolvedRoot;
   const matches: WebDocument[] = [];
   const needle = query.trim().toLocaleLowerCase();
   let visited = 0;
@@ -47,12 +51,15 @@ export async function listWorkspaceDocuments(workspace: string, query = "", kind
       if (++visited > MAX_VISITED) break;
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name) && !entry.name.startsWith(".")) await walk(path.join(directory, entry.name), depth + 1);
+        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
+        const child = path.join(directory, entry.name);
+        if (["energy-proposals", "energy-report-templates"].includes(entry.name.toLowerCase()) && await isEnergyDataPath(child)) continue;
+        await walk(child, depth + 1);
         continue;
       }
       if (!entry.isFile()) continue;
       const filePath = path.join(directory, entry.name);
-      const relativePath = path.relative(workspace, filePath).replaceAll("\\", "/");
+      const relativePath = path.relative(root, filePath).replaceAll("\\", "/");
       const type = classify(relativePath);
       if (!type || (kind !== "all" && kind !== type.kind)) continue;
       if (needle && !relativePath.toLocaleLowerCase().includes(needle)) {
@@ -68,7 +75,7 @@ export async function listWorkspaceDocuments(workspace: string, query = "", kind
         updatedAt: info.mtime.toISOString(), previewable: type.text && info.size <= 1024 * 1024 });
     }
   }
-  await walk(workspace, 0);
+  await walk(root, 0);
   return matches.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 300);
 }
 
@@ -82,7 +89,7 @@ export async function resolveWorkspaceDocument(workspace: string, relativePath: 
   const root = await realpath(workspace);
   const real = await realpath(filePath);
   const realRelative = path.relative(root, real);
-  if (!realRelative || realRelative.startsWith("..") || path.isAbsolute(realRelative)) throw new Error("Document is outside the workspace");
+  if (!realRelative || realRelative.startsWith("..") || path.isAbsolute(realRelative) || await isEnergyDataPath(real)) throw new Error("Document is outside the workspace");
   const info = await lstat(filePath);
   if (!info.isFile() || info.isSymbolicLink()) throw new Error("File is not a regular document");
   return { filePath, mime: type.mime, previewable: type.text && info.size <= 1024 * 1024, size: info.size };

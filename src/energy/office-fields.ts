@@ -1,6 +1,8 @@
 import type { EnergyField } from "./types.js";
 
 export const officeFields = new Map<string, EnergyField>();
+export const noMeteringPoint = (input: string) => /^(?:[-—–]+|不适用|无适用计量点)$/u.test(input);
+export const defaultLightingInstallationUnitCost = 34.93;
 
 export function officeField(id: string, label: string, unit?: string, aliases?: string[]) {
   if (!officeFields.has(id)) officeFields.set(id, { id, label, ...(unit ? { unit } : {}), ...(aliases?.length ? { aliases } : {}) });
@@ -19,11 +21,14 @@ const inputs: [id: string, label: string, unit?: string, aliases?: string[]][] =
   ["fuelTypes", "其他用能品种"], ["fuelUse", "燃料用途"], ["meteringMethod", "计量数据采集方式"],
   ["electricMeterCount", "电表数量", "块"], ["waterMeterCount", "水表数量", "块"], ["heatMeterCount", "热量表数量", "块"],
   ["baselineYear", "基准年", "年", ["改造前基准年"]], ["targetYear", "目标年", "年"], ["energyPolicy", "政策文件名称"],
+  ["policyOtherBaselineYear", "其他适用政策基期", "年"], ["policyEnergyIntensityTargetPct", "政策能耗强度降幅", "%"],
+  ["policyCarbonIntensityTargetPct", "政策碳排放强度降幅", "%"],
   ["targetDescription", "节能降碳政策目标"], ["statisticsPeriod", "账单统计期", "年"],
   ["electricityKwh", "基准年用电量", "kWh", ["基准年购电量", "年度用电量", "基准年电量"]], ["electricityCost", "基准年电费", "元", ["基准年电费合计"]],
   ["electricityPrice", "电价", "元/kWh", ["平均电价", "加权平均电价", "综合到户电价"]], ["waterM3", "基准年用水量", "m³", ["基准年用水", "年度用水量"]],
   ["waterCost", "基准年水费", "元"], ["waterPrice", "水价", "元/m³", ["平均水价", "加权平均水价"]],
-  ["heatGj", "基准年供热量", "GJ", ["年供热量"]], ["heatCost", "基准年热费", "元", ["年供热费用", "年应付热费"]],
+  ["heatGj", "基准年供热量", "GJ", ["年供热量"]], ["measuredBaselineHeatGj", "经核定的同口径基准年实测供热量", "GJ"],
+  ["heatCost", "基准年热费", "元", ["年供热费用", "年应付热费"]],
   ["heatPrice", "热价", "元/GJ", ["单位热量热价", "按热量计费单价"]], ["heatingDailyPrice", "按面积每日供热单价", "元/(㎡·天)", ["供热单价", "供热价格"]],
   ["heatBillingMode", "供热计费方式（热量计费、面积计费或其他）"], ["heatingBillingArea", "供热计费面积", "㎡"],
   ["heatingSeasonPrice", "按采暖季面积计费单价", "元/㎡"],
@@ -34,9 +39,12 @@ const inputs: [id: string, label: string, unit?: string, aliases?: string[]][] =
   ["gasolineCost", "汽油费用", "元"], ["gasolineBasis", "公务车辆用能统计口径"],
   ["electricityCoalFactor", "电力折标准煤系数", "kgce/kWh"], ["heatCoalFactor", "热力折标准煤系数", "kgce/GJ"],
   ["gasCoalFactor", "燃气折标准煤系数", "kgce/m³"], ["gasolineCoalFactor", "汽油折标准煤系数", "kgce/L"],
+  ["coalFactorSource", "热力及燃料折标煤系数及依据"],
   ["electricityCarbonFactor", "电网二氧化碳排放因子", "kgCO₂/kWh", ["电力碳排放因子", "电网排放因子"]], ["heatCarbonFactor", "供热碳排放因子", "kgCO₂/GJ"],
   ["gasCarbonFactor", "燃气碳排放因子", "kgCO₂/m³"], ["gasolineCarbonFactor", "汽油碳排放因子", "kgCO₂/L"], ["carbonFactorSource", "碳排放因子取值来源"],
   ["heatingSupplementCoal", "其他应扣除供暖能耗折标煤量", "tce"],
+  ["heatingElectricityKwh", "应扣除的基准年供暖专用电量", "kWh", ["应扣供暖专用电量"]],
+  ["heatingGasM3", "应扣除的基准年供暖天然气量", "m³", ["应扣供暖天然气量"]],
   ["coolingType", "制冷方式"], ["acType", "空调类型"], ["acCount", "空调数量", "台", ["空调设备总台数", "空调总台数"]],
   ["acGroup1Horsepower", "第一类空调规格", "匹"], ["acSmallCount", "1.5匹挂机数量", "台"], ["acGroup2Horsepower", "第二类空调规格", "匹"], ["acLargeCount", "2匹柜机数量", "台"],
   ["exchangerCount", "换热器数量", "台"], ["exchangerType", "换热器类型"],
@@ -50,6 +58,7 @@ const inputs: [id: string, label: string, unit?: string, aliases?: string[]][] =
   ["highWaterM3", "用水旺季用水量", "m³"],
   ["facilitySize", "机关建筑规模"], ["sizeStandardClause", "建筑规模分类条文"], ["applicableBenchmark", "适用能耗定额标准"],
   ["climate", "气候区域"], ["heatClass", "供暖类型分类"], ["correctionClause", "面积指标修正条文"], ["areaCorrectionFactor", "面积指标修正系数"],
+  ["benchmarkAnnualUseHours", "能耗定额对标实际年使用时间", "h", ["实际年使用时间", "实际年使用小时数"]],
   ["contractMode", "合同模式", undefined, ["合同能源管理模式"]], ["contractYears", "合同期限", "年", ["合同期", "合同期年限"]],
   ["paymentMode", "合同付费方式"], ["assetTransferMode", "期满资产处置方式"], ["serviceEnergyScope", "托管能源品种"],
   ["serviceBoundary", "托管计量边界"], ["serviceExclusions", "托管费不包含费用"], ["serviceStaff", "运维人员数量", "人"],
@@ -64,26 +73,65 @@ const inputs: [id: string, label: string, unit?: string, aliases?: string[]][] =
   ["lightingHours", "照明年等效运行时长", "h", ["照明改造运行小时数", "照明年运行时长"]],
   ["lightingRetrofitBaselineKwh", "拟改造回路基准年用电量", "kWh"],
   ["lightingInstallationCost", "照明安装及配套费用", "元"],
+  ["lightingInstallationUnitCost", "照明单盏安装及配套费用", "元/盏", ["灯具安装及配套单价", "照明安装及配套单价"]],
   ["lightingInvestment", "照明改造投资", "元"], ["solarInvestment", "光伏投资", "元"], ["waterInvestment", "雨水回收投资", "元"],
   ["monitorInvestment", "能源监测平台投资", "元"], ["heatingInvestment", "供暖气候补偿投资", "元"], ["transformerInvestment", "变压器改造投资", "元"],
   ["otherInvestment", "其他选用措施投资", "元"], ["contingencyPct", "基本预备费率", "%"],
-  ["solarRoofArea", "光伏可布置屋面面积", "㎡"], ["solarCapacityKw", "光伏装机容量", "kWp", ["装机容量"]], ["solarEquivalentHours", "光伏年等效利用小时数", "h"],
+  ["solarAnnualElectricityKwh", "年均用电量", "kWh", ["平均年用电量", "年平均用电量", "三年平均年用电量", "光伏测算年均用电量"]],
+  ["solarDaytimeLoadPct", "白天用电占比", "%", ["光伏测算白天用电占比", "白天用电量占比"]],
+  ["solarTargetDaytimeCoveragePct", "目标白天用电覆盖率", "%", ["白天用电目标覆盖率", "目标白天用电覆盖比例"]],
+  ["solarMountType", "光伏铺设位置", undefined, ["光伏安装位置", "光伏安装类型", "光伏铺设方式"]],
+  ["solarRoofArea", "光伏可布置屋面面积", "㎡"], ["solarCapacityKw", "光伏装机容量", "kWp", ["装机容量"]], ["solarEquivalentHours", "光伏年等效利用小时数", "h", ["年等效满发小时", "年等效满发小时数"]],
+  ["solarPanelSurfaceArea", "光伏组件总板面面积", "㎡", ["光伏组件板面面积", "组件板面面积"]],
+  ["solarYieldSource", "辐照数据及发电模拟资料"], ["solarInvestmentBasis", "光伏投资估算依据"],
   ["solarSelfUsePct", "光伏自用率", "%"], ["solarActualKwh", "实际发电量", "kWh"], ["solarTheoryKwh", "理论发电量", "kWh"],
-  ["solarPanelCount", "光伏组件数量", "块"], ["solarPanelWp", "光伏单块组件功率", "Wp"],
+  ["solarPanelCount", "光伏组件数量", "块"], ["solarPanelWp", "光伏单块组件功率", "Wp", ["光伏组件Wp"]],
+  ["solarBaseUnitCost", "光伏基础投资单价", "元/Wp"],
+  ["solarBudgetTotal", "预算分摊采用的项目总预算（含预备费）", "元", ["光伏分摊采用的项目总预算（含预备费）"]],
+  ["solarOtherMeasuresBaseCost", "参与分摊的其他措施基础成本合计", "元"],
   ["solarInverterCount", "逆变器数量", "台"], ["solarInverterKw", "单台逆变器额定功率", "kW"],
   ["solarHorizontalIrradiation", "项目所在地年水平面太阳总辐照量", "kWh/㎡", ["年水平面总辐照量", "太阳总辐照量"]],
   ["solarStorageMode", "光伏是否配置储能（无储能/有储能）"],
   ["rainBuildings", "安装雨水回收设备的楼栋数量", "栋"], ["rainUnitsPerBuilding", "每栋雨水回收设备数量", "套/栋"], ["rainTankVolume", "雨水回收桶单套容积", "m³"],
+  ["rainBaseUnitCost", "雨水回收桶单套基础投资", "元/套"],
+  ["rainOtherMeasuresBaseCost", "雨水回收分摊时其他措施基础成本合计", "元"],
   ["waterTargetPct", "雨水回收目标节水率", "%"], ["heatingTargetPct", "供暖目标节热率", "%"], ["monitorGatewayCount", "采集网关数量", "台"],
+  ["heatingInvestmentBasis", "供热气候补偿投资计列方式"], ["heatingTargetSource", "节热率取值依据"], ["heatingLocation", "采暖季分析地区"],
+  ["monitorSoftwareUnitCost", "能源监测软件含税单价", "元/套"],
+  ["monitorServerUnitCost", "边缘主机及UPS含税单价", "元/套"],
+  ["monitorGatewayUnitCost", "采集网关含税单价", "元/台"],
+  ["monitorElectricMeterUnitCost", "新增照明回路电表含税单价", "元/块"],
+  ["monitorWaterPointUnitCost", "新增用水计量补点含税单价", "元/处"],
+  ["monitorCableUnitCost", "监测通信线路含税单价", "元/m"],
+  ["monitorInvestmentBasis", "能源监测平台投资测算依据"],
+  ["heatingControlUnitCost", "气候补偿主控柜含税基础单价", "元/套"],
+  ["heatingValveUnitCost", "电动调节阀含税基础单价", "元/套"],
+  ["heatingUltrasonicUnitCost", "超声波热量表含税基础单价", "元/套"],
+  ["heatingOutdoorSensorUnitCost", "室外温度传感器含税基础单价", "元/套"],
+  ["heatingIndoorPointUnitCost", "室内温度测点含税基础单价", "元/个"],
+  ["heatingTemperaturePointUnitCost", "供回水温度测点含税基础单价", "元/个"],
+  ["heatingPressurePointUnitCost", "压力测点含税基础单价", "元/个"],
+  ["heatingCableUnitCost", "供暖控制线缆含税基础单价", "元/m"],
+  ["heatingBalanceUnitCost", "单栋支路平衡调试含税基础费用", "元/栋"],
+  ["heatingIntegrationCost", "供暖气候补偿其余安装及配套基础费用", "元"],
+  ["heatingOtherMeasuresBaseCost", "供暖气候补偿分摊时其他措施基础成本合计", "元"],
   ["rainEffectiveReuseM3", "年有效雨水回用量", "m³"], ["rainReplaceableDemandM3", "年可替代自来水需求", "m³"],
-  ["transformerCount", "变压器数量", "台"], ["transformerModel", "变压器型号"], ["transformerCapacity", "变压器容量", "kVA", ["变压器额定容量"]],
-  ["transformerNewModel", "拟选变压器型号"], ["transformerOldIdleW", "原变压器空载损耗", "W", ["空载损耗"]], ["transformerNewIdleW", "新变压器空载损耗", "W"],
-  ["transformerOldLoadW", "原变压器额定负载损耗", "W", ["负载损耗"]], ["transformerNewLoadW", "新变压器额定负载损耗", "W"],
-  ["transformerLoadPct", "变压器实际负载率", "%", ["变压器负载率", "负载率"]], ["transformerHours", "变压器年带电时间", "h"],
-  ["transformerRetrofitCount", "更换变压器数量", "台"], ["transformerInputKw", "变压器输入功率", "kW"],
-  ["transformerInBaseline", "原变压器损耗是否计入基准购电量（是/否）"],
-  ["transformerOutputKw", "变压器输出功率", "kW"], ["transformerActiveKw", "变压器有功功率", "kW"], ["transformerApparentKva", "变压器视在功率", "kVA"],
-  ["transformerActualKva", "变压器实际负载", "kVA"],
+  ["transformerCount", "院区在役变压器总台数", "台", ["变压器数量"]], ["transformerModel", "院区在役变压器型号清单", undefined, ["变压器型号"]],
+  ["transformerTotalCapacity", "院区在役变压器总容量", "kVA", ["变压器总容量", "配电变压器总容量", "院区变压器总容量"]],
+  ["transformerOldModel", "拟更换的单台原变压器型号", undefined, ["原变压器型号", "拟更换原变压器型号"]],
+  ["transformerCapacity", "拟改造变压器单台额定容量", "kVA", ["变压器容量", "变压器额定容量"]],
+  ["transformerNewModel", "拟选的单台新变压器型号", undefined, ["拟选变压器型号"]], ["transformerOldIdleW", "原变压器单台空载损耗", "W", ["原变压器空载损耗", "空载损耗"]], ["transformerNewIdleW", "新变压器单台空载损耗", "W", ["新变压器空载损耗"]],
+  ["transformerOldLoadW", "原变压器单台额定负载损耗", "W", ["原变压器额定负载损耗", "负载损耗"]], ["transformerNewLoadW", "新变压器单台额定负载损耗", "W", ["新变压器额定负载损耗"]],
+  ["transformerLoadPct", "拟改造原变压器单台实际负载率", "%", ["变压器实际负载率", "变压器负载率", "负载率"]], ["transformerHours", "单台变压器年带电时间", "h", ["变压器年带电时间"]],
+  ["transformerBaseUnitCost", "变压器单台购置、运输、安装及试验调试基础投资", "元/台"],
+  ["transformerOtherMeasuresBaseCost", "变压器分摊时其他措施基础成本合计", "元"],
+  ["transformerRefLoadPct", "单台变压器底稿复算参考负载率", "%", ["变压器底稿复算参考负载率"]],
+  ["transformerAuditSavingKwh", "能源审计报告载明的单台变压器年节电量", "kWh", ["能源审计报告载明的变压器年节电量"]],
+  ["transformerAuditElectricityPrice", "变压器审计效益初估综合到户电价", "元/kWh"],
+  ["transformerRetrofitCount", "同型号同工况变压器更换台数", "台", ["更换变压器数量"]], ["transformerInputKw", "拟改造单台变压器输入功率", "kW", ["变压器输入功率"]],
+  ["transformerInBaseline", "该台原变压器损耗是否计入基准购电量（是/否）", undefined, ["原变压器损耗是否计入基准购电量（是/否）"]],
+  ["transformerOutputKw", "拟改造单台变压器输出功率", "kW", ["变压器输出功率"]], ["transformerActiveKw", "拟改造单台变压器有功功率", "kW", ["变压器有功功率"]], ["transformerApparentKva", "拟改造单台变压器实测视在功率", "kVA", ["变压器视在功率"]],
+  ["transformerActualKva", "拟改造原变压器单台实际负载", "kVA", ["变压器实际负载"]],
   ["otherSavingsElectricityKwh", "其他措施节电量", "kWh"], ["otherSavingsHeatGj", "其他措施节热量", "GJ"], ["otherSavingsWaterM3", "其他措施节水量", "m³"],
   ["annualCashFlows", "各年净现金流（逗号分隔，数字内不加千分位）", "元"], ["discountPct", "折现率", "%"],
   ["annualNetSaving", "实测或核定年净节约费用", "元/年"],
@@ -97,6 +145,9 @@ const inputs: [id: string, label: string, unit?: string, aliases?: string[]][] =
   ["policy2025WaterPerPerson", "2025年政策基准人均用水量", "m³/人"],
 ];
 for (const input of inputs) officeField(...input);
+for (const id of ["transformerInputKw", "transformerOutputKw", "transformerActiveKw", "transformerApparentKva"]) {
+  officeFields.get(id)!.placeholder = "待实测（同一台设备、同一工况）";
+}
 
 const historical = [
   ["historyYear", "年份", "年"], ["historyElectricity", "用电量", "万kWh"], ["historyElectricityCost", "电费", "元"],
@@ -105,8 +156,11 @@ const historical = [
   ["historyHeatCost", "供热费", "元"], ["historyGasoline", "汽油用量", "L"], ["historyGasolineCost", "汽油费用", "元"],
   ["historySalary", "工资及福利", "元"], ["historyRepair", "维修费用", "元"],
 ] as const;
+export const annualBillUsageAliases = new Map<string, string>();
 for (let index = 1; index <= 3; index++) {
   for (const [prefix, label, unit] of historical) officeField(`${prefix}${index}`, `近三年（第${index}年）${label}`, unit);
+  annualBillUsageAliases.set(`historyElectricity${index}`, `historyElectricityKwh${index}`);
+  annualBillUsageAliases.set(`historyWater${index}`, `historyWaterM3${index}`);
 }
 for (let month = 1; month <= 12; month++) {
   officeField(`electricityMonth${month}`, `${month}月用电量`, "kWh");

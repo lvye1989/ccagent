@@ -7,14 +7,16 @@ import type { ParkingStroke } from "./entranceDrawing.js";
 import { solidGreenParts } from "./landscape.js";
 
 export type InteriorReport = { junctions: number; ends: number; unresolved: number;
-  reviews?: { role: "junction" | "end"; point: Point }[] };
+  reviews?: { role: "junction" | "end"; point: Point; reason?: InteriorReviewReason }[] };
+export type InteriorReviewReason = "tangent" | "blocked" | "drive" | "maneuver" | "outline";
 export type InteriorProtection = { drive: Ring[]; maneuvers: Ring[] };
 type Role = "junction" | "end";
 type Arc = Extract<ParkingStroke, { center: Point }>;
 type Chain = { points: Ring; conservative: Ring; strokes: ParkingStroke[] };
 type Edge = { a: Point; b: Point; length: number; axis: Point; editable: boolean; start: Point; end: Point; removed?: boolean; edit?: Chain };
 type SweptEnd = { ring: Ring; box: ReturnType<typeof boundsOf>; covered: boolean; exposedLength: number; exposedPoint?: Point };
-type Context = { input: ParkingInput; protection: InteriorProtection; radius?: number; trialRadii: readonly number[]; report: InteriorReport };
+type Context = { input: ParkingInput; protection: InteriorProtection; radius?: number; trialRadii: readonly number[]; report: InteriorReport;
+  onEdit?: (patches: Ring[], curb: Ring) => void };
 const degrees = (radians: number) => (radians * 180 / Math.PI + 360) % 360;
 const line = (from: Point, to: Point) => ({ from, to });
 const pointKey = ([x, y]: Point) => `${Math.round(x * 1e6)},${Math.round(y * 1e6)}`;
@@ -43,10 +45,36 @@ function circular(start: Point, heading: Point, radius: number, turn: number) {
   return { chords, tangents, arc };
 }
 
-function fillet(e: Edge, f: Edge, radius: number, flare = 0): Chain | undefined {
+function tangentCorner(e: Edge, f: Edge) {
   const sin = cross(e.axis, f.axis), turn = Math.atan2(sin, dot(e.axis, f.axis));
   if (Math.abs(turn) < Math.PI / 18 || Math.abs(turn) > Math.PI * .85) return;
   const intersection = add(e.a, scale(e.axis, cross(subtract(f.a, e.a), f.axis) / sin));
+  return { intersection, turn };
+}
+
+function tangentRadii(e: Edge, f: Edge, trials: readonly number[]) {
+  const corner = tangentCorner(e, f);
+  if (!corner || !trials.length) return trials;
+  const { intersection, turn } = corner;
+  const ratio = Math.tan(Math.abs(turn) / 2);
+  const before = (point: Point) => dot(subtract(intersection, point), e.axis);
+  const after = (point: Point) => dot(subtract(point, intersection), f.axis);
+  const floor = Math.min(...trials);
+  const minimum = Math.max(floor, Math.max(0, before(e.end), after(f.start)) / ratio);
+  const maximum = Math.min(Math.max(...trials), Math.min(before(e.start), after(f.end)) / ratio);
+  if (maximum <= minimum + .001) return trials;
+  // Try the available interval when a bevel requires more trim than one
+  // preferred radius, but the next preferred radius runs beyond the tangents.
+  const adaptive = [maximum, minimum + (maximum - minimum) * .75, (minimum + maximum) / 2, minimum]
+    .map(radius => Math.floor(radius * 1000) / 1000)
+    .filter(radius => radius >= floor && !trials.some(trial => Math.abs(trial - radius) < .01));
+  return [...trials, ...new Set(adaptive)];
+}
+
+function fillet(e: Edge, f: Edge, radius: number, flare = 0): Chain | undefined {
+  const corner = tangentCorner(e, f);
+  if (!corner) return;
+  const { intersection, turn } = corner;
   // When a body sweep reaches a convex corner, three tangent arcs can wrap
   // around the measured corner. The two small reverse bends return to the
   // original straight curb tangents, keeping the full original turning area.
@@ -63,6 +91,7 @@ function fillet(e: Edge, f: Edge, radius: number, flare = 0): Chain | undefined 
   const trim = dot(p, bisector) / dot(bisector, bisector);
   const start = add(intersection, scale(e.axis, -trim)), end = add(intersection, scale(f.axis, trim));
   if (pointSegmentDistance(start, e.start, e.end) > .0001 || pointSegmentDistance(end, f.start, f.end) > .0001) return;
+  if (distance(add(start, p), end) > .000001) return;
   const translated = (points: Ring) => points.map(p => add(start, p));
   return { points: [start, ...translated(arcs.flatMap(a => a.chords.slice(1)))],
     conservative: [start, ...translated(arcs.flatMap(a => a.tangents.slice(1)))],
@@ -139,21 +168,20 @@ function signedPatches(old: Ring, replacement: Ring) {
 }
 
 function renderSurface(road: ParkingDrawingFeature, sweepEnds: SweptEnd[], context: Context,
-  raised: RingIndex, drive: RingIndex, maneuvers: RingIndex, otherRoads: RingIndex, details: ParkingDrawingFeature[]) {
+  raised: RingIndex, drive: RingIndex, maneuvers: RingIndex, gateMouths: RingIndex, otherRoads: RingIndex, details: ParkingDrawingFeature[]) {
   const before = [road.polygon, ...(road.holes ?? [])];
   const quantizedSurface = before.map(quantized);
   const oldLines = road.strokes && new Map(road.strokes.flatMap(s => "from" in s ? [[edgeKey(s.from, s.to), s] as const] : []));
   const untouched = new Set(road.strokes ?? []);
   const occupied = new RingIndex(), nextStrokes: ParkingStroke[] = [];
-  const radii = context.radius ? [context.radius] : context.trialRadii;
   const allEdges = before.flatMap(ring => ring.map((a, i) => {
     const b = ring[(i + 1) % ring.length]!;
     return { ring, i, a, b, bounds: boundsOf([a, b]) };
   }));
   function cutsDrive(patch: Ring) {
     if (!drive.overlaps(patch)) return false;
-    // Solver coordinates are unrounded while the plotted pavement is unioned
-    // at millimetre precision. Only the part in the original pavement is a cut.
+    // Only the part in the original paved surface is a cut. Use the same
+    // quantization for the surface and the two bounds of the candidate arc.
     try {
       const cuts = polygonClipping.intersection([quantized(patch)], quantizedSurface);
       return cuts.some(([outer]) => Math.abs(signedArea(outer)) > 1e-7 && drive.overlaps(outer.slice(0, -1)));
@@ -168,15 +196,17 @@ function renderSurface(road: ParkingDrawingFeature, sweepEnds: SweptEnd[], conte
       return { a, b, start: a, end: b, length: distance(a, b), axis: normalize(subtract(b, a)), editable: !oldLines || !!original };
     });
     const endCoverage = new Set<number>(), examined = new Set<number>();
-    function fit(first: number, last: number, role: Role, cap: boolean) {
+    function fit(first: number, last: number, role: Role, cap: boolean): InteriorReviewReason | undefined {
       const indices = section(first, last, edges.length);
       const e = edges[first]!, f = edges[last]!, middle = indices.slice(1, -1);
       if (indices.some(i => edges[i]!.removed || !edges[i]!.editable) || middle.some(i => edges[i]!.edit)
-        || e.edit || f.start !== f.a || e.end !== e.b) return false;
-      if (context.input.entrances.some(gate => indices.slice(1).some(i => pointSegmentDistance(edges[i]!.a, gate.start, gate.end) < 2.0))) return false;
+        || e.edit || f.start !== f.a || e.end !== e.b) return "tangent";
+      if (context.input.entrances.some(gate => indices.slice(1).some(i => pointSegmentDistance(edges[i]!.a, gate.start, gate.end) < 2.0))) return "outline";
       const oldVertices = indices.slice(1).map(i => edges[i]!.a);
       const options = cap ? [false, true].flatMap(skew => [0, .5, 1, 1.5].flatMap(extra => [0, 1].map(expansion => ({ extra, expansion, skew })))) :
         (role === "end" ? [0, .4, .5] : [0, .2, .3, .4]).map(extra => ({ extra, expansion: 0, skew: false }));
+      const radii = context.radius ? [context.radius] : cap ? context.trialRadii : tangentRadii(e, f, context.trialRadii);
+      let failure: InteriorReviewReason | undefined;
       for (const radius of radii) for (const { extra, expansion, skew } of options) {
         const chain = cap ? endCap(e, f, oldVertices, radius, extra, expansion, skew) : fillet(e, f, radius, extra);
         if (!chain) continue;
@@ -184,13 +214,28 @@ function renderSurface(road: ParkingDrawingFeature, sweepEnds: SweptEnd[], conte
         const old = [near, ...oldVertices, far];
         const both = [chain.points, chain.conservative];
         let patches: Ring[];
-        try { patches = both.flatMap(replacement => signedPatches(old, replacement)); } catch { continue; }
-        if (!patches.length || patches.some(p => !containsRing(context.input.boundary, p) || raised.overlaps(p)
-          || occupied.overlaps(p) || otherRoads.overlaps(p) || cutsDrive(p))) continue;
+        try { patches = both.flatMap(replacement => signedPatches(old, replacement)); }
+        catch { failure ??= "outline"; continue; }
+        if (!patches.length) continue;
+        if (patches.some(p => !containsRing(context.input.boundary, p) || raised.overlaps(p))) {
+          failure ??= "blocked";
+          continue;
+        }
+        if (patches.some(p => occupied.overlaps(p) || otherRoads.overlaps(p) || gateMouths.overlaps(p))) {
+          failure ??= "outline";
+          continue;
+        }
+        if (patches.some(cutsDrive)) {
+          failure ??= "drive";
+          continue;
+        }
         // New pavement can overlap a parking maneuver, but its raised edge cannot cross it.
         // The sampled chords are within 1 mm of the analytical arc.
         if (chain.points.some((p, i) => i && distance(chain.points[i - 1]!, p) > .00001 &&
-          maneuvers.overlaps(corridor(chain.points[i - 1]!, p, .0022)))) continue;
+          maneuvers.overlaps(corridor(chain.points[i - 1]!, p, .0022)))) {
+          failure ??= "maneuver";
+          continue;
+        }
         // Prevent an edit from crossing another part of the same outline or closing a hole.
         const unrelated = new Set(indices);
         if (patches.some(p => {
@@ -207,21 +252,25 @@ function renderSurface(road: ParkingDrawingFeature, sweepEnds: SweptEnd[], conte
               return u > 1e-7 && u < 1 - 1e-7 && v > 1e-7 && v < 1 - 1e-7;
             });
           });
-        })) continue;
+        })) {
+          failure ??= "outline";
+          continue;
+        }
         e.end = near; e.edit = chain; f.start = far;
         for (const i of middle) edges[i]!.removed = true;
         for (const p of patches) occupied.add(p);
         const id = `internal-curb-${role}-${details.length + 1}`;
         details.push({ id, kind: "curb", curbRole: role, polygon: [], strokes: chain.strokes });
+        context.onEdit?.(patches, chain.points);
         if (role === "end") context.report.ends++; else context.report.junctions++;
         changed = true;
-        return true;
+        return;
       }
-      return false;
+      return failure ?? "tangent";
     }
     // Several original bevel vertices belong to one junction/head. Keep one ID
     // per physical location; a partially rounded site still reports a constraint.
-    function finishBevel(indices: number[], role: Role) {
+    function finishBevel(indices: number[], role: Role, reason: InteriorReviewReason) {
       const start = details.length;
       let missed = 0, attempted = 0;
       for (const i of indices.slice(1)) {
@@ -230,7 +279,11 @@ function renderSurface(road: ParkingDrawingFeature, sweepEnds: SweptEnd[], conte
         const turn = Math.atan2(cross(e.axis, f.axis), dot(e.axis, f.axis));
         if (Math.abs(turn) < Math.PI / 12 || Math.abs(turn) > Math.PI * .85 || Math.min(e.length, f.length) < .30) continue;
         attempted++;
-        if (!fit(previous, i, role, false)) missed++;
+        const failure = fit(previous, i, role, false);
+        if (failure) {
+          missed++;
+          if (reason === "tangent" && failure !== "tangent") reason = failure;
+        }
       }
       const partial = details.splice(start);
       if (partial.length) {
@@ -242,7 +295,7 @@ function renderSurface(road: ParkingDrawingFeature, sweepEnds: SweptEnd[], conte
         context.report.unresolved++;
         const vertices = indices.slice(1).map(i => edges[i]!.a);
         const center = scale(vertices.reduce((sum, p) => add(sum, p), [0, 0] as Point), 1 / vertices.length);
-        (context.report.reviews ??= []).push({ role, point: center });
+        (context.report.reviews ??= []).push({ role, point: center, reason });
       }
     }
     // Use the reversing envelope to group the many short hull edges into one end treatment.
@@ -258,7 +311,8 @@ function renderSurface(road: ParkingDrawingFeature, sweepEnds: SweptEnd[], conte
         if (indices.slice(1).some(i => endCoverage.has(i))) break;
         for (const match of matches) match.covered = true;
         indices.slice(1).forEach(i => endCoverage.add(i));
-        if (!fit(first, last, "end", true)) finishBevel(indices, "end");
+        const failure = fit(first, last, "end", true);
+        if (failure) finishBevel(indices, "end", failure);
         break;
       }
     }
@@ -291,7 +345,8 @@ function renderSurface(road: ParkingDrawingFeature, sweepEnds: SweptEnd[], conte
       const turn = Math.atan2(cross(e.axis, f.axis), dot(e.axis, f.axis));
       if (turn > -Math.PI / 6 || turn < -Math.PI * .80) continue;
       indices.slice(1).forEach(i => examined.add(i));
-      if (!fit(first, last, "junction", false)) finishBevel(indices, "junction");
+      const failure = fit(first, last, "junction", false);
+      if (failure) finishBevel(indices, "junction", failure);
     }
     const result: Ring = [];
     for (const edge of edges) {
@@ -318,17 +373,19 @@ export function drawParkingInterior(roads: ParkingDrawingFeature[], features: Pa
     ...(context.input.preserveGreen ?? []), ...(context.input.protectedCirculation ?? [])]);
   const maneuvers = new RingIndex(context.protection.maneuvers);
   const drive = new RingIndex([...context.protection.drive, ...context.protection.maneuvers]);
+  const gateMouths = new RingIndex(context.input.entrances.filter(gate => distance(gate.start, gate.end) > .0022)
+    .map(gate => corridor(gate.start, gate.end, .0022)));
   const details: ParkingDrawingFeature[] = [];
   const sweepEnds = features.filter(f => f.kind === "turnaround" && !f.retained)
     .map((f): SweptEnd => ({ ring: f.polygon, box: boundsOf(f.polygon), covered: false, exposedLength: 0 }));
   for (const road of roads) {
     const others = new RingIndex(roads.filter(other => other !== road).map(other => other.polygon));
-    renderSurface(road, sweepEnds, context, raised, drive, maneuvers, others, details);
+    renderSurface(road, sweepEnds, context, raised, drive, maneuvers, gateMouths, others, details);
   }
   for (const sweep of sweepEnds) {
     if (!sweep.covered && sweep.exposedPoint) {
       context.report.unresolved++;
-      (context.report.reviews ??= []).push({ role: "end", point: sweep.exposedPoint });
+      (context.report.reviews ??= []).push({ role: "end", point: sweep.exposedPoint, reason: "tangent" });
     }
   }
   return details;

@@ -916,6 +916,15 @@ export async function checkPermission(params: PermissionCheckParams): Promise<Pe
     return { behavior: "allow", reason: "reviewing a private copy without publishing workspace files", request };
   }
 
+  const reportInspection = params.tool.name === "EnergyReportCompose" && params.input.operation === "inspect";
+  const localEnergyTool = ["WaterSavingRetrofit", "RainwaterReuse", "EnergyReportCompose"].includes(params.tool.name);
+  if (localEnergyTool && (mode !== "plan" || reportInspection)) {
+    if (matchesAnyRule(sessionRules.deny, params.tool.name, params.input) || matchesAnyRule(settings.deny, params.tool.name, params.input)) {
+      return { behavior: "deny", reason: "matched deny rule", request };
+    }
+    return { behavior: "allow", reason: "reads or updates the current task's local energy workbench", request };
+  }
+
   // Auto Mode: replace the legacy "allow everything" short-circuit with a
   // real decision pipeline (deny rules → Bash fast-path → AI classifier →
   // degrade to ask). Isolated in its own resolver so the default / plan

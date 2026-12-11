@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { OfficeLibrary, officeLibraryId } from "./office-library.js";
+
+async function project(run: (library: OfficeLibrary, folder: string) => Promise<void>) {
+  const parent = await realpath(os.tmpdir());
+  const folder = await mkdtemp(path.join(parent, "ccagent-project-library-"));
+  try { await run(new OfficeLibrary(folder), folder); }
+  finally {
+    const target = await realpath(folder);
+    assert.equal(path.dirname(target).toLowerCase(), parent.toLowerCase());
+    assert(path.basename(target).startsWith("ccagent-project-library-"));
+    await rm(target, { recursive: true, force: true });
+  }
+}
+
+test("archives original and Markdown by stable ID and indexes Chinese terms and evidence locations", async () => {
+  await project(async (library, folder) => {
+    assert.deepEqual(await library.list(), []);
+    const bytes = Buffer.from([37, 80, 68, 70, 255, 0, 19]);
+    const upload = {
+      name: "办公楼现场记录.pdf", mimeType: "application/pdf", bytes,
+      sections: [
+        { locator: "第 2 页", page: 2, text: "办公楼年度用电量78000kWh，分项计量记录完整。" },
+        { locator: "第 4 页 · 表 3-2", page: 4, text: "经台账核验，有效雨水回用量为240立方米。", fieldIds: ["rainEffectiveReuseM3"],
+          markdown: "| 取数项 | 调研值 |\n| --- | --- |\n| 有效雨水回用量 | 240 m³ |" },
+      ],
+    };
+    const archived = await library.add(upload);
+    assert.equal(archived.id, officeLibraryId(bytes));
+    assert.equal(archived.sectionCount, 2);
+    assert.deepEqual(await library.add({ ...upload, name: "原文件重命名.pdf" }), archived);
+    const restarted = new OfficeLibrary(folder);
+    assert.deepEqual(await restarted.list(), [archived]);
+    assert.deepEqual(await restarted.get(archived.id), archived);
+    const original = await restarted.asset(archived.id, "original");
+    assert.equal(original?.mimeType, "application/pdf");
+    assert.deepEqual(Buffer.from(original!.bytes), bytes);
+    const md = await restarted.asset(archived.id, "markdown");
+    assert.equal(md?.name, "办公楼现场记录.md");
+    assert.match(Buffer.from(md!.bytes).toString("utf8"), /## 第 4 页 · 表 3-2[\s\S]*\| 有效雨水回用量 \| 240 m³ \|/u);
+    const [result] = await restarted.search("雨水");
+    assert.equal(result?.page, 4);
+    assert.equal(result?.documentId, archived.id);
+    assert.equal(result?.locator, "第 4 页 · 表 3-2");
+    assert.match(result?.text ?? "", /240立方米/u);
+    assert.equal((await restarted.search("水"))[0]?.page, 4);
+    assert.equal((await restarted.search("78000kWh"))[0]?.page, 2);
+    assert.deepEqual(await restarted.fieldSources(["rainEffectiveReuseM3"]), [result]);
+    assert.deepEqual(await restarted.fieldSources(["unrecordedField"]), []);
+    assert.deepEqual(await restarted.search("雨水", { documentId: "1".repeat(64) }), []);
+    assert.deepEqual(await restarted.search('"NEAR("'), []);
+
+    const unrelated = new OfficeLibrary(path.join(folder, "unrelated-project"));
+    assert.deepEqual(await unrelated.search("雨水"), []);
+    assert.equal(await unrelated.asset(archived.id, "original"), undefined);
+    assert.equal(await unrelated.delete(archived.id), false);
+    assert.equal(await restarted.delete(archived.id), true);
+    assert.equal(await restarted.delete(archived.id), false);
+    assert.deepEqual(await restarted.search("雨水"), []);
+    assert.deepEqual(await restarted.fieldSources(["rainEffectiveReuseM3"]), []);
+    assert.equal(await restarted.asset(archived.id, "markdown"), undefined);
+    assert.equal(await restarted.asset(archived.id, "original"), undefined);
+  });
+});
+
+test("preserves whole table rows at excerpt boundaries and keeps only their exact fields in the graph index", async () => {
+  await project(async library => {
+    const note = "项目核查过程的长段落。".repeat(180);
+    const detail = "回用记录说明。".repeat(220);
+    const completeRow = `有效雨水回用量\t240\tm³\t${detail}\trainEffectiveReuseM3`;
+    const archived = await library.add({
+      name: "公式溯源验证.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      bytes: Buffer.from("field boundary fixture"),
+      sections: [{ locator: "表 7-1", text: `${note}\n${completeRow}\n数据取数结束。` }],
+      matchFields: excerpt => excerpt.split("\n").includes(completeRow) ? ["rainEffectiveReuseM3"] : [],
+    });
+    const matches = await library.fieldSources(["rainEffectiveReuseM3"]);
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0]?.locator, "表 7-1");
+    assert.equal(matches[0]?.text, completeRow);
+    const markdown = await library.asset(archived.id, "markdown");
+    assert(Buffer.from(markdown!.bytes).toString("utf8").includes(completeRow));
+  });
+});
+
+test("retains an unindexed original and upgrades the same archive after extraction succeeds", async () => {
+  await project(async library => {
+    const upload = { name: "扫描件.pdf", mimeType: "application/pdf", bytes: Buffer.from("image-only fixture") };
+    const originalOnly = await library.add({ ...upload, sections: [], warnings: ["扫描件尚无可检索文字。"] });
+    assert.equal(originalOnly.sectionCount, 0);
+    assert.deepEqual(originalOnly.warnings, ["扫描件尚无可检索文字。"]);
+    assert.deepEqual(await library.search("扫描件"), []);
+    assert.equal(Buffer.from((await library.asset(originalOnly.id, "original"))!.bytes).toString(), "image-only fixture");
+    const upgraded = await library.add({ ...upload, sections: [{ locator: "第 6 页", page: 6, text: "气候补偿节热率已有记录" }] });
+    assert.equal(upgraded.name, originalOnly.name);
+    assert.equal(upgraded.id, originalOnly.id);
+    assert.equal(upgraded.addedAt, originalOnly.addedAt);
+    assert.equal(upgraded.sectionCount, 1);
+    assert.equal(upgraded.warnings, undefined);
+    assert.equal((await library.search(["气候补偿", "节热率"]))[0]?.locator, "第 6 页");
+  });
+});
+
+test("commits once under duplicate uploads and rolls back an incomplete archive write", async () => {
+  await project(async (library, folder) => {
+    const second = new OfficeLibrary(folder);
+    const upload = {
+      name: "调研账单.txt", mimeType: "text/plain", bytes: Buffer.from("统一的账单原件"),
+      sections: [
+        { locator: "记录 1", text: "年度电费已经核对" },
+        { locator: "记录 2", text: "年度水费已经核对" },
+      ],
+    };
+    await assert.rejects(library.add({ ...upload, matchFields: text => {
+      if (text.includes("水费")) throw new Error("暂未获取字段");
+      return ["electricityCost"];
+    } }), /暂未获取字段/u);
+    assert.deepEqual(await library.list(), []);
+    assert.deepEqual(await library.search("电费"), []);
+    assert.equal(await library.asset(officeLibraryId(upload.bytes), "original"), undefined);
+    const [first, duplicate] = await Promise.all([library.add(upload), second.add(upload)]);
+    assert.deepEqual(duplicate, first);
+    assert.deepEqual(await second.list(), [first]);
+  });
+});
+
+test("migrates existing archives and toggles report retrieval without removing search or attachments", async () => {
+  await project(async (library, folder) => {
+    const bytes = Buffer.from("用能调研文件");
+    const archived = await library.add({ name: "用能调研.txt", mimeType: "text/plain", bytes,
+      sections: [{ locator: "第 1 段", text: "基准年用水量", fieldIds: ["waterM3"] }] });
+    const { DatabaseSync } = await import("node:sqlite");
+    const legacy = new DatabaseSync(path.join(folder, "project-library.sqlite"));
+    try { legacy.exec("ALTER TABLE archive_documents DROP COLUMN enabled; PRAGMA user_version=1;"); }
+    finally { legacy.close(); }
+    const reopened = new OfficeLibrary(folder);
+    assert.equal((await reopened.get(archived.id))?.enabled, true);
+    assert(await reopened.setEnabled(archived.id, false));
+    assert.equal((await library.get(archived.id))?.enabled, false);
+    const results = await library.search("用水量");
+    assert.equal(results[0]?.enabled, false);
+    assert.deepEqual(await library.search("用水量", { enabledOnly: true }), []);
+    assert.deepEqual(await library.fieldSources(["waterM3"]), []);
+    assert.deepEqual(Buffer.from((await library.asset(archived.id, "original"))!.bytes), bytes);
+    assert((await library.asset(archived.id, "markdown"))?.bytes.length);
+    assert(await reopened.setEnabled(archived.id, true));
+    assert.equal((await library.search("用水量", { enabledOnly: true }))[0]?.enabled, true);
+    assert.equal((await library.fieldSources(["waterM3"]))[0]?.enabled, true);
+    assert.equal(await library.setEnabled("1".repeat(64), true), false);
+  });
+});

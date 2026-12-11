@@ -1,9 +1,13 @@
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import { defineConfig } from "tsup";
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf-8")) as {
   version: string;
 };
+const highsRuntime = createRequire(import.meta.url).resolve("highs/runtime");
+const highsLicense = readFileSync(resolve(dirname(highsRuntime), "../LICENSE"), "utf8").trim();
 
 /**
  * Ship one self-contained ESM file.
@@ -12,7 +16,7 @@ const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), 
  * inlined here. That is only safe because the tree passes the three checks in
  * DEVELOPMENT-PLAN §36.0: no path introspection (`import.meta.url` /
  * `__dirname`) in `src/`, no native `.node` modules on the runtime path, and no
- * external runtime assets (`yoga-layout` inlines its wasm as base64 JS).
+ * external runtime assets (the Yoga and HiGHS WASM binaries are embedded).
  *
  * Intentional trade-offs, not oversights:
  *   - `minify: false` — for a project whose source is the product, a readable
@@ -29,6 +33,7 @@ export default defineConfig({
   platform: "node",
   target: "node22",
   bundle: true,
+  noExternal: ["highs"],
   splitting: false,
   sourcemap: true,
   minify: false,
@@ -86,9 +91,13 @@ export default defineConfig({
   // produces `#!` twice and the output stops being parseable.
   banner: {
     js: [
+      `/*\n${highsLicense}\n*/`,
       "import { createRequire as __ccagentCreateRequire } from 'node:module';",
       "const require = __ccagentCreateRequire(import.meta.url);",
     ].join("\n"),
   },
-  define: { __CCAGENT_VERSION__: JSON.stringify(pkg.version) },
+  define: {
+    __CCAGENT_VERSION__: JSON.stringify(pkg.version),
+    __CCAGENT_HIGHS_WASM__: JSON.stringify(readFileSync(highsRuntime).toString("base64")),
+  },
 });

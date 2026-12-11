@@ -1,5 +1,9 @@
+import { retiredOfficeProposalParagraphs, reviseOfficeProposalText } from "./office-proposal-revision.js";
+
+type OfficeSourceEntry = [id: string, wordStyle: string, text: string] | [id: string, wordStyle: "table", rows: string[][][]];
+
 // Word template transcription. Reference tables retain the merged header cells from the technical proposal.
-export const officeSource: ([id: string, wordStyle: string, text: string] | [id: string, wordStyle: "table", rows: string[][][]])[] = [
+const wordSource: OfficeSourceEntry[] = [
   ["p3","","【项目名称】"],
   ["p4","","合同能源管理项目技术服务方案"],
   ["p5","","（前期方案模板）"],
@@ -318,6 +322,14 @@ export const officeSource: ([id: string, wordStyle: string, text: string] | [id:
   ["t20","table",[[["类别"],["具体资料"],["用途"],["提供方"],["必需"]],[["建筑"],["总平面图、各栋竣工图或房产证（含面积）"],["确定面积、栋数、层高"],["业主/后勤"],["是"]],[["建筑"],["屋面结构图、防水与检修记录"],["光伏与雨水回收可行性"],["业主/基建"],["是"]],[["电气"],["供配电系统图、变压器铭牌、投运年份及试验报告"],["容量校核、变压器改造"],["业主/电工班"],["是"]],[["电气"],["近三年电费账单（分户/总表）"],["用电基准、电价"],["业主/供电公司"],["是"]],[["电气"],["分项计量或回路清单、配电柜照片"],["分项用电拆分"],["业主/电工班"],["是"]],[["暖通"],["供热合同、近三年结算单、热量记录或计价依据、换热站图纸"],["供热基准、气候补偿改造"],["业主/供热公司"],["是"]],[["暖通"],["采暖季运行记录、室内温度抽测记录"],["节热率测算与修正"],["业主/换热站"],["否"]],[["给排水"],["近三年水费账单、给排水系统图"],["用水基准、雨水回收"],["业主/供水公司"],["是"]],[["给排水"],["绿化面积、浇灌方式与用水记录"],["节水量测算"],["业主/物业"],["否"]],[["设备"],["照明台账（型号、数量、功率、投运年份）"],["照明改造工程量"],["业主/后勤"],["是"]],[["设备"],["空调设备台账（型号、数量、功率、投运年份）及运行记录"],["空调负荷与节电测算"],["业主/后勤"],["是"]],[["设备"],["电梯、厨房、充电桩等设备清单"],["其他措施识别"],["业主/后勤"],["否"]],[["管理"],["能源审计报告、节能诊断报告"],["基准数据与问题诊断"],["业主"],["否"]],[["管理"],["日平均在岗人数（含常驻服务人员）、班次与作息时间"],["人均指标、运行时长"],["业主/人事"],["是"]],[["管理"],["既有节能改造与运维外包合同"],["避免重复投资、界定范围"],["业主"],["否"]],[["政策"],["节能降碳考核指标、创建任务文件"],["目标设定与合规要求"],["主管部门"],["否"]],[["运维"],["运维岗位、工资福利及维修费用记录"],["测算运维费用"],["业主/物业"],["托管时"]],[["光伏"],["屋面可用面积、接入点逐时负荷及当地辐照资料"],["发电与自用测算"],["业主/设计单位"],["选用时"]],[["节水"],["降雨资料、集水面积及用水需求"],["测算雨水回用及替代量"],["业主/设计单位"],["选用时"]]]],
   ["p306","","注：标记为必需的资料缺失时，相应章节数据应标注待核，不得以估算值直接形成结论。"],
 ];
+
+export const officeSource = wordSource.flatMap(([id, style, content]): OfficeSourceEntry[] => {
+  if (id === "p29" || retiredOfficeProposalParagraphs.has(id)) return [];
+  if (typeof content === "string") return [[id, style, reviseOfficeProposalText(id, content)]];
+  const rows = content.map((row, rowIndex) => row.map((cell, columnIndex) => cell.map((text, index) =>
+    reviseOfficeProposalText(`${id}-r${rowIndex}-c${columnIndex}-p${index}`, text))));
+  return [[id, "table", rows]];
+});
 
 export const officeTableSpans: Record<string, [number, number][][]> = {
   tBenchmarkNonHeating: [[[1,2],[1,2],[3,1],[3,1],[3,1]],[[1,0],[1,0],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1]],[[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1]],[[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1]]],

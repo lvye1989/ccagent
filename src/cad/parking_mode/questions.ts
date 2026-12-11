@@ -1,6 +1,6 @@
 import type { MessageParam, ToolResultBlockParam } from "@anthropic-ai/sdk/resources/messages.js";
 import { z } from "zod";
-import { parkingOptions, type ParkingOptions } from "./protocol.js";
+import { parkingConfigurationIssue, parkingOptions, type ParkingOptions } from "./protocol.js";
 
 export const parkingQuestionDraft = parkingOptions.partial();
 const handle = z.string().regex(/^[a-f0-9]{1,16}$/i);
@@ -32,7 +32,11 @@ export function parkingQuestionRequest(draft: Partial<ParkingOptions>, scan: unk
 export function parseParkingQuestionAnswer(answer: unknown): ParkingOptions {
   if (typeof answer !== "string" || answer.length > 40_000) throw new Error("请重新填写停车排布确认卡片。");
   const options = parkingOptions.parse(JSON.parse(answer));
-  if (!options.boundaryScope || (!options.boundaryLayer && !options.boundaryHandles?.length) || !options.metersPerUnit || (!options.entranceLayer && !options.entrances?.length)) {
+  const issue = parkingConfigurationIssue(options);
+  if (issue) throw new Error(issue);
+  const singleIncomplete = !options.levels && (!options.boundaryScope || (!options.boundaryLayer && !options.boundaryHandles?.length)
+    || (!options.entranceLayer && !options.entrances?.length && !options.entranceRanges?.length));
+  if (!options.metersPerUnit || singleIncomplete) {
     throw new Error("请确认场地范围、图纸单位和车辆出入口后再生成预览。");
   }
   return options;

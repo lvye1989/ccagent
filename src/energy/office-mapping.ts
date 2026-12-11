@@ -1,5 +1,6 @@
 import { investmentRows, officeField as field } from "./office-fields.js";
-import { meteredUse, serviceLineIds } from "./office-formulas.js";
+import { meteredUse } from "./office-formulas.js";
+import { officeAnnualCostFields, officeBenchmarkDeductionFields, officeCoalNoteFields, transformerTableNoteParts, transformerUnitBasisParts } from "./office-proposal-revision.js";
 
 const equipmentLedger = field("equipmentLedger", "设备台账名称");
 const mainEnergySystems = field("mainEnergySystems", "主要用能系统");
@@ -10,7 +11,7 @@ export const paragraphFields: Record<string, string[]> = {
   p13: ["issueDate"],
   p96: ["projectName", "projectAddress", "owner", "facilityUse", "buildingCount", "buildingArea", "occupants", "buildingComposition"],
   p99: ["structure", "roofType", "coolingType", equipmentLedger, "heatSource", "exchangerCount", "exchangerType",
-    "transformerCount", "transformerModel", "transformerCapacity", mainEnergySystems, "fuelTypes"],
+    "transformerCount", "transformerModel", "transformerTotalCapacity", mainEnergySystems, "fuelTypes"],
   p101: ["powerCompany", "powerLine", field("incomingVoltage", "进线电压"), field("supplyVoltage", "供电电压"),
     field("coolingPeriod", "制冷运行时段"), field("coolingDays", "制冷运行天数", "天"), field("coolingHoursPerDay", "日均制冷时长", "h"),
     "lightingGroupCount", "lightingCount", "lightingOldRatedKw"],
@@ -19,92 +20,108 @@ export const paragraphFields: Record<string, string[]> = {
   p104: ["electricMeterCountUsed", "waterMeterCountUsed", "heatMeterCountUsed", "meteringMethod"],
   p112: ["historyYear1", "historyYear3", "baselineYearUsed", "historyElectricityAverage", "historyElectricityCostAverage",
     "historyWaterAverageM3", "historyWaterCostAverage"],
-  p114: [field("coalFactorSource", "热力及燃料折标煤系数及依据")],
+  p114: [...officeCoalNoteFields],
   p115: ["weightedElectricityPrice", "weightedWaterPrice"],
   p117: ["baselineYearUsed", "baselineElectricity", "baselineElectricityCost", "baselineElectricityPrice",
     "summerElectricity", "summerElectricityPct", field("electricitySeasonalCause", "用电变化原因")],
   p118: ["baselineYearUsed"],
   p121: ["hvacKwhWan", "hvacKwhShare", "lightingKwhWan", "lightingKwhShare", "officeKwhWan", "officeKwhShare", "dominantElectricityUse"],
   p125: ["baselineWater", "baselineWaterChangeDirection",
-    "baselineWaterChange", "perPersonWater", "highWaterMonths", "highWaterTotal", "highWaterPct"],
+    "baselineWaterChange", "highWaterMonths", "highWaterTotal", "highWaterPct"],
   p126: ["baselineYearUsed"],
   p129: ["heatSource", "heatBillingMode", "basisHeatCost", "heatingBillingAreaUsed", "heatingPeriod", "heatingDays",
     "baselineHeat", "baselineGasoline", "baselineGasolineCostWan"],
   p133: [field("existingMaintenanceStaff", "现有水电班组人数", "人", ["运维人数"]), "salaryAverage",
     "historyYear2", "historyYear3", "repairAverage"],
-  p137: ["baselineYearUsed"],
   p140: [field("heatingIssue", "供暖不均或过量供热现象与依据", undefined, ["供暖问题", "供热问题"]), "baselineHeat"],
   p141: [field("lightingIssue", "低效灯具及功率、照度或时长实测记录"), "lightingKwh", "lightingKwhShare"],
   p142: [field("electricityIssue", "异常负荷及涉及设备和记录依据"), "summerElectricity", "summerElectricityPct"],
-  p143: [field("waterIssue", "节水器具、用水和可替代需求记录"), "baselineWater", "greenWaterM3"],
-  p144: [field("roofUtilization", "屋面资源利用情况、结构条件及接入点负荷"), "solarRoofArea"],
-  p145: [field("distributionIssue", "变压器能效或损耗实测情况"), "meter6Gap", "meter6Pct", "transformerCount", "transformerCapacity"],
-  p147: ["energyPolicy", field("policyOtherBaselineYear", "其他适用政策基期", "年"), "targetYear",
-    field("policyEnergyIntensityTargetPct", "政策能耗强度降幅", "%"),
-    field("policyCarbonIntensityTargetPct", "政策碳排放强度降幅", "%")],
+  p143: [field("waterIssue", "节水器具、用水和可替代需求记录"), "baselineWater"],
+  p144: [field("roofUtilization", "光伏场地利用情况、建设条件及接入点负荷"), "solarRoofArea"],
+  p145: [field("distributionIssue", "变压器能效或损耗实测情况"), "meter6Gap", "meter6Pct"],
   p149: [field("lightingMeasureName", "照明系统节能改造名称")],
-  p150: [field("solarMeasureName", "屋面分布式光伏发电建设名称")],
+  p150: [field("solarMeasureName", "分布式光伏发电建设名称")],
   p151: [field("waterMeasureName", "雨水回收系统建设名称")],
   p152: [field("monitorMeasureName", "能源监测平台建设名称")],
   p153: [field("heatingMeasureName", "供暖系统气候补偿改造名称")],
   p154: [field("transformerMeasureName", "变压器能效提升改造名称")],
-  p155: ["annualElectricitySavingWan", "waterSavingsPct", "energySavingsPct", "carbonSavingsPct"],
+  p155: ["annualElectricitySavingWan", "waterTargetPct", "proposalEnergySavingsPct", "proposalCarbonSavingsPct"],
   p157: ["carbonFactorSource", field("otherCarbonFactorSource", "热力及燃料排放因子及依据"),
     "policy2030CarbonIntensityLimit", "policy2030EnergyIntensityLimit", "policy2030WaterPerPersonLimit",
     "policy2030CarbonIntensityComparison", "policy2030EnergyIntensityComparison", "policy2030WaterPerPersonComparison"],
   p160: ["projectAddress", "buildingArea", "applicableBenchmark", "climate", "heatClass", "facilitySize"],
-  p163: ["perPersonEnergy", "noHeatEnergyIntensity"],
-  p169: ["contractMode", field("investmentParty", "投资方"), field("operatingParty", "运营方"), "contractYears", "paymentMode"],
-  p172: ["serviceEnergyScope", field("serviceEquipmentScope", "纳入托管的系统和设备"),
-    field("serviceStaffScope", "纳入托管的岗位及人数"), field("serviceScope", "托管约定服务范围"), "serviceExclusions"],
-  p173: ["serviceBoundary"],
-  p175: ["serviceFee"],
-  p179: [field("settlementShareRule", "双方分配比例或阶梯规则"), field("settlementCycle", "预结及清算周期")],
-  p181: [field("transferLeadMonths", "移交准备期", "月"), field("warrantyMonths", "移交后质保期限", "月")],
+  p163: ["baselineYearUsed", "buildingArea", "occupants", "baselineElectricity", "baselineGasoline", "baselineHeat",
+    ...officeBenchmarkDeductionFields, "perPersonEnergy", "noHeatEnergyIntensity", "benchmarkAnnualUseHours",
+    "benchmarkDensityCorrectionFactor", "correctedEnergyIntensity"],
+  p169: ["serviceFeeWan", "serviceWaterElectricityFeeWan", "servicePayrollWan", "serviceRepairWan", "contractYears"],
+  p175: ["historyYear1", "historyYear3", "historyElectricityCostAverage", "historyWaterCostAverage", "serviceWaterElectricityAverage",
+    "serviceWaterElectricityFeeWan", "historyYear1", "historyYear3", "serviceAnnualStaffCost", "serviceStaff", "historyYear2",
+    "historyYear3", "repairAverage", "serviceFeeWan"],
   p186: ["lightingGroupCount", "lightingCount", "lightingOldRatedKw", equipmentLedger, field("lightingSurvey", "照明现场核查结果")],
   p190: ["lightingRetrofitCount"],
-  p193: ["lightingInvestmentUsed", "lightingInstallationCost"],
+  p193: ["lightingEquipmentCost", "lightingInstallationUnitCostUsed", "lightingInstallationCostUsed", "lightingInvestmentUsed"],
   p195: ["lightingBeforeKw", "lightingAfterKw", field("lightingHoursSource", "照明运行时长依据"),
     "lightingSavingKwh", "lightingSavingCoal", "lightingSavingCarbon"],
-  p200: ["buildingCount", field("solarRoofSetup", "拟布置光伏的建筑及屋面"), "solarRoofArea", field("solarGridSource", "光伏接入与配电资料")],
+  p200: ["buildingCount", field("solarRoofSetup", "拟布置光伏的屋顶或地面"), "solarRoofArea", field("solarGridSource", "光伏接入与配电资料")],
   p204: ["solarCapacityKw", "solarPanelCount", "solarPanelWp", "solarInverterCount", "solarInverterKw",
     field("solarLinkCount", "光伏接入单元数量"), field("solarSeriesCount", "光伏组件串数", "串"),
     field("solarPanelsPerSeries", "每串组件数量", "块"), field("solarDcCable", "光伏直流电缆长度", "m"),
     field("solarAcCable", "光伏交流电缆长度", "m"), field("solarCableTray", "光伏电缆桥架长度", "m"),
     field("solarGridMeterCount", "并网保护计量柜数量", "套"), "solarHorizontalIrradiation", "solarStorageMode", "solarMaxDcAcRatio",
     "solarDcCapacity", "solarAcCapacity", "solarDcAcRatio", "solarDcAcRatioCheck", "solarMinAcCapacity", "solarMinInverterCount"],
-  p206: ["solarGenerationCapacity", "solarEquivalentHours", field("solarYieldSource", "辐照数据及发电模拟资料"), "solarSelfUsePct",
-    "solarSelfUseWan", "solarCurtailedWan", "solarInvestment", field("solarInvestmentBasis", "光伏投资估算依据")],
+  p206: ["solarAnnualElectricityUsedKwh", "solarDaytimeLoadPct", "solarTargetDaytimeCoveragePct", "solarEquivalentHours",
+    "solarSelfUsePct", "solarCapacityKw", "solarMountTypeUsed",
+    "solarComprehensiveUnitCost", "solarInvestmentEstimateWan", "solarGenerationKwh", "solarGenerationWan", "solarGenerationAnnualUsePct",
+    "solarSummerMonthlyElectricityWan", "solarSelfUseWan", "solarCurtailedWan", "solarPanelSurfaceArea", "roofType"],
   p211: ["baselineWater", "greenWaterM3", "greenWaterPct", "rainReplaceableDemandM3"],
   p215: ["rainBuildings", "rainUnitsPerBuilding", "rainTankVolume", "rainTotalVolume"],
-  p217: ["waterTargetPct", "rainSavedWater", field("rainSavingsSource", "降雨、集水面积和调蓄利用测算资料"), "waterInvestment"],
+  p217: ["waterTargetPct", "rainSavedWater", field("rainSavingsSource", "降雨、集水面积和调蓄利用测算资料"), "rainTotalUnits", "rainInvestmentEstimateWan"],
   p222: ["electricMeterCountUsed", "waterMeterCountUsed", "heatMeterCountUsed", field("offlineMeterScope", "未联网计量点及统计缺口")],
   p226: [field("monitorSoftwareCount", "能源监测软件数量", "套"), field("monitorServerCount", "边缘主机及 UPS 数量", "套"),
     "monitorGatewayCount", field("monitorElectricMeters", "平台接入的既有电表", "块"), field("monitorWaterMeters", "平台接入的既有水表", "块"),
     field("monitorNewElectricMeters", "新增照明回路计量点", "块"), field("monitorNewWaterMeters", "用水计量补点", "处"),
-    field("monitorCable", "能源监测通信线缆", "m"), "monitorInvestment"],
+    field("monitorCable", "能源监测通信线缆", "m"), "monitorInvestmentUsed"],
   p235: [field("heatingSurvey", "供暖运行及室温实测记录")],
-  p239: [field("heatingBranchCount", "供暖一次侧独立支路数"), field("heatControlCount", "气候补偿主控柜数量", "套"),
+  p239: [field("heatingBranchCount", "供暖一次侧独立支路数", "条"), field("heatControlCount", "气候补偿主控柜数量", "套"),
     field("heatValveCount", "电动调节阀数量", "套"), field("heatUltrasonicCount", "超声波热量表数量", "套"),
     field("heatOutdoorSensors", "室外温度传感器数量", "套"), field("heatIndoorSensors", "室内温度点位数量", "个"),
     field("heatIoTemperature", "供回水温度点位数量", "个"), field("heatPressurePoints", "供热压力测点数量", "个"),
     field("heatControlCable", "供暖控制线缆长度", "m"), field("heatAdjustedBuildings", "调试平衡的建筑数量", "栋")],
-  p241: ["heatingTargetPct", field("heatingTargetSource", "节热率取值依据"), "heatingSavedGj", "heatingSavingCoal",
-    "heatingSavingCarbon", "heatingInvestment"],
-  p246: ["transformerCount", field("transformerRetrofitScope", "拟更换变压器型号及数量"), field("transformerSurvey", "配电设备核查结果")],
-  p248: ["transformerNewModel"],
-  p250: ["transformerOldIdleW", "transformerNewIdleW", "transformerOldLoadW", "transformerNewLoadW", "transformerInvestment"],
-  p252: ["transformerLoadUsedPct", "transformerHours", "transformerSavingWan", "transformerSavingCoal", "transformerSavingCarbon"],
-  p257: [field("otherMeasures", "其他技术措施名称")],
+  p241: ["heatingInvestmentUsedWan", "heatControlCount", "heatValveCount", "heatUltrasonicCount", "heatAdjustedBuildings",
+    "heatingLocation", "heatingTargetPct", "baselineHeat", "heatingSavedGj", "heatingOnlyRetrofitGj", "heatingForecastSavingCoal", "heatingForecastSavingCarbon"],
+  p246: ["transformerCount", field("transformerRetrofitScope", "变压器改造范围", undefined, ["拟更换变压器型号及数量"]), field("transformerSurvey", "配电设备核查结果"),
+    ...transformerUnitBasisParts.flatMap(part => typeof part === "string" ? [] : [part.field])],
+  p248: ["transformerOldModel", "transformerNewModel", "transformerOldIdleW", "transformerNewIdleW", "transformerOldLoadW", "transformerNewLoadW",
+    "transformerRefLoadPct", "transformerHours", "transformerRouteLossBeforeKwh", "transformerRouteLossAfterKwh", "transformerRouteSavingKwh",
+    "transformerRefIdleSavingKwh", "transformerRefLoadSavingKwh", "transformerAuditSavingKwh", "transformerAuditTotalSavingKwh", "transformerAuditElectricityPrice",
+    "transformerAuditSavingCost", "transformerAuditSavingCostDisplayWan", "transformerAuditSavingCoal", "transformerAuditSavingCarbon"],
+  p250: ["transformerOldModel", "transformerNewModel", "transformerRetrofitCount", "transformerOldIdleW", "transformerNewIdleW", "transformerOldLoadW", "transformerNewLoadW", "transformerBaseUnitCost", "transformerInvestmentUsed"],
+  p252: ["transformerRefLoadPct", "transformerHours", "transformerRouteLossBeforeKwh", "transformerRouteLossAfterKwh",
+    "transformerRefIdleSavingKwh", "transformerRefLoadSavingKwh", "transformerAuditTotalSavingKwh", "transformerRouteSavingKwh", "transformerAuditSavingDeltaKwh",
+    "transformerVerifiedLoadPct", "transformerBaselineBoundaryReview", "transformerBasisSavingKwh", "transformerBasisSavingCoal",
+    "transformerBasisSavingCarbon", "transformerSavingCost"],
+  p257: [field("otherMeasures", "其他技术措施名称"), "solarInvestmentUsed"],
   p259: ["proposalTotalInvestment", "contingencyPct"],
-  p265: ["lightingInvestmentUsed", "lightingSavingWan", "lightingSavingCarbon"],
-  p266: ["solarInvestment", "solarSelfUseWan", "solarSavingCarbon"],
-  p267: ["waterInvestment", "waterTargetPct", "rainSavedWater"],
-  p268: ["monitorInvestment"],
-  p269: ["heatingInvestment", "heatingSavedGj", "heatingSavingCarbon"],
-  p270: ["transformerInvestment", "transformerBasisSavingWan", "transformerBasisSavingCarbon"],
-  p271: ["proposalTotalInvestment", "baselineYearUsed", "annualElectricitySavingWan", "annualHeatSaving", "annualWaterSaving",
-    "annualCoalSaving", "annualCarbonSaving"],
+  p264: ["lightingSolarSavingKwh", "lightingSolarSavingCarbon", "baselineYearUsed",
+    ...transformerTableNoteParts.flatMap(part => typeof part === "string" ? [] : [part.field]), ...officeAnnualCostFields],
+  p265: ["lightingInvestmentUsed", "lightingSavingWan", "lightingSavingCarbon", "baselineYearUsed", "lightingRetrofitElectricityKwh",
+    "lightingBeforeKw", "lightingEquivalentHours", "lightingAfterKw", "lightingDeltaKw", "lightingSavingKwh",
+    "electricityCoalFactorUsed", "lightingSavingCoal", "electricityCarbonFactor"],
+  p266: ["solarInvestmentUsed", "solarSelfUseWan", "solarSavingCarbon", "solarPanelCount", "solarPanelWp", "solarDcCapacity",
+    "solarEquivalentHours", "solarGenerationKwh", "solarSelfUsePct", "solarSelfUseKwh", "electricityCarbonFactor"],
+  p267: ["waterInvestmentUsed", "waterTargetPct", "baselineYearUsed", "baselineWater", "proposalTargetWaterSaving",
+    "rainTotalUnits", "rainTotalVolume", "proposalTargetWaterSaving", "proposalWaterTargetPct"],
+  p268: ["monitorInvestmentUsed"],
+  p269: ["heatingInvestmentUsed", "heatingSavedGj", "heatingSavingCarbon", "baselineHeat", "heatingTargetPct", "retrofitHeat",
+    "heatingSavingCoal", "heatCoalFactor", "heatCarbonFactor"],
+  p270: ["transformerOldModel", "transformerNewModel", "transformerRetrofitCount", "transformerInvestmentUsed", "transformerAuditTotalSavingKwh", "transformerRouteSavingKwh", "transformerAuditSavingDeltaKwh",
+    "transformerVerifiedLoadPct", "transformerBaselineBoundaryReview", "transformerBasisSavingWan", "transformerBasisSavingCoal",
+    "transformerBasisSavingCarbon", "transformerSavingCost"],
+  p271: ["proposalTotalInvestment", "baselineYearUsed", "annualElectricitySavingWan", "proposalAnnualHeatSaving", "proposalTargetAnnualWaterSaving",
+    "proposalAnnualCoalSaving", "proposalAnnualCarbonSaving", "retrofitElectricityWan", "annualElectricitySavingsPct",
+    "proposalRetrofitHeat", "proposalHeatSavingsPct", "proposalTotalRetrofitWater", "proposalTotalWaterSavingsPct", "proposalWaterTargetPct",
+    "proposalRetrofitCoal", "proposalEnergySavingsPct", "proposalRetrofitCarbon", "proposalCarbonSavingsPct",
+    "proposalRetrofitEnergyIntensity", "proposalRetrofitCarbonIntensity", "proposalTotalRetrofitWaterPerPerson"],
   p279: [field("workNoticeDays", "停电停水作业书面通知提前天数", "天")],
   p283: [field("normalFaultResponseHours", "一般故障处理时限", "h"), field("urgentFaultResponseHours", "紧急故障到场时限", "h"),
     field("lightingInspectionCycle", "照明巡检保养周期"), field("solarInspectionCycle", "光伏巡检保养周期"),
@@ -119,7 +136,7 @@ function cell(table: number, row: number, column: number, fields: string[], para
 for (const [index, fields] of [
   ["projectName"], ["projectAddress"], ["owner"], ["buildingComposition"], ["structure", "roofType"],
   ["buildingArea", "heatingArea", field("coolingArea", "空调面积", "㎡")], ["occupants", "residentOccupants"],
-  ["transformerCount", "transformerModel", "transformerCapacity"], ["heatSource", "coolingType", "exchangerCount", "exchangerType"],
+  ["transformerCount", "transformerModel", "transformerTotalCapacity"], ["heatSource", "coolingType", "exchangerCount", "exchangerType"],
   [mainEnergySystems], ["fuelTypes"],
 ].entries()) cell(0, index + 1, 1, fields);
 
@@ -171,13 +188,13 @@ cell(7, 2, 4, ["repairAverage"]);
 
 for (const [index, fields] of [
   ["baselineElectricityWan", "retrofitElectricityWan", "annualElectricitySavingsPct"],
-  ["baselineWater", "retrofitWater", "waterSavingsPct"],
-  ["baselineHeat", "retrofitHeat", "heatSavingsPct"],
-  ["baselineCoal", "actualOrProjectedRetrofitCoal", "energySavingsPct"],
-  ["energyIntensity", "retrofitEnergyIntensity", "retrofitEnergyIntensitySavingsPct"],
-  ["baselineCarbon", "retrofitCarbon", "carbonSavingsPct"],
-  ["carbonIntensity", "retrofitCarbonIntensity", "carbonIntensitySavingsPct"],
-  ["baselineWaterPerPerson", "retrofitWaterPerPerson", "waterPerPersonSavingsPct"],
+  ["baselineWater", "proposalRetrofitWater", "proposalWaterTargetPct"],
+  ["baselineHeat", "proposalRetrofitHeat", "proposalHeatSavingsPct"],
+  ["baselineCoal", "proposalRetrofitCoal", "proposalEnergySavingsPct"],
+  ["energyIntensity", "proposalRetrofitEnergyIntensity", "proposalRetrofitEnergyIntensitySavingsPct"],
+  ["baselineCarbon", "proposalRetrofitCarbon", "proposalCarbonSavingsPct"],
+  ["carbonIntensity", "proposalRetrofitCarbonIntensity", "proposalCarbonIntensitySavingsPct"],
+  ["baselineWaterPerPerson", "proposalRetrofitWaterPerPerson", "proposalWaterPerPersonSavingsPct"],
 ].entries()) fields.forEach((key, column) => cell(8, index + 1, column + 2, [key]));
 
 for (const [table, current] of [
@@ -189,16 +206,16 @@ for (const [table, current] of [
   fields.forEach((key, column) => cell(table, 1, column, [key]));
 }
 
-for (const [index, key] of serviceLineIds.entries()) {
-  cell(11, index + 1, 2, [key]);
-  cell(11, index + 1, 3, [`serviceLine${index + 1}Pct`]);
-}
-cell(11, 1, 1, ["historyElectricityCostAverage"]);
-cell(11, 2, 1, ["historyWaterCostAverage"]);
-cell(11, 4, 1, ["serviceStaff", "serviceStaffCost"]);
-cell(11, 5, 1, ["repairAverage"]);
-cell(11, 6, 1, ["serviceRiskPct"]);
+cell(11, 1, 1, ["serviceWaterElectricityAverage"]);
+cell(11, 1, 2, ["serviceWaterElectricityFee"]);
+cell(11, 1, 3, ["serviceElectricityWaterSharePct"]);
+cell(11, 4, 1, ["serviceStaff"]);
+cell(11, 4, 2, ["serviceAnnualStaffCost"]);
+cell(11, 4, 3, ["servicePayrollSharePct"]);
+cell(11, 5, 2, ["repairAverage"]);
+cell(11, 5, 3, ["serviceRepairSharePct"]);
 cell(11, 7, 2, ["serviceFee"]);
+cell(11, 7, 3, ["serviceFeeSharePct"]);
 
 for (const [index, lamp] of [1, 2, 3, 5, 4].entries()) {
   ["Name", "Count", "BeforeW", "AfterW", "UnitCost", "Cost", "Hours"].forEach((suffix, column) =>
@@ -211,24 +228,25 @@ for (const [index, key] of [...investmentRows, "other"].entries()) {
   cell(14, index + 1, 2, [`${key}InvestmentUsed`]); cell(14, index + 1, 3, [`${key}InvestmentPct`]);
 }
 for (const [index, fields] of [
-  ["lightingRetrofitCount"], ["solarGenerationCapacity", "solarPanelCount", "solarInverterCount"], ["rainTotalUnits", "rainTankVolume"],
+  ["lightingRetrofitCount"], ["solarCapacityKw", "solarPanelCount", "solarInverterCount"], ["rainTotalUnits", "rainTankVolume"],
   ["monitorSoftwareCount", "monitorGatewayCount"], ["heatControlCount", "heatValveCount", "heatUltrasonicCount"],
-  ["transformerNewModel", "transformerRetrofitCount"], [field("otherMeasureQuantity", "其他技术措施主要工程量")], ["contingencyPct"],
+  ["transformerOldModel", "transformerNewModel", "transformerCapacity", "transformerRetrofitCount"], [field("otherMeasureQuantity", "其他技术措施主要工程量")], ["contingencyPct"],
 ].entries()) cell(14, index + 1, 1, fields);
 cell(14, 7, 0, ["otherMeasures"]);
 cell(14, 8, 2, ["proposalContingencyCost"]);
 cell(14, 8, 3, ["contingencyInvestmentPct"]);
 cell(14, 9, 2, ["proposalTotalInvestment"]);
+cell(14, 9, 3, ["proposalTotalInvestmentPct"]);
 
 for (const [index, fields] of [
   ["lightingSavingWan", "", "", "lightingSavingCoal", "lightingSavingCarbon", "lightingInvestmentUsed", "lightingPayback"],
-  ["solarSelfUseWan", "", "", "solarSavingCoal", "solarSavingCarbon", "solarInvestment", "solarPayback"],
-  ["", "", "rainSavedWater", "", "", "waterInvestment", "waterPayback"],
-  ["", "", "", "", "", "monitorInvestment"],
-  ["", "heatingSavedGj", "", "heatingSavingCoal", "heatingSavingCarbon", "heatingInvestment", "heatingPayback"],
-  ["transformerBasisSavingWan", "", "", "transformerBasisSavingCoal", "transformerBasisSavingCarbon", "transformerInvestment", "transformerPayback"],
-  ["otherSavingsElectricityWan", "otherSavingsHeatGj", "otherSavingsWaterM3", "otherSavingCoal", "otherSavingCarbon", "otherInvestment", "otherPayback"],
-  ["annualElectricitySavingWan", "annualHeatSaving", "annualWaterSaving", "annualCoalSaving", "annualCarbonSaving", "proposalInvestmentSubtotal"],
+  ["solarSelfUseWan", "", "", "solarSavingCoal", "solarSavingCarbon", "solarInvestmentUsed", "solarPayback"],
+  ["", "", "proposalTargetWaterSaving", "", "", "waterInvestmentUsed", "rainDesignPayback"],
+  ["", "", "", "", "", "monitorInvestmentUsed"],
+  ["", "heatingSavedGj", "", "tableHeatingSavingCoal", "tableHeatingSavingCarbon", "heatingInvestmentUsed", "heatingPayback"],
+  ["transformerBasisSavingWan", "", "", "transformerBasisSavingCoal", "transformerBasisSavingCarbon", "transformerInvestmentUsed", "transformerPayback"],
+  ["otherSavingsElectricityWan", "otherSavingsHeatGjUsed", "otherSavingsWaterM3Used", "otherSavingCoal", "otherSavingCarbon", "otherInvestmentUsed", "otherPayback"],
+  ["annualElectricitySavingWan", "proposalAnnualHeatSaving", "proposalTargetAnnualWaterSaving", "proposalAnnualCoalSaving", "proposalAnnualCarbonSaving", "proposalInvestmentSubtotal"],
 ].entries()) fields.forEach((key, column) => { if (key) cell(15, index + 1, column + 1, [key]); });
 cell(15, 7, 0, ["otherMeasures"]);
 
@@ -250,24 +268,37 @@ export const paragraphFormulas: Record<string, string[]> = {
   p115: ["weightedElectricityPrice", "weightedWaterPrice"],
   p117: ["electricityIntensity", "summerElectricity", "summerElectricityPct"],
   p121: ["meteredElectricityTotal"],
-  p125: ["perPersonWater"],
   p129: ["heatingCostCalculated", "heatFromInvoice"],
   p133: ["operationsTotalAverage"],
-  p155: ["annualCoalSaving", "energySavingsPct", "waterSavingsPct", "carbonSavingsPct"],
+  p155: ["annualElectricitySavingWan", "proposalWaterTargetPct", "proposalEnergySavingsPct", "proposalCarbonSavingsPct"],
   p157: ["baselineCarbon", "carbonIntensity", "policy2030CarbonIntensityLimit", "policy2030EnergyIntensityLimit", "policy2030WaterPerPersonLimit",
-    "policy2030CarbonIntensityComparison", "policy2030EnergyIntensityComparison", "policy2030WaterPerPersonComparison"],
-  p163: ["energyIntensity", "perPersonEnergy", "noHeatEnergyIntensity", "correctedEnergyIntensity"],
-  p175: ["serviceFee", "contractAdjustedFee"],
-  p179: ["companyShareCalculatedPct", "serviceCompanyBenefit", "ownerBenefit"],
+    "policy2030CarbonIntensityComparison", "policy2030EnergyIntensityComparison", "proposalWaterTargetPct"],
+  p163: ["perPersonEnergy", "heatingDeductionCoal", "noHeatEnergyIntensity", "benchmarkTimeCorrectionFactor",
+    "benchmarkDensityCorrectionFactor", "correctedEnergyIntensity"],
+  p175: ["historyElectricityCostAverage", "historyWaterCostAverage", "serviceWaterElectricityFeeWan",
+    "serviceAnnualStaffCost", "repairAverage", "serviceFeeWan"],
   p192: ["lightingEquipmentCost"],
+  p193: ["lightingInvestmentUsed"],
   p195: ["lightingEquivalentHours", "lightingSavingKwh", "lightingSavingCost"],
-  p204: ["solarMaxDcAcRatio", "solarMinAcCapacity", "solarMinInverterCount"],
-  p206: ["solarGenerationWan", "solarRealizedValue", "solarGenerationValue", "solarEfficiency"],
+  p204: ["solarPanelCount", "solarMaxDcAcRatio", "solarMinAcCapacity", "solarMinInverterCount"],
+  p206: ["solarAnnualElectricityUsedKwh", "solarCapacityKw", "solarMountTypeUsed", "solarComprehensiveUnitCost", "solarInvestmentEstimateWan",
+    "solarGenerationKwh", "solarGenerationWan", "solarGenerationAnnualUsePct", "solarSummerMonthlyElectricityWan", "solarSelfUseKwh", "solarSelfUseWan",
+    "solarCurtailedWan"],
   p215: ["rainTotalVolume"],
-  p217: ["rainSavedWater", "rainWaterValue", "waterSavingsPct"],
-  p241: ["heatingSavedGj", "heatingSavingCost"],
-  p252: ["transformerEfficiency", "powerFactor", "transformerLoadCalculatedPct", "transformerLossBeforeWan", "transformerLossAfterWan", "transformerSavingWan", "transformerSavingCost"],
+  p217: ["rainTotalUnits", "rainInvestmentEstimateWan"],
+  p226: ["monitorInvestmentUsed"],
+  p241: ["heatingInvestmentUsedWan", "baselineHeat", "heatingSavedGj", "heatingOnlyRetrofitGj", "heatingForecastSavingCoal",
+    "heatingForecastSavingCarbon", "heatingMeasuredBaselineReview", "heatingSavingCost"],
+  p246: ["transformerLoadUsedPct"],
+  p248: ["transformerRouteLossBeforeKwh", "transformerRouteLossAfterKwh", "transformerRouteSavingKwh", "transformerRefIdleSavingKwh", "transformerAuditTotalSavingKwh",
+    "transformerRefLoadSavingKwh", "transformerAuditSavingDeltaKwh", "transformerAuditSavingCost", "transformerAuditSavingCostDisplayWan",
+    "transformerAuditSavingCoal", "transformerAuditSavingCarbon", "transformerBasisSavingKwh"],
+  p250: ["transformerInvestmentUsed"],
+  p252: ["transformerRouteLossBeforeKwh", "transformerRouteLossAfterKwh", "transformerRouteSavingKwh", "transformerAuditSavingDeltaKwh",
+    "transformerVerifiedLoadPct", "transformerBaselineBoundaryReview", "transformerBasisSavingKwh", "transformerBasisSavingCoal",
+    "transformerBasisSavingCarbon", "transformerSavingCost"],
+  p270: ["transformerBasisSavingWan", "transformerBasisSavingCoal", "transformerBasisSavingCarbon", "transformerSavingCost", "transformerPayback"],
   p259: ["proposalInvestmentSubtotal", "proposalContingencyCost", "proposalTotalInvestment"],
-  p264: ["annualElectricitySavingCost", "annualWaterSavingCost", "annualHeatSavingCost", "annualProjectSaving",
+  p264: ["rainDesignPayback", ...new Set(officeAnnualCostFields),
     "staticPayback", "discountedPayback", "internalRateOfReturn", "netPresentValue"],
 };

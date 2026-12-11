@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import { Window } from "happy-dom";
 import { createParkingPanel, parseEntrances } from "../web/cadcraft-parking.js";
+import { parseParkingRanges } from "../web/parking-gate-input.js";
 import { parkingOptions } from "../src/cad/parking_mode/protocol.ts";
 
 const window = new Window({ url: "https://cad-parking.test/", settings: { disableJavaScriptFileLoading: true, enableImageFileLoading: false } });
@@ -26,7 +27,9 @@ el("gate-canvas").getContext = () => ({
 const planId = "6e15b019-9e98-48b6-8287-69844fae9908";
 const candidate = (id, x, total) => ({
   id, layoutIds: ["angled-45-single", "preserve-existing"],
-  metrics: { total, newCount: total - 1, retainedCount: 1, greenArea: 35, routeLength: 70, byVehicle: { small: total }, minAisleWidth: 4 },
+  metrics: { total, newCount: total - 1, retainedCount: 1, greenArea: 35, routeLength: 70, byVehicle: { small: total }, minAisleWidth: 4,
+    ...(id === "best" && { circulation: { measuredStalls: total - 1, averageAccessMeters: 85, maxAccessMeters: 112 },
+      topology: { stronglyConnectedComponents: 2, loopRegions: 1, loopLaneMeters: 46.5, exampleAnchors: [[134.5678, 20]] } }) },
   features: [{ kind: "fixed", polygon: [[x, 10], [x + 2, 10], [x + 2, 13], [x, 13]] }],
 });
 const preview = {
@@ -88,6 +91,10 @@ try {
   assert.deepEqual(decoded.entrances.map(opening => opening.direction), ["entry", "exit"]);
   assert.match(el("rule-heading").textContent, /上海.*2026\.1/);
   assert.match(el("legend").textContent, /原位保留/);
+  assert.match(el("metrics").textContent, /车道中心线总长70 米平均进出路径85 米最长进出路径112 米/);
+  assert.match(el("metrics").textContent, /强连通分量2 组可绕行区域1 处可参与环行的车道长度46\.5 米环路 1 定位点\(134\.5678, 20\)/);
+  assert.match(el("compare").querySelector("button").textContent, /85 米平均进出路径/);
+  assert.match(el("compare").querySelector("button").textContent, /1 处可绕行区域/);
   assert.equal(el("overlay").hidden, false);
   assert.deepEqual(projected[0], [210, 140]);
   assert.equal(el("apply").disabled, false);
@@ -95,6 +102,8 @@ try {
   el("compare").querySelectorAll("button")[1].click();
   await setImmediate();
   assert.match(el("metrics").textContent, /总车位8 位/);
+  assert.doesNotMatch(el("metrics").textContent, /平均进出路径/);
+  assert.doesNotMatch(el("metrics").textContent, /可绕行区域/);
   el("apply").click();
   await setImmediate();
   assert.deepEqual(applied, { planId, candidateId: "alternate" });
@@ -157,12 +166,53 @@ try {
   value("units", ".001");
   assert.equal(el("entrances").value, "", "a changed calibration asks for new picks");
 
+  value("units", "1");
+  el("range-fields").open = true;
+  el("range-pick").click();
+  await setImmediate();
+  pointer("click", 120, 262);
+  assert.equal(el("gate-canvas").hidden, false, "a movable gate requires both range ends");
+  pointer("click", 224, 262);
+  await setImmediate();
+  assert.deepEqual(parseParkingRanges(el("entrance-ranges").value), [
+    { start: [20, 0], end: [46, 0], widthMeters: 7, direction: "entry" },
+  ]);
+  submit();
+  await setImmediate();
+  assert.deepEqual(decoded.entranceRanges, parseParkingRanges(el("entrance-ranges").value));
+
   const pendingGate = panel.pickGates({ widthMeters: 4, direction: "entry" });
   const cancelledGate = assert.rejects(pendingGate, { name: "AbortError" });
   await setImmediate();
   window.document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await cancelledGate;
   assert.equal(el("gate-canvas").hidden, true);
+
+  const reference = { ...preview, requestedTotal: 100, nativeLayers: true, search: { seed: 42, evaluated: 12,
+    baselineBest: { total: 8, reviewOnly: true } },
+    candidates: preview.candidates.map(candidate => ({ ...candidate, metrics: { ...candidate.metrics, shortfall: { total: 92 } } })) };
+  panel.setResult(reference);
+  assert.equal(el("apply").disabled, true);
+  assert.match(el("apply").textContent, /调整目标后重新预览/);
+  assert.match(el("search-note").textContent, /基线 8 位.*新增 12 次试算.*种子 42/);
+
+  const [capacity, rounder] = preview.candidates;
+  panel.setResult({ ...preview, nativeLayers: true, candidates: [
+    { ...capacity, comparisonRole: "capacity", interiorFillets: { junctions: 4, ends: 2, unresolved: 3 },
+      metrics: { ...capacity.metrics, evReady: 2, accessible: 1 } },
+    { ...rounder, comparisonRole: "internal-curbs", interiorFillets: { junctions: 7, ends: 2, unresolved: 0 },
+      metrics: { ...rounder.metrics, shortfall: { total: 1 } } },
+  ] });
+  const [capacityChoice, rounderChoice] = el("compare").querySelectorAll("button");
+  assert.match(capacityChoice.textContent, /保容量 · 推荐.*最窄车道 4 米.*3 处待复核.*9 位.*充电及预留 2 位.*无障碍 1 位.*35 ㎡绿化/);
+  assert.match(rounderChoice.textContent, /保圆角 · 待确认目标.*0 处待复核.*8 位.*比保容量少 1 位.*少 3 处待复核/);
+  assert.equal(el("apply").disabled, false);
+  rounderChoice.click();
+  await setImmediate();
+  assert.equal(activatedCandidate, "alternate", "the reduced option can be previewed on its CAD layer");
+  assert.match(el("metrics").textContent, /距全场目标还差1 位/);
+  assert.equal(el("apply").disabled, true, "the reduced option cannot overwrite the original target");
+  activatedCandidate = undefined;
 
   panel.setResult({ ...preview, nativeLayers: true });
   await setImmediate();

@@ -1,24 +1,74 @@
-import type { EnergyCalculation, EnergyCalculations } from "./types.js";
-import { investmentRows, lightingRows, meterRows, officeField, officeFields } from "./office-fields.js";
-import { officeBenchmark } from "./office-benchmark.js";
-import { pvAcCapacityKw, pvDcAcRatio, pvDcAcRatioConclusion, pvDcCapacityKw, pvMinimumAcKw, pvMinimumInverters, pvRecommendedMaxRatio } from "./office-pv.js";
+import type { EnergyCalculation, EnergyCalculationInput, EnergyCalculationIssue, EnergyCalculations } from "./types.js";
+import { defaultLightingInstallationUnitCost, investmentRows, lightingRows, meterRows, noMeteringPoint, officeField, officeFields } from "./office-fields.js";
+import { isOfficeBenchmarkStandard, officeBenchmark } from "./office-benchmark.js";
+import { officePvDefaults, pvAcCapacityKw, pvDcAcRatio, pvDcAcRatioConclusion, pvDcCapacityKw, pvMinimumAcKw, pvMinimumInverters, pvMountType, pvPanelCount, pvRecommendedMaxRatio } from "./office-pv.js";
 import { cashPayback, internalRate, netPresentValue, parseCashFlowSeries, parseFinanceNumber as parseOfficeNumber } from "./finance-math.js";
 
 type NumberReader = (field: string) => number;
 type InputPresence = (field: string) => boolean;
+const lampIds = lightingRows.map((_, index) => `lamp${index + 1}`);
+export const monitorCostItems = [
+  ["monitorSoftwareCount", "monitorSoftwareUnitCost"], ["monitorServerCount", "monitorServerUnitCost"],
+  ["monitorGatewayCount", "monitorGatewayUnitCost"], ["monitorNewElectricMeters", "monitorElectricMeterUnitCost"],
+  ["monitorNewWaterMeters", "monitorWaterPointUnitCost"], ["monitorCable", "monitorCableUnitCost"],
+] as const;
+export const heatingCostItems = [
+  ["heatControlCount", "heatingControlUnitCost"],
+  ["heatValveCount", "heatingValveUnitCost"],
+  ["heatUltrasonicCount", "heatingUltrasonicUnitCost"],
+  ["heatOutdoorSensors", "heatingOutdoorSensorUnitCost"],
+  ["heatIndoorSensors", "heatingIndoorPointUnitCost"],
+  ["heatIoTemperature", "heatingTemperaturePointUnitCost"],
+  ["heatPressurePoints", "heatingPressurePointUnitCost"],
+  ["heatControlCable", "heatingCableUnitCost"],
+  ["heatAdjustedBuildings", "heatingBalanceUnitCost"],
+] as const;
+const budgetInvestmentInputs = new Map<string, string[]>([
+  ["lightingInvestment", ["lightingInstallationUnitCost", ...lampIds.map(id => `${id}Count`)]],
+  ["waterInvestment", ["rainBaseUnitCost", "rainOtherMeasuresBaseCost"]], // The former allocation input identifies legacy itemized estimates.
+  ["monitorInvestment", [...monitorCostItems.map(([, price]) => price), "monitorInvestmentBasis"]],
+  ["heatingInvestment", ["heatingInvestmentBasis", ...heatingCostItems.map(([, price]) => price), "heatingIntegrationCost", "heatingOtherMeasuresBaseCost"]],
+  ["transformerInvestment", ["transformerBaseUnitCost", "transformerOtherMeasuresBaseCost"]],
+]);
+export function usesBudgetInvestmentEstimate(field: string, hasInput: InputPresence): boolean {
+  return budgetInvestmentInputs.get(field)?.some(hasInput) ?? false;
+}
+
+const solarBillFields = ["historyElectricityKwh1", "historyElectricityKwh2", "historyElectricityKwh3"];
+const hasSolarBills = (hasInput: InputPresence) => solarBillFields.every((field, index) =>
+  hasInput(field) || hasInput(`historyElectricity${index + 1}`));
+const solarEstimateInputs = ["solarAnnualElectricityKwh", "solarMountType", "solarMeasureName", "solarRoofSetup",
+  "solarCapacityKw", "solarPanelCount", "solarBaseUnitCost", "solarOtherMeasuresBaseCost"];
+export function usesSolarInvestmentEstimate(hasInput: InputPresence): boolean {
+  return solarEstimateInputs.some(hasInput) || hasSolarBills(hasInput);
+}
+
+export function hasPendingBudgetInvestment(read: NumberReader, hasInput: InputPresence): boolean {
+  // Read every configured line so totals report all outstanding inputs.
+  const estimates = [...budgetInvestmentInputs.keys()].filter(field => usesBudgetInvestmentEstimate(field, hasInput))
+    .map(field => read(`${field}Used`));
+  if (usesSolarInvestmentEstimate(hasInput)) estimates.push(read("solarInvestmentUsed"));
+  return estimates.some(value => !Number.isFinite(value));
+}
 type NotApplicable = { displayValue: string };
 type Rule = {
   label: string;
   unit: string;
   expression: string;
-  run: (read: NumberReader, supplied: NumberReader, text: (field: string) => string, hasInput: InputPresence) => number | NotApplicable;
+  run: (read: NumberReader, supplied: NumberReader, text: (field: string) => string, hasInput: InputPresence, hasConfirmedInput: InputPresence, estimating: boolean) =>
+    number | NotApplicable | { issue: EnergyCalculationIssue };
   display?: (value: number) => string;
+  directInput?: EnergyCalculationInput;
 };
 
 const rules = new Map<string, Rule>();
-function rule(id: string, label: string, unit: string, expression: string, run: Rule["run"], display?: Rule["display"]) {
+function rule(id: string, label: string, unit: string, expression: string, calculation: Rule["run"] | EnergyCalculationInput, display?: Rule["display"]) {
   officeField(id, label, unit);
-  rules.set(id, { label, unit, expression, run, display });
+  if (typeof calculation === "function") {
+    rules.set(id, { label, unit, expression, run: calculation, display });
+  } else {
+    rules.set(id, { label, unit, expression, run: read => read(calculation.field), directInput: calculation });
+  }
 }
 
 export function isOfficeCalculatedField(id: string) {
@@ -28,6 +78,7 @@ export function isOfficeCalculatedField(id: string) {
 const sum = (numbers: number[]) => numbers.reduce((total, value) => total + value, 0);
 const fraction = (numerator: number, denominator: number) => denominator > 0 ? numerator / denominator : NaN;
 const pct = (value: number) => value >= 0 && value <= 100 ? value / 100 : NaN;
+const allocatableBudget = (r: NumberReader) => r("solarBudgetTotal") / (1 + pct(r("contingencyPct"))) - r("monitorInvestmentUsed");
 const optional = (value: number, fallback = 0) => Number.isFinite(value) ? value : fallback;
 const inputOrDefault = (read: NumberReader, hasInput: InputPresence, field: string, fallback = 0) => hasInput(field) ? read(field) : fallback;
 const average = (numbers: number[]) => sum(numbers) / numbers.length;
@@ -42,6 +93,16 @@ const atMost = (value: number, ceiling: number) => {
 
 function scaled(id: string, label: string, unit: string, input: string, scale: number, expression: string) {
   rule(id, label, unit, expression, read => read(input) * scale);
+}
+function budgetAllocatedCost(read: NumberReader, base: number, otherBase: number): number {
+  const available = allocatableBudget(read);
+  return available >= 0 ? Math.round(fraction(available * base, base + otherBase) / 100) * 100 : NaN;
+}
+function pricedWorks(read: NumberReader, items: readonly (readonly [string, string])[]): number {
+  return sum(items.map(([quantityField, price]) => {
+    const quantity = read(quantityField);
+    return quantity === 0 ? 0 : quantity * read(price);
+  }));
 }
 function ratio(id: string, label: string, unit: string, numerator: string, denominator: string, expression: string, scale = 1) {
   rule(id, label, unit, expression, read => fraction(read(numerator), read(denominator)) * scale);
@@ -84,7 +145,7 @@ function annualBasis(provided: NumberReader, hasInput: InputPresence, field: str
 }
 
 rule("baselineYearUsed", "改造前基准年", "年", "经确认的基准年；未填写时取第3个账单统计年", (r, _, __, hasInput) =>
-  hasInput("baselineYear") ? r("baselineYear") : r("historyYear3"));
+  hasInput("baselineYear") ? r("baselineYear") : r("historyYear3"), String);
 
 for (const [id, label, prefix, unit] of [
   ["historyElectricityKwhAverage", "三年平均年用电量", "historyElectricityKwh", "kWh"],
@@ -102,8 +163,10 @@ scaled("repairAverageWan", "最近两年平均维修费用", "元/年", "repairA
 scaled("repair2Wan", "维修费用（第2年）", "元", "historyRepair2", 1, "按元计列");
 scaled("repair3Wan", "维修费用（第3年）", "元", "historyRepair3", 1, "按元计列");
 scaled("salaryAnnualWan", "平均年工资及福利", "元/年", "salaryAverage", 1, "按元计列");
-ratio("weightedElectricityPrice", "三年电量加权平均电价", "元/kWh", "historyElectricityCostAverage", "historyElectricityKwhAverage", "三年账单电费合计（元）÷ 同期用电量合计（kWh）");
-ratio("weightedWaterPrice", "三年水量加权平均水价", "元/m³", "historyWaterCostAverage", "historyWaterAverageM3", "三年账单水费合计（元）÷ 同期用水量合计（m³）");
+rule("weightedElectricityPrice", "三年电量加权平均电价", "元/kWh", "三年账单电费合计（元）÷ 同期用电量合计（kWh）",
+  read => fraction(sum(sequence("historyElectricityCost", 3).map(read)), sum(sequence("historyElectricityKwh", 3).map(read))));
+rule("weightedWaterPrice", "三年水量加权平均水价", "元/m³", "三年账单水费合计（元）÷ 同期用水量合计（m³）",
+  read => fraction(sum(sequence("historyWaterCost", 3).map(read)), sum(sequence("historyWaterM3", 3).map(read))));
 rule("baselineElectricity", "基准年用电量", "kWh", "基准年实报电量；或对应年度账单；或完整月度电量之和", (r, supplied, _, hasInput) => {
   if (hasInput("electricityKwh")) return r("electricityKwh");
   const historical = annualBasis(supplied, hasInput, "electricityKwh", "historyElectricityKwh");
@@ -177,11 +240,6 @@ rule("highWaterTotal", "用水旺季用水量", "m³", "项目核定旺季用水
   return months ? sum(months.map(month => r(`waterMonth${month}`))) : r("highWaterM3");
 });
 partShare("highWaterPct", "用水旺季水量占比", "highWaterTotal", "baselineWater", "旺季用水量 ÷ 全年用水量 × 100%");
-rule("perPersonWater", "基准年人均年生活用水量", "m³/人", "生活用水量（或用水总量扣除非生活用水）÷ 日平均用能人数", (r, _, __, hasInput) => {
-  const annual = r("baselineWater");
-  const domestic = hasInput("domesticWaterM3") ? r("domesticWaterM3") : annual - r("nonDomesticWaterM3");
-  return domestic >= 0 && (!Number.isFinite(annual) || domestic <= annual) ? fraction(domestic, r("occupants")) : NaN;
-});
 ratio("electricityIntensity", "单位建筑面积电耗", "kWh/㎡", "baselineElectricity", "buildingArea", "基准年用电量 ÷ 建筑面积");
 partShare("greenWaterPct", "绿化用水量占比", "greenWaterM3", "baselineWater", "绿化用水量 ÷ 基准年用水量 × 100%");
 export const meteredUse = ["hvacKwh", "lightingKwh", "officeKwh", "pumpKwh", "miscElectricityKwh", "distributionKwh"];
@@ -195,17 +253,32 @@ for (const id of ["hvacKwh", "lightingKwh", "officeKwh"]) {
   scaled(`${id}Wan`, officeFields.get(id)!.label, "万kWh", id, .0001, "分项用电量（kWh）÷ 10,000");
 }
 for (const [i, name] of meterRows.entries()) {
-  const prefix = `meter${i + 1}`;
-  savingsRatio(`${prefix}Pct`, `${name}配备率`, `${prefix}Installed`, `${prefix}Target`, "已装数量 ÷ 应装数量 × 100%");
-  rule(`${prefix}Gap`, `${name}缺口`, "块", "应装数量减已装数量（最小为零）", r => Math.max(0, r(`${prefix}Target`) - r(`${prefix}Installed`)));
+  const prefix = `meter${i + 1}`, target = `${prefix}Target`, installed = `${prefix}Installed`;
+  function measure(calculate: (targetCount: number, installedCount: number) => number | NotApplicable): Rule["run"] {
+    return (r, _, text, hasInput) => {
+      if (noMeteringPoint(text(target)) || noMeteringPoint(text(installed))) return notApplicable;
+      const targetCount = inputOrDefault(r, hasInput, target);
+      const installedCount = inputOrDefault(r, hasInput, installed);
+      return Number.isFinite(targetCount) && Number.isFinite(installedCount) ? calculate(targetCount, installedCount) : NaN;
+    };
+  }
+  rule(`${prefix}Pct`, `${name}配备率`, "%", "已装数量 ÷ 应装数量 × 100%。未填数量按0，应装为0时用“—”", measure(
+    (targetCount, installedCount) => changeRate(installedCount, targetCount)));
+  rule(`${prefix}Gap`, `${name}缺口`, "块", "应装数量减已装数量（最小为零，未填数量按0）", measure(
+    (targetCount, installedCount) => Math.max(0, targetCount - installedCount)));
 }
 for (const [field, label, rows] of [
   ["electricMeterCount", "电表", [1, 2, 3]],
   ["waterMeterCount", "水表", [4, 5, 6]],
   ["heatMeterCount", "热量表", [7]],
 ] as const) {
-  rule(`${field}Used`, `现有${label}数量`, "块", "优先使用核定的已装总量，缺少时汇总表1-2相应已装数量", (r, _, __, hasInput) =>
-    hasInput(field) ? r(field) : sum(rows.map(index => r(`meter${index}Installed`))));
+  rule(`${field}Used`, `现有${label}数量`, "块", "优先使用核定的已装总量，缺少时汇总表1-2相应已装数量（未填数量按0）", (r, _, text, hasInput) => {
+    if (hasInput(field)) return noMeteringPoint(text(field)) ? notApplicable : r(field);
+    return sum(rows.map(index => {
+      const installed = `meter${index}Installed`;
+      return noMeteringPoint(text(installed)) ? 0 : inputOrDefault(r, hasInput, installed);
+    }));
+  });
 }
 
 rule("heatingBillingAreaUsed", "供热计费面积", "㎡", "采用确认的计费面积；旧资料未单列时使用供暖面积", (r, _, __, hasInput) =>
@@ -226,6 +299,7 @@ rule("basisHeatCost", "基准年热费", "元", "账单热费优先；按适用�
 });
 ratio("heatFromInvoice", "按账单折算年供热量", "GJ", "basisHeatCost", "heatPrice", "年供热费用 ÷ 单位热量热价");
 rule("baselineHeat", "基准年供热量", "GJ", "实测供热量；或对应年度热量；或按账单折算", (r, supplied, _, hasInput) => {
+  if (hasInput("measuredBaselineHeatGj")) return r("measuredBaselineHeatGj");
   if (hasInput("heatGj")) return r("heatGj");
   const value = annualBasis(supplied, hasInput, "heatGj", "historyHeat");
   return Number.isFinite(value) ? value : r("heatFromInvoice");
@@ -255,14 +329,58 @@ rule("baselineElectricityCoal", "基准年电力折标煤", "tce", "基准年用
 rule("operationsTotalAverage", "平均运维费用合计", "元/年", "三年平均工资及福利＋最近两年平均维修费用", r => r("salaryAverage") + r("repairAverage"));
 rule("baselineCoal", "基准年综合能耗", "tce", "Σ 能源用量 × 对应折标煤系数 ÷ 1,000", r => r("baselineElectricityCoal") + converted(r, "baselineHeat", "heatCoalFactor") + converted(r, "gasM3", "gasCoalFactor") + converted(r, "baselineGasoline", "gasolineCoalFactor"));
 ratio("energyIntensity", "单位建筑面积能耗", "kgce/㎡", "baselineCoal", "buildingArea", "基准年综合能耗 × 1,000 ÷ 建筑面积", 1000);
-ratio("perPersonEnergy", "人均综合能耗", "kgce/人", "baselineCoal", "occupants", "基准年综合能耗 × 1,000 ÷ 用能人数", 1000);
-rule("noHeatEnergyIntensity", "单位面积非供暖能耗", "kgce/㎡", "电力及燃气折标煤量扣除已计入的供暖能耗，再除以同口径建筑面积；不计外购热量及交通能耗", r => {
-  const coal = coalElectricity(r, "baselineElectricity") + converted(r, "gasM3", "gasCoalFactor") - r("heatingSupplementCoal");
-  return coal >= 0 ? 1000 * fraction(coal, r("buildingArea")) : NaN;
-});
-amount("correctedEnergyIntensity", "修正后单位面积非供暖能耗", "kgce/㎡", "noHeatEnergyIntensity", "areaCorrectionFactor", "非供暖单位面积能耗 × 面积指标修正系数");
-rule("benchmarkAreaCurrent", "用于对标的单位面积非供暖能耗", "kgce/㎡", "按项目确认的修正系数调整现状值，未采用修正时取现状值", (r, _, __, hasInput) =>
-  hasInput("areaCorrectionFactor") ? r("correctedEnergyIntensity") : r("noHeatEnergyIntensity"));
+rule("perPersonEnergy", "人均综合能耗", "kgce/人", "基准年综合能耗 × 1,000 ÷ 用能人数",
+  r => 1000 * fraction(r("baselineCoal"), r("occupants")), value => value.toFixed(2));
+rule("benchmarkGasCoalFactorUsed", "对标用天然气折标煤系数", "kgce/m³",
+  "采用项目核定系数。适用 DB41/T 1960.1—2020 且未核定时，采用附录 B 表 B.1 参考值 1.2143 kgce/m³",
+  (r, _, text, hasInput) => hasInput("gasCoalFactor") || !isOfficeBenchmarkStandard(text("applicableBenchmark"))
+    ? r("gasCoalFactor") : 1.2143);
+const heatingDeductionItems = [
+  { input: "heatingElectricityKwh", baseline: "baselineElectricity", factor: "electricityCoalFactorUsed",
+    label: "应扣除的供暖专用电量", baselineLabel: "基准年用电量" },
+  { input: "heatingGasM3", baseline: "gasM3", factor: "benchmarkGasCoalFactorUsed",
+    label: "应扣除的供暖天然气量", baselineLabel: "基准年用气量" },
+] as const;
+rule("heatingDeductionCoal", "应扣除供暖用能折标煤量", "tce",
+  "（应扣供暖天然气量 × 同口径天然气折标煤系数＋应扣供暖专用电量 × 同口径电力折标煤系数）÷ 1,000。附录 B 表 B.1 的参考系数分别为 1.2143 kgce/m³ 和 0.1229 kgce/kWh。两项均未填时可沿用已核定的历史扣除总量", (r, _, __, hasInput) => {
+    if (!heatingDeductionItems.some(item => hasInput(item.input)) && hasInput("heatingSupplementCoal")) return r("heatingSupplementCoal");
+    let sum = 0;
+    for (const { input, baseline, factor, label, baselineLabel } of heatingDeductionItems) {
+      const available = r(baseline);
+      const quantity = available === 0 && !hasInput(input) ? 0 : r(input);
+      if (quantity > available) {
+        return { issue: { message: `${label}不能超过${baselineLabel}，请核对计量边界。`, fields: [input] } };
+      }
+      if (quantity === 0) continue;
+      sum += Number.isFinite(available) && Number.isFinite(quantity) ? quantity * r(factor) / 1000 : NaN;
+    }
+    return sum;
+  });
+rule("noHeatEnergyIntensity", "单位面积非供暖能耗", "kgce/㎡",
+  "（基准用电、用气折标煤合计－其中应扣供暖折标煤量）× 1,000 ÷ 同口径建筑面积。单列市政供热和车辆燃料不计入", r => {
+    const total = r("baselineElectricityCoal") + converted(r, "gasM3", "benchmarkGasCoalFactorUsed");
+    const deduction = atMost(r("heatingDeductionCoal"), total);
+    return 1000 * fraction(total - deduction, r("buildingArea"));
+}, value => value.toFixed(3));
+rule("benchmarkTimeCorrectionFactor", "使用时间修正系数", "", "DB41/T 1960.1—2020 第5.6条：0.3＋0.7 × 2,500 ÷ 实际年使用时间（h）", (r, _, text) =>
+  isOfficeBenchmarkStandard(text("applicableBenchmark")) ? .3 + .7 * fraction(2500, r("benchmarkAnnualUseHours")) : NaN);
+rule("benchmarkDensityCorrectionFactor", "人员密度修正系数", "", "DB41/T 1960.1—2020 第5.6条：0.7＋0.3 × 实际人均建筑面积 ÷ 30", (r, _, text) => {
+  if (!isOfficeBenchmarkStandard(text("applicableBenchmark"))) return NaN;
+  const area = r("buildingArea");
+  return area > 0 ? .7 + .3 * fraction(area, r("occupants")) / 30 : NaN;
+}, value => value.toFixed(3));
+rule("correctedEnergyIntensity", "修正后单位面积非供暖能耗", "kgce/㎡",
+  "扣除供暖用能后的单位面积非供暖能耗 ×〔项目核定的综合修正系数，或第5.6条使用时间修正系数 × 人员密度修正系数〕", (r, _, text, hasInput) => {
+    const current = r("noHeatEnergyIntensity");
+    const factor = hasInput("areaCorrectionFactor") || !isOfficeBenchmarkStandard(text("applicableBenchmark"))
+      ? r("areaCorrectionFactor") : r("benchmarkTimeCorrectionFactor") * r("benchmarkDensityCorrectionFactor");
+    return factor > 0 ? current * factor : NaN;
+  }, value => value.toFixed(3));
+rule("benchmarkAreaCurrent", "用于对标的单位面积非供暖能耗", "kgce/㎡", "采用修正时使用修正值，未采用修正时使用现状值", (r, _, text, hasInput) => {
+  const applyCorrection = hasInput("areaCorrectionFactor") || isOfficeBenchmarkStandard(text("applicableBenchmark"))
+    && (hasInput("correctionClause") || hasInput("benchmarkAnnualUseHours"));
+  return r(applyCorrection ? "correctedEnergyIntensity" : "noHeatEnergyIntensity");
+}, value => value.toFixed(3));
 for (const [table, metric, label, unit, current] of [
   [9, "area", "单位建筑面积非供暖能耗", "kgce/㎡", "benchmarkAreaCurrent"],
   [10, "person", "人均综合能耗", "kgce/人", "perPersonEnergy"],
@@ -291,7 +409,8 @@ rule("contractAdjustedFee", "按合同系数调整的能源托管费", "元", "�
   const adjustment = 1 + r("serviceAdjustmentPct") / 100;
   return adjustment >= 0 ? r("serviceBaseEnergyCost") * adjustment : NaN;
 });
-amount("serviceAnnualStaffCost", "托管范围内人员工资及福利", "元", "serviceStaff", "serviceStaffCost", "托管人数 × 人均工资及福利");
+scaled("serviceAnnualStaffCost", "托管范围内人员工资及福利", "元", "salaryAverage", 1, "三个统计年度的水电班组工资及福利合计 ÷ 3");
+ratio("serviceStaffCostPerPerson", "托管运维人均工资及福利", "元/人·年", "serviceAnnualStaffCost", "serviceStaff", "水电班组年均工资福利 ÷ 托管运维人数");
 rule("serviceHeatCostUsed", "纳入托管的供暖费", "元", "按合同范围计入确认热费；未纳入时为零", (r, _, text, hasInput) => {
   const included = text("serviceHeatIncluded");
   if (included === "否") return 0;
@@ -304,15 +423,30 @@ rule("serviceHeatCostUsed", "纳入托管的供暖费", "元", "按合同范围�
 }, value => value === 0 ? "—" : value.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 rule("serviceSubtotal", "托管基础费用小计", "元", "三年平均电费＋平均水费＋纳入托管的热费＋人员费＋维修费", r => r("historyElectricityCostAverage") + r("historyWaterCostAverage") + r("serviceHeatCostUsed") + r("serviceAnnualStaffCost") + r("repairAverage"));
 rule("serviceRiskCost", "风险与管理费", "元", "托管基础费用小计 × 风险与管理费率", r => r("serviceSubtotal") * pct(r("serviceRiskPct")));
-rule("serviceFee", "年度托管费", "元", "托管基础费用小计＋风险与管理费", r => r("serviceSubtotal") + r("serviceRiskCost"));
-export const serviceLineIds = ["historyElectricityCostAverage", "historyWaterCostAverage", "serviceHeatCostUsed", "serviceAnnualStaffCost", "repairAverage", "serviceRiskCost"];
+rule("serviceWaterElectricityAverage", "电费及自来水费年均合计", "元", "三年平均年电费＋三年平均年水费",
+  r => r("historyElectricityCostAverage") + r("historyWaterCostAverage"));
+rule("serviceWaterElectricityFee", "计取的年度电费及自来水费", "元", "电费及自来水费年均合计四舍五入至百元",
+  r => Math.round(r("serviceWaterElectricityAverage") / 100) * 100);
+rule("serviceFee", "年度托管费", "元", "计取的年电费及自来水费＋水电班组年均工资福利＋水电年均维修费用",
+  r => r("serviceWaterElectricityFee") + r("serviceAnnualStaffCost") + r("repairAverage"));
+rule("serviceWaterElectricityFeeWan", "计取的年度电费及自来水费", "万元", "电费及自来水费年均合计（元）÷ 10,000，四舍五入至小数点后两位",
+  r => r("serviceWaterElectricityFee") / 10000, value => value.toFixed(2));
+scaled("servicePayrollWan", "水电班组年均工资福利", "万元", "serviceAnnualStaffCost", 0.0001, "三年平均工资及福利（元）÷ 10,000");
+scaled("serviceRepairWan", "水电年均维修费用", "万元", "repairAverage", 0.0001, "最近两年平均维修费用（元）÷ 10,000");
+scaled("serviceFeeWan", "年度托管费", "万元", "serviceFee", 0.0001, "计取的年电费及自来水费、年均工资福利、年均维修费用之和（元）÷ 10,000");
+const serviceLineIds = ["historyElectricityCostAverage", "historyWaterCostAverage", "serviceHeatCostUsed", "serviceAnnualStaffCost", "repairAverage", "serviceRiskCost"];
 for (const [index, id] of serviceLineIds.entries()) ratio(`serviceLine${index + 1}Pct`, `${officeFields.get(id)?.label}占年度托管费比例`, "%", id, "serviceFee", "分项费用 ÷ 年度托管费 × 100%", 100);
+for (const [id, label, amountId] of [
+  ["serviceElectricityWaterSharePct", "电费及自来水费占比", "serviceWaterElectricityFee"],
+  ["servicePayrollSharePct", "人员工资及福利占比", "serviceAnnualStaffCost"],
+  ["serviceRepairSharePct", "维修费用占比", "repairAverage"],
+  ["serviceFeeSharePct", "年度托管费合计占比", "serviceFee"],
+] as const) partShare(id, label, amountId, "serviceFee", "该项计取金额 ÷ 年度托管费 × 100%");
 partShare("companyShareCalculatedPct", "按投资占比推算的服务方分享比例", "companyInvestment", "totalInvestment", "节能服务公司投资额 ÷ 项目总投资 × 100%");
 rule("ownerSharePct", "合同业主方效益分享比例", "%", "100% − 合同约定服务方分享比例", r => (1 - pct(r("companySharePct"))) * 100);
 rule("serviceCompanyBenefit", "节能服务公司收益", "元", "可分享节能效益 × 合同约定服务方分享比例", r => r("sharedBenefit") * pct(r("companySharePct")));
 rule("ownerBenefit", "用能单位节能收益", "元", "可分享节能效益 ×（1 − 合同约定服务方分享比例）", r => r("sharedBenefit") * (1 - pct(r("companySharePct"))));
 
-const lampIds = lightingRows.map((_, i) => `lamp${i + 1}`);
 rule("lamp5CountUsed", "新增灯具类别改造数量", "盏/支", "勾选该灯具类别或填报参数时计入数量", (r, s, text) => {
   const count = s("lamp5Count");
   if (Number.isFinite(count)) return count;
@@ -322,17 +456,21 @@ rule("lamp5CountUsed", "新增灯具类别改造数量", "盏/支", "勾选该�
 const lampCountField = (id: string) => id === "lamp5" ? "lamp5CountUsed" : `${id}Count`;
 for (const [index, name] of lightingRows.entries()) {
   const prefix = lampIds[index];
-  rule(`${prefix}Cost`, `${name}设备投资`, "元", "改造数量 × 含税单价", r => {
-    const count = r(`${prefix}Count`);
-    return count === 0 ? 0 : count * r(`${prefix}UnitCost`);
-  });
+  amount(`${prefix}Cost`, `${name}设备投资`, "元", lampCountField(prefix), `${prefix}UnitCost`, "改造数量 × 含税单价");
 }
 rule("lightingRetrofitCount", "拟改造灯具数量", "盏/支", "Σ 各类灯具改造数量", r => sum(lampIds.map(id => r(lampCountField(id)))));
 rule("lightingEquipmentCost", "灯具设备投资合计", "元", "Σ 各类灯具设备投资", r =>
-  sum(lampIds.map(id => r(lampCountField(id)) === 0 ? 0 : r(`${id}Cost`))));
+  sum(lampIds.map(id => r(`${id}Cost`))));
 scaled("lightingEquipmentCostWan", "灯具设备投资合计", "元", "lightingEquipmentCost", 1, "按元计列");
-rule("lightingInvestmentUsed", "照明改造投资", "元", "已确认的照明改造总投资，或灯具设备投资合计加安装及配套费用", (r, _, __, hasInput) =>
-  hasInput("lightingInvestment") ? r("lightingInvestment") : r("lightingEquipmentCost") + r("lightingInstallationCost"));
+rule("lightingInstallationUnitCostUsed", "照明单盏安装及配套费用", "元/盏",
+  `取填报的单盏安装及配套费用，默认 ${defaultLightingInstallationUnitCost} 元/盏（支）`,
+  (r, _, __, hasInput) => inputOrDefault(r, hasInput, "lightingInstallationUnitCost", defaultLightingInstallationUnitCost));
+amount("lightingInstallationCostUsed", "照明安装及配套费用合计", "元", "lightingRetrofitCount", "lightingInstallationUnitCostUsed",
+  `灯具改造数量合计 × 单盏安装及配套费用（默认 ${defaultLightingInstallationUnitCost} 元/盏（支））`);
+rule("lightingInvestmentUsed", "照明改造投资", "元",
+  `Σ（各类灯具改造数量 × 含税单价）＋改造数量合计 × 单盏安装及配套费用（默认 ${defaultLightingInstallationUnitCost} 元/盏（支））`, (r, _, __, hasInput) =>
+  !usesBudgetInvestmentEstimate("lightingInvestment", hasInput) && hasInput("lightingInvestment")
+    ? r("lightingInvestment") : r("lightingEquipmentCost") + r("lightingInstallationCostUsed"));
 for (const [id, label, suffix] of [["lightingBeforeKw", "纳入改造灯具总输入功率", "BeforeW"], ["lightingAfterKw", "改造后灯具总输入功率", "AfterW"]] as const) {
   rule(id, label, "kW", "Σ（单灯功率 × 数量）÷ 1,000", r => sum(lampIds.map(lamp => {
     const count = r(lampCountField(lamp));
@@ -341,13 +479,18 @@ for (const [id, label, suffix] of [["lightingBeforeKw", "纳入改造灯具总�
 }
 rule("lightingDeltaKw", "照明减少输入功率", "kW", "改造范围原总功率 − 改造后总功率", r => r("lightingBeforeKw") - r("lightingAfterKw"));
 partShare("lightingLegacyPct", "低效在役灯具占比", "lightingLegacyCount", "lightingCount", "低效灯具数量 ÷ 现有灯具总数 × 100%");
-rule("lightingEquivalentHours", "照明年等效运行时长", "h", "项目确认的等效时长；或改造范围照明用电量 ÷ 原总功率", (r, _, __, hasInput) => {
-  if (hasInput("lightingHours")) return r("lightingHours");
-  const sameScope = !hasInput("lightingRetrofitBaselineKwh") && r("lightingRetrofitCount") === r("lightingCount");
-  const baseline = !sameScope
-    ? r("lightingRetrofitBaselineKwh") : r("lightingKwh");
-  return validAnnualHours(fraction(baseline, r("lightingBeforeKw")));
-});
+rule("lightingRetrofitElectricityKwh", "改造范围照明基准用电量", "kWh",
+  "优先采用改造回路基准用电量；有照明台账原总功率时，按基准年照明用电量 ÷ 台账原总功率 × 改造范围原总功率估算；仅有基准年照明用电量时，同范围引用该值",
+  (r, _, __, hasInput) => {
+    if (hasInput("lightingRetrofitBaselineKwh")) return r("lightingRetrofitBaselineKwh");
+    if (hasInput("lightingOldRatedKw") && hasInput("lightingKwh")) {
+      const hours = validAnnualHours(fraction(r("lightingKwh"), r("lightingOldRatedKw")));
+      return r("lightingBeforeKw") * hours;
+    }
+    return r(r("lightingRetrofitCount") === r("lightingCount") ? "lightingKwh" : "lightingRetrofitBaselineKwh");
+  });
+rule("lightingEquivalentHours", "照明年等效运行时长", "h", "项目确认的等效时长；或改造范围照明用电量 ÷ 原总功率", (r, _, __, hasInput) =>
+  hasInput("lightingHours") ? r("lightingHours") : validAnnualHours(fraction(r("lightingRetrofitElectricityKwh"), r("lightingBeforeKw"))));
 rule("lightingSavingKwh", "照明年节电量", "kWh", "Σ（单灯输入功率差（W）× 数量 × 对应年等效运行小时）÷ 1,000", (r, _, __, hasInput) =>
   sum(lampIds.map(id => {
     const count = r(lampCountField(id));
@@ -362,12 +505,61 @@ rule("lightingSavingCoal", "照明年节约标煤量", "tce", "照明年节电�
 rule("lightingSavingCarbon", "照明年减碳量", "tCO₂", "照明年节电量 × 电网排放因子 ÷ 1,000", r => converted(r, "lightingSavingKwh", "electricityCarbonFactor"));
 amount("lightingSavingCost", "照明年节约电费", "元", "lightingSavingKwh", "basisElectricityPrice", "年节电量 × 测算电价");
 
-rule("solarDcCapacity", "组件直流标称容量合计", "kWp", "组件数量 × 单块组件标称功率（Wp）÷ 1,000", r =>
-  pvDcCapacityKw(r("solarPanelCount"), r("solarPanelWp")));
-rule("solarGenerationCapacity", "光伏发电测算容量", "kWp", "优先采用组件配置的直流标称容量，配置待定时采用拟定装机容量", (r, s, _, hasInput) => {
-  const count = s("solarPanelCount"), watts = s("solarPanelWp");
-  if ((hasInput("solarPanelCount") && !Number.isFinite(count)) || (hasInput("solarPanelWp") && !(watts > 0))) return r("solarDcCapacity");
-  return optional(r("solarDcCapacity"), r("solarCapacityKw"));
+const hasSolarAnnualElectricity = (hasInput: InputPresence) => hasInput("solarAnnualElectricityKwh") || hasSolarBills(hasInput);
+const pvHours = (r: NumberReader, hasInput: InputPresence) => inputOrDefault(r, hasInput, "solarEquivalentHours", officePvDefaults.equivalentHours);
+const pvSelfUse = (r: NumberReader, hasInput: InputPresence) => pct(inputOrDefault(r, hasInput, "solarSelfUsePct", officePvDefaults.selfUsePct));
+const pvPanelPower = (r: NumberReader, hasInput: InputPresence) => inputOrDefault(r, hasInput, "solarPanelWp", officePvDefaults.panelWp);
+rule("solarAnnualElectricityUsedKwh", "光伏测算年均用电量", "kWh", "取填写的年均用电量，未填写时取前三个统计年度的年用电量平均值",
+  (r, _, __, hasInput) => hasInput("solarAnnualElectricityKwh") || !hasSolarBills(hasInput)
+    ? r("solarAnnualElectricityKwh") : r("historyElectricityKwhAverage"));
+rule("solarCapacityKw", "光伏装机容量", "kWp",
+  "年均用电量 × 白天用电占比 × 目标白天用电覆盖率 ÷（年等效满发小时 × 光伏自用率）",
+  (r, _, __, hasInput) => {
+    const annualElectricity = r("solarAnnualElectricityUsedKwh");
+    const daytimeShare = pct(inputOrDefault(r, hasInput, "solarDaytimeLoadPct", officePvDefaults.daytimeLoadPct));
+    const coverage = pct(inputOrDefault(r, hasInput, "solarTargetDaytimeCoveragePct", officePvDefaults.targetDaytimeCoveragePct));
+    const hours = pvHours(r, hasInput);
+    const selfUse = pvSelfUse(r, hasInput);
+    if (hours === 0 || selfUse === 0) return { issue: {
+      message: "年等效满发小时和光伏自用率均须大于 0，才能推算装机容量。",
+      fields: ["solarEquivalentHours", "solarSelfUsePct"],
+    } };
+    return fraction(annualElectricity * daytimeShare * coverage, hours * selfUse);
+  });
+rule("solarPanelCount", "光伏组件数量", "块",
+  `装机容量（kWp）× 1,000 ÷ 单块组件额定功率（默认 ${officePvDefaults.panelWp} Wp），向上取整`,
+  (r, _, __, hasInput) => pvPanelCount(r("solarCapacityKw"), pvPanelPower(r, hasInput)));
+rule("solarComprehensiveUnitCost", "光伏综合单价", "元/Wp",
+  `按铺设位置选取综合单价，屋顶 ${officePvDefaults.roofUnitCost} 元/Wp，地面 ${officePvDefaults.groundUnitCost} 元/Wp`, (_, __, t, hasInput) => {
+    const explicit = hasInput("solarMountType") ? t("solarMountType") : "";
+    const proposalContext = explicit ? "" : ["solarMeasureName", "solarRoofSetup"].filter(hasInput).map(t).join(" ");
+    const projectContext = !explicit && hasInput("_solarProjectMeasure") ? t("_solarProjectMeasure") : "";
+    const mount = pvMountType(explicit, proposalContext, projectContext);
+    if (!mount) return { issue: { message: "请确认光伏铺设位置，选择屋顶或地面后计取对应综合单价。", fields: ["solarMountType"] } };
+    return mount === "地面" ? officePvDefaults.groundUnitCost : officePvDefaults.roofUnitCost;
+  });
+rule("solarMountTypeUsed", "测算采用的光伏铺设位置", "", "优先使用选定的铺设位置，其次采用方案描述，办公楼方案默认屋顶", r => {
+  const price = r("solarComprehensiveUnitCost");
+  return Number.isFinite(price) ? { displayValue: price === officePvDefaults.groundUnitCost ? "地面" : "屋顶" } : NaN;
+});
+rule("solarInvestmentEstimateWan", "光伏投资估算", "万元", "装机容量（kWp）× 光伏综合单价（元/Wp）÷ 10", r => {
+  const capacity = r("solarCapacityKw");
+  return capacity === 0 ? 0 : capacity * r("solarComprehensiveUnitCost") / 10;
+});
+scaled("solarInvestmentEstimate", "光伏投资估算", "元", "solarInvestmentEstimateWan", 10_000, "光伏投资估算（万元）× 10,000");
+rule("solarInvestmentUsed", "光伏投资", "元", "取按装机容量与铺设位置测算的光伏投资", (r, s, _, hasInput) => {
+  if (!hasSolarAnnualElectricity(hasInput) &&
+    (s("solarPanelCount") === 0 || (!hasInput("solarPanelCount") && s("solarCapacityKw") === 0))) return 0;
+  if (!usesSolarInvestmentEstimate(hasInput) && hasInput("solarInvestment")) return r("solarInvestment");
+  return r("solarInvestmentEstimate");
+});
+rule("solarDcCapacity", "组件直流标称容量合计", "kWp", "组件数量 × 单块组件标称功率（Wp）÷ 1,000", (r, s, _, hasInput) =>
+  pvDcCapacityKw(!hasSolarAnnualElectricity(hasInput) && hasInput("solarPanelCount") ? s("solarPanelCount") : r("solarPanelCount"),
+    pvPanelPower(r, hasInput)));
+rule("solarGenerationCapacity", "光伏发电测算容量", "kWp", "采用年均用电量推导的装机容量，未录入用电量时保留历史工程配置", (r, s, _, hasInput) => {
+  if (hasSolarAnnualElectricity(hasInput)) return r("solarCapacityKw");
+  if (hasInput("solarPanelCount")) return r("solarDcCapacity");
+  return hasInput("solarCapacityKw") ? s("solarCapacityKw") : r("solarCapacityKw");
 });
 rule("solarAcCapacity", "逆变器交流额定容量合计", "kW", "逆变器数量 × 单台逆变器交流额定功率", r =>
   pvAcCapacityKw(r("solarInverterCount"), r("solarInverterKw")));
@@ -383,11 +575,18 @@ rule("solarMinAcCapacity", "按推荐容配比初估的交流容量下限", "kW"
   pvMinimumAcKw(r("solarGenerationCapacity"), r("solarMaxDcAcRatio")));
 rule("solarMinInverterCount", "按推荐容配比初估的逆变器数量下限", "台", "交流容量下限 ÷ 单台逆变器交流额定功率，向上取整", r =>
   pvMinimumInverters(r("solarGenerationCapacity"), r("solarMaxDcAcRatio"), r("solarInverterKw")));
-amount("solarGenerationKwh", "光伏年可发电量", "kWh", "solarGenerationCapacity", "solarEquivalentHours", "装机容量 × 年等效利用小时数");
+rule("solarGenerationKwh", "光伏年可发电量", "kWh", "装机容量 × 年等效利用小时数", (r, _, __, hasInput) => {
+  const capacity = r("solarGenerationCapacity");
+  return capacity === 0 ? 0 : capacity * pvHours(r, hasInput);
+});
 scaled("solarGenerationWan", "光伏年可发电量", "万kWh", "solarGenerationKwh", .0001, "可发电量（kWh）÷ 10,000");
-rule("solarSelfUseKwh", "光伏自用电量", "kWh", "预计年发电量 × 自用率", r => {
+rule("solarGenerationAnnualUsePct", "光伏可发电量占年均用电量比例", "%", "光伏年可发电量 ÷ 年均用电量 × 100%",
+  r => fraction(r("solarGenerationKwh"), r("solarAnnualElectricityUsedKwh")) * 100, value => String(Math.round(value)));
+rule("solarSummerMonthlyElectricityWan", "6—9月月均用电量", "万kWh", "6—9月用电量合计（kWh）÷ 4 ÷ 10,000", r =>
+  average([6, 7, 8, 9].map(month => r(`electricityMonth${month}`))) / 10_000);
+rule("solarSelfUseKwh", "光伏自用电量", "kWh", "预计年发电量 × 自用率", (r, _, __, hasInput) => {
   const generation = r("solarGenerationKwh");
-  return generation === 0 ? 0 : generation * pct(r("solarSelfUsePct"));
+  return generation === 0 ? 0 : generation * pvSelfUse(r, hasInput);
 });
 scaled("solarSelfUseWan", "光伏自用电量", "万kWh", "solarSelfUseKwh", .0001, "光伏年自用电量（kWh）÷ 10,000");
 rule("solarCurtailedWan", "光伏限发电量", "万kWh", "光伏发电量 − 自用电量（全部自用、不外售方案）", r => r("solarGenerationWan") - r("solarSelfUseWan"));
@@ -405,6 +604,17 @@ efficiency("solarEfficiency", "光伏发电系统效率", "%", "solarActualKwh",
 
 amount("rainTotalUnits", "雨水回收设备数量", "套", "rainBuildings", "rainUnitsPerBuilding", "配置楼栋数量 × 每栋套数");
 amount("rainTotalVolume", "雨水回收公称总容积", "m³", "rainTotalUnits", "rainTankVolume", "配置总套数 × 每套公称容积");
+const rainInvestmentMethod = "雨水回收桶单套基础投资 × 总套数";
+rule("waterInvestmentUsed", "雨水回收投资", "元", rainInvestmentMethod,
+  (r, _, __, hasInput) => {
+    if (!usesBudgetInvestmentEstimate("waterInvestment", hasInput) && hasInput("waterInvestment")) {
+      return r("waterInvestment");
+    }
+    const units = r("rainTotalUnits");
+    return units === 0 ? 0 : r("rainBaseUnitCost") * units;
+  });
+rule("rainInvestmentEstimateWan", "雨水回收投资估算", "", rainInvestmentMethod,
+  r => r("waterInvestmentUsed") / 10000, value => `${value.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 6, useGrouping: false })} 万元`);
 rule("rainSavedWater", "雨水回收年节水量", "m³", "取基准年用水量 × 目标节水率、有效雨水回用量、可替代自来水需求三者较小值", r => {
   const rate = pct(r("waterTargetPct"));
   return rate === 0 ? 0 : Math.min(r("baselineWater") * rate, r("rainEffectiveReuseM3"), r("rainReplaceableDemandM3"));
@@ -412,12 +622,27 @@ rule("rainSavedWater", "雨水回收年节水量", "m³", "取基准年用水量
 amount("rainWaterValue", "雨水回收年节约水费", "元", "rainSavedWater", "basisWaterPrice", "年节水量 × 测算水价");
 scaled("rainWaterValueWan", "雨水回收年节约水费", "元", "rainWaterValue", 1, "按元计列");
 
+rule("monitorInvestmentUsed", "能源监测平台投资", "元",
+  "Σ（工程量 × 含税单价），按能源监测软件、边缘主机及 UPS、采集网关、新增照明回路电表、新增用水计量补点和通信线缆六项汇总。",
+  (r, _, __, hasInput) => {
+    if (!usesBudgetInvestmentEstimate("monitorInvestment", hasInput) && hasInput("monitorInvestment")) return r("monitorInvestment");
+    return pricedWorks(r, monitorCostItems);
+  });
+
 rule("heatingSavedGj", "气候补偿年节热量", "GJ", "基准年供热量 × 设计目标节热率", r => {
   const rate = pct(r("heatingTargetPct"));
   return rate === 0 ? 0 : r("baselineHeat") * rate;
 });
 rule("heatingSavingCoal", "气候补偿年节约标煤量", "tce", "节热量 × 热力折标煤系数 ÷ 1,000", r => converted(r, "heatingSavedGj", "heatCoalFactor"));
 rule("heatingSavingCarbon", "气候补偿年减碳量", "tCO₂", "节热量 × 供热碳排放因子 ÷ 1,000", r => converted(r, "heatingSavedGj", "heatCarbonFactor"));
+for (const [id, source] of [["heatingForecastSavingCoal", "heatingSavingCoal"], ["heatingForecastSavingCarbon", "heatingSavingCarbon"]] as const) {
+  const { label, unit, expression } = rules.get(source)!;
+  rule(id, label, unit, expression, r => r(source), value => value.toFixed(2));
+}
+rule("heatingOnlyRetrofitGj", "气候补偿改造后预计供热量", "GJ", "基准年供热量 − 气候补偿年节热量",
+  r => r("baselineHeat") - r("heatingSavedGj"));
+rule("heatingMeasuredBaselineReview", "同计量边界实测供热基线", "GJ", "按基准年热量表或同口径计量台账核定",
+  { field: "measuredBaselineHeatGj", label: "经核定的同口径基准年实测供热量" });
 function heatSavingCost(read: NumberReader, hasInput: InputPresence, text: (field: string) => string, volume: string, contractValue: string) {
   if (hasInput(contractValue)) return read(contractValue);
   const heat = read(volume);
@@ -426,32 +651,139 @@ function heatSavingCost(read: NumberReader, hasInput: InputPresence, text: (fiel
   const areaRates = hasInput("heatingSeasonPrice") || hasInput("heatingDailyPrice");
   return /^(?:按)?(?:热量|计量)/u.test(billing) || (!billing && !areaRates) ? heat * read("heatPrice") : read(contractValue);
 }
-rule("heatingSavingCost", "气候补偿年节约热费", "元", "按合同实际可兑现的收益；按热量计价时用节热量 × 热量单价", (r, _, t, hasInput) => heatSavingCost(r, hasInput, t, "heatingSavedGj", "heatRealizableSavingWan"));
+rule("heatingSavingCost", "气候补偿年节约热费", "元", "取合同核定的可结算收益。按热量计价时以节热量 × 热量单价计算。", (r, _, t, hasInput, hasConfirmedInput) => {
+  const contractValue = "heatRealizableSavingWan";
+  if (hasInput(contractValue) && !hasConfirmedInput(contractValue)) return { issue: {
+    message: "默认值用于初步预算，请按合同填写已核定的可结算金额。", fields: [contractValue],
+  } };
+  return heatSavingCost(r, hasInput, t, "heatingSavedGj", contractValue);
+});
 
-efficiency("transformerLoadCalculatedPct", "按计量推算的变压器负载系数", "%", "transformerActualKva", "transformerCapacity", "实际负载 ÷ 额定容量 × 100%");
-rule("transformerLoadUsedPct", "损耗测算用等效负载率", "%", "优先取实测等效负载率，或按实际负载与容量折算", (r, _, __, hasInput) =>
-  hasInput("transformerLoadPct") ? r("transformerLoadPct") : r("transformerLoadCalculatedPct"));
-efficiency("transformerEfficiency", "变压器效率", "%", "transformerOutputKw", "transformerInputKw", "输出功率 ÷ 输入功率 × 100%");
-efficiency("powerFactor", "功率因数", "", "transformerActiveKw", "transformerApparentKva", "有功功率 ÷ 视在功率", 1);
-for (const [id, label, suffix] of [["transformerLossBefore", "原变压器年损耗电量", "Old"], ["transformerLossAfter", "新变压器年损耗电量", "New"]] as const) {
-  rule(id, label, "kWh", "（空载损耗＋额定负载损耗×负载率²）×年带电时间×更换数量÷1,000", r => {
+rule("heatingBaseInvestment", "供暖气候补偿基础投资", "元",
+  "主控柜、阀门、热量表、测点、控制线缆及分栋平衡调试的工程量分别乘含税基础单价，再加安装、局部保温及培训等未含配套费用。",
+  r => pricedWorks(r, heatingCostItems) + r("heatingIntegrationCost"));
+const heatingInvestmentMethod = "按明细估算时，以工程量乘含税基础单价加配套费用得到基础投资，计列投资＝（项目总预算÷（1＋基本预备费率）－单列能源监测平台投资）×基础投资÷（基础投资＋其他参与分摊措施的基础成本），按百元取整。按总额计列时取填写的项目总投资。";
+rule("heatingInvestmentUsed", "供暖气候补偿投资", "元", heatingInvestmentMethod,
+  (r, _, text, hasInput) => {
+    if (text("heatingInvestmentBasis") === "按总额计列") return r("heatingInvestment");
+    if (!usesBudgetInvestmentEstimate("heatingInvestment", hasInput) && hasInput("heatingInvestment")) return r("heatingInvestment");
+    return budgetAllocatedCost(r, r("heatingBaseInvestment"), r("heatingOtherMeasuresBaseCost"));
+  });
+scaled("heatingInvestmentUsedWan", "供热气候补偿改造投资", "万元", "heatingInvestmentUsed", .0001,
+  heatingInvestmentMethod + "计列金额（元）÷ 10,000 换算为万元。");
+
+rule("transformerInvestmentUsed", "变压器改造投资", "元",
+  "基础投资＝更换数量×核定单台购置、运输、安装及试验调试基础投资。投资估算＝（项目总预算÷（1＋基本预备费率）－单列能源监测平台投资）×基础投资÷（基础投资＋其他参与分摊措施的基础成本），四舍五入至百元。",
+  (r, _, __, hasInput) => {
+    if (!usesBudgetInvestmentEstimate("transformerInvestment", hasInput) && hasInput("transformerInvestment")) return r("transformerInvestment");
     const count = r("transformerRetrofitCount");
     if (count === 0) return 0;
-    const load = pct(r("transformerLoadUsedPct"));
-    return (r(`transformer${suffix}IdleW`) + r(`transformer${suffix}LoadW`) * load ** 2) * r("transformerHours") * count / 1000;
+    return budgetAllocatedCost(r, count * r("transformerBaseUnitCost"), r("transformerOtherMeasuresBaseCost"));
   });
+
+rule("transformerLoadCalculatedPct", "按计量推算的单台负载率", "%", "该台实际负载 ÷ 该台额定容量 × 100%", r => {
+  const actual = r("transformerActualKva"), capacity = r("transformerCapacity");
+  if (!Number.isFinite(actual) || !Number.isFinite(capacity)) return NaN;
+  if (capacity > 0 && actual <= capacity) return actual / capacity * 100;
+  const format = (value: number) => value.toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+  const reason = capacity === 0 ? "拟改造单台变压器的额定容量须大于 0 kVA。"
+    : `填写的实际负载 ${format(actual)} kVA 超过拟改造单台的额定容量 ${format(capacity)} kVA。`;
+  return { issue: {
+    message: `${reason}请核对同一台设备的容量和实际负载，或填写经核定的实际负载率。`,
+    fields: ["transformerActualKva", "transformerCapacity", "transformerLoadPct"],
+  } };
+});
+rule("transformerLoadUsedPct", "单台损耗测算用等效负载率", "%", "取核定的单台负载率，或以该台实际负载除以该台额定容量折算。两项实测数据应一致。", (r, supplied, _, __, hasConfirmedInput) => {
+  if (!hasConfirmedInput("transformerLoadPct")) return r("transformerLoadCalculatedPct");
+  const rate = r("transformerLoadPct");
+  if (hasConfirmedInput("transformerActualKva")) {
+    const actual = supplied("transformerActualKva"), capacity = supplied("transformerCapacity");
+    if (capacity > 0 && actual <= capacity && Math.abs(actual / capacity * 100 - rate) > 0.01) {
+      return { issue: { message: "填写的单台负载率与该台实际负载÷额定容量不一致。请核对两项输入，或清空其中一项以自动换算。",
+        fields: ["transformerActualKva", "transformerCapacity", "transformerLoadPct"] } };
+    }
+  }
+  return rate;
+});
+const pendingTransformerLoad = { issue: {
+  message: "当前负载为初算默认值，请填写实测负载或已核定的负载率。", fields: ["transformerActualKva", "transformerLoadPct"],
+} };
+rule("transformerVerifiedLoadPct", "汇总采用的核定单台负载率", "%", "取已核定的单台负载率，或将实测负载除以同一台变压器的额定容量", (r, _, __, hasInput, hasConfirmedInput, estimating) => {
+  if (!estimating && !hasConfirmedInput("transformerLoadPct") && hasInput("transformerActualKva") && !hasConfirmedInput("transformerActualKva")) return pendingTransformerLoad;
+  return r("transformerLoadUsedPct");
+});
+const invalidTransformerBoundary = { issue: { message: "请填写‘是’或‘否’，确认原变压器损耗是否纳入基准年购电量。", fields: ["transformerInBaseline"] } };
+const pendingTransformerBoundary = { issue: { message: "请核对计费表位置和基准年电费清单，确认原变压器损耗是否计入购电基线。", fields: ["transformerInBaseline"] } };
+rule("transformerBaselineBoundaryReview", "变压器购电计量边界核定结论", "", "对照计量位置及基准年购电记录，确认原变压器损耗是否计入", (r, supplied, text) => {
+  if (supplied("transformerRetrofitCount") === 0) return notApplicable;
+  const included = text("transformerInBaseline");
+  if (included === "是") return { displayValue: "原损耗已计入" };
+  if (included === "否") return { displayValue: "原损耗未计入" };
+  if (included === "待核") return pendingTransformerBoundary;
+  return included ? invalidTransformerBoundary : NaN;
+});
+efficiency("transformerEfficiency", "单台变压器实测效率", "%", "transformerOutputKw", "transformerInputKw", "同一台变压器同时段输出功率 ÷ 输入功率 × 100%");
+efficiency("powerFactor", "单台变压器实测功率因数", "", "transformerActiveKw", "transformerApparentKva", "同一台变压器同时段有功功率 ÷ 视在功率", 1);
+function transformerAnnualLoss(r: NumberReader, suffix: "Old" | "New", loadField: string) {
+  const count = r("transformerRetrofitCount");
+  if (count === 0) return 0;
+  const load = pct(r(loadField));
+  return (r(`transformer${suffix}IdleW`) + r(`transformer${suffix}LoadW`) * load ** 2) * r("transformerHours") * count / 1000;
 }
+for (const [id, label, suffix, loadField] of [
+  ["transformerLossBefore", "原变压器年损耗电量", "Old", "transformerLoadUsedPct"],
+  ["transformerLossAfter", "新变压器年损耗电量", "New", "transformerLoadUsedPct"],
+  ["transformerRefLossBeforeKwh", "原变压器初算年损耗电量", "Old", "transformerRefLoadPct"],
+  ["transformerRefLossAfterKwh", "新变压器初算年损耗电量", "New", "transformerRefLoadPct"],
+] as const) {
+  rule(id, label, "kWh", "（单台空载损耗＋单台额定负载损耗×该台负载率²）×单台年带电时间×同型号同工况更换台数÷1,000", r => transformerAnnualLoss(r, suffix, loadField));
+}
+rule("transformerRefSavingKwh", "变压器按底稿参考负载率初算的年节电量", "kWh", "原初算年损耗量－新初算年损耗量",
+  r => r("transformerRefLossBeforeKwh") - r("transformerRefLossAfterKwh"));
+rule("transformerAuditTotalSavingKwh", "按审计参数折算的改造年节电量", "kWh", "审计报告载明单台年节电量 × 同型号同工况更换台数", r => {
+  const count = r("transformerRetrofitCount");
+  return count === 0 ? 0 : r("transformerAuditSavingKwh") * count;
+});
+rule("transformerAuditSavingDeltaKwh", "能源审计报告与本次初算的节电量差额", "kWh", "按审计参数折算的改造年节电量－本次初算年节电量",
+  r => r("transformerAuditTotalSavingKwh") - r("transformerRefSavingKwh"));
+for (const [id, source] of [["transformerRouteLossBeforeKwh", "transformerRefLossBeforeKwh"],
+  ["transformerRouteLossAfterKwh", "transformerRefLossAfterKwh"], ["transformerRouteSavingKwh", "transformerRefSavingKwh"]] as const) {
+  const { label, unit, expression } = rules.get(source)!;
+  rule(id, label, unit, expression, r => r(source), value => value.toFixed(0));
+}
+for (const [id, label, suffix, includeLoad, expression] of [
+  ["transformerRefIdleSavingKwh", "空载损耗下降贡献", "Idle", false, "（原空载损耗 − 新空载损耗）× 年带电时间 × 更换数量 ÷ 1,000"],
+  ["transformerRefLoadSavingKwh", "负载损耗下降贡献", "Load", true, "（原额定负载损耗 − 新额定负载损耗）× 参考负载率² × 年带电时间 × 更换数量 ÷ 1,000"],
+] as const) {
+  rule(id, label, "kWh", expression, r => {
+    const count = r("transformerRetrofitCount");
+    if (count === 0) return 0;
+    const adjustment = includeLoad ? pct(r("transformerRefLoadPct")) ** 2 : 1;
+    return (r(`transformerOld${suffix}W`) - r(`transformerNew${suffix}W`)) * adjustment * r("transformerHours") * count / 1000;
+  }, value => value.toFixed(0));
+}
+rule("transformerAuditSavingCost", "按审计节电量初估的年节约电费", "元", "审计报告载明节电量 × 本节综合到户电价",
+  r => r("transformerAuditTotalSavingKwh") * r("transformerAuditElectricityPrice"), value => value.toFixed(0));
+rule("transformerAuditSavingCostDisplayWan", "按审计节电量初估的年节约电费", "万元", "审计口径年节约电费（元）÷ 10,000",
+  r => r("transformerAuditSavingCost") / 10_000, value => value.toFixed(2));
+rule("transformerAuditSavingCoal", "按审计节电量初估的年节约标准煤", "tce", "审计报告载明节电量 × 电力折标煤系数 ÷ 1,000",
+  r => coalElectricity(r, "transformerAuditTotalSavingKwh"), value => value.toFixed(2));
+rule("transformerAuditSavingCarbon", "按审计节电量初估的年减排二氧化碳", "tCO₂", "审计报告载明节电量 × 电网排放因子 ÷ 1,000",
+  r => converted(r, "transformerAuditTotalSavingKwh", "electricityCarbonFactor"), value => value.toFixed(2));
 rule("transformerSavingKwh", "变压器年节电量", "kWh", "原损耗电量 − 新损耗电量", r => r("transformerLossBefore") - r("transformerLossAfter"));
 scaled("transformerLossBeforeWan", "原变压器年损耗电量", "万kWh", "transformerLossBefore", .0001, "原年损耗电量（kWh）÷ 10,000");
 scaled("transformerLossAfterWan", "新变压器年损耗电量", "万kWh", "transformerLossAfter", .0001, "新年损耗电量（kWh）÷ 10,000");
 scaled("transformerSavingWan", "变压器年节电量", "万kWh", "transformerSavingKwh", .0001, "变压器年节电量（kWh）÷ 10,000");
 rule("transformerSavingCoal", "变压器年节约标煤量", "tce", "年节电量 × 电力折标煤系数 ÷ 1,000", r => coalElectricity(r, "transformerSavingKwh"));
 rule("transformerSavingCarbon", "变压器年减碳量", "tCO₂", "年节电量 × 电网排放因子 ÷ 1,000", r => converted(r, "transformerSavingKwh", "electricityCarbonFactor"));
-rule("transformerBasisSavingKwh", "纳入基准范围的变压器年节电量", "kWh", "原变压器损耗计入购电基准时纳入技改节电量", (r, _, text) => {
-  const savings = r("transformerSavingKwh");
-  if (savings === 0) return 0;
+rule("transformerBasisSavingKwh", "纳入基准范围的变压器年节电量", "kWh", "原损耗计入基准购电量时，取核定负载下的改造前后年损耗差。计量边界明确排除时计为 0。", (r, supplied, text, _hasInput, _confirmed, estimating) => {
+  if (supplied("transformerRetrofitCount") === 0) return 0;
   const included = text("transformerInBaseline");
-  return included === "否" ? 0 : included === "是" ? savings : NaN;
+  if (included === "否") return 0;
+  if (included === "待核") return estimating && supplied("transformerRetrofitCount") > 0 ? 0 : pendingTransformerBoundary;
+  const savings = transformerAnnualLoss(r, "Old", "transformerVerifiedLoadPct") - transformerAnnualLoss(r, "New", "transformerVerifiedLoadPct");
+  if (included && included !== "是") return invalidTransformerBoundary;
+  return included === "是" ? savings : NaN;
 });
 scaled("transformerBasisSavingWan", "变压器年减少购电量", "万kWh", "transformerBasisSavingKwh", .0001, "纳入基准范围的变压器年节电量（kWh）÷ 10,000");
 rule("transformerBasisSavingCoal", "基准范围内的变压器节约标煤量", "tce", "纳入基准范围的节电量 × 电力折标煤系数 ÷ 1,000", r => coalElectricity(r, "transformerBasisSavingKwh"));
@@ -464,12 +796,39 @@ rule("annualElectricitySaving", "年外购电量减少量", "kWh", "照明节电
   return atMost(total, r("baselineElectricity"));
 });
 scaled("annualElectricitySavingWan", "年外购电量减少量", "万kWh", "annualElectricitySaving", .0001, "年外购电量减少量（kWh）÷ 10,000");
+rule("lightingSolarSavingKwh", "照明与光伏减少外购电量小计", "kWh", "照明年节电量＋光伏年自用电量",
+  r => r("lightingSavingKwh") + r("solarSelfUseKwh"));
+rule("lightingSolarSavingCarbon", "照明与光伏电力减排小计", "tCO₂", "照明减排量＋光伏替代外购电减排量",
+  r => r("lightingSavingCarbon") + r("solarSavingCarbon"));
 savingsRatio("annualElectricitySavingsPct", "外购电量下降率", "annualElectricitySaving", "baselineElectricity", "外购电量减少量 ÷ 基准年用电量 × 100%");
 rule("annualWaterSaving", "年节水量", "m³", "雨水回收年节水量＋其他措施节水量，校验不超过用水基准", (r, _, __, hasInput) =>
   atMost(r("rainSavedWater") + inputOrDefault(r, hasInput, "otherSavingsWaterM3"), r("baselineWater")));
 rule("annualHeatSaving", "年节热量", "GJ", "气候补偿年节热量＋其他措施节热量，校验不超过用热基准", (r, _, __, hasInput) =>
   atMost(r("heatingSavedGj") + inputOrDefault(r, hasInput, "otherSavingsHeatGj"), r("baselineHeat")));
 savingsRatio("waterSavingsPct", "节水率", "annualWaterSaving", "baselineWater", "年节水量 ÷ 基准年用水量 × 100%");
+rule("proposalWaterTargetPct", "节水率目标", "%", "节水率＝目标节水率", { field: "waterTargetPct", label: "目标节水率" });
+rule("proposalTargetWaterSaving", "设计目标对应的年节水量", "m³", "基准年用水量×设计节水率", r => {
+  const rate = pct(r("proposalWaterTargetPct"));
+  return rate === 0 ? 0 : r("baselineWater") * rate;
+});
+amount("rainDesignSavingCost", "按设计节水率预计的雨水回收年节约水费", "元", "proposalTargetWaterSaving", "basisWaterPrice",
+  "基准年用水量 × 设计节水率 × 测算水价");
+rule("rainDesignPayback", "雨水回收设计回收期", "年", "雨水回收投资 ÷（基准年用水量 × 设计节水率 × 测算水价）", r => {
+  const investment = r("waterInvestmentUsed");
+  const saving = r("rainDesignSavingCost");
+  return Number.isFinite(investment) && saving === 0 ? notApplicable : fraction(investment, saving);
+});
+rule("proposalTargetAnnualWaterSaving", "表3-4年节水合计", "m³", "雨水回收设计节水量＋其他措施节水量，校验不超过基准年用水量",
+  (r, _, __, hasInput) => atMost(r("proposalTargetWaterSaving") + inputOrDefault(r, hasInput, "otherSavingsWaterM3"), r("baselineWater")));
+rule("proposalTotalRetrofitWater", "各项措施改造后预计年用水量", "m³", "基准年用水量 − 表3-4设计年节水合计",
+  r => r("baselineWater") - r("proposalTargetAnnualWaterSaving"));
+savingsRatio("proposalTotalWaterSavingsPct", "各项措施预计节水率", "proposalTargetAnnualWaterSaving", "baselineWater", "表3-4设计年节水合计 ÷ 基准年用水量 × 100%");
+rule("proposalTotalRetrofitWaterPerPerson", "各项措施改造后预计人均用水量", "m³/人", "改造后预计年用水量 ÷ 同期日平均用能人数",
+  (r, _, __, hasInput) => fraction(r("proposalTotalRetrofitWater"), r(hasInput("retrofitOccupants") ? "retrofitOccupants" : "occupants")));
+rule("proposalRetrofitWater", "按目标节水率预测的年用水量", "m³", "基准年用水量 ×（1 − 目标节水率 ÷ 100）",
+  r => r("baselineWater") * (1 - pct(r("proposalWaterTargetPct"))));
+rule("proposalRetrofitWaterPerPerson", "按目标节水率预测的人均用水量", "m³/人", "按目标节水率预测的年用水量 ÷ 同期日平均用能人数；缺少改造后人数时取基准年人数",
+  (r, _, __, hasInput) => fraction(r("proposalRetrofitWater"), hasInput("retrofitOccupants") ? r("retrofitOccupants") : r("occupants")));
 savingsRatio("heatSavingsPct", "节热率", "annualHeatSaving", "baselineHeat", "年节热量 ÷ 基准年供热量 × 100%");
 function otherMeasuresExcluded(text: (field: string) => string, hasInput: InputPresence) {
   const field = hasInput("otherMeasuresSelected") ? "otherMeasuresSelected" : "otherMeasures";
@@ -478,6 +837,12 @@ function otherMeasuresExcluded(text: (field: string) => string, hasInput: InputP
 
 rule("otherSavingsElectricityWan", "其他措施年减少购电量", "万kWh", "其他措施年节电量（kWh）÷ 10,000，明确未选用时不适用", (r, _, text, hasInput) =>
   !hasInput("otherSavingsElectricityKwh") && otherMeasuresExcluded(text, hasInput) ? notApplicable : r("otherSavingsElectricityKwh") / 10000);
+for (const [field, label, unit] of [
+  ["otherSavingsHeatGj", "其他措施年节热量", "GJ"], ["otherSavingsWaterM3", "其他措施年节水量", "m³"],
+] as const) {
+  rule(`${field}Used`, label, unit, "取已核定的其他措施效益，明确未选用时不适用", (r, _, text, hasInput) =>
+    !hasInput(field) && otherMeasuresExcluded(text, hasInput) ? notApplicable : r(field));
+}
 function convertedOptional(read: NumberReader, hasInput: InputPresence, field: string, factor: string) {
   return hasInput(field) ? converted(read, field, factor) : 0;
 }
@@ -522,7 +887,36 @@ rule("retrofitEnergyIntensity", "改造后单位面积能耗", "kgce/㎡", "改�
   1000 * fraction(r("actualOrProjectedRetrofitCoal"), hasInput("retrofitBuildingArea") ? r("retrofitBuildingArea") : r("buildingArea")));
 rule("retrofitCarbonIntensity", "改造后单位面积碳排放", "kgCO₂/㎡", "改造后碳排放 × 1,000 ÷ 同期建筑面积", (r, _, __, hasInput) =>
   1000 * fraction(r("retrofitCarbon"), hasInput("retrofitBuildingArea") ? r("retrofitBuildingArea") : r("buildingArea")));
+const proposalHeatBaselineRules = [
+  ["proposalHeatingSavedGj", "heatingSavedGj"], ["proposalHeatingSavingCoal", "heatingSavingCoal"],
+  ["proposalHeatingSavingCarbon", "heatingSavingCarbon"],
+  ["proposalAnnualHeatSaving", "annualHeatSaving"], ["proposalRetrofitHeat", "retrofitHeat"],
+  ["proposalHeatSavingsPct", "heatSavingsPct"], ["proposalAnnualCoalSaving", "annualCoalSaving"],
+  ["proposalAnnualCarbonSaving", "annualCarbonSaving"], ["proposalEnergySavingsPct", "energySavingsPct"],
+  ["proposalCarbonSavingsPct", "carbonSavingsPct"],
+  ["proposalRetrofitCoal", "actualOrProjectedRetrofitCoal"], ["proposalRetrofitCarbon", "retrofitCarbon"],
+  ["proposalRetrofitEnergyIntensity", "retrofitEnergyIntensity"], ["proposalRetrofitCarbonIntensity", "retrofitCarbonIntensity"],
+  ["proposalRetrofitEnergyIntensitySavingsPct", "retrofitEnergyIntensitySavingsPct"], ["proposalCarbonIntensitySavingsPct", "carbonIntensitySavingsPct"],
+] as const;
+for (const [id, verified, estimated] of [
+  ["tableHeatingSavingCoal", "proposalHeatingSavingCoal", "heatingSavingCoal"],
+  ["tableHeatingSavingCarbon", "proposalHeatingSavingCarbon", "heatingSavingCarbon"],
+] as const) {
+  const { label, unit } = rules.get(estimated)!;
+  rule(id, label, unit, "按同计量边界实测基线测算。基线待核时列示第3.5.4节初算，纳入合计前核定实测基线。", r => {
+    const result = r(verified);
+    if (Number.isFinite(result)) return result;
+    const forecast = r(estimated);
+    if (!Number.isFinite(forecast)) return NaN;
+    return { displayValue: `初算 ${forecast.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}` };
+  });
+}
 ratio("baselineWaterPerPerson", "基准年人均用水量", "m³/人", "baselineWater", "occupants", "同范围基准年总用水量 ÷ 基准年日平均用能人数");
+rule("proposalWaterPerPersonSavingsPct", "人均用水量预测降幅", "%", "（基准年人均用水量 − 改造后预测人均用水量）÷ 基准年人均用水量 × 100%",
+  r => {
+    const baseline = r("baselineWaterPerPerson");
+    return changeRate(baseline - r("proposalRetrofitWaterPerPerson"), baseline);
+  }, value => value.toLocaleString("zh-CN", { maximumFractionDigits: 2, useGrouping: false }));
 rule("retrofitWaterPerPerson", "改造后人均用水量", "m³/人", "改造后总用水量 ÷ 同期日平均用能人数", (r, _, __, hasInput) =>
   fraction(r("retrofitWater"), hasInput("retrofitOccupants") ? r("retrofitOccupants") : r("occupants")));
 for (const [id, label, baseline, retrofit] of [
@@ -530,6 +924,15 @@ for (const [id, label, baseline, retrofit] of [
   ["carbonIntensitySavingsPct", "单位建筑面积碳排放下降率", "carbonIntensity", "retrofitCarbonIntensity"],
   ["waterPerPersonSavingsPct", "人均用水量下降率", "baselineWaterPerPerson", "retrofitWaterPerPerson"],
 ] as const) rule(id, label, "%", "（基准年强度 − 改造后同口径强度）÷ 基准年强度 × 100%", r => changeRate(r(baseline) - r(retrofit), r(baseline)));
+for (const [id, source] of proposalHeatBaselineRules) {
+  const field = rules.get(source)!;
+  rule(id, field.label, field.unit, `${field.expression}。供热基线按费用折算时列示初算值，实测热量核定后重算。`, (r, _, text, hasInput, _confirmed, estimating) => {
+    const value = r(source);
+    const fromCost = hasInput("heatQuantityBasis") && /(?:费用|热费|账单).*折算/u.test(text("heatQuantityBasis"));
+    if (fromCost && !hasInput("measuredBaselineHeatGj") && !estimating) return r("measuredBaselineHeatGj");
+    return value;
+  });
+}
 for (const [metric, label, unit, projectBaseline, projection, multiplier] of [
   ["EnergyIntensity", "单位建筑面积能耗", "kgce/㎡", "energyIntensity", "retrofitEnergyIntensity", .95],
   ["CarbonIntensity", "单位建筑面积碳排放", "kgCO₂/㎡", "carbonIntensity", "retrofitCarbonIntensity", .915],
@@ -553,15 +956,18 @@ for (const [metric, label, unit, projectBaseline, projection, multiplier] of [
   });
 }
 
-for (const id of [...investmentRows, "other"]) {
-  if (id === "lighting") continue;
+for (const id of investmentRows) {
+  if (id === "lighting" || id === "solar" || budgetInvestmentInputs.has(`${id}Investment`)) continue;
   const input = `${id}Investment`;
   const label = officeFields.get(input)!.label;
   scaled(`${input}Used`, label, "元", input, 1, "取相应技术措施已填写的投资金额");
 }
+rule("otherInvestmentUsed", "其他改造投资", "元", "取选用措施的核定投资，明确未选用且无分项投资时为零", (r, _, text, hasInput) =>
+  !hasInput("otherInvestment") && otherMeasuresExcluded(text, hasInput) ? 0 : r("otherInvestment"));
 const investmentField = (id: string) => `${id}InvestmentUsed`;
 rule("investmentSubtotal", "分项投资合计", "元", "Σ 已纳入方案的分项投资，或投资运营测算中的建安与设备投资合计", (r, s, _, hasInput) => {
   const subtotal = sum(investmentRows.map(id => r(investmentField(id)))) + inputOrDefault(r, hasInput, "otherInvestment");
+  if (hasPendingBudgetInvestment(r, hasInput)) return NaN;
   return optional(subtotal, s("_financeEngineeringInvestment"));
 });
 rule("contingencyCost", "基本预备费", "元", "（分项投资合计＋工程建设其他费）× 基本预备费率", (r, s) => (r("investmentSubtotal") + optional(s("_financeOtherConstruction"))) * pct(r("contingencyPct")));
@@ -575,6 +981,8 @@ rule("proposalInvestmentSubtotal", "前期方案分项投资合计", "元", "Σ 
 });
 rule("proposalContingencyCost", "前期方案基本预备费", "元", "分项投资合计 × 基本预备费率", r => r("proposalInvestmentSubtotal") * pct(r("contingencyPct")));
 rule("proposalTotalInvestment", "前期方案总投资", "元", "分项投资合计＋基本预备费", r => r("proposalInvestmentSubtotal") + r("proposalContingencyCost"));
+rule("proposalTotalInvestmentPct", "总投资占比", "%", "已核定总投资占总投资的比例",
+  r => r("proposalTotalInvestment") > 0 ? 100 : NaN, value => value.toFixed(2));
 rule("technologyCount", "实施技术措施数量", "项", "已填报且投资为正的分项数量", (r, _, __, hasInput) => {
   const investments = investmentRows.map(id => r(investmentField(id)));
   const other = inputOrDefault(r, hasInput, "otherInvestment");
@@ -584,18 +992,24 @@ for (const id of [...investmentRows, "other"]) partShare(`${id}InvestmentPct`, `
 ratio("contingencyInvestmentPct", "基本预备费占比", "%", "proposalContingencyCost", "proposalTotalInvestment", "基本预备费 ÷ 前期方案总投资 × 100%", 100);
 
 amount("annualElectricitySavingCost", "年节约电费", "元", "annualElectricitySaving", "basisElectricityPrice", "减少外购电量 × 测算电价");
-amount("annualWaterSavingCost", "年节约水费", "元", "annualWaterSaving", "basisWaterPrice", "年节水量 × 测算水价");
+amount("annualWaterSavingCost", "预计年节约水费", "元", "proposalTargetAnnualWaterSaving", "basisWaterPrice",
+  "表3-4年节水合计（基准年用水量 × 设计节水率 ＋ 其他措施节水量）× 测算水价");
+amount("annualRealizableWaterSavingCost", "可兑现年节约水费", "元", "annualWaterSaving", "basisWaterPrice", "按回用量和替代需求核定的雨水节水量加其他措施节水量，再乘以测算水价");
 rule("otherHeatingSavingCost", "其他措施年节约热费", "元", "按合同实际可兑现的收益；按热量计价时用节热量 × 热量单价", (r, _, t, hasInput) => {
   if (!hasInput("otherSavingsHeatGj") && !hasInput("otherHeatRealizableSavingWan")) return 0;
   return heatSavingCost(r, hasInput, t, "otherSavingsHeatGj", "otherHeatRealizableSavingWan");
 });
-rule("annualHeatSavingCost", "年节约热费", "元", "汇总各项措施按合同可兑现的热费节约，按量估计时校核节热量", (r, _, __, hasInput) => {
+rule("annualHeatSavingCost", "年节约热费", "元", "汇总各项措施按合同可兑现的热费节约；按量计价时以同口径节热量为依据", (r, _, __, hasInput) => {
   const heating = r("heatingSavingCost"), other = r("otherHeatingSavingCost");
   const total = heating + other;
   if (!Number.isFinite(total)) return NaN;
   const usesVolume = (heating !== 0 && !hasInput("heatRealizableSavingWan")) || (other !== 0 && !hasInput("otherHeatRealizableSavingWan"));
-  return !usesVolume || Number.isFinite(r("annualHeatSaving")) ? total : NaN;
+  return !usesVolume || Number.isFinite(r("proposalAnnualHeatSaving")) ? total : NaN;
 });
+rule("annualIncrementalOpexUsed", "改造新增年运维费用", "元/年", "取核定的新增年运维费用总额。确认无新增费用时填 0。",
+  { field: "annualIncrementalOpexWan", label: "改造新增年运维费用总额" });
+rule("annualRealizableNetSaving", "核定年净节约费用", "元/年", "可兑现年节约电费＋可兑现年节约水费＋可兑现年节约热费－改造新增年运维费用",
+  r => r("annualElectricitySavingCost") + r("annualRealizableWaterSavingCost") + r("annualHeatSavingCost") - r("annualIncrementalOpexUsed"));
 const paybackMeasures = [["lighting", "lightingSavingCost"], ["solar", "solarRealizedValue"], ["water", "rainWaterValue"], ["heating", "heatingSavingCost"], ["transformer", "transformerSavingCost"], ["other", "otherMeasureSavingCost"]] as const;
 rule("otherMeasureSavingCost", "其他技术措施年节约费用", "元", "其他措施去重后节电、节热和节水的可实现费用节约", (r, _, __, hasInput) => {
   const electric = inputOrDefault(r, hasInput, "otherSavingsElectricityKwh");
@@ -609,29 +1023,36 @@ rule("annualProjectSaving", "年节约费用", "元/年", "优先采用核定年
     : sum(paybackMeasures.map(([id]) => inputOrDefault(r, hasInput, `${id}IncrementalOpexWan`)));
   return r("annualElectricitySavingCost") + r("annualWaterSavingCost") + r("annualHeatSavingCost") - incremental;
 });
-rule("staticPayback", "静态投资回收期", "年", "累计净现金流首次回收时按当年净现金流量折算；尚无现金流量时按总投资 ÷ 年节约费用估算", (r, s, text) => {
-  if (text("annualCashFlows") || text("_financeProjectCashFlows")) return cashPayback(...projectCashFlows(r, s, text));
+rule("staticPayback", "静态投资回收期", "年", "累计净现金流首次回收时按当年净现金流量折算；尚无现金流量时按总投资 ÷ 年节约费用估算", (r, s, text, hasInput) => {
+  if (text("annualCashFlows") || text("_financeProjectCashFlows")) return cashPayback(...projectCashFlows(r, s, text, hasInput));
   const investment = r("totalInvestment"), netSavings = r("annualProjectSaving");
   return Number.isFinite(investment) && Number.isFinite(netSavings) && netSavings <= 0 ? notApplicable : fraction(investment, netSavings);
 });
 for (const [id, savings] of paybackMeasures) {
   rule(`${id}Payback`, `${officeFields.get(`${id}Investment`)?.label}回收期`, "年", "分项投资 ÷ 可兑现的年净节约费用（扣除新增运维成本）", (r, _, __, hasInput) => {
     const netKey = `${id}NetSavingWan`;
-    const net = hasInput(netKey) ? r(netKey) : r(savings) - inputOrDefault(r, hasInput, `${id}IncrementalOpexWan`);
     const investment = r(investmentField(id));
+    const verifiedNet = hasInput(netKey);
+    const gross = verifiedNet ? 0 : r(savings);
+    const operatingCost = `${id}IncrementalOpexWan`;
+    const net = verifiedNet ? r(netKey) : gross - ((id === "water" || id === "heating") && gross > 0
+      ? r(operatingCost) : inputOrDefault(r, hasInput, operatingCost));
     return Number.isFinite(investment) && Number.isFinite(net) && net <= 0 ? notApplicable : fraction(investment, net);
   });
 }
 
-function projectCashFlows(r: NumberReader, s: NumberReader, text: (field: string) => string): [number, number[]] {
+function projectCashFlows(r: NumberReader, s: NumberReader, text: (field: string) => string, hasInput: InputPresence): [number, number[]] {
   const projected = text("_financeProjectCashFlows");
   const manual = text("annualCashFlows");
-  if (projected && !manual) return [s("_financeInitialProject"), parseCashFlowSeries(projected)];
+  if (hasPendingBudgetInvestment(r, hasInput)) return [NaN, []];
+  if (projected && (!manual || text("_financeLinkedCashFlows") === "是")) {
+    return [s("_financeInitialProject"), parseCashFlowSeries(projected)];
+  }
   return [r("totalInvestment"), parseCashFlowSeries(manual)];
 }
-rule("netPresentValue", "净现值（NPV）", "元", "Σ 各年净现金流量现值 − 初始投资", (r, s, text) => netPresentValue(...projectCashFlows(r, s, text), r("discountPct") / 100));
-rule("discountedPayback", "动态投资回收期", "年", "累计现金流量现值首次回收时，按上一年尚未收回金额 / 当年净现金流量现值折算", (r, s, text) => cashPayback(...projectCashFlows(r, s, text), r("discountPct") / 100));
-rule("internalRateOfReturn", "内部收益率（IRR）", "%", "使净现值为零的折现率（要求现金流仅发生一次正负转换）", (r, s, text) => internalRate(...projectCashFlows(r, s, text)));
+rule("netPresentValue", "净现值（NPV）", "元", "Σ 各年净现金流量现值 − 初始投资", (r, s, text, hasInput) => netPresentValue(...projectCashFlows(r, s, text, hasInput), r("discountPct") / 100));
+rule("discountedPayback", "动态投资回收期", "年", "累计现金流量现值首次回收时，按上一年尚未收回金额 / 当年净现金流量现值折算", (r, s, text, hasInput) => cashPayback(...projectCashFlows(r, s, text, hasInput), r("discountPct") / 100));
+rule("internalRateOfReturn", "内部收益率（IRR）", "%", "使净现值为零的折现率（要求现金流仅发生一次正负转换）", (r, s, text, hasInput) => internalRate(...projectCashFlows(r, s, text, hasInput)));
 
 const displayInputs = new Map<string, [field: string, scale: number][]>([
   ["baselineYear", [["baselineYearUsed", 1]]],
@@ -658,14 +1079,18 @@ for (const table of [9, 10]) {
   }
 }
 
-const wholeCount = /^(?:(?:building|electricMeter|waterMeter|heatMeter|ac|acSmall|acLarge|exchanger|lightingGroup|lighting|lightingLegacy|solarPanel|solarInverter|monitorGateway|transformer|transformerRetrofit|lamp[1-5])Count|meter\d+(?:Target|Installed)|rainBuildings|rainUnitsPerBuilding|serviceStaff)$/u;
-const annualHours = /^(?:lightingHours|lamp[1-5]Hours|solarEquivalentHours|transformerHours)$/u;
+const wholeCount = /^(?:(?:building|electricMeter|waterMeter|heatMeter|ac|acSmall|acLarge|exchanger|lightingGroup|lighting|lightingLegacy|solarPanel|solarInverter|monitorGateway|monitorSoftware|monitorServer|transformer|transformerRetrofit|lamp[1-5])Count|monitorNew(?:Electric|Water)Meters|meter\d+(?:Target|Installed)|rainBuildings|rainUnitsPerBuilding|heat(?:(?:Control|Valve|Ultrasonic)Count|OutdoorSensors|IndoorSensors|IoTemperature|PressurePoints|AdjustedBuildings)|serviceStaff)$/u;
+const annualHours = /^(?:lightingHours|lamp[1-5]Hours|solarEquivalentHours|transformerHours|benchmarkAnnualUseHours)$/u;
 const calendarYear = /^(?:baselineYear|targetYear|historyYear[1-3])$/u;
 const signedAmount = /^(?:discountPct|serviceAdjustmentPct|annualNetSaving|otherSavings(?:ElectricityKwh|HeatGj|WaterM3)|(?:lighting|solar|water|heating|transformer|other)NetSavingWan|(?:heat|otherHeat)RealizableSavingWan)$/u;
-const boundedPercent = /^(?:serviceRiskPct|companySharePct|solarSelfUsePct|waterTargetPct|heatingTargetPct|transformerLoadPct|contingencyPct)$/u;
+const boundedPercent = /^(?:serviceRiskPct|companySharePct|solar(?:SelfUse|DaytimeLoad|TargetDaytimeCoverage)Pct|waterTargetPct|heatingTargetPct|transformer(?:Ref)?LoadPct|contingencyPct)$/u;
 
-export function calculateOfficeFields(values: Record<string, string>): EnergyCalculations {
+const proposalEstimateFields = ["annualElectricitySavingWan", "annualElectricitySavingsPct", "retrofitElectricityWan",
+  ...proposalHeatBaselineRules.map(([id]) => id)];
+
+export function calculateOfficeFields(values: Record<string, string>, dependencies?: Map<string, Set<string>>, defaultedInputs?: ReadonlySet<string>): EnergyCalculations {
   const calculated = new Map<string, EnergyCalculation>();
+  const estimates = new Map<string, EnergyCalculation>();
   const getText = (field: string) => (Object.hasOwn(values, field) ? values[field] : "")?.trim() ?? "";
   const parse = (field: string) => parseOfficeNumber(getText(field), officeFields.get(field)?.unit);
   const findAlias = (field: string) => displayInputs.get(field)?.find(([displayId]) => getText(displayId));
@@ -681,16 +1106,27 @@ export function calculateOfficeFields(values: Record<string, string>): EnergyCal
     if (annualHours.test(field)) return validAnnualHours(value);
     return value;
   };
-  function compute(id: string): EnergyCalculation {
-    const existing = calculated.get(id);
+  function compute(id: string, estimating = false): EnergyCalculation {
+    const cache = estimating ? estimates : calculated;
+    const existing = cache.get(id);
     if (existing) return existing;
-    const { label, unit, expression, run, display } = rules.get(id)!;
+    const { label, unit, expression, run, display, directInput } = rules.get(id)!;
     const missing = new Set<string>();
+    const issues = new Map<string, EnergyCalculationIssue>();
+    const used = dependencies && !estimating ? new Set<string>() : undefined;
+    if (used) dependencies!.set(id, used);
+    const track = (field: string) => {
+      if (!used) return;
+      const alias = getText(field) ? undefined : findAlias(field);
+      used.add(alias?.[0] ?? field);
+    };
     const read: NumberReader = field => {
+      track(field);
       if (isOfficeCalculatedField(field)) {
-        const result = compute(field);
+        const result = compute(field, estimating);
         if (result.value != null) return result.value;
         for (const key of result.missing) missing.add(key);
+        for (const issue of result.issues ?? []) issues.set(issue.message, issue);
         return NaN;
       }
       const stated = supplied(field);
@@ -699,17 +1135,46 @@ export function calculateOfficeFields(values: Record<string, string>): EnergyCal
       return NaN;
     };
     const text = (field: string) => {
+      track(field);
       const value = getText(field);
       if (!value) missing.add(field);
       return value;
     };
-    const raw = run(read, supplied, text, hasInput);
+    const inputPresent = (field: string) => { track(field); return hasInput(field); };
+    const raw = run(read, field => { track(field); return supplied(field); }, text, inputPresent,
+      field => inputPresent(field) && !defaultedInputs?.has(field), estimating);
     const value = typeof raw === "number" && Number.isFinite(raw) ? raw : null;
-    const displayValue = typeof raw === "object" ? raw.displayValue : value !== null ? display?.(value) : undefined;
-    const result = { label, unit, expression, value, missing: value === null && !displayValue ? [...missing] : [], ...(displayValue && { displayValue }) };
-    calculated.set(id, result);
+    if (typeof raw === "object" && "issue" in raw) issues.set(raw.issue.message, raw.issue);
+    const displayValue = typeof raw === "object" && "displayValue" in raw ? raw.displayValue : value !== null ? display?.(value) : undefined;
+    const pending = value === null && !displayValue;
+    const result = { label, unit, expression, value, missing: pending ? [...missing] : [],
+      ...(displayValue && { displayValue }), ...(pending && issues.size ? { issues: [...issues.values()] } : {}),
+      ...(directInput && { directInput }) };
+    cache.set(id, result);
     return result;
   }
   for (const id of rules.keys()) compute(id);
+  // Keep accounting and cash-flow formulas on the verified graph. Only report fields
+  // expose a separate estimate, using the same equations with explicit design assumptions.
+  for (const id of proposalEstimateFields) {
+    const result = calculated.get(id)!;
+    if (result.value !== null || result.displayValue) continue;
+    const issues = result.issues ?? [];
+    if (issues.some(issue => issue !== pendingTransformerBoundary.issue && issue !== pendingTransformerLoad.issue) ||
+      result.missing.some(field => field !== "measuredBaselineHeatGj")) continue;
+    const basis: string[] = [];
+    if (issues.includes(pendingTransformerBoundary.issue)) basis.push("变压器计量边界待核，初算暂不计入变压器节电量。");
+    if (issues.includes(pendingTransformerLoad.issue)) basis.push("原变压器损耗已计入购电基准，初算采用项目默认负载，实测负载核定后重算。");
+    if (result.missing.includes("measuredBaselineHeatGj") && !hasInput("measuredBaselineHeatGj")) {
+      basis.push("供热基线暂取费用折算热量，实测热量核定后重算。");
+    }
+    if (!basis.length) continue;
+    const estimate = compute(id, true).value;
+    if (estimate === null) continue;
+    result.estimate = estimate;
+    result.estimateBasis = basis.join("");
+    const formatted = estimate.toLocaleString("zh-CN", { maximumFractionDigits: result.unit === "%" ? 2 : 4 });
+    result.displayValue = `【待核】初算 ${formatted}`;
+  }
   return Object.fromEntries(calculated);
 }

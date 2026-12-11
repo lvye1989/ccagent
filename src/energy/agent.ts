@@ -5,10 +5,18 @@ import path from "node:path";
 import { z } from "zod";
 import { createMessage } from "../services/api/streaming.js";
 import { analyzeImageFile } from "../services/vision/analyzeImage.js";
+import { annualBillUsageAliases, noMeteringPoint } from "./office-fields.js";
 import { officeSurveyBoilerplate, officeSurveyGuide } from "./office-survey-guide.js";
 import type { EnergyField, EnergyGraphic } from "./types.js";
 
 export type EnergyAsk = (system: string, payload: object, maxTokens?: number) => Promise<unknown>;
+
+export class EnergyModelOutputError extends Error {
+  constructor(readonly reason: "max_tokens" | "invalid_json") {
+    super(reason === "max_tokens" ? "模型输出达到长度上限，返回内容不完整。" : "模型没有返回可核验的结构化结果。");
+    this.name = "EnergyModelOutputError";
+  }
+}
 
 export function energyAsk(model: string, signal: AbortSignal, localRequestTimeoutMs?: number): EnergyAsk {
   return async (system, payload, maxTokens = 4000) => {
@@ -17,10 +25,12 @@ export function energyAsk(model: string, signal: AbortSignal, localRequestTimeou
       messages: [{ role: "user", content: JSON.stringify(payload) }],
       model, maxTokens, signal, localRequestTimeoutMs, querySource: "background", thinking: { type: "disabled" },
     });
-    if (["max_tokens", "error"].includes(result.stopReason)) throw new Error("模型未能完整返回，请缩小处理范围后重试。");
+    signal.throwIfAborted();
+    if (result.stopReason === "error") throw new Error("模型服务返回错误，请重试。");
+    if (result.stopReason === "max_tokens") throw new EnergyModelOutputError("max_tokens");
     const text = result.content.map(block => block.type === "text" ? block.text : "").join("").trim();
     try { return JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/gi, "")); }
-    catch { throw new Error("模型没有返回可核验的结构化结果。"); }
+    catch { throw new EnergyModelOutputError("invalid_json"); }
   };
 }
 
@@ -85,6 +95,7 @@ function names(field: EnergyField): string[] {
 
 export function normalizeEnergyValue(value: string, field: EnergyField, unit = ""): string | undefined {
   const raw = value.trim().replace(/^\s*【([^】]*)】\s*$/, "$1").trim();
+  if (/^(?:meter\d+(?:Target|Installed)|(?:electric|water|heat)MeterCount)$/u.test(field.id) && noMeteringPoint(raw)) return "—";
   if (!raw || /^(?:[-—–_\s【】/□✓☐×…]+|N+|X+|待[填定核确认补].*|未[提供知填].*|暂无|无数据|[（(]?请[填输].*|[元盏支台栋年人%㎡]+|kWh|m3|m³|万元)$/i.test(raw)) return;
   if (!field.unit) return raw.slice(0, 3000);
   if (field.id === "annualCashFlows" && /^[-+\d.,，；;\s]+$/.test(raw)) return raw;
@@ -93,7 +104,7 @@ export function normalizeEnergyValue(value: string, field: EnergyField, unit = "
   const match = /^([+-]?\d+(?:\.\d+)?)\s*(.*)$/.exec(sample);
   if (!match) return;
   let number = Number(match[1]);
-  const reported = (match[2] || unit).trim().normalize("NFKC").toLowerCase().replace(/\s+/g, "").replaceAll("千瓦时", "kwh").replaceAll("立方米", "m3").replaceAll("平方米", "m2").replaceAll("度", "kwh");
+  const reported = surveyUnitKey(match[2] || unit);
   const expected = field.unit.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
   if (/^(?:19|20)\d\d年$/.test(sample) && !["年", "年度"].includes(expected)) return;
   if (reported && reported !== expected) {
@@ -111,27 +122,64 @@ export function normalizeEnergyValue(value: string, field: EnergyField, unit = "
 export type EnergyFact = { field: string; value: string; reference?: string };
 export type StagedOfficeSurvey = { facts: EnergyFact[]; notes: string[] };
 
+function officeSurveyLabelKey(label: string): string {
+  return label.normalize("NFKC").replace(/\s/gu, "");
+}
+
+function surveyUnitKey(unit: string): string {
+  return officeSurveyLabelKey(unit).toLowerCase().replaceAll("千瓦时", "kwh").replaceAll("立方米", "m3").replaceAll("平方米", "m2").replaceAll("度", "kwh");
+}
+
+const annualBillUsage = /^history(?:ElectricityKwh|WaterM3)[1-3]$/u;
+
+function billingField(field: EnergyField, fields: Map<string, EnergyField>): EnergyField {
+  return fields.get(annualBillUsageAliases.get(field.id) ?? field.id) ?? field;
+}
+
 export function extractOfficeSurveyFacts(text: string, fields: EnergyField[]): { facts: EnergyFact[]; skipped: number } {
   const byId = new Map(fields.map(field => [field.id, field]));
+  const byLabel = new Map<string, EnergyField | null>();
+  for (const field of fields) {
+    if (field.classification === "calculated") continue;
+    const label = officeSurveyLabelKey(field.label);
+    byLabel.set(label, byLabel.has(label) ? null : field);
+  }
+  // Older three-column survey sheets identify equipment by its former label, without a field ID.
+  const canonicalLabels = new Set(byLabel.keys());
+  for (const field of fields) {
+    if (!field.id.startsWith("transformer") || field.classification === "calculated") continue;
+    for (const alias of field.aliases ?? []) {
+      const label = officeSurveyLabelKey(alias);
+      if (canonicalLabels.has(label) || !label.includes("变压器")) continue;
+      const existing = byLabel.get(label);
+      byLabel.set(label, existing === undefined || existing === field ? field : null);
+    }
+  }
   const facts: EnergyFact[] = [];
   let skipped = 0;
   for (const line of text.split(/\r?\n/)) {
     if (!line) continue;
     const columns = line.split("\t");
-    const [, input, unit, source, id] = columns;
-    const field = id && byId.get(id);
-    const value = field && input && normalizeEnergyValue(input, field, unit);
-    if (columns.length !== 5 || !id || !value) {
+    const [label = "", input, unit, source, id = ""] = columns;
+    const compact = columns.length === 3;
+    const sourceField = compact ? byLabel.get(officeSurveyLabelKey(label)) : columns.length === 5 ? byId.get(id) : undefined;
+    const field = sourceField && billingField(sourceField, byId);
+    const compatibleUnit = !compact || !unit?.trim() || field && (annualBillUsage.test(field.id)
+      ? normalizeEnergyValue("1", field, unit) !== undefined
+      : surveyUnitKey(unit) === surveyUnitKey(field.unit ?? ""));
+    const value = field && compatibleUnit && input && normalizeEnergyValue(input, field, unit || sourceField?.unit);
+    if (!field || !value) {
       skipped++;
       continue;
     }
     const reference = source?.slice(0, 240);
-    facts.push({ field: id, value, ...(reference ? { reference } : {}) });
+    facts.push({ field: field.id, value, ...(reference ? { reference } : {}) });
   }
   return { facts, skipped };
 }
 
 export function extractLabeledFacts(text: string, fields: EnergyField[]): EnergyFact[] {
+  const byId = new Map(fields.map(field => [field.id, field]));
   const byLabel = new Map<string, EnergyField | undefined>();
   for (const field of fields) for (const alias of names(field)) {
     const key = labelKey(alias);
@@ -144,10 +192,12 @@ export function extractLabeledFacts(text: string, fields: EnergyField[]): Energy
     const columns = trimmed.startsWith("|") ? trimmed.split("|").slice(1, -1).map(value => value.trim()) : trimmed.split("\t");
     const parts = columns.length > 1 ? columns : /^([^：:]{1,60})[：:]\s*(.+)$/.exec(trimmed)?.slice(1);
     if (!parts?.[0] || !parts[1]) continue;
-    const field = byLabel.get(labelKey(parts[0]));
-    if (!field) continue;
+    const source = byLabel.get(labelKey(parts[0]));
+    if (!source) continue;
+    const field = billingField(source, byId);
     const unitsInLabel = /[（(]([^()（）]+)[）)]$/.exec(parts[0].trim())?.[1];
-    const value = normalizeEnergyValue(parts[1], field, unitsInLabel);
+    const unit = annualBillUsage.test(field.id) ? parts[2]?.trim() || unitsInLabel || source.unit : unitsInLabel;
+    const value = normalizeEnergyValue(parts[1], field, unit);
     if (value) found.push({ field: field.id, value });
   }
   return found;
@@ -204,10 +254,11 @@ export async function extractModelSurvey(ask: EnergyAsk, text: string, fields: E
     const parsed = surveyFact.safeParse(raw);
     if (!parsed.success) return [];
     const item = parsed.data;
-    const field = byId.get(item.field);
+    const source = byId.get(item.field);
     const quote = compact(item.quote), valueText = compact(item.value);
-    if (!field || !valueText || !quote || !normalizedText.includes(quote) || !quote.includes(valueText)) return [];
-    const value = normalizeEnergyValue(item.value, field, item.unit);
+    if (!source || !valueText || !quote || !normalizedText.includes(quote) || !quote.includes(valueText)) return [];
+    const field = billingField(source, byId);
+    const value = normalizeEnergyValue(item.value, field, item.unit || source.unit);
     const key = `${field.id}\0${value}`;
     if (!value || factKeys.has(key)) return [];
     factKeys.add(key);

@@ -275,6 +275,9 @@
                 "$ref": "#/$defs/__schema7"
               }
             },
+            "setbackRadius": {
+              "$ref": "#/$defs/__schema7"
+            },
             "scope": {
               "type": "string"
             },
@@ -288,6 +291,7 @@
           "required": [
             "scene",
             "trialRadii",
+            "setbackRadius",
             "scope",
             "method",
             "refs"

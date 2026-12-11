@@ -1,4 +1,5 @@
-import { toCenterGate } from "./parking-gate-input.js";
+import { formatParkingRanges, parseParkingRanges, toCenterGate } from "./parking-gate-input.js";
+import { mountParkingLevelEditor } from "./parking-level-editor.js";
 
 const uses = [
   ["public", "公共停车场"], ["residential", "住宅配套"], ["commercial", "商业配套"], ["office", "办公"],
@@ -111,6 +112,19 @@ export function createParkingQuestionCard(request, { onPick, onInspect, onSubmit
   addGateButton.className = "secondary-button";
   road.append(gateList, addGateButton);
   const rows = [];
+  const rangeSettings = create("details");
+  rangeSettings.className = "parking-card-wide";
+  rangeSettings.open = Boolean(draft.entranceRanges?.length);
+  rangeSettings.append(create("summary", "允许开口边段（可选）"));
+  const ranges = labeledInput(rangeSettings, "每行填写边段两端、净宽（米）、方向", "entranceRanges", create("textarea"), {
+    rows: 2, spellcheck: false, maxLength: 6000, value: formatParkingRanges(draft.entranceRanges ?? []),
+    placeholder: "10,0 → 30,0  6 米  仅进",
+  });
+  const pickRange = create("button", "在图纸上点选边段两端");
+  pickRange.type = "button";
+  pickRange.className = "secondary-button";
+  rangeSettings.append(pickRange);
+  road.append(rangeSettings);
 
   function addGateRow(gate, { picked = false } = {}) {
     const meters = numeric("metersPerUnit");
@@ -167,10 +181,10 @@ export function createParkingQuestionCard(request, { onPick, onInspect, onSubmit
   }
 
   const demand = section("停车需求");
-  choice(demand, "场景", "scene", [["", "选择场景"], ["outdoor", "地面室外"], ["indoor", "地上室内"], ["underground", "单层地下"]], draft.scene, true);
+  choice(demand, "场景", "scene", [["", "选择场景"], ["outdoor", "地面室外"], ["indoor", "地上室内"], ["underground", "地下"]], draft.scene, true);
   choice(demand, "停车场用途", "use", [["", "选择用途"], ...uses], draft.use, true);
   const preference = choice(demand, "方案优先目标", "preference", [["", "综合比较"], ["capacity", "车位容量"],
-    ["greenery", "绿化面积"], ["circulation", "行车距离"], ["internal-curbs", "内部圆角完整"]], draft.preference);
+    ["greenery", "绿化面积"], ["circulation", "缩短进出路径"], ["internal-curbs", "内部圆角完整"]], draft.preference);
   choice(demand, "建设情况", "project", [["new", "新建"], ["retrofit", "改造"], ["existing", "既有场地"]], draft.project ?? "new", true);
   text(demand, "项目城市", "city", draft.city, "留空采用全国规则");
   number(demand, "目标车位数", "total", draft.total, { placeholder: "留空按容量排布" });
@@ -194,6 +208,12 @@ export function createParkingQuestionCard(request, { onPick, onInspect, onSubmit
   const unitHint = create("small");
   unitHint.className = "parking-card-wide";
   geometry.append(unitHint);
+  const levelSettings = create("details");
+  levelSettings.className = "parking-card-wide";
+  levelSettings.open = Boolean(draft.levels?.length);
+  levelSettings.append(create("summary", "同一图纸的地下楼层和固定坡道"));
+  geometry.append(levelSettings);
+  const floorEditor = mountParkingLevelEditor(levelSettings, draft);
   const refresh = create("button", "读取画布当前选择");
   refresh.className = "secondary-button";
   refresh.type = "button";
@@ -266,14 +286,25 @@ export function createParkingQuestionCard(request, { onPick, onInspect, onSubmit
   function syncFields() {
     const picked = method.value === "pick";
     const layer = method.value === "layer";
-    for (const input of [gateCount, gateWidth]) input.closest("label").hidden = !picked;
+    const multi = value("scene") === "underground" && floorEditor.active();
+    levelSettings.hidden = value("scene") !== "underground";
+    for (const control of levelSettings.querySelectorAll("input,select,textarea,button")) control.disabled = levelSettings.hidden;
+    road.closest("fieldset").hidden = multi;
+    rangeSettings.hidden = value("scene") !== "outdoor";
+    ranges.disabled = rangeSettings.hidden || multi || busy || Boolean(controller);
+    pickRange.hidden = typeof onPick !== "function";
+    pickRange.disabled = ranges.disabled;
+    const rangePicking = !rangeSettings.hidden && rangeSettings.open;
+    gateCount.closest("label").hidden = !picked;
+    gateWidth.closest("label").hidden = !picked && !rangePicking;
     gateLayer.closest("label").hidden = !layer;
     gateList.hidden = layer || !rows.length;
-    for (const input of gateList.querySelectorAll("input, select, button")) input.disabled = layer || busy || Boolean(controller);
+    for (const input of gateList.querySelectorAll("input, select, button")) input.disabled = multi || layer || busy || Boolean(controller);
     addGateButton.hidden = method.value !== "coordinates";
     addGateButton.disabled = rows.length >= 24 || busy || Boolean(controller);
-    direction.closest("label").hidden = !picked && !layer;
-    gateCount.disabled = gateWidth.disabled = !picked;
+    direction.closest("label").hidden = !picked && !layer && !rangePicking;
+    gateCount.disabled = !picked;
+    gateWidth.disabled = !picked && !rangePicking;
     gateLayer.disabled = !layer;
     pickButton.hidden = !picked || typeof onPick !== "function";
     roadHint.hidden = !picked;
@@ -292,8 +323,13 @@ export function createParkingQuestionCard(request, { onPick, onInspect, onSubmit
     submit.disabled = busy || Boolean(controller);
     pickButton.disabled = busy || Boolean(controller);
     refresh.disabled = busy || Boolean(controller);
+    boundary.disabled = multi;
+    boundary.required = !multi;
+    fields.get("boundaryScope").required = !multi;
+    fields.get("boundaryScope").disabled = multi;
   }
   syncFields();
+  rangeSettings.addEventListener("toggle", syncFields);
   addGateButton.addEventListener("click", () => {
     const entry = addGateRow();
     syncFields();
@@ -330,8 +366,9 @@ export function createParkingQuestionCard(request, { onPick, onInspect, onSubmit
   }
   boundary.addEventListener("change", () => {
     controller?.abort();
-    if (rows.length) {
+    if (rows.length || ranges.value) {
       clearGateRows();
+      ranges.value = "";
       report("范围已更改，请重新确定出入口。");
     }
   });
@@ -355,7 +392,10 @@ export function createParkingQuestionCard(request, { onPick, onInspect, onSubmit
       if (current?.id !== drawing?.id) throw new Error("活动图纸已切换，请在目标图纸旁重新开始排布。");
       const previous = boundaries.get(boundary.value);
       setDrawing(current, { preferSelection: true });
-      if (JSON.stringify(previous) !== JSON.stringify(boundaries.get(boundary.value))) clearGateRows();
+      if (JSON.stringify(previous) !== JSON.stringify(boundaries.get(boundary.value))) {
+        clearGateRows();
+        ranges.value = "";
+      }
       report(current.selectedHandles?.length ? "已读取画布选择。" : "画布当前没有选中的图元。");
     } catch (error) { report(error.message, true); }
   });
@@ -378,23 +418,42 @@ export function createParkingQuestionCard(request, { onPick, onInspect, onSubmit
     } catch (error) { report(error.name === "AbortError" ? "已取消画布点选。" : error.message, error.name !== "AbortError"); }
     finally { controller = undefined; if (!disposed) syncFields(); }
   });
+  pickRange.addEventListener("click", async () => {
+    try {
+      const selected = boundaryInput(), existing = parseParkingRanges(ranges.value);
+      if (existing.length + rows.length >= 24) throw new Error("车辆出入口最多 24 处。");
+      controller = new AbortController();
+      const { signal } = controller;
+      syncFields();
+      report("请点选同一条边界上的两端。");
+      const boundaries = await onPick({ ...selected, range: true, widthMeters: numeric("gateWidth"), direction: direction.value, signal });
+      if (disposed || signal.aborted) return;
+      ranges.value = formatParkingRanges([...existing, ...boundaries]);
+      report("已记录可开口边段。");
+    } catch (error) { report(error.name === "AbortError" ? "已取消边段点选。" : error.message, error.name !== "AbortError"); }
+    finally { controller = undefined; if (!disposed) syncFields(); }
+  });
   cancel.addEventListener("click", () => { controller?.abort(); void onCancel(); });
   form.addEventListener("submit", async event => {
     event.preventDefault();
     if (busy || controller || !form.reportValidity()) return;
     try {
-      const selected = boundaryInput();
-      const layer = method.value === "layer" ? gateLayer.value : undefined;
-      const entries = method.value !== "layer" ? readGates() : undefined;
-      if (!layer && !entries?.length) throw new Error("请选择已标注的开口图层，或确定出入口位置。");
-      if (entries?.length > 24) throw new Error("车辆出入口最多 24 处。");
+      const building = value("scene") === "underground" ? floorEditor.read() : {};
+      const multi = Boolean(building.levels);
+      const selected = multi ? { metersPerUnit: numeric("metersPerUnit") } : boundaryInput();
+      const layer = !multi && method.value === "layer" ? gateLayer.value : undefined;
+      const entries = !multi && method.value !== "layer" ? readGates() : undefined;
+      const entranceRanges = value("scene") === "outdoor" ? parseParkingRanges(ranges.value) : [];
+      if (!multi && !layer && !entries?.length && !entranceRanges.length) throw new Error("请选择标注图层、固定开口或允许开口的边段。");
+      if ((entries?.length ?? 0) + entranceRanges.length > 24) throw new Error("车辆出入口最多 24 处。");
       const options = { ...draft, boundaryLayer: undefined, boundaryHandles: undefined, ...selected,
-        boundaryScope: value("boundaryScope"), scene: value("scene"), use: value("use"), project: value("project"), city: value("city") || undefined,
+        boundaryScope: multi ? undefined : value("boundaryScope"), scene: value("scene"), use: value("use"), project: value("project"), city: value("city") || undefined,
         total: numeric("total"), accessible: numeric("accessible"), evInstalled: numeric("evInstalled"), evReady: numeric("evReady"),
         greenery: greenery.disabled || greenery.value === "" ? undefined : greenery.value === "true",
         greenArea: greenArea.disabled ? undefined : numeric("greenArea"),
         greenWidth: greenWidth.disabled ? undefined : numeric("greenWidth"),
         entranceLayer: layer, entrances: entries, entranceDirection: layer ? direction.value : undefined,
+        entranceRanges: entranceRanges.length ? entranceRanges : undefined, levels: building.levels, rampLinks: building.rampLinks,
         entranceCurbRadius: curbRadius.disabled ? undefined : numeric("entranceCurbRadius"),
         internalCurbRadius: internalRadius.disabled ? undefined : numeric("internalCurbRadius"),
         preference: preference.value || (draft.preference === "balanced" ? "balanced" : undefined),

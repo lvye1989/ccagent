@@ -20,6 +20,8 @@
   <link rel="stylesheet" href="/visualization.css">
   <link rel="stylesheet" href="/cloudtv.css">
   <link rel="stylesheet" href="/energy.css">
+  <link rel="stylesheet" href="/energy-survey.css">
+  <link rel="stylesheet" href="/energy-library.css">
   <link rel="stylesheet" href="/energy-finance.css">
   <link rel="stylesheet" href="/whiteboard.css">
   <link rel="stylesheet" href="/whiteboard-ai.css">
@@ -334,6 +336,11 @@
                       </div>
                       <label>中心点坐标、开口净宽（米）、通行方向<textarea id="cadcraft-parking-entrances" rows="2" spellcheck="false" maxlength="6000" aria-describedby="cadcraft-parking-entrance-hint" placeholder="100,50  6 m  仅进"></textarea></label>
                       <small id="cadcraft-parking-entrance-hint">每个口在边界上单击一次，或按图纸坐标每行输入一处。方向可填「仅进」「仅出」或「双向」。</small>
+                      <details id="cadcraft-parking-range-fields" hidden>
+                        <summary>允许开口边段（可选）</summary>
+                        <label>边段两端、净宽（米）、方向<textarea id="cadcraft-parking-entrance-ranges" rows="2" spellcheck="false" maxlength="6000" placeholder="10,0 → 30,0  6 米  仅进"></textarea></label>
+                        <button type="button" class="mini-button" id="cadcraft-parking-range-pick">在图纸上点选边段两端</button>
+                      </details>
                       <label>单位（米／图纸单位）<input id="cadcraft-parking-units" type="number" min="0.000000001" step="any" aria-describedby="cadcraft-parking-unit-hint"></label>
                       <small id="cadcraft-parking-unit-hint"></small>
                       <button id="cadcraft-parking-reload" type="button" class="mini-button cadcraft-parking-reload">刷新图层</button>
@@ -362,6 +369,10 @@
                     <summary>坡度、坡道与楼层</summary>
                     <div class="cadcraft-parking-fields">
                       <label id="cadcraft-parking-slope-field">场地坡度（%）<input id="cadcraft-parking-slope" type="number" step="any" min="0" max="100"></label>
+                      <details id="cadcraft-parking-multilevel-fields" hidden>
+                        <summary>同一图纸的地下楼层和固定坡道</summary>
+                        <div id="cadcraft-parking-level-editor" class="cadcraft-parking-fields"></div>
+                      </details>
                       <div id="cadcraft-parking-underground-fields" class="cadcraft-parking-fields" hidden>
                         <div class="cadcraft-parking-pair">
                           <label>地下楼层<input id="cadcraft-parking-floor" type="number" step="1" max="-1" placeholder="B1 填 -1"></label>
@@ -405,7 +416,7 @@
                         <label>边界向内偏移（米）<input id="cadcraft-parking-green-width" type="number" min="0.001" max="1000" step="any" placeholder="默认 3"></label>
                         <label>绿化目标（㎡）<input id="cadcraft-parking-green-area" type="number" min="0" step="any"></label>
                       </div>
-                      <label>优先目标<select id="cadcraft-parking-preference"><option value="balanced">平衡车位、绿化和通行</option><option value="capacity">容量优先</option><option value="greenery">绿化优先</option><option value="circulation">行车距离优先</option><option value="internal-curbs">内部圆角完整优先</option></select></label>
+                      <label>优先目标<select id="cadcraft-parking-preference"><option value="balanced">平衡车位、绿化和通行</option><option value="capacity">容量优先</option><option value="greenery">绿化优先</option><option value="circulation">通行优先</option><option value="internal-curbs">内部圆角完整优先</option></select></label>
                       <label>限定排布方式（可选）<select id="cadcraft-parking-layouts" multiple size="4" aria-describedby="cadcraft-parking-layout-hint"></select></label>
                       <small id="cadcraft-parking-layout-hint">保持未选时自动比较适用排法。</small>
                     </div>
@@ -420,7 +431,9 @@
                 </div>
                 <section id="cadcraft-parking-result" class="cadcraft-parking-result" aria-label="排布方案" hidden>
                   <p id="cadcraft-parking-recommendation" class="cadcraft-parking-recommendation"></p>
+                  <p id="cadcraft-parking-search-note" class="cadcraft-parking-recommendation" hidden></p>
                   <div class="cadcraft-parking-compare" id="cadcraft-parking-compare" aria-label="比较排布方案" role="group"></div>
+                  <label id="cadcraft-parking-floor-preview-field" hidden>预览楼层<select id="cadcraft-parking-floor-preview"></select></label>
                   <dl id="cadcraft-parking-metrics" class="cadcraft-parking-metrics"></dl>
                   <ul id="cadcraft-parking-legend" class="cadcraft-parking-legend" aria-label="预览图例"></ul>
                   <ul id="cadcraft-parking-diagnostics" class="cadcraft-parking-diagnostics"></ul>

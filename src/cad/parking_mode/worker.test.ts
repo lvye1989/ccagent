@@ -84,6 +84,61 @@ test("the consolidated road retains unpaved islands inside loops", () => {
   assert(signedArea(loop!.polygon) * signedArea(loop!.holes![0]!) < 0);
 });
 
+test("the outdoor worker draws each searched opening into its own perimeter belt", () => {
+  const result = parkLayout({ scene: "outdoor", project: "new", use: "fleet", total: 36, preference: "circulation" }, {
+    boundary: rectangle(0, 0, 120, 75),
+    entrances: [{ id: "exit", start: [85, 75], end: [95, 75], direction: "exit" }],
+    entranceRanges: [{ id: "entry", start: [12, 0], end: [42, 0], widthMeters: 8, direction: "entry" }],
+    goals: { total: 36, priority: "circulation" },
+  });
+  assert(result.candidates.length, JSON.stringify(result.diagnostics));
+  assert(result.search && result.search.evaluated > 0 && result.search.evaluated <= 48);
+  for (const plan of result.candidates) {
+    assert(plan.recipe);
+    const entry = plan.entrances?.find(gate => gate.id === "entry");
+    assert(entry);
+    const [lo, hi] = [entry.start[0], entry.end[0]].sort((a, b) => a - b);
+    assert(lo! >= 12 && hi! <= 42);
+    assert(Math.abs(hi! - lo! - 8) < 1e-6);
+    const green = plan.features.filter(feature => feature.plantingForm === "perimeter");
+    const planted = (point: Point) => green.some(({ polygon, holes }) => locate(point, polygon) >= 0
+      && !(holes ?? []).some(hole => locate(point, hole) > 0));
+    assert.equal(planted([(lo! + hi!) / 2, 1.5]), false);
+    assert.equal(planted([lo! - 0.1, 1.5]), true);
+    assert.equal(planted([hi! + 0.1, 1.5]), true);
+    assert.equal(planted([90, 73.5]), false);
+  }
+});
+
+test("a detected driving loop follows the pavement of the finished CAD candidate", () => {
+  const result = parkLayout({ scene: "outdoor", project: "new", use: "fleet", total: 60, preference: "circulation" }, {
+    boundary: rectangle(0, 0, 120, 75),
+    entrances: [
+      { id: "entry", start: [14, 0], end: [24, 0], direction: "entry" },
+      { id: "exit", start: [85, 75], end: [95, 75], direction: "exit" },
+    ],
+    goals: { total: 60, priority: "circulation" },
+  });
+  const plan = result.candidates.find(candidate => candidate.metrics.topology?.loopRegions === 1);
+  assert(plan, "the rectangular fixture should have a legal ring among the alternatives");
+  const topology = plan.metrics.topology!;
+  const path = topology.examples[0]!;
+  assert.equal(plan.metrics.total, 60);
+  assert(topology.loopLaneMeters > 0);
+  assert(path.length >= 4);
+  assert.deepEqual(path[0], path.at(-1));
+  const roads = plan.features.filter(feature => feature.kind === "road");
+  for (let i = 1; i < path.length; i++) {
+    const [ax, ay] = path[i - 1]!, [bx, by] = path[i]!;
+    const steps = Math.ceil(Math.hypot(bx - ax, by - ay) / 0.25);
+    for (let j = 0; j <= steps; j++) {
+      const point: Point = [ax + (bx - ax) * j / steps, ay + (by - ay) * j / steps];
+      assert(roads.some(({ polygon, holes }) => locate(point, polygon) >= 0
+        && !(holes ?? []).some(hole => locate(point, hole) > 0)));
+    }
+  }
+});
+
 test("keeps the gate clear and fits tangent curb arcs outside the verified driving pavement", () => {
   const road = (id: string, polygon: ParkingFeature["polygon"]): ParkingFeature => ({ id, kind: "road", polygon });
   const approach = road("approach", rectangle(17, 0, 23, 14)), crossRoad = road("aisle", rectangle(2, 8, 38, 14));
@@ -148,20 +203,21 @@ test("capacity preview keeps a single-vehicle target and charging requirement vi
     const at = (part: number): [number, number] => [x + dx * part, y + dy * part];
     return { id: direction, direction, start: at(fraction - half), end: at(fraction + half) };
   };
-  const options = { scene: "outdoor", project: "new", use: "public", total: 100, vehicleCounts: { small: 100 }, evReady: 10, preference: "capacity" };
+  const target = 180;
+  const options = { scene: "outdoor", project: "new", use: "public", total: target, vehicleCounts: { small: target }, evReady: 10, preference: "capacity" };
   const { candidates, requestedTotal } = parkLayout(options, { boundary, entrances: [gate(3, .78, "entry"), gate(1, .77, "exit")],
-    goals: { total: 100, vehicles: { small: 100 }, chargingReady: 10, priority: "capacity" } });
-  assert.equal(requestedTotal, 100);
+    goals: { total: target, vehicles: { small: target }, chargingReady: 10, priority: "capacity" } });
+  assert.equal(requestedTotal, target);
   assert(candidates.length > 0);
   for (const candidate of candidates) {
     const { metrics, features, interiorFillets } = candidate;
-    assert(metrics.total < 100 && metrics.total >= 10);
+    assert(metrics.total < target && metrics.total >= 10);
     assert.equal(metrics.vehicles.small, metrics.total);
-    assert.equal(metrics.shortfall.total, 100 - metrics.total);
+    assert.equal(metrics.shortfall.total, target - metrics.total);
     assert.equal(metrics.shortfall.small, metrics.shortfall.total);
     assert(metrics.chargingReady >= 10);
     const arcs = features.filter(f => f.curbRole).flatMap(f => (f.strokes ?? []).flatMap(s => "radius" in s ? [s.radius] : []));
-    assert(interiorFillets && interiorFillets.ends > 0 && interiorFillets.junctions > 0);
+    assert(interiorFillets && interiorFillets.ends + interiorFillets.junctions > 0);
     assert.equal(arcs.length, interiorFillets.arcs);
     assert.deepEqual([...new Set(arcs)].sort((a, b) => a - b), interiorFillets.radii);
     assert.equal(interiorFillets.reviews?.length, interiorFillets.unresolved);
@@ -176,4 +232,23 @@ test("an oversized specified internal radius cannot silently fall back to automa
     entrances: [{ id: "gate", direction: "both", start: [30, 0], end: [38, 0] }] });
   assert.equal(result.candidates.length, 0);
   assert(result.diagnostics.some(d => d.code === "internal_curb_radius" && d.severity === "error"));
+});
+
+test("tries a narrower default green belt for parking demand while preserving a confirmed width", () => {
+  const total = 56;
+  const options = { scene: "outdoor", project: "new", use: "public", total, vehicleCounts: { small: total },
+    evReady: 4, layoutIds: ["perpendicular-double"] };
+  const input: ParkingInput = { boundary: rectangle(0, 0, 58, 42),
+    entrances: [{ id: "opening", direction: "both", start: [25.5, 0], end: [32.5, 0] }],
+    goals: { total, vehicles: { small: total }, chargingReady: 4 } };
+  const confirmed = parkLayout({ ...options, greenWidth: 3 }, input);
+  const adjustable = parkLayout(options, input);
+  assert(confirmed.candidates.length && adjustable.candidates.length);
+  assert(confirmed.candidates.every(candidate => candidate.perimeterGreenBelt?.width === 3));
+  assert(adjustable.candidates.every(candidate => candidate.perimeterGreenBelt?.width === 2
+    && candidate.metrics.chargingReady >= 4 && candidate.metrics.connectedStalls === candidate.metrics.total));
+  assert(Math.max(...adjustable.candidates.map(candidate => candidate.metrics.total))
+    > Math.max(...confirmed.candidates.map(candidate => candidate.metrics.total)));
+  assert(adjustable.diagnostics.some(d => d.code === "perimeter_green_tradeoff"));
+  assert(!confirmed.diagnostics.some(d => d.code === "perimeter_green_tradeoff"));
 });

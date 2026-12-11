@@ -141,7 +141,7 @@ function hasDraggedFiles(transfer) {
   return transfer && (Array.from(transfer.types ?? []).includes("Files") || Array.from(transfer.items ?? []).some((item) => item.kind === "file"));
 }
 
-export function createComposerTools({ api, toast, getWorkspace, getInput, files, chooseWorkspace, navigate, canSend, canUseVoice }) {
+export function createComposerTools({ api, toast, getWorkspace, getInput, files, chooseWorkspace, navigate, canSend, canUseVoice, getExtraTools }) {
   const $ = (id) => document.getElementById(id);
   const menu = document.createElement("div");
   menu.id = "composer-tools";
@@ -304,6 +304,7 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
     close(); anchor = button; inputId = button.closest("form")?.querySelector("textarea")?.id || getInput().id;
     menu.replaceChildren();
     const caption = document.createElement("div"); caption.className = "composer-tools-caption"; caption.textContent = "添加内容与工具"; menu.append(caption);
+    for (const tool of getExtraTools?.(inputId) || []) row(tool.name, tool.description, "↗", tool.run);
     row("添加照片和文件", "上传附件，供当前任务读取 · 每个 10 MB", folderIcon(), () => upload.click());
     row("引用工作区文件", "在右侧浏览、预览并加入对话", folderIcon(), () => void files.open());
     row("选择工作文件夹", "切换本次工作的项目目录", folderIcon(), () => void chooseWorkspace());

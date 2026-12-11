@@ -2,6 +2,39 @@ function positive(value: number) {
   return Number.isFinite(value) && value > 0;
 }
 
+export const officePvDefaults = {
+  daytimeLoadPct: 70,
+  targetDaytimeCoveragePct: 78,
+  equivalentHours: 1100,
+  selfUsePct: 80,
+  panelWp: 550,
+  roofUnitCost: 1.9,
+  groundUnitCost: 2.7,
+} as const;
+
+const roofMount = /屋顶|屋面/u;
+const groundMount = /地面|落地式/u;
+
+export function pvMountType(explicit: string, ...contexts: string[]): "屋顶" | "地面" | undefined {
+  const value = explicit || contexts.find(context => roofMount.test(context) || groundMount.test(context)) || "";
+  const roof = roofMount.test(value);
+  const ground = groundMount.test(value);
+  if (roof && ground) return undefined;
+  if (ground) return "地面";
+  if (roof || !explicit) return "屋顶";
+}
+
+function wholeUnits(required: number) {
+  // Treat a floating-point error at a whole-unit boundary as an exact quotient.
+  const count = Math.ceil(required - Number.EPSILON * required);
+  return Number.isSafeInteger(count) && count >= 0 ? count : NaN;
+}
+
+export function pvPanelCount(capacityKwp: number, panelWp: number) {
+  if (capacityKwp === 0) return 0;
+  return positive(panelWp) ? wholeUnits(capacityKwp * 1_000 / panelWp) : NaN;
+}
+
 function capacity(count: number, ratedPower: number) {
   if (!Number.isSafeInteger(count) || count < 0) return NaN;
   if (count === 0) return 0;
@@ -39,10 +72,7 @@ export function pvMinimumAcKw(dcKw: number, maxRatio: number): number {
 
 export function pvMinimumInverters(dcKw: number, maxRatio: number, inverterKw: number): number {
   if (!positive(inverterKw)) return NaN;
-  const required = pvMinimumAcKw(dcKw, maxRatio) / inverterKw;
-  // Treat the one-bit error in an exact quotient as an integer boundary.
-  const count = Math.ceil(required - Number.EPSILON * required);
-  return Number.isSafeInteger(count) && count > 0 ? count : NaN;
+  return wholeUnits(pvMinimumAcKw(dcKw, maxRatio) / inverterKw);
 }
 
 export function pvDcAcRatioConclusion(ratio: number, maxRatio: number, storageMode: string): string | undefined {

@@ -37,7 +37,7 @@ async function stopServer() {
 async function checkPackagedApps(origin: string) {
   for (const asset of ["/account-center.js", "/app-catalog.js", "/app-icons.js", "/promotion.js", "/promotion.css",
     "/cadcraft-parking.js", "/parking-cad-runtime.js", "/parking-cad-io.js", "/parking-cad-picker.js", "/parking-cad-layers.js",
-    "/parking-question-card.js", "/parking-gate-input.js", "/parking-worker.js"]) {
+    "/parking-question-card.js", "/parking-gate-input.js", "/parking-level-editor.js", "/parking-worker.js", "/energy-rainwater.js", "/energy-water-saving.js"]) {
     const response = await authorizedFetch(origin + asset);
     assert.equal(response.status, 200, asset);
     assert.match(response.headers.get("content-type") ?? "", asset.endsWith(".css") ? /text\/css/ : /(?:text|application)\/javascript/, asset);
@@ -60,7 +60,57 @@ try {
   for (const file of ["/charts.js", "/visualization.js", "/visualization-model.js", "/visualization.css", "/whiteboard.js", "/whiteboard.css", "/whiteboard-ai.js", "/whiteboard-ai.css", "/whiteboard-editor.html", "/whiteboard-editor-shell.css", "/whiteboard-assets/whiteboard-editor.js", "/whiteboard-assets/whiteboard-editor.css", "/whiteboard-assets/licenses/Excalidraw.txt", "/whiteboard-assets/licenses/Excalidraw-fonts.txt"]) assert.equal((await authorizedFetch(base + file)).status, 200, file);
   await checkPackagedApps(base);
   assert.match(await (await authorizedFetch(base + "/")).text(), /data-view="visualization"/);
-  async function post(action: string, body: object) { const response = await authorizedFetch(base + action, { method: "POST", headers: { "content-type": "application/json", "x-ccagent-web": "1" }, body: JSON.stringify({ workspace, ...body }) }); const result = await response.json() as any; assert(response.ok, JSON.stringify(result)); return result; }
+  async function post(action: string, body: object) { const response = await authorizedFetch(base + action, { method: "POST", headers: { "content-type": "application/json", "x-ccagent-web": "1" }, body: JSON.stringify(action.startsWith("/api/energy") ? body : { workspace, ...body }) }); const result = await response.json() as any; assert(response.ok, JSON.stringify(result)); return result; }
+  const energyTask = await post("/api/energy/tasks", {});
+  const energyQuery = `?task=${encodeURIComponent(energyTask.taskId)}`;
+  const retired = await authorizedFetch(base + "/api/energy" + energyQuery + "&mode=project");
+  assert.equal(retired.status, 410);
+  const openedRainwater = await post("/api/energy/chat" + energyQuery, {
+    revision: 0, message: "请调用节水改造工具，先做雨水回用测算。", model: "no-such-model",
+  });
+  assert.equal(openedRainwater.rainwater.status, "choose");
+  const reviewedRainwater = await post("/api/energy/rainwater" + energyQuery, {
+    op: "review", id: openedRainwater.rainwater.id, rainwaterRevision: openedRainwater.rainwater.revision,
+  });
+  assert.equal(reviewedRainwater.rainwater.status, "review");
+  const rainwater = await post("/api/energy/rainwater" + energyQuery, {
+    op: "confirm", id: reviewedRainwater.rainwater.id, rainwaterRevision: reviewedRainwater.rainwater.revision,
+  });
+  assert.equal(rainwater.rainwater.result.units, 16);
+  assert.equal(rainwater.rainwater.result.unitCost, 3334);
+  assert.equal(rainwater.rainwater.result.investment, 53344);
+  const openedSimulation = await post("/api/energy/rainwater" + energyQuery, {
+    revision: rainwater.state.revision, op: "start",
+  });
+  const reviewedSimulation = await post("/api/energy/rainwater" + energyQuery, {
+    op: "review", id: openedSimulation.rainwater.id, rainwaterRevision: openedSimulation.rainwater.revision,
+    inputs: { mode: "simulated", city: "北京市", baselineM3: 1000, targetRatePct: 2, unitCost: 3334,
+      maxUnits: 3, roofProjectedM2: 900, runoffCoefficient: 0.85, firstFlushM3: 0.1, tankM3: 2, dailyDemandM3: 1 },
+  });
+  assert.equal(reviewedSimulation.rainwater.inputs.connectedRoofM2, 300);
+  assert.match(reviewedSimulation.rainwater.sources.connectedRoofM2, /三分之一/u);
+  const rainSimulation = await post("/api/energy/rainwater" + energyQuery, {
+    op: "confirm", id: reviewedSimulation.rainwater.id, rainwaterRevision: reviewedSimulation.rainwater.revision,
+  });
+  assert.deepEqual(rainSimulation.rainwater.result.rainfall.years, [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]);
+  assert.equal(rainSimulation.rainwater.result.status, "feasible");
+  assert.equal(rainSimulation.rainwater.result.investment, rainSimulation.rainwater.result.units * 3334);
+  const openedWaterSaving = await post("/api/energy/water-saving" + energyQuery, {
+    op: "start", revision: rainSimulation.state.revision,
+  });
+  assert.equal(openedWaterSaving.waterSaving.status, "choose");
+  assert.equal(openedWaterSaving.waterSaving.result, undefined);
+  const reviewedWaterSaving = await post("/api/energy/water-saving" + energyQuery, {
+    op: "review", id: openedWaterSaving.waterSaving.id, waterSavingRevision: openedWaterSaving.waterSaving.revision,
+  });
+  assert.equal(reviewedWaterSaving.waterSaving.preview.targetM3, 120.75);
+  assert.equal(reviewedWaterSaving.waterSaving.result, undefined);
+  const solvedWaterSaving = await post("/api/energy/water-saving" + energyQuery, {
+    op: "confirm", id: reviewedWaterSaving.waterSaving.id, waterSavingRevision: reviewedWaterSaving.waterSaving.revision,
+  });
+  assert.equal(solvedWaterSaving.waterSaving.result.status, "optimal");
+  assert.equal(solvedWaterSaving.waterSaving.result.investment, 3202.5);
+  assert.deepEqual(solvedWaterSaving.waterSaving.result.rows.map((row: { category: string; quantity: number }) => [row.category, row.quantity]), [["faucet", 49]]);
   const book = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["项目", "区域", "投资"], ["甲", "华东", 11], ["乙", "华南", 22]]), "明细"); const bytes = XLSX.write(book, { type: "buffer", bookType: "xlsx" }) as Buffer;
   const uploaded = await post("/api/files/upload", { name: "安装包 验证.xlsx", base64: bytes.toString("base64") }); const imported = await post("/api/visualization/import", { path: uploaded.path }); datasetId = imported.dataset.id;
   const result = await post("/api/visualization/query", { id: datasetId }); assert.equal(result.analysis.primary.sum, 33); assert.equal(result.analysis.filteredRows, 2);

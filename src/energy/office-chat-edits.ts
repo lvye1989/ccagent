@@ -10,7 +10,7 @@ function fieldsIn(parts: readonly EnergyParagraphPart[]): string[] {
 
 function editableParts(paragraph: EnergyParagraph, edit?: EnergyParagraphEdit): readonly EnergyParagraphPart[] {
   const originalFields = fieldsIn(paragraph.parts);
-  if (edit === undefined) return paragraph.parts;
+  if (paragraph.fixedText || edit === undefined) return paragraph.parts;
   if (typeof edit === "string") {
     // A legacy plain edit cannot locate values it may have already frozen as text.
     return originalFields.some(isOfficeCalculatedField) ? paragraph.parts : [edit];
@@ -30,6 +30,7 @@ export function officeChatParagraphText(paragraph: EnergyParagraph, edit?: Energ
 }
 
 export function validateOfficeChatEdit(paragraph: EnergyParagraph, existingEdit: EnergyParagraphEdit | undefined, text: string): EnergyParagraphEdit {
+  if (paragraph.fixedText) throw new Error("自动表格仅支持修改输入字段。");
   const value = text.trim();
   if (!value || value.includes("\0")) throw new Error(`段落 ${paragraph.id} 的正文无效。`);
   const fields = fieldsIn(editableParts(paragraph, existingEdit));

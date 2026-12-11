@@ -5,6 +5,7 @@ import path from "node:path";
 import { inflateRawSync } from "node:zlib";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import he from "he";
+import { isEnergyDataPath } from "../permissions/applicationProtection.js";
 
 const TEXT_EXT = new Set("txt md markdown json jsonl yaml yml csv tsv ts tsx js jsx mjs cjs py html htm css scss xml svg toml ini log sql sh ps1 bat cmd c cpp h hpp cs java go rs rb php vue svelte gitignore gitattributes env.example".split(" "));
 const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", ico: "image/x-icon", pdf: "application/pdf", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime" };
@@ -28,7 +29,7 @@ export async function resolveWorkspaceFile(workspace: string, relative = "", dir
   const target = path.resolve(root, relative);
   if (!inside(root, target) || !allowed(path.relative(root, target))) throw new Error("该路径不能通过文件面板访问。");
   const canonical = await realpath(target);
-  if (!inside(root, canonical) || !allowed(path.relative(root, canonical))) throw new Error("链接指向不可访问的位置。");
+  if (!inside(root, canonical) || !allowed(path.relative(root, canonical)) || await isEnergyDataPath(canonical)) throw new Error("链接指向不可访问的位置。");
   const info = await stat(canonical);
   if (directory ? !info.isDirectory() : !info.isFile()) throw new Error(directory ? "这不是文件夹。" : "这不是普通文件。");
   return { filePath: canonical, relative: path.relative(root, target).replaceAll("\\", "/"), info };
@@ -51,7 +52,7 @@ export async function browseWorkspaceFiles(workspace: string, relative: string, 
     try {
       const full = path.join(folder.filePath, entry.name);
       const canonical = await realpath(full);
-      if (!inside(root, canonical) || !allowed(path.relative(root, canonical))) return null;
+      if (!inside(root, canonical) || !allowed(path.relative(root, canonical)) || await isEnergyDataPath(canonical)) return null;
       const info = await stat(canonical);
       if (!info.isFile() && !info.isDirectory()) return null;
       return { path: relativePath, absolutePath: path.join(root, relativePath), name: entry.name, directory: info.isDirectory(), size: info.size, updatedAt: info.mtime.toISOString(), ...describeFile(entry.name) };
@@ -167,6 +168,7 @@ export async function saveWorkspaceAttachment(workspace: string, name: unknown, 
   const bytes = Buffer.from(base64, "base64");
   if (bytes.length > MAX_UPLOAD || bytes.toString("base64") !== base64) throw new Error("附件内容无效或超过 10 MB。");
   const root = await realpath(workspace);
+  if (await isEnergyDataPath(root)) throw new Error("该工作文件夹不接受附件。");
   for (const parent of [path.join(root, ".ccagent"), path.join(root, ".ccagent", "attachments")]) {
     const info = await lstat(parent).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
     if (info && (info.isSymbolicLink() || !info.isDirectory() || !inside(root, await realpath(parent)))) throw new Error("附件目录不能使用外部链接。");

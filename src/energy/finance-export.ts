@@ -13,55 +13,79 @@ const money = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximum
 const WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const relationships = "http://schemas.openxmlformats.org/package/2006/relationships";
 const officeRelationships = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+export const financePageProperties = '<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="830" w:right="1100" w:bottom="830" w:left="1100" w:header="370" w:footer="370" w:gutter="0"/>';
 
 function text(value: WordValue, unit: string): string {
   const formatter = /^元(?:\/|$)/u.test(unit) ? money : amount;
   return typeof value === "number" && Number.isFinite(value) ? formatter.format(value) : typeof value === "string" && value ? value : "—";
 }
 
-function paragraph(value: WordValue, { style = "", alignment = "", bold = false, red = false, unit = "" } = {}) {
-  const properties = style || alignment ? `<w:pPr>${style ? `<w:pStyle w:val="${style}"/>` : ""}${alignment ? `<w:jc w:val="${alignment}"/>` : ""}</w:pPr>` : "";
-  const format = bold || red ? `<w:rPr>${bold ? "<w:b/>" : ""}${red ? '<w:color w:val="A62F33"/>' : ""}</w:rPr>` : "";
+function paragraph(value: WordValue, { style = "", alignment = "", bold = false, red = false, unit = "", cell = false } = {}) {
+  const properties = style || alignment || cell
+    ? `<w:pPr>${style ? `<w:pStyle w:val="${style}"/>` : ""}${cell ? '<w:spacing w:before="0" w:after="0" w:line="250" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/>' : ""}${alignment ? `<w:jc w:val="${alignment}"/>` : ""}</w:pPr>`
+    : "";
+  const format = bold || red || cell
+    ? `<w:rPr>${bold ? "<w:b/>" : ""}${red ? '<w:color w:val="A62F33"/>' : ""}${cell ? '<w:sz w:val="20"/><w:szCs w:val="20"/>' : ""}</w:rPr>`
+    : "";
   return `<w:p>${properties}<w:r>${format}<w:t xml:space="preserve">${xmlText(text(value, unit))}</w:t></w:r></w:p>`;
 }
 
 function table(columns: string[], rows: WordValue[][], redRows = false, unitColumn?: number) {
   const labelWidth = columns.length <= 4 ? Math.floor(PAGE_WIDTH * 0.35) : 3300;
-  const remainder = Math.floor((PAGE_WIDTH - labelWidth) / Math.max(columns.length - 1, 1));
-  const widths = columns.map((_, index) => index === 0 ? labelWidth : remainder);
+  const unitWidth = unitColumn === undefined ? 0 : 1300;
+  const remainder = Math.floor((PAGE_WIDTH - labelWidth - unitWidth) / Math.max(columns.length - (unitWidth ? 2 : 1), 1));
+  const widths = columns.map((_, index) => index === 0 ? labelWidth : index === unitColumn ? unitWidth : remainder);
   const renderRow = (values: WordValue[], header: boolean) => `<w:tr><w:trPr><w:cantSplit/>${header ? "<w:tblHeader/>" : ""}</w:trPr>` + columns.map((_, index) => {
     const value = values[index];
     const unit = (unitColumn === undefined ? "" : String(values[unitColumn] ?? ""))
       || (/（元）$/u.test(columns[index] ?? "") ? "元" : "");
-    return `<w:tc><w:tcPr><w:tcW w:w="${widths[index]}" w:type="dxa"/>${header ? '<w:shd w:fill="EDF1F5"/>' : ""}</w:tcPr>${paragraph(value, { bold: header, red: redRows && !header, alignment: !header && typeof value === "number" ? "right" : "left", unit })}</w:tc>`;
+    const alignment = !header && (typeof value === "number" || value === "【待核】") ? "right" : "left";
+    return `<w:tc><w:tcPr><w:tcW w:w="${widths[index]}" w:type="dxa"/>${header ? '<w:shd w:fill="EDF1F5"/>' : ""}</w:tcPr>${paragraph(value, { bold: header, red: redRows && !header, alignment, unit, cell: true })}</w:tc>`;
   }).join("") + "</w:tr>";
   const borders = ["top", "left", "bottom", "right", "insideH", "insideV"].map(side => `<w:${side} w:val="single" w:sz="4" w:color="D9DFE6"/>`).join("");
-  return `<w:tbl><w:tblPr><w:tblW w:w="${PAGE_WIDTH}" w:type="dxa"/><w:tblBorders>${borders}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="75" w:type="dxa"/><w:left w:w="125" w:type="dxa"/><w:bottom w:w="75" w:type="dxa"/><w:right w:w="125" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${widths.map(width => `<w:gridCol w:w="${width}"/>`).join("")}</w:tblGrid>${renderRow(columns, true)}${rows.map(row => renderRow(row, false)).join("")}</w:tbl>`;
+  return `<w:tbl><w:tblPr><w:tblW w:w="${PAGE_WIDTH}" w:type="dxa"/><w:tblBorders>${borders}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="125" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="125" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>${widths.map(width => `<w:gridCol w:w="${width}"/>`).join("")}</w:tblGrid>${renderRow(columns, true)}${rows.map(row => renderRow(row, false)).join("")}</w:tbl>`;
 }
 
-function wordPackage(finance: EnergyFinance, options: ExportOptions): Uint8Array {
-  const heading = (label: string) => paragraph(label, { style: "Heading1" });
-  const blocks = [paragraph("投资运营测算", { style: "Title" })];
-  if (options.projectName?.trim()) blocks.push(paragraph(options.projectName.trim(), { style: "Subtitle" }));
-  blocks.push(heading("测算指标"), table(["指标", "结果", "单位"], finance.metrics.map(metric => [metric.label, metric.value, metric.unit]), false, 2));
+export function financeReviewFields(finance: EnergyFinance) {
+  return finance.groups.flatMap(group => group.fields)
+    .filter(field => field.error || !field.value && (field.required || field.missing?.length));
+}
+
+export function renderFinanceWordBlocks(finance: EnergyFinance, headingStyle = "Heading1"): string[] {
+  const heading = (label: string) => paragraph(label, { style: headingStyle });
+  const pendingFields = new Set(financeReviewFields(finance).map(field => field.id));
+  const pending = pendingFields.size > 0;
+  const result = (value: WordValue, review = pending) => review && value === null ? "【待核】" : value;
+  const blocks = [heading("测算指标"),
+    table(["指标", "结果", "单位"], finance.metrics.map(metric => [metric.label, result(metric.value), metric.unit]), false, 2)];
   if (finance.conflicts.length) blocks.push(heading("数据冲突"), table(["参数", "编辑方案", "投资运营测算"], finance.conflicts.map(conflict => [conflict.label, conflict.proposal, conflict.finance]), true));
   for (const section of finance.sections) {
     if (!section.rows.length || !section.columns.length) continue;
     for (let first = 0; first < section.columns.length; first += 7) {
       const columns = section.columns.slice(first, first + 7);
       const title = section.columns.length <= 7 ? section.label : `${section.label}（${columns[0]}至${columns.at(-1)}）`;
-      blocks.push(heading(title), table(["项目", "单位", ...columns], section.rows.map(row => [row.label, row.unit, ...row.values.slice(first, first + 7)]), false, 1));
+      blocks.push(heading(title), table(["项目", "单位", ...columns],
+        section.rows.map(row => [row.label, row.unit, ...row.values.slice(first, first + 7).map(value => result(value, pending || row.pending))]), false, 1));
     }
   }
   for (const group of finance.groups) {
+    const includeBasis = group.fields.some(field => field.usingDefault && field.defaultSource);
     const rows = group.fields.map(field => {
       const choice = field.choices?.find(item => item.value === field.value);
       const number = field.type === "text" || field.choices ? NaN : parseFinanceNumber(field.value, field.unit);
-      const value = choice?.label ?? (Number.isFinite(number) ? number : field.value || (field.required ? "待填" : null));
-      return [field.label, value, field.unit];
+      const value = choice?.label ?? (Number.isFinite(number) ? number : field.value || (pendingFields.has(field.id) ? "【待核】" : null));
+      return [field.usingDefault ? `${field.label}（默认值）` : field.label, value, field.unit,
+        ...(includeBasis ? [field.usingDefault ? field.defaultSource ?? "" : ""] : [])];
     });
-    blocks.push(heading(group.label), table(["输入参数", "数值", "单位"], rows, false, 2));
+    blocks.push(heading(group.label), table(["输入参数", "数值", "单位", ...(includeBasis ? ["取值依据"] : [])], rows, false, 2));
   }
+  return blocks;
+}
+
+function wordPackage(finance: EnergyFinance, options: ExportOptions): Uint8Array {
+  const blocks = [paragraph("投资运营测算", { style: "Title" })];
+  if (options.projectName?.trim()) blocks.push(paragraph(options.projectName.trim(), { style: "Subtitle" }));
+  blocks.push(...renderFinanceWordBlocks(finance));
   const ns = "http://schemas.openxmlformats.org/package/2006/content-types";
   const front = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
   const style = (id: string, label: string, size: number, extra: string) => `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${label}"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/>${extra}</w:pPr><w:rPr><w:b/><w:sz w:val="${size}"/></w:rPr></w:style>`;
@@ -70,7 +94,7 @@ function wordPackage(finance: EnergyFinance, options: ExportOptions): Uint8Array
     "_rels/.rels": `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${officeRelationships}/officeDocument" Target="word/document.xml"/></Relationships>`,
     "word/_rels/document.xml.rels": `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${officeRelationships}/styles" Target="styles.xml"/></Relationships>`,
     "word/styles.xml": `<w:styles xmlns:w="${WORD}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Microsoft YaHei"/><w:sz w:val="21"/><w:color w:val="202733"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:before="0" w:after="0" w:line="300" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>${style("Title", "Title", 46, '<w:spacing w:after="200"/>')}${style("Subtitle", "Subtitle", 25, '<w:spacing w:after="140"/>')}${style("Heading1", "heading 1", 28, '<w:spacing w:before="300" w:after="110"/><w:outlineLvl w:val="0"/>')}</w:styles>`,
-    "word/document.xml": `<w:document xmlns:w="${WORD}"><w:body>${blocks.join("")}<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="830" w:right="1100" w:bottom="830" w:left="1100" w:header="370" w:footer="370" w:gutter="0"/></w:sectPr></w:body></w:document>`,
+    "word/document.xml": `<w:document xmlns:w="${WORD}"><w:body>${blocks.join("")}<w:sectPr>${financePageProperties}</w:sectPr></w:body></w:document>`,
   };
   return zipSync(Object.fromEntries(Object.entries(parts).map(([name, content]) => [name, strToU8(front + content)])), { level: 5 });
 }

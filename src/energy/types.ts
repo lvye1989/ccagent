@@ -1,13 +1,19 @@
 import type { EnergyFinance } from "./finance.js";
+import type { RainwaterInputs, RainwaterResult } from "./rainwater.js";
+import type { WaterSavingInputs, WaterSavingPreview, WaterSavingResult } from "./water-saving.js";
 
 export type EnergyField = {
   id: string;
   label: string;
   unit?: string;
+  inputMode?: "numeric" | "decimal";
   placeholder?: string;
   aliases?: string[];
   classification?: "input" | "calculated";
   automatic?: true;
+  emptyDisplay?: "0";
+  missingInputDisplay?: "待输入";
+  pendingDisplay?: "【待核】";
 };
 export type EnergyParagraphPart = string | { field: string };
 export type EnergyParagraphEdit = string | EnergyParagraphPart[];
@@ -16,6 +22,8 @@ export type EnergyParagraph = {
   kind: "paragraph";
   style: "title" | "h1" | "h2" | "h3" | "p" | "caption" | "note";
   parts: EnergyParagraphPart[];
+  fixedText?: true;
+  optionalLinkedFields?: readonly string[];
   formulas?: string[];
 };
 export type EnergyTable = {
@@ -25,7 +33,21 @@ export type EnergyTable = {
   cellSpans?: [columns: number, rows: number][][];
 };
 export type EnergyTemplate = { title: string; fields: EnergyField[]; blocks: (EnergyParagraph | EnergyTable)[] };
-export type EnergyCalculation = { label: string; unit: string; expression: string; value: number | null; missing: string[]; displayValue?: string };
+export type EnergyCalculationIssue = { message: string; fields: string[] };
+export type EnergyCalculationInput = { field: string; label: string };
+export type EnergyCalculation = {
+  label: string;
+  unit: string;
+  expression: string;
+  value: number | null;
+  missing: string[];
+  displayValue?: string;
+  estimate?: number;
+  estimateBasis?: string;
+  issues?: EnergyCalculationIssue[];
+  directInput?: EnergyCalculationInput;
+  adjustableInputs?: string[];
+};
 export type EnergyCalculations = Record<string, EnergyCalculation>;
 
 type ExhibitPlacement = { id: string; after: string; title: string };
@@ -40,7 +62,7 @@ export type EnergyProduct = {
   usage: string;
   source: string;
 };
-export type EnergySource = { id: string; name: string; kind: "document" | "image" | "audio"; status: "processed" | "failed"; detail?: string };
+export type EnergySource = { id: string; name: string; kind: "document" | "image" | "audio"; status: "processed" | "failed"; detail?: string; archivedToLibrary?: true };
 export type EnergyImportProgress = {
   totalFiles: number;
   fileIndex: number;
@@ -58,11 +80,32 @@ export type EnergyImportProgress = {
 };
 export type EnergyOption = { value: string; source: string };
 export type EnergyConflict = { id: string; field: string; label: string; options: EnergyOption[]; resolved?: string };
-export type EnergyMessage = { id: string; role: "user" | "assistant"; text: string };
-export type OfficeChatMode = "report" | "edit" | "query";
+export type EnergyMessageLink = { url: string; title: string };
+export type EnergyMessage = { id: string; role: "user" | "assistant"; text: string; links?: EnergyMessageLink[]; administratorOnly?: boolean };
+export type EnergyRainwaterOperation = {
+  id: string;
+  revision: number;
+  status: "choose" | "review" | "done" | "cancelled";
+  inputs: RainwaterInputs;
+  sources: Record<string, string>;
+  result?: RainwaterResult;
+};
+export type EnergyWaterSavingOperation = {
+  id: string;
+  revision: number;
+  status: "choose" | "review" | "done" | "cancelled";
+  inputs: WaterSavingInputs;
+  defaults: WaterSavingInputs;
+  sources: Record<string, string>;
+  preview?: WaterSavingPreview;
+  result?: WaterSavingResult;
+};
+export type EnergyReportCitation = { documentId: string; name: string; locator: string; page?: number; quote: string; marker?: string };
+export type EnergyReportEvidence = { chapterId: string; title: string; sources: EnergyReportCitation[] };
+export type OfficeChatMode = "report" | "edit" | "query" | "survey-search";
 export type EnergyChatProgress = {
   mode: OfficeChatMode;
-  phase: "preparing" | "model" | "applying" | "completed" | "failed";
+  phase: "preparing" | "searching" | "model" | "applying" | "completed" | "failed";
   totalChapters?: number;
   completedChapters?: number;
   activeChapters?: string[];
@@ -83,8 +126,18 @@ export type EnergyState = {
   conflicts: EnergyConflict[];
   sources: EnergySource[];
   savedAt: string | null;
+  surveySavedAt?: string;
+  reportEvidence?: EnergyReportEvidence[];
   outline?: EnergyOutline;
   financeValues?: Record<string, string>;
+  rainwater?: EnergyRainwaterOperation;
+  waterSaving?: EnergyWaterSavingOperation;
+};
+export type EnergyProjectInputDefault = {
+  value: string;
+  description: string;
+  sources?: { label: string; url: string }[];
+  requiresVerification?: true;
 };
 export type EnergySnapshot = {
   template: EnergyTemplate;
@@ -93,5 +146,10 @@ export type EnergySnapshot = {
   products: EnergyProduct[];
   finance: EnergyFinance;
   linkedValues: Record<string, string>;
+  projectDefaults: Record<string, EnergyProjectInputDefault>;
+  surveyFields: readonly { id: string; label: string; unit?: string; group: string; subgroup?: string; description: string }[];
+  surveySources: Record<string, string>;
   chatMode?: OfficeChatMode;
+  rainwater?: EnergyRainwaterOperation;
+  waterSaving?: EnergyWaterSavingOperation;
 };

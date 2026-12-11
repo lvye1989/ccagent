@@ -30,6 +30,23 @@ const skewedEdges = skewedBoundary.map(([x, y], i) => {
   return `0\nLINE\n8\nP-EDGE\n10\n${x}\n20\n${y}\n30\n0\n11\n${nextX}\n21\n${nextY}\n31\n0\n`;
 }).join("");
 const skewedFixture = Buffer.from(`0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\nP-EDGE\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n${skewedEdges}0\nENDSEC\n0\nEOF\n`).toString("base64");
+const buildingLayers = [["B1-LIMIT", 0], ["B2-LIMIT", 200]];
+const buildingLayerDefinition = buildingLayers.map(([name]) => `0\nLAYER\n2\n${name}\n70\n0\n62\n7\n6\nCONTINUOUS\n`).join("");
+const buildingEdges = buildingLayers.flatMap(([name, offset]) => {
+  const corners = [[offset, 0], [offset + 72, 0], [offset + 72, 50], [offset, 50]];
+  return corners.map(([x, y], i) => {
+    const [endX, endY] = corners[(i + 1) % corners.length];
+    return `0\nLINE\n8\n${name}\n10\n${x}\n20\n${y}\n30\n0\n11\n${endX}\n21\n${endY}\n31\n0\n`;
+  });
+}).join("");
+const buildingFixture = Buffer.from(`0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n2\n${buildingLayerDefinition}0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n${buildingEdges}0\nENDSEC\n0\nEOF\n`).toString("base64");
+const multiOptions = {
+  scene: "underground", project: "new", use: "fleet", total: 24, preference: "circulation", metersPerUnit: 1,
+  levels: [{ floor: -1, boundaryLayer: "B1-LIMIT", clearHeight: 2.6, entrances: [{ center: [29.5, 0], widthMeters: 7, direction: "both" }] },
+    { floor: -2, boundaryLayer: "B2-LIMIT", clearHeight: 2.6 }],
+  rampLinks: [{ id: "R", from: { floor: -1, center: [29.5, 50] }, to: { floor: -2, center: [229.5, 0] },
+    direction: "both", clearWidth: 7, clearHeight: 2.6, slopePercent: 8, shape: "straight", lengthMeters: 15 }],
+};
 let exported;
 const profile = await mkdtemp(path.join(os.tmpdir(), "ccagent-parking-chrome-"));
 const bridge = createCadcraftBridge(profile);
@@ -80,6 +97,7 @@ const server = createServer(async (req, res) => {
       const name = url.searchParams.get("path");
       if (replayDrawing && name === replayPath) return json(await openCadcraftFile(root, name));
       if (name === "skewed.dxf") return json({ name, data: skewedFixture });
+      if (name === "building.dxf") return json({ name, data: buildingFixture });
       if (name === "result.dxf" && exported) return json({ name, data: exported.data });
       return json({ name: "fixture.dxf", data: fixture.toString("base64") });
     }
@@ -97,12 +115,12 @@ const server = createServer(async (req, res) => {
       const body = JSON.parse(raw);
       if (url.pathname === "/fixture/cad-start") return json({ token: bridge.start(body.token, { ...owner }) });
       if (url.pathname === "/fixture/cad-operation") return json(await bridge.command(body.token, owner.sessionId, owner.turnId, body.operation));
-      if (url.pathname === "/fixture/cad-tool" && replay) {
+      if (url.pathname === "/fixture/cad-tool") {
         const tool = cadcraftTools.find(tool => tool.name === body.name);
         return json(await tool.call(body.input, {
           cwd: root,
           controlCadcraft: operation => bridge.command(body.token, owner.sessionId, owner.turnId, operation),
-          getParkingConfirmation: () => latestParkingConfirmation(replay.history),
+          getParkingConfirmation: () => replay && latestParkingConfirmation(replay.history),
         }));
       }
       bridge.receive(body, owner.accountId);
@@ -116,7 +134,7 @@ const server = createServer(async (req, res) => {
     const bytes = await readFile(path.join(folder, file));
     res.setHeader("Content-Type", file.endsWith(".css") ? "text/css" : file.endsWith(".js") ? "text/javascript" : "application/octet-stream");
     res.end(bytes);
-  } catch { if (!res.headersSent) res.writeHead(404); res.end(); }
+  } catch (error) { if (!res.headersSent) res.writeHead(500); res.end(error instanceof Error ? error.message : String(error)); }
 });
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
@@ -188,6 +206,38 @@ function assertBeltBreak(paths, start, end, depth, tolerance) {
   }
 }
 
+function assertTopology({ id, metrics }, bounds) {
+  const topology = metrics.topology;
+  assert(topology, `Missing topology for ${id}`);
+  assert(Number.isInteger(topology.stronglyConnectedComponents) && topology.stronglyConnectedComponents > 0);
+  assert(Number.isInteger(topology.loopRegions) && topology.loopRegions >= 0);
+  assert(Number.isFinite(topology.loopLaneMeters) && topology.loopLaneMeters >= 0);
+  assert.equal(topology.loopLaneMeters > 0, topology.loopRegions > 0);
+  assert(topology.exampleAnchors.length <= Math.min(3, topology.loopRegions));
+  assert(topology.examples.length <= topology.exampleAnchors.length);
+  const insideDrawing = ([x, y]) => x >= bounds.minX && x <= bounds.maxX && y >= bounds.minY && y <= bounds.maxY;
+  assert(topology.exampleAnchors.every(insideDrawing), `The ring locations for ${id} must be in the original drawing coordinates`);
+  for (const route of topology.examples) {
+    assert(route.length >= 4, `The representative route for ${id} must traverse at least three segments`);
+    assert.deepEqual(route[0], route.at(-1), `The representative route for ${id} must close`);
+    assert(route.every(insideDrawing),
+      `The representative route for ${id} must be in the original drawing coordinates`);
+  }
+}
+
+async function assertStallCodeLayer(layers, suffix, expectedCount) {
+  const matching = layers.filter(name => name.startsWith("PK_") && name.endsWith(`_${suffix}`));
+  assert.equal(matching.length, 1, `Expected one ${suffix} layer`);
+  const { count, entities } = await evaluate(`cadCommand('entities',{layer:${JSON.stringify(matching[0])},limit:500})`);
+  assert(count > 0, `Expected bay codes on ${matching[0]}`);
+  if (expectedCount !== undefined) assert.equal(count, expectedCount);
+  assert.equal(entities.length, count);
+  assert(entities.every(({ geometry }) => geometry.type === "text"), `Expected only native CAD text on ${matching[0]}`);
+  const codes = entities.map(({ geometry }) => geometry.value).sort();
+  assert.equal(new Set(codes).size, count);
+  return codes;
+}
+
 try {
   const port = await until(() => readFile(path.join(profile, "DevToolsActivePort"), "utf8").then(raw => Number(raw.split("\n")[0]), () => 0), "Chrome debug port missing");
   const target = await until(async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(page => page.url.startsWith(origin)), "CAD fixture tab missing");
@@ -214,19 +264,43 @@ try {
     const changed = await call("CadCraftParkingPreview", { ...replay.options, evReady: 12 });
     assert.equal(changed.invalidGeometry, true, "A change to the confirmed demand must remain visible to the agent");
     const plan = await call("CadCraftParkingPreview", replay.options);
-    assert.equal(plan.requestedTotal, 100);
+    assert(plan.requestedTotal === 100 || plan.candidates[0]?.metrics.total === 100, JSON.stringify(plan));
     assert.equal(plan.displayedInCad, true, JSON.stringify(plan));
     assert.ok(plan.planId && plan.nativeLayers);
+    const drawing3Bounds = { minX: 9700, maxX: 9900, minY: 10000, maxY: 10200 };
+    plan.candidates.forEach(candidate => assertTopology(candidate, drawing3Bounds));
     if (replay.options.scene === "outdoor" && replay.options.project === "new" && replay.options.greenery !== false) {
       for (const candidate of plan.candidates) {
         assert.equal(candidate.perimeterGreenBelt.width, replay.options.greenWidth ?? 3);
         assert(candidate.perimeterGreenBelt.netArea > 0 && candidate.perimeterGreenBelt.parts > 0);
       }
     }
+    const capacity = plan.candidates.find(candidate => candidate.comparisonRole === "capacity");
+    const rounder = plan.candidates.find(candidate => candidate.comparisonRole === "internal-curbs");
     if (replay.options.preference === "internal-curbs") {
       const selected = plan.candidates.find(candidate => candidate.id === plan.recommendedId);
-      assert.equal(selected.interiorFillets.unresolved, 0);
       assert(selected.interiorFillets.junctions > 0 && selected.interiorFillets.ends > 0);
+      const meetingTarget = plan.candidates.filter(candidate => !(candidate.metrics.shortfall?.total > 0));
+      const targetPool = meetingTarget.length ? meetingTarget : plan.candidates;
+      const eligible = targetPool.includes(capacity) ? targetPool.filter(candidate => candidate.metrics.total >= capacity.metrics.total) : targetPool;
+      assert(eligible.includes(selected));
+      assert.equal(selected.interiorFillets.unresolved, Math.min(...eligible.map(candidate => candidate.interiorFillets.unresolved)));
+    }
+    assert.equal(Boolean(capacity), Boolean(rounder), "The two comparison roles must travel together");
+    if (capacity && rounder) {
+      assert(capacity.metrics.total >= rounder.metrics.total);
+      assert(capacity.interiorFillets.unresolved > rounder.interiorFillets.unresolved);
+      const choice = id => `[...document.querySelectorAll('#cadcraft-parking-compare button')].find(button => button.dataset.id === ${JSON.stringify(id)})`;
+      assert.match(await evaluate(`${choice(capacity.id)}.textContent`), /保容量/);
+      assert.match(await evaluate(`${choice(rounder.id)}.textContent`), /保圆角/);
+      await evaluate(`${choice(rounder.id)}.click()`);
+      await until(() => evaluate(`${choice(rounder.id)}.getAttribute('aria-pressed') === 'true'`), "The rounder comparison layer could not be selected");
+      const comparisonLayers = await evaluate("cadCommand('layer',{}).then(r=>r.layers.filter(l=>l.on && l.name.startsWith('PP_')).map(({name})=>name))");
+      assert.deepEqual(comparisonLayers, [rounder.previewLayer]);
+      if (rounder.metrics.shortfall?.total > 0) {
+        assert.equal(await evaluate("document.getElementById('cadcraft-parking-apply').disabled"), true);
+        assert.equal((await call("CadCraftParkingApply", { planId: plan.planId, candidateId: rounder.id })).status, "target_shortfall");
+      }
     }
     const drawing = await call("CadCraftInspect", { entities: false });
     assert.ok(plan.candidates.every(candidate => drawing.layers.some(layer => layer.name === candidate.previewLayer)));
@@ -245,8 +319,20 @@ try {
         assert(Math.hypot(...center.map((v, axis) => (v - (old.start[axis] + old.end[axis]) / 2) * units)) < .00001);
         assert(Math.abs(widthMeters - Math.hypot(old.start[0] - old.end[0], old.start[1] - old.end[1]) * units) < .00001);
       }
-      const centered = await call("CadCraftParkingPreview", answer);
+      const larger = { ...answer, total: 180, vehicleCounts: { small: 180 } };
+      const shortfall = await call("CadCraftParkingPreview", larger);
+      assert.equal(shortfall.requestedTotal, 180);
+      assert.equal((await call("CadCraftParkingApply", { planId: shortfall.planId, candidateId: shortfall.recommendedId })).status, "target_shortfall");
+      let centered = await call("CadCraftParkingPreview", answer);
       assert.equal(centered.displayedInCad, true);
+      centered.candidates.forEach(candidate => assertTopology(candidate, drawing3Bounds));
+      if (centered.requestedTotal) {
+        const total = centered.candidates.find(candidate => candidate.id === centered.recommendedId).metrics.total;
+        const vehicleCounts = answer.vehicleCounts && Object.fromEntries(Object.entries(answer.vehicleCounts)
+          .map(([vehicle, demand]) => [vehicle, demand === answer.total ? total : demand]));
+        centered = await call("CadCraftParkingPreview", { ...answer, total, vehicleCounts });
+      }
+      assert.equal(centered.requestedTotal, undefined);
       await call("CadCraftParkingApply", { planId: centered.planId, candidateId: centered.recommendedId });
       const tips = confirmed.entrances.flatMap(gate => [gate.start, gate.end]);
       const belt = await detailPaths("_GREEN_BELT");
@@ -268,7 +354,7 @@ try {
   await until(() => evaluate("document.getElementById('cadcraft-parking-boundary')?.value === 'P-EDGE'"), "P-EDGE not picked as suggested boundary");
   const forms = await evaluate(`(() => {
     const set = (id, value) => { const field = document.getElementById('cadcraft-parking-' + id); field.value = value; field.dispatchEvent(new Event('input', {bubbles:true})); };
-    set('scene', 'outdoor'); set('city','成都'); set('use', 'fleet'); set('project','new'); set('total','24');
+    set('scene', 'outdoor'); set('city','成都'); set('use', 'fleet'); set('project','new'); set('total','24'); set('preference','circulation');
     set('green-layer',''); set('accessible-anchor','135289.646,57406.914'); set('slope','1');
     return Object.fromEntries([...document.querySelectorAll('#cadcraft-parking-form input, #cadcraft-parking-form textarea')].map(node=>[node.id,node.placeholder]));
   })()`);
@@ -290,6 +376,8 @@ try {
     return (!${applyState}.hidden && !${applyState}.disabled) ? 'ready' : /没有可|未找到|失败|无有效|无法|输入格式|无障碍/.test(text) && text; })()`), "No parking preview", 85_000);
   assert.equal(preview, "ready");
   assert.match(await evaluate("document.getElementById('cadcraft-parking-rule-heading').textContent"), /全国通用/);
+  assert.match(await evaluate("document.getElementById('cadcraft-parking-metrics').textContent"), /平均进出路径\s*[\d.,]+\s*米.*最长进出路径/);
+  assert.match(await evaluate("document.getElementById('cadcraft-parking-metrics').textContent"), /强连通分量\s*\d+.*可绕行区域\s*\d+/);
   const compared = "[...document.querySelectorAll('#cadcraft-parking-compare button')]";
   const previewLayers = "cadCommand('layer',{}).then(r=>r.layers.filter(l=>l.name.startsWith('PP_')).map(({name,on,locked,plot})=>({name,on,locked,plot})))";
   const countChoices = await evaluate(`${compared}.length`);
@@ -306,11 +394,18 @@ try {
   const switched = await evaluate(previewLayers);
   assert.equal(switched.filter(layer => layer.on).length, 1);
   assert.match(switched.find(layer => layer.on).name, new RegExp(`_${switchTo + 1}$`));
+  if (await evaluate(`${applyState}.disabled`)) {
+    await evaluate(`${compared}[${activeChoice}].click()`);
+    await until(() => evaluate(`!${applyState}.disabled`), "The qualifying candidate could not be restored");
+  }
   await evaluate(`${applyState}.click()`);
   await until(() => evaluate("document.getElementById('cadcraft-parking-status').textContent.match(/已应用/)?.[0]"), "Parking application not reported");
   assert.deepEqual(await evaluate(previewLayers), [], "Application must remove all temporary candidate layers");
   const observed = await evaluate("cadCommand('entities',{limit:1}).then(r=>r.count)");
   assert(observed > original);
+  const layers = await evaluate("cadCommand('layer',{}).then(r=>r.layers.map(layer=>layer.name))");
+  const codes = await assertStallCodeLayer(layers, "STALL_CODE");
+  assert.equal(codes[0], "P001");
   assert.equal(await evaluate("cadRequest('ui.inspect').then(r=>r.session.selection.length)"), 0, "Applied layers should display without bulk selection highlight");
   await evaluate(`(() => {
     document.getElementById('cadcraft-save').click();
@@ -324,7 +419,8 @@ try {
   await evaluate("openParkingFixture('result.dxf')");
   assert.equal(await evaluate("cadCommand('entities',{limit:1}).then(r=>r.count)"), observed);
   assert.deepEqual(await evaluate(previewLayers), [], "Final DXF should not contain any candidate layer");
-  assert(await evaluate("cadRequest('drawing.inspect',{entities:false}).then(r=>r.layers.some(layer=>layer.name.startsWith('PK_')))"));
+  const reopenedLayers = await evaluate("cadCommand('layer',{}).then(r=>r.layers.map(layer=>layer.name))");
+  assert.deepEqual(await assertStallCodeLayer(reopenedLayers, "STALL_CODE", codes.length), codes);
   console.log(`PASS Chrome/CADCraft WASM: true boundary, missing entrance, national fallback, separate candidate layers, switched and committed all-detail output with ${observed - original} imported entities, DXF export/reopen and one undo`);
 
   await evaluate("openParkingFixture('skewed.dxf')");
@@ -402,6 +498,46 @@ try {
   assert.equal(secondExport.path, "agent-result-2.dxf");
   await evaluate("stopCadAgent()");
   console.log("PASS Chrome/CADCraft agent: missing inputs, stale preview, stale revision recovery, 78 vertices and collision-safe DXF export");
+  await evaluate("openParkingFixture('building.dxf')");
+  await until(() => evaluate("cadCommand('entities',{layer:'B2-LIMIT',limit:1}).then(r=>r.count === 4)"), "B1/B2 fixture was not loaded");
+  await evaluate("startCadAgent()");
+  const rangeOptions = { scene: "outdoor", use: "fleet", project: "new", boundaryLayer: "B1-LIMIT", boundaryScope: "zone",
+    metersPerUnit: 1, total: 12, entranceRanges: [{ start: [13, 0], end: [42, 0], widthMeters: 7, direction: "entry" }],
+    entrances: [{ center: [44, 50], widthMeters: 7, direction: "exit" }] };
+  const approvedRange = await evaluate(`confirmGateCard(${JSON.stringify(rangeOptions)})`);
+  assert.deepEqual(approvedRange.entranceRanges, rangeOptions.entranceRanges);
+  const rangePlans = await evaluate(`runCadAgent(${JSON.stringify({ kind: "parkingPreview", options: approvedRange })})`);
+  assert.equal(rangePlans.displayedInCad, true, JSON.stringify(rangePlans));
+  assert(rangePlans.candidates.every(candidate => candidate.entrances.some(gate => gate.direction === "entry"
+    && gate.center[0] - gate.widthMeters / 2 >= 13 - 1e-8 && gate.center[0] + gate.widthMeters / 2 <= 42 + 1e-8)), JSON.stringify(rangePlans));
+  console.log("PASS Chrome/CADCraft approved entrance range: tool card, genetic candidate, measured opening lies fully inside interval");
+  const approvedMulti = await evaluate(`confirmGateCard(${JSON.stringify(multiOptions)})`);
+  assert.deepEqual(approvedMulti.levels.map(({ floor }) => floor), [-1, -2]);
+  assert.deepEqual(approvedMulti.rampLinks[0].to.center, [229.5, 0]);
+  const multiTool = await evaluate(`runCadTool('CadCraftParkingPreview', ${JSON.stringify(approvedMulti)})`);
+  assert.equal(multiTool.isError, undefined, multiTool.content);
+  const multi = JSON.parse(multiTool.content);
+  assert.equal(multi.displayedInCad, true, JSON.stringify(multi));
+  assert(multi.candidates.every(candidate => candidate.floors.length === 2), JSON.stringify(multi));
+  const chosen = multi.candidates.find(candidate => candidate.id === multi.recommendedId);
+  const selectedLayer = chosen.previewLayer;
+  const allLines = await evaluate(`cadCommand('entities', {layer:${JSON.stringify(selectedLayer)},limit:500}).then(r=>r.count)`);
+  await evaluate(`(() => { const floor = document.getElementById('cadcraft-parking-floor-preview'); floor.value = '-2'; floor.dispatchEvent(new Event('change')); })()`);
+  await until(() => evaluate("document.getElementById('cadcraft-parking-metrics').textContent.includes('当前楼层B2')"), "CAD plan did not switch to B2");
+  const levelOnly = await evaluate(`cadCommand('entities',{layer:${JSON.stringify(selectedLayer)},limit:500})`);
+  assert(levelOnly.count > 0 && levelOnly.count < allLines);
+  const scopedPaths = levelOnly.entities.flatMap(item => parkingCadPath(item, 0.005) ?? []);
+  assert(scopedPaths.length > 0 && scopedPaths.every(item => item.points.every(([x]) => x >= 200 - 1e-8)));
+  const multiApplied = await evaluate(`runCadAgent(${JSON.stringify({ kind: "parkingApply", planId: multi.planId, candidateId: multi.recommendedId })})`);
+  assert(multiApplied.layers.some(name => name.endsWith("_B1_STALL")) && multiApplied.layers.some(name => name.endsWith("_B2_STALL")), JSON.stringify(multiApplied));
+  for (const { floor, metrics } of chosen.floors) {
+    const level = `B${-floor}`;
+    const codes = await assertStallCodeLayer(multiApplied.layers, `${level}_STALL_CODE`, metrics.total);
+    assert.equal(codes[0], `${level}-P001`);
+  }
+  assert.equal((await evaluate("cadCommand('layer',{})")).layers.filter(layer => layer.name.startsWith("PP_")).length, 0);
+  await evaluate("stopCadAgent()");
+  console.log("PASS Chrome/CADCraft multilayer: one drawing, fixed ramp, B2-only preview, both floors committed separately");
   if (process.env.CCAGENT_PARKING_SCREENSHOT) {
     await evaluate("document.getElementById('cadcraft-parking-close').click()");
     await delay(250);

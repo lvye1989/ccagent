@@ -3,15 +3,16 @@ import { generateParkingPlans, type ParkingCandidate, type ParkingDiagnostic, ty
 import { parkingDrawingFeatures, type ParkingDrawingFeature } from "./drawing.js";
 import type { InteriorReport } from "./interiorDrawing.js";
 import { boundsOf, cross, signedArea, subtract, type Ring } from "./geometry.js";
-import { interiorFilletCoverage, parkingOptions, type ParkingOptions } from "./protocol.js";
+import { generateMultilevelParkingPlans, type MultilevelParkingInput } from "./multilevel.js";
+import { interiorFilletCoverage, parkingConfigurationIssue, parkingOptions, type ParkingOptions } from "./protocol.js";
 
 type Strategy = { primary?: string; secondary?: string; firstMissing?: string };
-type SurveyInput = ParkingInput & { treeCanopy?: Ring[] };
+type SurveyInput = ParkingInput & Partial<Pick<MultilevelParkingInput, "levels" | "rampLinks">> & { treeCanopy?: Ring[] };
 type InteriorFillets = InteriorReport & { arcs: number; radii: number[] };
 type DraftGeometry = { features: ParkingDrawingFeature[]; diagnostics: ParkingDiagnostic[]; interiorFillets?: InteriorFillets;
   perimeterGreenBelt?: { width: number; netArea: number; parts: number } };
 type ParkingDrawingResult = Omit<ParkingResult, "candidates"> & {
-  candidates: (Omit<ParkingCandidate, "features" | "curbManeuverEnvelopes" | "interiorProtection"> & DraftGeometry)[];
+  candidates: (Omit<ParkingCandidate, "features" | "curbManeuverEnvelopes" | "interiorProtection" | "network"> & DraftGeometry)[];
   requestedTotal?: number;
   engineeringReview?: ReturnType<typeof buildParkingEngineeringReview>;
 };
@@ -112,42 +113,60 @@ function missingInput(options: ParkingOptions, input: ParkingInput, rules: Retur
 export function assessParking(raw: unknown, input: SurveyInput) {
   const options = parkingOptions.parse(raw);
   const rules = resolveRules(options);
+  if (input.levels?.length) {
+    return { summary: undefined, missing: rules.charging.detailsNeeded.flatMap(key => labels[key] ?? []),
+      rules: parkingRuleSummary(rules) };
+  }
   const layouts = selectLayouts(rules, options, input);
   const shape = classify(input);
   const { maxX, minX, maxY, minY } = boundsOf(input.boundary);
   const missing = missingInput(options, input, rules);
   const rows = (layout: LayoutTemplate) => layout.loading === "single" ? 1 : 2;
   const summary = (layouts.length > 1 && (shape !== "rectangle" || input.columns?.length || input.fixedStalls?.length ||
-    input.entrances.length > 1 || planGreenery(options, input) || Object.keys(options.vehicleCounts ?? {}).length > 1)) ? {
+    input.entrances.length > 1 || input.entranceRanges?.length || planGreenery(options, input) || Object.keys(options.vehicleCounts ?? {}).length > 1)) ? {
     stage: "strategy", scene: options.scene, use: options.use, retrofit: options.project !== "new", shape,
     area: Math.abs(signedArea(input.boundary)), usableDepth: Math.min(maxX - minX, maxY - minY),
     columns: input.columns?.length ?? 0, fixed: input.fixedStalls?.length ?? 0, exclusions: input.obstacles?.length ?? 0,
-    green: Boolean(planGreenery(options, input) || input.preserveGreen?.length), entrances: input.entrances.length,
+    green: Boolean(planGreenery(options, input) || input.preserveGreen?.length), entrances: input.entrances.length + (input.entranceRanges?.length ?? 0),
     ...(planGreenery(options, input) && { perimeterGreenWidth: input.greenWidth ?? options.greenWidth ?? rules.greenery.defaultWidth }),
-    oneWay: input.entrances.some(gate => gate.direction !== "both"), desiredTotal: options.total,
+    oneWay: [...input.entrances, ...(input.entranceRanges ?? [])].some(gate => gate.direction !== "both"), desiredTotal: options.total,
     vehicles: options.vehicleCounts ?? {}, preference: options.preference ?? "balanced", jurisdiction: rules.jurisdiction === "national" ? "national" : "local",
     layouts: layouts.map(layout => ({ id: layout.id, angle: layout.angle, rows: rows(layout), oneWay: layout.oneWay })), missing,
   } : undefined;
+  return { summary, missing: missing.map(key => labels[key]), canopyRatio: canopyCoverage(input.boundary, input.treeCanopy),
+    rules: parkingRuleSummary(rules) };
+}
+
+function parkingRuleSummary(rules: ReturnType<typeof resolveRules>) {
   const sources = new Map<string, { name: string; url: string; clauses: Set<string> }>();
   for (const ref of rules.sources) {
     const source = sources.get(ref.source) ?? { name: ref.name, url: ref.url, clauses: new Set<string>() };
     source.clauses.add(ref.clause);
     sources.set(ref.source, source);
   }
-  return {
-    summary, missing: missing.map(key => labels[key]), canopyRatio: canopyCoverage(input.boundary, input.treeCanopy),
-    rules: { jurisdiction: rules.jurisdictionName, version: rules.rulesetVersion, sources: [...sources.values()].map(({ name, url, clauses }) => ({
-      name, url, clause: [...clauses].join("、"),
-    })) },
-  };
+  return { jurisdiction: rules.jurisdictionName, version: rules.rulesetVersion, sources: [...sources.values()].map(({ name, url, clauses }) => ({
+    name, url, clause: [...clauses].join("、"),
+  })) };
 }
 
 export function parkLayout(raw: unknown, input: SurveyInput, strategy?: Strategy, progress?: (done: number, total: number) => void): ParkingDrawingResult {
   const options = parkingOptions.parse(raw);
   const rules = resolveRules(options);
-  const layouts = selectLayouts(rules, options, input);
+  const configurationIssue = parkingConfigurationIssue(options);
+  if (configurationIssue) return { attempted: 0, candidates: [],
+    diagnostics: [{ code: "site_configuration", message: configurationIssue, severity: "error" }] };
+  const surveyedLevels = new Set(input.levels?.map(level => level.floor));
+  const surveyedRamps = new Set(input.rampLinks?.map(link => link.id));
+  if (options.levels?.some(level => !surveyedLevels.has(level.floor))
+    || options.rampLinks?.some(link => !surveyedRamps.has(link.id))
+    || options.entranceRanges && options.entranceRanges.length !== input.entranceRanges?.length) {
+    return { attempted: 0, candidates: [], diagnostics: [{ code: "survey_incomplete", severity: "error",
+      message: "当前图纸未能读取全部已确认的开口边段、楼层或坡道，请根据图纸重新确认。" }] };
+  }
   const unresolved = rules.charging.detailsNeeded.filter(key => Object.hasOwn(labels, key));
   if (unresolved.length) return { attempted: 0, candidates: [], diagnostics: unresolved.map(code => ({ code, message: labels[code]!, severity: "error" })) };
+  if (input.levels?.length) return drawMultilevelParking(input, options, rules, progress);
+  const layouts = selectLayouts(rules, options, input);
   if (!layouts.length) return { attempted: 0, candidates: [], diagnostics: [{ code: "no_layout", message: "选定模板与当前车型或场地条件无匹配项。", severity: "error" }] };
   const allowedIds = layouts.map(layout => layout.id);
   const priority = [strategy?.primary, strategy?.secondary].filter((id): id is string => !!id && allowedIds.includes(id));
@@ -163,7 +182,8 @@ export function parkLayout(raw: unknown, input: SurveyInput, strategy?: Strategy
     const diagnostics: ParkingDiagnostic[] = [];
     const interiorReport: InteriorReport = { junctions: 0, ends: 0, unresolved: 0, reviews: [] };
     try {
-      const details = options.scene === "outdoor" ? { input: planningInput, diagnostics, radius: options.entranceCurbRadius,
+      const drawingInput = candidate.entrances ? { ...planningInput, entrances: candidate.entrances } : planningInput;
+      const details = options.scene === "outdoor" ? { input: drawingInput, diagnostics, radius: options.entranceCurbRadius,
         maneuverEnvelopes: candidate.curbManeuverEnvelopes, interiorProtection: candidate.interiorProtection,
         internalCurbRadius: internalRadius, internalTrialRadii: rules.aisle.internalCurbFillets.trialRadii, interiorReport } : undefined;
       const features = parkingDrawingFeatures(candidate.features, details);
@@ -186,16 +206,48 @@ export function parkLayout(raw: unknown, input: SurveyInput, strategy?: Strategy
       return null;
     }
   }
-  const search = { maxCandidates: 3, onProgress: progress, preferCompleteFillets: options.preference === "internal-curbs",
+  const search = { maxCandidates: 3, onProgress: progress, genetic: options.scene === "outdoor",
+    planCurbClearance: options.scene === "outdoor", prioritizeParkingFunctions: options.scene === "outdoor",
+    preferCompleteFillets: options.preference === "internal-curbs",
     ...(internalRadius !== undefined ? { validateCandidate: (candidate: ParkingCandidate) => Boolean(draft(candidate)) }
-      : options.scene === "outdoor" && { interiorCoverage: (candidate: ParkingCandidate) => {
-        const report = draft(candidate)?.interiorFillets;
-        if (!report) return -1;
-        return interiorFilletCoverage(report);
-      } }) };
+      : options.scene === "outdoor" && {
+        interiorCoverage: (candidate: ParkingCandidate) => {
+          const report = draft(candidate)?.interiorFillets;
+          if (!report) return -1;
+          return options.preference === "internal-curbs" ? 1 / (1 + report.unresolved) : interiorFilletCoverage(report);
+        },
+        interiorComparison: (candidate: ParkingCandidate) => {
+          const report = draft(candidate)?.interiorFillets;
+          return report && { unresolved: report.unresolved, rounded: report.junctions + report.ends };
+        },
+      }) };
   let result = generateParkingPlans(planningInput, rules,
     { ...search, capacityPreview: true });
   const target = input.goals?.total;
+  const minimumGreenWidth = rules.greenery.minWidth + (rules.greenery.minWidthExclusive ? .02 : 0);
+  let drawnGreenWidth = planningInput.greenWidth ?? Math.max(rules.greenery.defaultWidth, minimumGreenWidth);
+  const narrowerWidth = Math.max(minimumGreenWidth, drawnGreenWidth - 1);
+  const maximumPlaces = (solved: ParkingResult) => Math.max(0, ...solved.candidates.map(candidate => candidate.metrics.total));
+  const placementShortfalls = new Set(["no_layout", "parking_shortfall", "accessible_shortfall", "charging_shortfall", "charging_small_vehicle_shortfall"]);
+  const retryable = result.diagnostics.every(diagnostic => diagnostic.severity !== "error"
+    || placementShortfalls.has(diagnostic.code));
+  const conflictsWithParking = retryable && (target !== undefined ? maximumPlaces(result) < target : !result.candidates.length);
+  if (planningInput.green && planningInput.greenWidth === undefined && conflictsWithParking
+    && narrowerWidth > 0 && narrowerWidth < drawnGreenWidth - .005) {
+    const firstAttempts = result.attempted;
+    const narrower = generateParkingPlans({ ...planningInput, greenWidth: narrowerWidth }, rules, {
+      ...search, capacityPreview: true, onProgress: (done, total) => progress?.(firstAttempts + done, firstAttempts + total),
+    });
+    if (maximumPlaces(narrower) > maximumPlaces(result)) {
+      narrower.diagnostics.push({ code: "perimeter_green_tradeoff", severity: "warning",
+        message: `为优先满足车位与功能需求，未指定宽度的周界绿带由默认 ${drawnGreenWidth} 米调整为 ${narrowerWidth} 米。` });
+      narrower.attempted += firstAttempts;
+      result = narrower;
+      drawnGreenWidth = narrowerWidth;
+    } else {
+      result.attempted += narrower.attempted;
+    }
+  }
   let requestedTotal = result.diagnostics.some(issue => issue.code === "preview_capacity_shortfall") ? target : undefined;
   const errors = result.diagnostics.filter(item => item.severity === "error");
   if (target !== undefined && !result.candidates.length && errors.length === 1 && errors[0]?.code === "parking_shortfall") {
@@ -204,14 +256,17 @@ export function parkLayout(raw: unknown, input: SurveyInput, strategy?: Strategy
     // A single-vehicle quota equal to the total describes the same target. Keep its vehicle type in the capacity search.
     const goals = { ...input.goals, total: undefined,
       ...(matchingVehicle && { vehicles: { [matchingVehicle]: 1 } }) };
-    const alternative = generateParkingPlans({ ...planningInput, goals }, rules,
-      search);
+    const firstAttempts = result.attempted;
+    const alternative = generateParkingPlans({ ...planningInput, goals, ...(planningInput.green && { greenWidth: drawnGreenWidth }) }, rules, {
+      ...search, genetic: false, onProgress: (done, total) => progress?.(firstAttempts + done, firstAttempts + total),
+    });
+    alternative.candidates = alternative.candidates.filter(candidate => candidate.metrics.total < target);
     if (alternative.candidates.length) {
       requestedTotal = target;
       alternative.attempted += result.attempted;
+      if (result.search) alternative.search = { ...result.search, baseline: result.search.baseline + (alternative.search?.baseline ?? 0), exhaustive: false };
       for (const candidate of alternative.candidates) {
-        const deficit = Math.max(0, target - candidate.metrics.total);
-        if (!deficit) continue;
+        const deficit = target - candidate.metrics.total;
         candidate.metrics.shortfall.total = deficit;
         if (matchingVehicle) candidate.metrics.shortfall[matchingVehicle] = Math.max(0, target - (candidate.metrics.vehicles[matchingVehicle] ?? 0));
         candidate.diagnostics.push({ code: "total_shortfall_preview", severity: "warning",
@@ -232,7 +287,10 @@ export function parkLayout(raw: unknown, input: SurveyInput, strategy?: Strategy
     const netArea = beds.reduce((sum, f) => sum + Math.abs(signedArea(f.polygon))
       - (f.holes ?? []).reduce((voids, hole) => voids + Math.abs(signedArea(hole)), 0), 0);
     return { id: candidate.id, layoutIds: candidate.layoutIds, orientation: candidate.orientation, metrics: candidate.metrics,
-      ...(planningInput.green && { perimeterGreenBelt: { width: planningInput.greenWidth ?? rules.greenery.defaultWidth, netArea, parts: beds.length } }),
+      ...(options.scene === "outdoor" && { entrances: candidate.entrances ?? planningInput.entrances }),
+      ...(candidate.comparisonRole && { comparisonRole: candidate.comparisonRole }),
+      ...(candidate.recipe && { recipe: candidate.recipe }),
+      ...(planningInput.green && { perimeterGreenBelt: { width: drawnGreenWidth, netArea, parts: beds.length } }),
       alignedRows: candidate.alignedRows, ...plotted, diagnostics: [...candidate.diagnostics, ...plotted.diagnostics] };
   });
   if (!candidates.length && internalRadius !== undefined && (failedFit || result.diagnostics.some(d => d.code === "no_layout"))) result.diagnostics.push({ code: "internal_curb_radius", severity: "error",
@@ -240,7 +298,7 @@ export function parkLayout(raw: unknown, input: SurveyInput, strategy?: Strategy
   if (failedOutline) result.diagnostics.push({ code: "drawing_outline",
     message: "部分方案的通行轮廓无法合并，请比较其余方案或调整出入口后重算。", severity: candidates.length ? "warning" : "error" });
   const supplied = [
-    ...(input.entrances.length ? ["gateOpenings"] : []), "vehicleTemplate",
+    ...(input.entrances.length || input.entranceRanges?.length ? ["gateOpenings"] : []), "vehicleTemplate",
     ...(candidates.length ? ["parkingRows", "circulation"] : []),
     ...(input.protectedCirculation?.length ? ["protectedCirculation"] : []),
     ...(input.accessibleAccess ? ["accessibleAnchor"] : []), ...(input.chargerAccess ? ["evAnchor"] : []),
@@ -249,6 +307,45 @@ export function parkLayout(raw: unknown, input: SurveyInput, strategy?: Strategy
     ...(input.clearHeight != null ? ["clearHeight"] : []), ...(input.floor != null ? ["floor"] : []),
   ];
   return { ...result, candidates, requestedTotal, engineeringReview: buildParkingEngineeringReview(rules, supplied) };
+}
+
+function drawMultilevelParking(input: SurveyInput, options: ParkingOptions, rules: ReturnType<typeof resolveRules>,
+  onProgress?: (done: number, total: number) => void): ParkingDrawingResult {
+  const levels = input.levels!;
+  if (!input.rampLinks?.length) return { attempted: 0, candidates: [], diagnostics: [{
+    code: "ramp_required", message: "请确认层间坡道及两端落点。", severity: "error",
+  }] };
+  const drafts = new WeakMap<ParkingCandidate, ParkingDrawingFeature[] | null>();
+  let outlineFailed = false;
+  function draft(candidate: ParkingCandidate) {
+    if (drafts.has(candidate)) return drafts.get(candidate);
+    try {
+      const drafted = levels.flatMap(({ floor }) => parkingDrawingFeatures(candidate.features.filter(feature => feature.floor === floor))
+        .map(feature => ({ ...feature, floor, id: feature.id.startsWith("road-outline-") ? `floor-${floor}-${feature.id}` : feature.id })));
+      drafts.set(candidate, drafted);
+      return drafted;
+    } catch {
+      outlineFailed = true;
+      drafts.set(candidate, null);
+      return null;
+    }
+  }
+  const result = generateMultilevelParkingPlans({ levels, rampLinks: input.rampLinks, goals: input.goals, chargingContext: input.chargingContext },
+    options, { maxCandidates: 3, capacityPreview: true, onProgress, validateCandidate: candidate => Boolean(draft(candidate)) });
+  const candidates = result.candidates.flatMap(candidate => {
+    const features = draft(candidate);
+    if (!features) return [];
+    const { features: _raw, interiorProtection: _interior, curbManeuverEnvelopes: _curbs, network: _network, ...details } = candidate;
+    return [{ ...details, features }];
+  });
+  const diagnostics = result.diagnostics.slice();
+  if (outlineFailed) diagnostics.push({ code: "drawing_outline", message: "部分楼层的车行轮廓无法合并。", severity: candidates.length ? "warning" : "error" });
+  const supplied = ["floor", "ramp", "vehicleTemplate", ...(levels.every(level => level.input.clearHeight != null) ? ["clearHeight"] : []),
+    ...(levels.some(level => level.input.entrances.length) ? ["gateOpenings"] : []), ...(candidates.length ? ["parkingRows", "circulation"] : []),
+    ...(levels.every(level => level.input.accessibleAccess) ? ["accessibleAnchor"] : [])];
+  return { ...result, candidates, diagnostics,
+    ...(diagnostics.some(issue => issue.code === "preview_capacity_shortfall") && { requestedTotal: input.goals?.total }),
+    engineeringReview: buildParkingEngineeringReview(rules, supplied) };
 }
 
 type WorkerMessage = { kind: "assess" | "layout"; options: unknown; input: SurveyInput; strategy?: Strategy };

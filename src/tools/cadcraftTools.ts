@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { parkingCatalog, resolveRules } from "../cad/parking_mode/catalog.js";
-import { parkingApplyOptions, parkingOptions, parkingToolOptions, type ParkingOptions } from "../cad/parking_mode/protocol.js";
+import { parkingApplyOptions, parkingConfigurationIssue, parkingOptions, parkingToolOptions, type ParkingOptions } from "../cad/parking_mode/protocol.js";
 import { parkingQuestionDraft, parkingQuestionRequest, parseParkingQuestionAnswer } from "../cad/parking_mode/questions.js";
 import type { Tool, ToolContext, ToolResult } from "./Tool.js";
 
@@ -160,7 +160,7 @@ export const cadcraftTools: Tool[] = [
   },
   {
     name: "CadCraftParkingQuestions",
-    description: "在内置 CAD 旁的聊天中，以卡片确认停车场的出入口、泊位需求、边界范围和图纸单位，支持让用户在画布点选出入口。把已有消息中核实的条件传入 draft，未知字段留空。用户提交后，原样用返回的 options 调用 CadCraftParkingPreview。此操作不写入图层。",
+    description: "在内置 CAD 旁的聊天中，以卡片确认出入口、泊位需求、边界范围和图纸单位。支持在画布点选固定开口或室外允许开口的边段，也可确认同图地下各层及指定坡道。把已核实的条件传入 draft，未知字段留空。用户提交后，原样用返回的 options 调用 CadCraftParkingPreview。此操作不写入图层。",
     inputSchema: z.toJSONSchema(parkingQuestions.extend({ draft: parkingToolOptions.partial().optional() }), { io: "input", target: "draft-7" }) as Tool["inputSchema"],
     isEnabled: () => true,
     isReadOnly: () => true,
@@ -178,15 +178,22 @@ export const cadcraftTools: Tool[] = [
   },
   {
     name: "CadCraftParkingPreview",
-    description: "按已确认条件生成备选方案，每案写入一个临时预览图层。原样传入 CadCraftParkingQuestions 返回的 options，省略未知字段。返回 needs_drawing 时先用 CadCraftOpen 打开已知路径的图纸。图元角色冲突时应核对图纸和确认卡，再重试。省略总数表示按容量排布。返回方案 ID 和预览图层供用户选择。",
+    description: "按已确认条件本地搜索备选，每案写入一个临时预览图层。原样传入 CadCraftParkingQuestions 返回的 options，省略未知字段。返回 needs_drawing 时先用 CadCraftOpen 打开已知路径。省略总数表示按容量排布。总量不足的参考方案须重新确认目标并预览后应用。",
     inputSchema: z.toJSONSchema(parkingToolOptions, { io: "input", target: "draft-7" }) as Tool["inputSchema"],
     isEnabled: () => true,
     isReadOnly: () => false,
     isConcurrencySafe: () => false,
-    maxResultSizeChars: 16_000,
+    maxResultSizeChars: 48_000,
     async call(input, context) {
       try {
-        const options = parkingOptions.parse(input);
+        let options = parkingOptions.parse(input);
+        const issue = parkingConfigurationIssue(options);
+        if (issue) {
+          if (!context.requestUserQuestion) return { content: JSON.stringify({ status: "needs_input", candidates: [], missing: [issue] }) };
+          const confirmed = await confirmParkingOptions(context, options, [issue]);
+          if (confirmed.status !== "confirmed") return { content: JSON.stringify(confirmed) };
+          options = confirmed.options;
+        }
         const result = await controlCadcraft(context, { kind: "parkingPreview", options });
         const response = result as { status?: string; missing?: string[]; invalidGeometry?: boolean } | null;
         if (response?.invalidGeometry) {

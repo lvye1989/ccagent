@@ -1,6 +1,6 @@
 import { createParkingPanel } from "./cadcraft-parking.js";
-import { resolveParkingGates } from "./parking-gate-input.js";
-import { joinParkingPaths, parkingCadPath, parkingLayerSuggestions, parkingPlanDxf, runParkingWorker } from "./parking-cad-io.js";
+import { resolveParkingEntranceRanges, resolveParkingGates } from "./parking-gate-input.js";
+import { joinParkingPaths, parkingCadPath, parkingFloorLabel, parkingLayerSuggestions, parkingPlanDxf, runParkingWorker } from "./parking-cad-io.js";
 import { createParkingPreviewLayers, deleteParkingPreviewLayers, selectParkingPreviewLayer } from "./parking-cad-layers.js";
 
 const CANDIDATE_FEATURE_LIMIT = 42_000;
@@ -10,6 +10,18 @@ const selectionHandles = selection => selection.map(value => typeof value === "s
 const upper = value => String(value ?? "").toUpperCase();
 function drawingPoint([x, y], { origin, metersPerUnit }) {
   return [origin[0] + x / metersPerUnit, origin[1] + y / metersPerUnit];
+}
+
+function parkingGoals(options) {
+  return { total: options.total, vehicles: options.vehicleCounts, accessible: options.accessible, greenArea: options.greenArea,
+    chargingInstalled: options.evInstalled, chargingReady: options.evReady, chargingFast: options.evFast,
+    priority: options.preference === "greenery" ? "green" : options.preference === "internal-curbs" ? "capacity"
+      : options.preference === "balanced" ? undefined : options.preference };
+}
+function drawingTopology({ examples, ...summary }, prepared) {
+  const paths = examples.slice(0, 3).filter(path => path.length);
+  return { ...summary, exampleAnchors: paths.map(path => drawingPoint(path[0], prepared)),
+    examples: paths.filter(path => path.length <= 20).map(path => path.map(point => drawingPoint(point, prepared))) };
 }
 function diagnosticMessages(result, prepared) {
   const locations = new Map();
@@ -31,11 +43,24 @@ function diagnosticMessages(result, prepared) {
 function resultSummary(result) {
   return {
     planId: result.planId, recommendedId: result.recommendedId, displayedInCad: Boolean(result.candidates.length), nativeLayers: result.nativeLayers,
-    candidates: result.candidates.map(({ id, layoutIds, layoutCounts, metrics, orientation, diagnostics, previewLayer, interiorFillets, perimeterGreenBelt }) => ({
-      id, layoutIds, layoutCounts, metrics, orientation, previewLayer, interiorFillets, perimeterGreenBelt, diagnostics: diagnostics?.slice(0, 10),
+    candidates: result.candidates.map(({ id, layoutIds, layoutCounts, metrics, orientation, diagnostics, previewLayer, interiorFillets, perimeterGreenBelt, entrances, floors, recipe, comparisonRole }) => ({
+      id, layoutIds, layoutCounts, metrics, orientation, previewLayer, interiorFillets, perimeterGreenBelt, entrances, recipe, comparisonRole,
+      ...(floors && { floors: floors.map(({ floor, metrics: model, recipe, requested }) => ({
+        floor, recipe, requested,
+        metrics: {
+          total: model.total, byVehicle: model.byVehicle, retainedCount: model.retainedCount, accessible: model.accessible,
+          evInstalled: model.evInstalled, evReady: model.evReady, evFast: model.evFast, evDirectBuild: model.evDirectBuild,
+          connected: model.connected, minAisleWidth: model.minAisleWidth, circulation: model.circulation,
+          ...(model.topology && { topology: {
+            stronglyConnectedComponents: model.topology.stronglyConnectedComponents, loopRegions: model.topology.loopRegions,
+            loopLaneMeters: model.topology.loopLaneMeters,
+          } }),
+        },
+      })) }),
+      diagnostics: diagnostics?.slice(0, 10),
     })),
     rules: result.rules, diagnostics: result.diagnostics.slice(0, 20), missing: result.missing, requestedTotal: result.requestedTotal,
-    strategy: result.strategy, recommendation: result.recommendation,
+    strategy: result.strategy, recommendation: result.recommendation, search: result.search,
     engineeringReview: result.engineeringReview?.map(({ id, title, status, missingInputs }) => ({
       id, title, status, missing: missingInputs.map(field => field.label),
     })),
@@ -47,7 +72,7 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
   const panel = createParkingPanel({
     onInspect: scan, onPreview: previewPlan, onApply: applyPlan, getView: overlayView,
     onReadGateBoundary: readGateBoundary, getGateView: gateView,
-    onCandidateSelect: chooseCandidate, onDiscard: () => discardPreview("已取消停车方案预览。"),
+    onCandidateSelect: chooseCandidate, onFloorSelect: chooseFloor, onDiscard: () => discardPreview("已取消停车方案预览。"),
     onCancel: () => cancel("停车排布已取消。"),
     onInvalidate: () => {
       if (preview?.native) void discardPreview("排布条件已更新。请重新生成方案。").catch(panel.showError);
@@ -125,7 +150,33 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
     return lock(async () => {
       if (preview !== source) throw new Error("方案预览已更新，请重新选择。");
       await current(source);
-      source.native = await selectParkingPreviewLayer(execute, source.native, candidateId, nativeGuard(source));
+      const displayed = !source.previewBlank && source.native.candidates.some(candidate => candidate.id === candidateId);
+      source.native = await selectParkingPreviewLayer(execute, source.native, displayed ? candidateId : undefined, nativeGuard(source));
+      source.selectedId = candidateId;
+      trackRevision(source, await snapshot());
+    });
+  }
+
+  async function chooseFloor(floor) {
+    const source = preview;
+    if (!source?.native || source.floor === floor) return;
+    return lock(async () => {
+      if (preview !== source) throw new Error("方案预览已更新，请重新选择。");
+      await current(source);
+      const guard = nativeGuard(source);
+      const candidates = source.result.candidates.map((candidate, i) => ({
+        ...candidate, ordinal: i + 1,
+        features: candidate.features.filter(feature => floor == null || feature.floor === floor),
+      })).filter(candidate => candidate.features.some(feature => !feature.retained && feature.kind !== "pedestrian"));
+      const visible = candidates.some(candidate => candidate.id === source.selectedId) ? source.selectedId : undefined;
+      if (candidates.length) {
+        source.native = await createParkingPreviewLayers(execute, source.result.planId, candidates, visible, guard, source.native);
+        source.previewBlank = false;
+      } else {
+        source.native = await selectParkingPreviewLayer(execute, source.native, undefined, guard);
+        source.previewBlank = true;
+      }
+      source.floor = floor;
       trackRevision(source, await snapshot());
     });
   }
@@ -278,18 +329,21 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
     return { view: { ...state.view, ...view }, canvasRect: state.canvasRect, window: state.window };
   }
 
-  async function prepare(options, signal, channel, deadline) {
-    const info = await activeInfo();
+  async function prepare(options, signal, channel, deadline, levelContext) {
+    const info = levelContext?.info ?? await activeInfo();
     const source = identity(info);
     assertChannel(channel, source, deadline);
     const metersPerUnit = options.metersPerUnit ?? info.metersPerUnit;
+    if (!levelContext && options.levels?.length) return prepareBuilding(options, { info, source, metersPerUnit }, signal, channel, deadline);
     const hasEntrances = Boolean(options.entrances?.length);
-    const entranceLayer = hasEntrances ? undefined : options.entranceLayer ?? parkingLayerSuggestions(info.layers).entranceLayer;
+    const hasRanges = Boolean(options.entranceRanges?.length);
+    const entranceLayer = hasEntrances ? undefined : options.entranceLayer ?? (hasRanges || levelContext ? undefined : parkingLayerSuggestions(info.layers).entranceLayer);
     const target = await boundaryOptions(options, info);
     const missing = [];
     if (!Number.isFinite(metersPerUnit) || metersPerUnit <= 0) missing.push("图纸比例（每图纸单位的米数）");
     if (!target) missing.push("闭合停车范围（选择图元或指定边界图层）");
-    if (!entranceLayer && !hasEntrances) missing.push("车辆出入口（在边界点选中心，确认净宽和方向，或选择标注图层）");
+    if (!entranceLayer && !hasEntrances && !hasRanges && !levelContext)
+      missing.push("车辆出入口（点选固定中心、确认可开口边段，或选择标注图层）");
     if (missing.length) return { missing };
     const geometry = geometryReader(info, signal, metersPerUnit);
     const { warnings, tolerance, paths, rings } = geometry;
@@ -298,15 +352,18 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
     const fixedBoundary = [...(options.fixedHandles ?? []), ...(options.fixedTags ?? []).map(tag => tag.handle)]
       .some(handle => boundaryHandleSet.has(upper(handle)));
     if (fixedBoundary) return { missing: ["保留车位应指向实际车位图元，不能重复使用场地边界。请沿用已确认的卡片条件，或选择独立的保留车位图元。"], invalidGeometry: true };
-    const origin = boundary[0];
+    const origin = levelContext?.origin ?? boundary[0];
     const toLocal = point => [(point[0] - origin[0]) * metersPerUnit, (point[1] - origin[1]) * metersPerUnit];
     const polygons = (items, label) => rings(items, label).map(item => item.points.map(toLocal));
 
     const gatePaths = await paths("车辆出入口", entranceLayer);
     if (gatePaths.some(gate => gate.closed || gate.points.length !== 2)) throw new Error("出入口标注图层须用直线标记开口，也可以在边界上点选中心。");
     const entries = hasEntrances ? options.entrances : gatePaths.map(gate => ({ start: gate.points[0], end: gate.points[1], direction: options.entranceDirection ?? "both" }));
-    let gates;
-    try { gates = resolveParkingGates(entries, boundary, metersPerUnit); }
+    let gates, ranges;
+    try {
+      gates = resolveParkingGates(entries, boundary, metersPerUnit);
+      ranges = resolveParkingEntranceRanges(options.entranceRanges ?? [], boundary, metersPerUnit);
+    }
     catch (error) { return { missing: [error.message], invalidGeometry: true }; }
     const obstacles = [];
     for (const layer of new Set(options.obstacleLayers ?? [])) obstacles.push(...polygons(await paths("禁布区", layer, undefined, undefined, true), "禁布区"));
@@ -342,6 +399,9 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
     return { source, origin, metersPerUnit, warnings, options,
       input: { boundary: boundary.map(toLocal), entrances: gates.map((gate, index) => ({ id: `gate-${index + 1}`,
         start: toLocal(gate.start), end: toLocal(gate.end), direction: gate.direction })),
+      ...(ranges.length && { entranceRanges: ranges.map(({ start, end, ...range }, index) => ({
+        ...range, id: `gate-range-${index + 1}`, start: toLocal(start), end: toLocal(end),
+      })) }),
       obstacles, columns, orientations, preserveGreen, treeCanopy, fixedStalls, protectedCirculation, specialStalls,
       green: options.greenery, greenWidth: options.greenWidth,
       accessibleAccess: options.accessibleAnchor?.length ? toLocal(options.accessibleAnchor) : undefined,
@@ -351,12 +411,52 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
       ramp: options.ramp && { path: rampLines[0].points.map(toLocal), width: options.ramp.clearWidth,
         slopePercent: options.ramp.slopePercent, curve: options.ramp.shape === "curved", twoWay: options.ramp.direction === "two",
         innerRadius: options.ramp.minInnerRadius, entryTransitionLength: options.ramp.bufferLength, exitTransitionLength: options.ramp.bufferLength },
-      goals: { total: options.total, vehicles: options.vehicleCounts, accessible: options.accessible, greenArea: options.greenArea,
-        chargingInstalled: options.evInstalled, chargingReady: options.evReady, chargingFast: options.evFast,
-        priority: options.preference === "greenery" ? "green" : options.preference === "internal-curbs" ? "capacity"
-          : options.preference === "balanced" ? undefined : options.preference },
+      goals: parkingGoals(options),
       layoutIds: options.layoutIds },
     };
+  }
+
+  async function prepareBuilding(options, { info, source, metersPerUnit }, signal, channel, deadline) {
+    if (!(metersPerUnit > 0 && Number.isFinite(metersPerUnit))) return { missing: ["图纸比例（每图纸单位的米数）"] };
+    if (options.scene !== "underground" || options.levels.length < 2) return { missing: ["至少两个地下楼层及其边界图层或句柄"] };
+    if (!options.rampLinks?.length) return { missing: ["连接楼层的固定坡道及两端接口"] };
+    const geometry = geometryReader(info, signal, metersPerUnit);
+    const { paths, rings, tolerance } = geometry;
+    const levels = [], warnings = [];
+    let origin;
+    const toLocal = point => [(point[0] - origin[0]) * metersPerUnit, (point[1] - origin[1]) * metersPerUnit];
+    for (const level of options.levels) {
+      if (!level.boundaryLayer && !level.boundaryHandles?.length)
+        return { missing: [`${parkingFloorLabel(level.floor)} 的闭合边界图层或句柄`] };
+      const { floor, fireZoneLayer, evacuationPathLayer, evacuationExits, fireCompartmentMaxArea, evacuationMaxDistanceMeters, ...config } = level;
+      const prepared = await prepare({ ...config, floor, scene: options.scene, metersPerUnit, preference: options.preference,
+        chargerEquipment: options.chargerEquipment, layoutIds: options.layoutIds }, signal, channel, deadline, { info, origin });
+      if (prepared.missing) return { ...prepared, missing: prepared.missing.map(message => `${parkingFloorLabel(floor)}：${message}`) };
+      origin = prepared.origin;
+      warnings.push(...prepared.warnings);
+      const fireCompartments = rings(await paths("防火分区", fireZoneLayer), "防火分区").map(item => item.points.map(toLocal));
+      const evacuationPaths = (await paths("疏散路径", evacuationPathLayer)).map(item => item.points.map(toLocal));
+      levels.push({ floor, input: prepared.input, fireCompartments, fireCompartmentMaxArea, evacuationPaths, evacuationMaxDistanceMeters,
+        evacuationExits: evacuationExits?.map(toLocal) });
+    }
+    const rampLinks = [];
+    for (const { from, to, centerlineLayer, footprintLayers, ...link } of options.rampLinks) {
+      const centerline = joinParkingPaths(await paths(`坡道 ${link.id} 中心线`, centerlineLayer), tolerance, { open: true });
+      if (centerline.length > 1 || centerline[0]?.closed) return { missing: [`坡道 ${link.id} 应指定一条连续开放的中心线`] };
+      const footprints = [];
+      for (const { floor, layer } of footprintLayers ?? []) {
+        for (const ring of rings(await paths(`坡道 ${link.id} 预留轮廓`, layer), "坡道预留轮廓")) {
+          footprints.push({ floor, polygon: ring.points.map(toLocal) });
+        }
+      }
+      const endpoint = ({ floor, center, approach }) => ({ floor, center: toLocal(center), approach: approach?.length ? toLocal(approach) : undefined });
+      rampLinks.push({ ...link, from: endpoint(from), to: endpoint(to), path: centerline[0]?.points.map(toLocal), footprints });
+    }
+    await current(source);
+    signal.throwIfAborted();
+    return { source, origin, metersPerUnit, options, warnings: [...warnings, ...geometry.warnings],
+      input: { boundary: levels[0].input.boundary, entrances: levels.flatMap(({ input }) => input.entrances), levels, rampLinks,
+        goals: parkingGoals(options), chargingContext: options.chargingContext } };
   }
 
   async function jev(summary, source, signal) {
@@ -382,12 +482,14 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
     });
   }
 
-  function displayMetrics(metrics) {
+  function displayMetrics(metrics, prepared) {
     return { total: metrics.total, newCount: metrics.newStalls, retainedCount: metrics.retained, byVehicle: metrics.vehicles,
       accessible: metrics.accessible, evInstalled: metrics.chargingInstalled, evReady: metrics.chargingReady,
       evFast: metrics.chargingFast ?? 0, evDirectBuild: metrics.chargingDirectBuild,
       greenArea: metrics.greenArea, routeLength: metrics.driveLength,
-      minAisleWidth: metrics.minimumAisle, shortfall: metrics.shortfall, connected: metrics.connectedStalls };
+      minAisleWidth: metrics.minimumAisle, shortfall: metrics.shortfall, connected: metrics.connectedStalls,
+      ...(metrics.circulation && { circulation: metrics.circulation }),
+      ...(metrics.topology && { topology: drawingTopology(metrics.topology, prepared) }) };
   }
 
   async function previewPlan(options, { channel, deadline } = {}) {
@@ -423,25 +525,40 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
         for (const feature of candidate.features) {
           if (feature.kind === "stall" && feature.layoutId) layoutCounts[feature.layoutId] = (layoutCounts[feature.layoutId] || 0) + 1;
         }
-        return { ...candidate, layoutCounts, metrics: { ...displayMetrics(candidate.metrics), canopyRatio: assessment.canopyRatio },
+        return { ...candidate, layoutCounts, metrics: { ...displayMetrics(candidate.metrics, prepared), canopyRatio: assessment.canopyRatio },
+          ...(candidate.entrances && { entrances: candidate.entrances.map(({ start, end, direction }) => ({
+            center: drawingPoint(start.map((value, i) => (value + end[i]) / 2), prepared),
+            widthMeters: Math.hypot(end[0] - start[0], end[1] - start[1]), direction,
+          })) }),
+          ...(candidate.floors && { floors: candidate.floors.map(({ floor, metrics, recipe, requested }) => ({
+            floor, metrics: displayMetrics(metrics, prepared), recipe, requested,
+          })) }),
           ...(candidate.interiorFillets && { interiorFillets: { ...candidate.interiorFillets,
             reviews: candidate.interiorFillets.reviews?.map(review => ({ ...review, point: drawingPoint(review.point, prepared) })) } }),
           features: drawingFeatures(candidate.features, prepared), diagnostics: diagnosticMessages(candidate, prepared) };
       });
       if (candidates.some(candidate => candidate.features.length > CANDIDATE_FEATURE_LIMIT)) throw new Error("方案图元数量过多，请分区预览。");
-      const recommendation = candidates.length > 1 ? await jev({ stage: "recommend", preference: options.preference || "balanced",
+      const targetMatches = candidates.filter(candidate => (candidate.metrics.shortfall?.total ?? 0) === 0);
+      const targetPool = targetMatches.length ? targetMatches : candidates;
+      const capacity = targetPool.find(candidate => candidate.comparisonRole === "capacity");
+      const eligible = capacity ? targetPool.filter(candidate => candidate.metrics.total >= capacity.metrics.total) : targetPool;
+      const recommendation = eligible.length > 1 ? await jev({ stage: "recommend", preference: options.preference || "balanced",
         engineeringGaps: output.engineeringReview?.filter(item => item.status === "needs_input").map(item => item.id),
-        candidates: candidates.map(({ id, metrics, layoutIds, layoutCounts, alignedRows, interiorFillets, perimeterGreenBelt }, index) => {
-          const { connected, shortfall, evDirectBuild, canopyRatio, ...decisionMetrics } = metrics;
+        candidates: eligible.map(({ id, metrics, layoutIds, layoutCounts, alignedRows, interiorFillets, perimeterGreenBelt }, index) => {
+          const { connected, shortfall, evDirectBuild, canopyRatio, topology, ...decisionMetrics } = metrics;
+          if (topology) {
+            const { stronglyConnectedComponents, loopRegions, loopLaneMeters } = topology;
+            decisionMetrics.topology = { stronglyConnectedComponents, loopRegions, loopLaneMeters };
+          }
           const { reviews, ...counts } = interiorFillets ?? {};
           return { id, metrics: decisionMetrics, layoutIds, layoutCounts, ...(interiorFillets && { interiorFillets: counts }),
             perimeterGreenBelt, localRank: index + 1, alignedRows };
         }) }, prepared.source, signal) : { source: "local" };
       const result = { planId: candidates.length ? crypto.randomUUID() : undefined, candidates,
-        recommendedId: candidates.find(candidate => candidate.id === recommendation.candidateId)?.id ?? candidates[0]?.id,
+        recommendedId: eligible.find(candidate => candidate.id === recommendation.candidateId)?.id ?? eligible[0]?.id,
         diagnostics: [...prepared.warnings, ...diagnosticMessages(output, prepared)], rules: assessment.rules,
         engineeringReview: output.engineeringReview,
-        missing: assessment.missing, strategy, recommendation: recommendation.source, nativeLayers: Boolean(candidates.length),
+        missing: assessment.missing, strategy, recommendation: recommendation.source, nativeLayers: Boolean(candidates.length), search: output.search,
         ...(output.requestedTotal !== undefined && { requestedTotal: output.requestedTotal }) };
       await lock(async () => {
         const source = { ...prepared.source, result };
@@ -452,6 +569,7 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
         panel.updateProgress("正在为每个方案建立 CAD 预览图层");
         const guard = nativeGuard(source);
         source.native = await createParkingPreviewLayers(execute, result.planId, candidates, result.recommendedId, guard);
+        source.selectedId = result.recommendedId;
         preview = source;
         trackRevision(source, await snapshot(), channel);
         for (const candidate of candidates) candidate.previewLayer = source.native.candidates.find(layer => layer.id === candidate.id)?.layer;
@@ -486,6 +604,11 @@ export function createParkingRuntime({ inspect, snapshot, request, execute, lock
       const source = preview, candidate = source.result.candidates.find(value => value.id === candidateId);
       if (!candidate) throw new Error("请指定此预览中的候选方案。");
       assertChannel(channel, source, deadline);
+      if ((candidate.metrics.shortfall?.total ?? 0) > 0) {
+        const message = "该方案仅供查看。请确认调整目标车位数并重新预览，再应用方案。";
+        if (!channel) throw new Error(message);
+        return { status: "target_shortfall", message, displayedInCad: true };
+      }
       const dxf = parkingPlanDxf(planId, candidate.features);
       const state = await current(source);
       if (state.running) throw new Error("请完成正在执行的 CAD 命令后再应用方案。");

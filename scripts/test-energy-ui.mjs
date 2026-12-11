@@ -2,26 +2,36 @@ import assert from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
 import { Window } from "happy-dom";
 import { createEnergyUI } from "../web/energy.js";
+import { createEnergyFinanceUI } from "../web/energy-finance.js";
+import { createEnergyRainwaterCard } from "../web/energy-rainwater.js";
+import { isEnergyReportRequest } from "../web/energy-outline.js";
 
 const window = new Window({ url: "http://offline-energy.test/" });
 globalThis.window = window;
 globalThis.document = window.document;
 const { Event, File, InputEvent, MouseEvent, KeyboardEvent } = window;
+let pollProposal;
+window.setInterval = callback => { pollProposal = callback; return 1; };
 const root = document.querySelector("body").appendChild(document.createElement("section"));
 const paragraph = (id, style, parts, formulas) => ({ kind: "paragraph", id, style, parts, formulas });
 const template = {
   title: "合同能源管理项目前期方案",
   fields: [
-    { id: "area", label: "建筑面积", unit: "㎡", classification: "input" },
+    { id: "area", label: "建筑面积", unit: "㎡", classification: "input", emptyDisplay: "0" },
     { id: "factor", label: "单位面积耗电量", unit: "kWh/㎡", classification: "input" },
     { id: "total", label: "年度用电量", unit: "kWh", automatic: true, classification: "calculated" },
+    { id: "waterTargetPct", label: "雨水回收目标节水率", unit: "%", classification: "input" },
+    { id: "proposalWaterTargetPct", label: "节水率目标", unit: "%", automatic: true, classification: "calculated" },
   ],
   blocks: [
     paragraph("p0", "title", ["合同能源管理项目前期方案"]),
     paragraph("p1", "h1", ["一、节能潜力"]),
     paragraph("p2", "p", ["建筑面积 ", { field: "area" }, " ㎡；年度用电量 ", { field: "total" }, " kWh。"], ["total"]),
     paragraph("p3", "p", ["照明 120 kWh，空调 250 kWh。"]),
-    { id: "t0", kind: "table", rows: [[[paragraph("t0-r0-c0-p0", "p", ["面积 ", { field: "area" }])]]] },
+    { id: "t0", kind: "table", rows: [[
+      [paragraph("t0-r0-c0-p0", "p", ["面积 ", { field: "area" }])],
+      [paragraph("t0-r0-c1-p0", "p", ["目标节水率", { field: "proposalWaterTargetPct" }, "%"])],
+    ]] },
     { id: "tBenchmark", kind: "table", cellSpans: [[[1, 2], [2, 1]], [[1, 0], [1, 1], [1, 1]]], rows: [
       [[paragraph("tBenchmark-r0-c0-p0", "p", ["区域"])], [paragraph("tBenchmark-r0-c1-p0", "p", ["定额"])]],
       [[paragraph("tBenchmark-r1-c0-p0", "p", [""])], [paragraph("tBenchmark-r1-c1-p0", "p", ["基准值"])], [paragraph("tBenchmark-r1-c2-p0", "p", ["引导值"])]],
@@ -29,12 +39,21 @@ const template = {
     paragraph("p4", "h2", ["1.1 设备清单"]),
     paragraph("p5", "h3", ["1.1.1 运行资料"]),
     paragraph("p6", "h1", ["2 实施安排"]),
+    paragraph("p155", "p", ["节水率目标为", { field: "waterTargetPct" }, "%。"], ["proposalWaterTargetPct"]),
   ],
 };
 const products = [{ id: "EX-L01", type: "LED 筒灯", image: "/energy/product-ex-l01.jpg", parameters: [{ label: "功率", value: "10 W" }], usage: "办公走廊", source: "示例规格" }];
 const snapshots = new Map();
+const archivedDocuments = new Map();
+const taskCatalogs = new Map();
+const workflowReviews = new Map();
+const addedTask = "4e614d31-d03f-425b-ba4c-87428edc54ea";
+const freshTask = "a018069f-48b5-4d69-98fe-1abd591d2a98";
 const calls = [];
 let workspace = "C:\\项目 A";
+let formulaVersion = 1;
+let isAdmin = true;
+let cloudLoginExpired = false;
 const importRead = Promise.withResolvers();
 const importModel = Promise.withResolvers();
 const finishImport = Promise.withResolvers();
@@ -48,23 +67,229 @@ const failEdit = Promise.withResolvers();
 const chatProgressSignals = new Map();
 let activeChat;
 let retryingChapter = false;
+let nextCalculation;
+let nextSaveError;
+const waterToolInputs = { baselineYear: 2025, meterScope: "测试办公楼", baselineM3: 4025, targetRatePct: 3, fixedCost: 600,
+  contingencyRatePct: 5, toiletEnabled: false, faucetEnabled: false, leakEnabled: false, toilets: [], faucets: [], leaks: [], detectionAreas: [] };
+
+function taskScope(id) {
+  return workspace + "\0" + id;
+}
+
+function archives(taskId = "default") {
+  const scope = taskScope(taskId);
+  if (!archivedDocuments.has(scope)) archivedDocuments.set(scope, []);
+  return archivedDocuments.get(scope);
+}
+
+function archiveHit(item) {
+  return { id: 1, documentId: item.id, name: item.name, locator: "第 4 页 · 表 2", text: "建筑面积经核验为 815 ㎡。", fieldIds: ["area"], page: 4, enabled: item.enabled };
+}
 
 function calculations(values) {
   const missing = ["area", "factor"].filter(key => !values[key]);
-  return { total: { label: "年度用电量", unit: "kWh", expression: "建筑面积 × 单位面积耗电量", value: missing.length ? null : Number(values.area) * Number(values.factor), missing } };
+  const product = Number(values.area) * Number(values.factor);
+  const issues = product > 100_000 ? [{ message: "用电量超过统计范围，请核对建筑面积和单位面积耗电量。", fields: ["area", "factor"] }] : [];
+  const missingLampInputs = ["lamp1Count", "lamp1UnitCost"].filter(key => !values[key]);
+  return {
+    total: { label: "年度用电量", unit: "kWh", expression: "建筑面积 × 单位面积耗电量", value: missing.length || issues.length ? null : product,
+      missing, ...(issues.length ? { issues } : {}) },
+    proposalWaterTargetPct: { label: "节水率目标", unit: "%", expression: "节水率目标＝目标节水率", value: values.waterTargetPct ? Number(values.waterTargetPct) : null,
+      missing: values.waterTargetPct ? [] : ["waterTargetPct"], directInput: { field: "waterTargetPct", label: "目标节水率" } },
+    lamp1Cost: { label: "平板灯设备投资", unit: "元", expression: "数量 × 含税单价", missing: missingLampInputs,
+      value: missingLampInputs.length ? null : Number(values.lamp1Count) * Number(values.lamp1UnitCost) },
+  };
 }
 
-function snapshot() {
-  if (!snapshots.has(workspace)) snapshots.set(workspace, { template, products, state: { revision: 0, values: {}, edits: {}, exhibits: [], messages: [], conflicts: [], sources: [], savedAt: null } });
-  return snapshots.get(workspace);
+function projectCalculation(values, projectDefaults = {}) {
+  if (projectDefaults.transformerOldModel) {
+    const capacity = Number(values.transformerCapacity || projectDefaults.transformerCapacity.value);
+    projectDefaults = { ...projectDefaults,
+      transformerActualKva: { ...projectDefaults.transformerActualKva, value: String(capacity * Number(values.transformerLoadPct || 70) / 100) },
+      transformerLoadPct: { ...projectDefaults.transformerLoadPct, value: String(values.transformerActualKva ? Number(values.transformerActualKva) / capacity * 100 : 70) },
+    };
+  }
+  const linkedValues = Object.fromEntries(Object.entries(projectDefaults).flatMap(([id, item]) => values[id]?.trim() ? [] : [[id, item.value]]));
+  const formulas = calculations({ ...values, ...linkedValues });
+  if (projectDefaults.factor) formulas.total.adjustableInputs = ["factor"];
+  if (projectDefaults.transformerOldModel) formulas.total.adjustableInputs = ["transformerLoadPct", "transformerActualKva"];
+  if (formulaVersion > 1 && !values.waterTargetPct && formulas.total.value != null) {
+    const estimate = formulas.total.value;
+    Object.assign(formulas.total, { value: null, estimate, estimateBasis: "基准用量按台账初算，须核定统计边界。",
+      displayValue: `初算 ${estimate.toLocaleString("zh-CN")}【待核】`, missing: ["waterTargetPct"] });
+  }
+  return { calculations: formulas, projectDefaults, linkedValues };
+}
+
+function snapshot(taskId = "default") {
+  const scope = taskScope(taskId);
+  if (!snapshots.has(scope)) snapshots.set(scope, {
+    template, products, surveyFields: [
+      { id: "area", label: "建筑面积", unit: "㎡", group: "项目概况", description: "填报与用电统计边界一致的建筑面积。" },
+      { id: "factor", label: "单位面积耗电量", unit: "kWh/㎡", group: "能耗参数", description: "按同一统计期的用电量和面积核定。" },
+    ], surveySources: {},
+    state: { revision: 0, values: {}, edits: {}, exhibits: [], messages: [], conflicts: [], sources: [], savedAt: null },
+  });
+  return snapshots.get(scope);
 }
 
 const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: () => [{ id: "fixture", label: "测试模型", available: true }], getSelectedModel: () => "fixture",
   api: async (route, options) => {
     const body = options?.body ? JSON.parse(options.body) : null;
-    calls.push({ route, body, workspace });
-    const current = snapshot(), state = current.state;
-    if (route.endsWith("/calculate")) return { calculations: calculations(body.values) };
+    const method = options?.method || "GET";
+    const url = new URL(route, window.location.href);
+    const { pathname } = url;
+    const surface = url.searchParams.get("surface");
+    url.searchParams.delete("surface");
+    calls.push({ route: url.pathname + url.search, body, workspace, method, surface });
+    const taskId = url.searchParams.get("task") || "default";
+    if (pathname === "/api/energy/tasks") {
+      if (!taskCatalogs.has(workspace)) taskCatalogs.set(workspace, [{ id: "default", title: "原有任务" }]);
+      const tasks = taskCatalogs.get(workspace);
+      if (method !== "POST") return { tasks: structuredClone(tasks) };
+      const id = tasks.length ? addedTask : freshTask;
+      tasks.push({ id, title: "任务 1" });
+      return { tasks: structuredClone(tasks), taskId: id };
+    }
+    if (pathname.startsWith("/api/energy/tasks/")) {
+      const id = pathname.split("/").at(-1);
+      const tasks = taskCatalogs.get(workspace);
+      const index = tasks.findIndex(task => task.id === id);
+      assert(index >= 0);
+      if (method === "PATCH") tasks[index].title = body.title;
+      else {
+        assert.equal(method, "DELETE");
+        tasks.splice(index, 1);
+        snapshots.delete(taskScope(id));
+        archivedDocuments.delete(taskScope(id));
+        workflowReviews.delete(taskScope(id));
+      }
+      return { tasks: structuredClone(tasks) };
+    }
+    if (pathname === "/api/energy") assert(taskCatalogs.get(workspace)?.some(task => task.id === taskId),
+      "The workbench should only load an existing task.");
+    const current = snapshot(taskId), state = current.state;
+    const privateSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults) });
+    const publicSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults), products: undefined, template: { ...current.template, blocks: [] },
+      state: { ...state, edits: {}, exhibits: [], outline: undefined, financeValues: undefined } });
+    if (pathname === "/api/energy/workflow") {
+      const scope = taskScope(taskId);
+      const fields = [{ id: "area", label: "建筑面积", unit: "㎡", value: state.values.area,
+        ...(state.values.area ? { source: "核验台账.pdf第 4 页" } : { issue: "missing" }) }];
+      if (method === "POST") {
+        assert.deepEqual(body, { revision: state.revision, reviewer: "张工" });
+        assert(state.values.area);
+        workflowReviews.set(scope, { reviewer: body.reviewer, reviewedAt: "2026-12-11T00:00:00.000Z" });
+        state.revision++;
+      }
+      const review = workflowReviews.get(scope);
+      return { revision: state.revision, status: review ? "verified" : state.values.area ? "ready" : "needs-data", fields, conflicts: [], review };
+    }
+    if (pathname === "/api/energy/admin" || surface) {
+      if (cloudLoginExpired) throw Object.assign(new Error("CCAGENT 云端登录已失效，请联网重新登录后再试。"), { status: 401, code: "cloud_session_required" });
+      if (!isAdmin) throw Object.assign(new Error("没有管理员权限"), { status: 403, code: "ENERGY_ADMIN_REQUIRED" });
+      if (pathname === "/api/energy/admin") return privateSnapshot();
+    }
+    if (pathname === "/api/energy" && !isAdmin) return publicSnapshot();
+    if (pathname === "/api/energy/report-template") {
+      assert.equal(isAdmin, true);
+      assert.deepEqual(body, { revision: state.revision });
+      return { published: true };
+    }
+    if (pathname === "/api/energy/water-saving") {
+      assert.equal(body.revision, state.revision);
+      assert.equal(body.values, undefined);
+      assert.equal(body.edits, undefined);
+      if (body.op === "start") {
+        current.waterSaving = { id: "menu-water", revision: 0, status: "choose", inputs: waterToolInputs, defaults: waterToolInputs, sources: {} };
+      } else {
+        const card = current.waterSaving;
+        assert.equal(body.id, card.id);
+        card.revision++;
+        if (body.op === "review") Object.assign(card, { status: "review", inputs: body.inputs, preview: { targetM3: 120.75, rows: [] } });
+        else {
+          assert.equal(body.op, "confirm");
+          Object.assign(card, { status: "done", result: { status: "infeasible", targetM3: 120.75, annualSavingM3: 0, savingRatePct: 0, shortfallM3: 120.75 } });
+        }
+      }
+      state.revision++;
+      return publicSnapshot();
+    }
+    if (pathname === "/api/energy/rainwater" && body?.op === "start") {
+      assert.equal(body.revision, state.revision);
+      if (body.op === "start") assert.equal(body.values, undefined);
+      state.revision++;
+      state.messages.push({ id: `rain-${state.revision}`, role: "user", text: body.message ?? "请采用雨水回用测算工具" });
+      current.rainwater = { id: `run-${state.revision}`, revision: 0, status: "choose", sources: { roofProjectedM2: "暂用屋面估算" },
+        inputs: { mode: "sample", city: "辉县", baselineM3: 4025, targetRatePct: 3, unitCost: 3334, maxUnits: 22, roofProjectedM2: 550 } };
+      return structuredClone(current);
+    }
+    if (pathname === "/api/energy/rainwater") {
+      const card = current.rainwater;
+      assert.equal(body.id, card.id);
+      assert.equal(body.rainwaterRevision, card.revision);
+      assert.equal(body.values, undefined, "A calculation action cannot save edited proposal values.");
+      card.revision++;
+      if (body.op === "review") {
+        assert.equal(card.status, "choose");
+        if (!body.useDefaults) {
+          assert.equal(Object.hasOwn(body.inputs, "fixedCost"), false);
+          card.inputs = structuredClone(body.inputs);
+          if (body.inputs.mode === "simulated") {
+            const overridden = body.inputs.connectedRoofM2 !== undefined;
+            card.inputs.connectedRoofM2 ??= body.inputs.roofProjectedM2 / 3;
+            card.sources.connectedRoofM2 = overridden ? "本次输入" : "暂按屋面投影面积的三分之一";
+          }
+        }
+        card.status = "review";
+      } else if (body.op === "edit") {
+        assert.equal(card.status, "review");
+        card.status = "choose";
+      } else if (body.op === "confirm") {
+        assert.equal(card.status, "review");
+        const { mode, city, baselineM3, targetRatePct, unitCost } = card.inputs;
+        card.status = "done";
+        card.result = { status: "feasible", mode, city, baselineM3, targetRatePct, targetM3: baselineM3 * targetRatePct / 100,
+          units: 16, annualReuseM3: 121.49185, savingRatePct: 121.49185 / baselineM3 * 100, unitCost, investment: 16 * unitCost };
+      } else {
+        assert.equal(body.op, "cancel");
+        card.status = "cancelled";
+      }
+      return structuredClone(current);
+    }
+    if (pathname === "/api/energy/library") return { items: structuredClone(archives(taskId)) };
+    if (pathname === "/api/energy/library/search") return { results: archives(taskId).map(archiveHit) };
+    if (pathname === "/api/energy/library/add") {
+      archives(taskId).push(...body.files.map(file => ({ id: "new-archive", name: file.name, size: 100, sectionCount: 2, enabled: true })));
+      return { items: structuredClone(archives(taskId)), errors: [] };
+    }
+    if (pathname === "/api/energy/library/delete") {
+      archivedDocuments.set(taskScope(taskId), archives(taskId).filter(item => item.id !== body.id));
+      return { items: structuredClone(archives(taskId)) };
+    }
+    if (pathname === "/api/energy/library/toggle") {
+      archives(taskId).find(item => item.id === body.id).enabled = body.enabled;
+      return { items: structuredClone(archives(taskId)) };
+    }
+    if (pathname === "/api/energy/library/graph") {
+      if (!surface) assert.deepEqual(Object.keys(body), ["formulaId"]);
+      const values = surface ? body.values : state.values;
+      const formula = { id: body.formulaId, ...calculations(values)[body.formulaId] };
+      return { formula, parameters: [
+        { id: "area", label: "建筑面积", value: values.area, unit: "㎡", sources: archives(taskId).filter(item => item.enabled).map(archiveHit) },
+      ] };
+    }
+    if (pathname === "/api/energy/survey-calculate") {
+      assert.deepEqual(Object.keys(body), ["values"]);
+      assert(Object.keys(body.values).every(id => current.surveyFields.some(field => field.id === id)));
+      return projectCalculation(body.values, current.projectDefaults);
+    }
+    if (pathname.endsWith("/calculate")) {
+      const pending = nextCalculation;
+      nextCalculation = undefined;
+      if (pending) await pending();
+      return projectCalculation(body.values, current.projectDefaults);
+    }
     if (route.startsWith("/api/energy/import-progress?")) {
       const query = new URLSearchParams(route.split("?")[1]);
       assert.equal(query.get("id"), activeImportId);
@@ -94,9 +319,32 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       }
       return { progress: null };
     }
-    if (body) {
+    if (pathname === "/api/energy/survey-clear") {
+      assert.equal(method, "POST");
       assert.equal(body.revision, state.revision);
-      if (route.endsWith("/chat")) {
+      const surveyFields = new Set(current.surveyFields.map(field => field.id));
+      for (const id of surveyFields) {
+        delete state.values[id];
+        delete current.surveySources[id];
+      }
+      state.conflicts = state.conflicts.filter(conflict => !surveyFields.has(conflict.field));
+      delete state.surveySavedAt;
+      state.savedAt = null;
+      state.revision++;
+      return structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults) });
+    }
+    if (body) {
+      if (pathname.endsWith("/save")) {
+        if (nextSaveError) {
+          const error = nextSaveError;
+          nextSaveError = undefined;
+          throw error;
+        }
+        if (body.revision !== state.revision) throw Object.assign(new Error("方案已在其他页面更新，请加载最新版本后重试。"),
+          { status: 409, code: "ENERGY_REVISION" });
+      }
+      assert.equal(body.revision, state.revision);
+      if (pathname.endsWith("/chat")) {
         assert.match(body.chatId, /^[\da-f-]{36}$/);
         activeChat = body;
         if (body.message === "请测试修改失败") {
@@ -105,22 +353,23 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         }
       }
       state.revision++;
-      if (route.endsWith("/chat") && body.message === "为什么当前计算显示待核？") {
+      if (pathname.endsWith("/chat") && body.message === "为什么当前计算显示待核？") {
         assert.equal(body.values.area, "");
         state.messages.push({ id: "question", role: "user", text: body.message }, { id: "answer", role: "assistant", text: "需要复核建筑面积。" });
         return structuredClone({ ...current, chatMode: "query", calculations: calculations(state.values) });
       }
-      state.values = body.values;
-      state.edits = body.edits;
-      state.outline = body.outline;
-      for (const item of state.exhibits) if (item.kind === "image" && Object.hasOwn(body.imageCaptions, item.id)) item.title = body.imageCaptions[item.id];
+      if (body.values) state.values = body.values;
+      if (body.edits) state.edits = body.edits;
+      if (body.outline) state.outline = body.outline;
+      for (const item of state.exhibits) if (item.kind === "image" && Object.hasOwn(body.imageCaptions || {}, item.id)) item.title = body.imageCaptions[item.id];
       state.savedAt = null;
-      const action = route.split("/").at(-1);
+      const action = pathname.split("/").at(-1);
       if (action === "import") {
         assert.equal(body.files[0].name, "调研.docx");
         assert.match(body.importId, /^[\da-f-]{36}$/);
         activeImportId = body.importId;
         await finishImport.promise;
+        if (body.archiveToLibrary) archives().push({ id: "survey-archive", name: body.files[0].name, size: 99, sectionCount: 1, enabled: true });
         state.sources.push({ id: "source", kind: "document", status: "processed", name: body.files[0].name });
         state.conflicts.push({ id: "conflict", field: "area", label: "建筑面积", options: [{ source: "调研.docx", value: "800" }, { source: "手工填写", value: "500" }] });
       } else if (action === "resolve") {
@@ -139,11 +388,19 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
           state.edits.p3 = "整稿已根据已核对的灯具台账编制。";
           return structuredClone({ ...current, chatMode: "report", calculations: calculations(state.values) });
         }
+        if (body.message === "请联网搜索补齐调研报告中的项目地点和区域") {
+          const source = { title: "调研核对来源", url: "https://example.gov.cn/survey" };
+          state.values.factor = "20";
+          current.surveySources.factor = `联网核对 · ${source.title} · ${source.url}`;
+          state.messages.push({ id: "web-survey", role: "assistant", text: "已回填一项有来源的调研资料。", links: [source] });
+          return structuredClone({ ...current, chatMode: "survey-search", calculations: calculations(state.values) });
+        }
         state.messages.push({ id: "user", role: "user", text: body.message }, { id: "agent", role: "assistant", text: "已补充节能说明。" });
         state.edits.p3 = "照明设备更换后应进行现场复测。";
-      } else if (action === "save") { assert.equal(body.confirm, true); state.savedAt = new Date().toISOString(); }
+      } else if (action === "save" && body.confirm === true) state.savedAt = new Date().toISOString();
+      else if (action === "survey-save") state.surveySavedAt = new Date().toISOString();
     }
-    return structuredClone({ ...current, calculations: calculations(state.values) });
+    return isAdmin ? privateSnapshot() : publicSnapshot();
   },
 });
 
@@ -192,10 +449,20 @@ input.focus();
 assert.equal(tab(input), true);
 assert.equal(input.value, "");
 assert.equal(suggestionHint.hidden, true);
+button("合同能源 Agent").click();
+await wait(1);
+const workflowModal = root.querySelector("dialog.energy-modal[open]");
+assert.match(workflowModal.textContent, /调研数据待补齐或核对/);
+assert.match(workflowModal.textContent, /建筑面积.*待补齐/);
+assert.equal(workflowModal.querySelector("form"), null);
+workflowModal.querySelector('[aria-label="关闭对话框"]').click();
 button("编辑方案").click();
+await wait(1);
 assert(!root.querySelector("#energy-drawer").classList.contains("hidden"));
-assert.equal(fieldSlot("area").dataset.placeholder, "「建筑面积 待输入」");
+assert.equal(fieldSlot("area").dataset.placeholder, "0");
 assert.equal(fieldSlot("area").hasAttribute("data-empty"), true);
+assert.equal(field("area").textContent, "");
+assert.equal(snapshot().state.values.area, undefined);
 assert.equal(field("area").getAttribute("contenteditable"), "plaintext-only");
 assert.equal(fieldSlot("total").dataset.placeholder, "「待核」");
 assert.equal(fieldSlot("total").hasAttribute("data-empty"), true);
@@ -205,7 +472,7 @@ assert.equal(field("total").getAttribute("contenteditable"), "false");
 assert.equal(button("恢复").disabled, true);
 field("total").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 30 }));
 button("填写所需参数").click();
-assert.deepEqual([...root.querySelectorAll(".energy-parameter > span")].map(label => label.textContent), ["建筑面积（㎡）", "单位面积耗电量（kWh/㎡）"]);
+assert.deepEqual([...root.querySelectorAll(".energy-parameter > label")].map(label => label.textContent), ["建筑面积（㎡）", "单位面积耗电量（kWh/㎡）"]);
 root.querySelector('[aria-label="关闭对话框"]').click();
 assert.equal(anchor("tBenchmark").querySelector("td").rowSpan, 2);
 assert.equal(anchor("tBenchmark").querySelector("td + td").colSpan, 2);
@@ -222,7 +489,7 @@ assert.equal(document.activeElement, field("area"));
 assert.equal(window.getSelection().anchorNode, field("area"));
 assert.equal(window.getSelection().anchorOffset, 0);
 assert.equal(fieldSlot("area").hasAttribute("data-empty"), true);
-assert.equal(fieldSlot("area").dataset.placeholder, "「建筑面积 待输入」");
+assert.equal(fieldSlot("area").dataset.placeholder, "0");
 assert.equal(fieldSlot("area").textContent, "");
 setField(field("area"), "500");
 assert.deepEqual([...root.querySelectorAll('[data-energy-field="area"]')].map(node => node.textContent), ["500", "500"]);
@@ -253,6 +520,26 @@ key(root.querySelector(".energy-paper"), "z");
 await wait(330);
 assert.equal(root.querySelector(".energy-formula summary").textContent, "年度用电量 待核");
 key(root.querySelector(".energy-paper"), "y");
+await wait(330);
+assert.equal(field("total").textContent, "10,000");
+
+setField(field("area"), "6000");
+await wait(330);
+assert.equal(root.querySelector(".energy-formula summary").textContent, "年度用电量 待核");
+assert.match(root.querySelector(".energy-formula-detail").textContent, /用电量超过统计范围/);
+assert.match(field("total").title, /用电量超过统计范围.*双击核对参数/u);
+const reviewValues = () => [...root.querySelectorAll("dialog[open] .energy-parameters textarea")].map(input => input.value);
+byText(".energy-formula-detail button", "核对参数").click();
+assert.deepEqual(reviewValues(), ["6000", "20"]);
+root.querySelector('[aria-label="关闭对话框"]').click();
+field("total").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 30 }));
+byText(".energy-context button", "核对参数").click();
+assert.deepEqual(reviewValues(), ["6000", "20"]);
+root.querySelector('[aria-label="关闭对话框"]').click();
+field("total").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+assert.deepEqual(reviewValues(), ["6000", "20"]);
+setInput(root.querySelector("dialog[open] .energy-parameters textarea"), "500");
+button("应用参数").click();
 await wait(330);
 assert.equal(field("total").textContent, "10,000");
 
@@ -313,6 +600,9 @@ editText(title, title.firstChild, 0, title.textContent.length, "能耗复核");
 assert.equal(headingTexts()[0], "1 能耗复核");
 assert.match(root.querySelector(".energy-outline").textContent, /1 能耗复核/);
 
+const archiveChoice = root.querySelector(".energy-archive-choice input");
+assert.equal(archiveChoice.checked, false);
+archiveChoice.click();
 addFile("#energy-survey-input", new File(["synthetic"], "调研.docx"));
 assert.match(root.querySelector(".energy-status").textContent, /正在准备上传.+第 1\/1 份.+调研\.docx/u);
 await importRead.promise;
@@ -329,6 +619,7 @@ const progressPolls = importProgressCalls();
 finishImport.resolve();
 await wait(1);
 assert.equal(root.querySelector(".energy-source strong").textContent, "调研.docx");
+assert.equal(calls.findLast(call => call.route === "/api/energy/import").body.archiveToLibrary, true);
 assert.equal(root.querySelector(".energy-status progress"), null);
 await wait(1050);
 assert.equal(importProgressCalls(), progressPolls);
@@ -440,6 +731,7 @@ assert.equal(document.activeElement, input);
 assert.equal(input.selectionStart, input.value.length);
 assert.equal(suggestionHint.hidden, true);
 assert.equal(root.querySelector(".energy-send").disabled, false);
+assert.equal(root.querySelector(".energy-chat-generate").disabled, false);
 assert.equal(calls.filter(({ route }) => route === "/api/energy/chat").length, chatCount);
 assert.equal(tab(input), true);
 root.querySelector(".energy-send").click();
@@ -485,8 +777,944 @@ assert.equal(chatPollCount(), finishedChatPolls);
 workspace = "C:\\项目 B";
 energy.workspaceChanged();
 await wait(1);
-assert.equal(field("area").textContent, "");
+assert.equal(field("area"), null, "The proposal stays private until its administrator entry is opened.");
 assert.equal(root.querySelectorAll(".energy-exhibit").length, 0);
 assert(!byText("a", "下载 PDF").hasAttribute("href"));
+
+button("调研报告").click();
+const survey = root.querySelector("#energy-survey");
+assert(survey && root.querySelector(".energy-paper-scroll").classList.contains("hidden"));
+const formButton = title => [...survey.querySelectorAll("button")].find(node => node.textContent.trim() === title);
+assert(formButton("上传调研报告"));
+const surveyInput = survey.querySelector('input[id$="area"], input[aria-label^="建筑面积"]');
+assert(surveyInput?.readOnly);
+const help = survey.querySelector('button[aria-label*="建筑面积"]');
+assert(help);
+help.click();
+assert.match(survey.querySelector("dialog[open]").textContent, /统计边界一致/);
+survey.querySelector("dialog").close();
+formButton("编辑").click();
+assert.equal(surveyInput.readOnly, false);
+setInput(surveyInput, "735");
+formButton("保存").click();
+await wait(1);
+assert.equal(calls.findLast(call => call.route === "/api/energy/survey-save").body.values.area, "735");
+assert(surveyInput.readOnly);
+formButton("联网补齐").click();
+assert.match(input.value, /联网搜索补齐调研报告/);
+root.querySelector(".energy-send").click();
+await wait(1);
+assert.equal(survey.querySelector("#energy-survey-field-factor").value, "20");
+assert.equal(survey.querySelector(".energy-survey-source a").href, "https://example.gov.cn/survey");
+assert.equal(root.querySelector(".energy-message-links a").href, "https://example.gov.cn/survey");
+formButton("生成报告").click();
+await wait(1);
+assert.equal(calls.findLast(call => call.route === "/api/energy/chat").body.quick, undefined);
+assert(!root.querySelector(".energy-paper-scroll").classList.contains("hidden"));
+
+for (const question of ["为什么不能生成完整报告？", "只修改第3章，保留其余内容。", "请解释如何根据调研资料生成报告", "不要生成完整报告", "请生成第3.1节的完整方案"]) {
+  assert.equal(isEnergyReportRequest(question), false, question);
+}
+assert.equal(root.querySelector("[aria-label='按项目生成方案']"), null);
+assert.equal(root.querySelector(".energy-quick-toggle"), null);
+
+const libraryButton = button("项目知识库");
+assert.equal(libraryButton.previousElementSibling.textContent.trim(), "调研报告");
+libraryButton.click();
+await wait(1);
+const library = root.querySelector("#energy-library");
+const libraryAction = label => byText("#energy-library button", label);
+assert.equal(libraryButton.getAttribute("aria-expanded"), "true");
+assert.match(library.querySelector(".energy-library-count").textContent, /暂无归档资料/);
+addFile('#energy-library input[type="file"]', new File(["内容"], "核验台账.pdf", { type: "application/pdf" }));
+await wait(1);
+assert.equal(calls.findLast(call => call.route === "/api/energy/library/add").body.files[0].name, "核验台账.pdf");
+assert.match(library.querySelector(".energy-library-card").textContent, /核验台账.pdf.*Markdown/);
+assert.match(library.querySelector(".energy-library-card a").href, /kind=original/);
+assert.match(library.querySelectorAll(".energy-library-card a")[1].href, /kind=markdown/);
+assert.equal(library.querySelector('[role="switch"]').checked, true);
+
+setInput(library.querySelector(".energy-library-search input"), "建筑面积");
+library.querySelector(".energy-library-search").requestSubmit();
+await wait(1);
+assert.match(library.querySelector(".energy-library-locator").textContent, /第 4 页.*表 2/);
+assert.match(library.querySelector(".energy-library-card a").href, /#page=4$/);
+library.querySelector('[role="switch"]').click();
+await wait(1);
+assert.equal(calls.findLast(call => call.route === "/api/energy/library/toggle").body.enabled, false);
+assert.equal(library.querySelector('[role="switch"]').checked, false);
+assert.match(library.querySelector(".energy-library-card").textContent, /已停用/);
+
+libraryAction("公式图谱").click();
+const formulaChoice = library.querySelector(".energy-library-graph-form select");
+formulaChoice.value = "total";
+formulaChoice.dispatchEvent(new Event("change", { bubbles: true }));
+library.querySelector(".energy-library-graph-form").requestSubmit();
+await wait(1);
+assert.equal(calls.findLast(call => call.route === "/api/energy/library/graph").body.formulaId, "total");
+assert.match(library.querySelector(".energy-library-parameter-node").textContent, /建筑面积735 ㎡/);
+assert.equal(library.querySelector(".energy-library-source-node"), null);
+
+libraryAction("归档资料").click();
+library.querySelector('[role="switch"]').click();
+await wait(1);
+assert.equal(library.querySelector('[role="switch"]').checked, true);
+libraryAction("公式图谱").click();
+library.querySelector(".energy-library-graph-form").requestSubmit();
+await wait(1);
+assert.match(library.querySelector(".energy-library-source-node").textContent, /核验台账.pdf第 4 页.*表 2/);
+libraryAction("归档资料").click();
+libraryAction("清除").click();
+await wait(1);
+library.querySelector(".energy-library-remove").click();
+assert.match(library.querySelector("dialog[open]").textContent, /删除《核验台账.pdf》/);
+libraryAction("确认删除").click();
+await wait(1);
+assert.equal(calls.findLast(call => call.route === "/api/energy/library/delete").body.id, "new-archive");
+assert.match(library.querySelector(".energy-library-count").textContent, /暂无归档资料/);
+
+const newTask = button("新任务");
+const taskPicker = root.querySelector(".energy-task-select");
+assert.equal(newTask.previousElementSibling.textContent, "办公楼合同能源管理");
+const taskOption = id => root.querySelector(`.energy-task-option[data-task-id="${id}"]`);
+const taskRemove = id => root.querySelector(`.energy-task-remove[data-task-id="${id}"]`);
+const taskModal = () => root.querySelector("dialog.energy-modal[open]");
+const modalAction = text => [...taskModal().querySelectorAll("button")].find(node => node.textContent.trim() === text);
+const renameOption = () => root.querySelector(".energy-task-context [data-task-action=rename]");
+assert.equal(taskPicker.dataset.activeTaskId, "default");
+button("编辑方案").click();
+await wait(1);
+setField(field("area"), "825");
+assert.equal(snapshot().state.values.area, "735");
+newTask.click();
+await wait(1);
+assert.equal(snapshot().state.values.area, "825", "Switching tasks must retain unsaved draft data.");
+assert.equal(taskPicker.dataset.activeTaskId, addedTask);
+assert.equal(window.localStorage.getItem("ccagent.energy.task:" + workspace), addedTask);
+assert.equal(input.value, "");
+assert.match(root.querySelector(".energy-timeline").textContent, /开始编制节能改造方案/);
+assert(root.querySelector("#energy-drawer").classList.contains("hidden"));
+button("编辑方案").click();
+await wait(1);
+assert.equal(field("area").textContent, "");
+setField(field("area"), "140");
+button("确认保存").click();
+await wait(1);
+assert.equal(snapshot(addedTask).state.values.area, "140");
+assert.equal(snapshot().state.values.area, "825");
+assert.equal(new URL(byText("a", "下载 DOCX").href).searchParams.get("task"), addedTask);
+setField(field("area"), "145");
+button("合同能源 Agent").click();
+await wait(1);
+assert.match(taskModal().textContent, /调研数据可签认.*140 ㎡核验台账\.pdf第 4 页/);
+const reviewButton = modalAction("确认调研数据");
+assert(reviewButton.disabled);
+setInput(taskModal().querySelector(".energy-workflow-form input"), " 张工 ");
+assert(!reviewButton.disabled);
+const beforeReview = snapshot(addedTask).state.revision;
+taskModal().querySelector(".energy-workflow-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+await wait(1);
+assert.match(taskModal().textContent, /调研数据已签认.*签认记录.*张工/);
+assert.deepEqual(calls.findLast(call => call.method === "POST" && call.route.startsWith("/api/energy/workflow")), {
+  route: `/api/energy/workflow?task=${addedTask}`, body: { revision: beforeReview, reviewer: "张工" }, workspace, method: "POST", surface: null,
+});
+assert.equal(snapshot(addedTask).state.revision, beforeReview + 1);
+assert.equal(field("area").textContent, "145", "Signing off saved survey data must preserve unsaved editor changes.");
+taskModal().querySelector('[aria-label="关闭对话框"]').click();
+setField(field("area"), "140");
+
+taskPicker.click();
+const contextMenu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 55 });
+assert.equal(taskOption(addedTask).dispatchEvent(contextMenu), false);
+assert.equal(renameOption().textContent, "重命名");
+renameOption().click();
+assert.match(taskModal().textContent, /重命名任务/);
+const taskName = taskModal().querySelector('[aria-label="任务名称"]');
+assert.equal(taskName.value, "任务 1");
+setInput(taskName, "办公楼节能改造");
+modalAction("保存名称").click();
+await wait(1);
+assert.equal(taskPicker.dataset.activeTaskId, addedTask);
+assert.match(taskPicker.textContent, /办公楼节能改造/);
+assert.equal(field("area").textContent, "140");
+assert.deepEqual(calls.findLast(call => call.method === "PATCH").body, { title: "办公楼节能改造" });
+
+taskPicker.click();
+const keyboardMenu = new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true });
+assert.equal(taskOption("default").dispatchEvent(keyboardMenu), false);
+assert.equal(document.activeElement, renameOption());
+renameOption().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+assert.equal(document.activeElement, taskOption("default"));
+taskOption("default").click();
+await wait(1);
+assert.equal(taskPicker.dataset.activeTaskId, "default");
+button("编辑方案").click();
+await wait(1);
+assert.equal(field("area").textContent, "825");
+
+taskPicker.click();
+taskRemove(addedTask).click();
+assert.match(taskModal().textContent, /办公楼节能改造/);
+modalAction("取消").click();
+assert(!calls.some(call => call.method === "DELETE"));
+
+if (taskPicker.getAttribute("aria-expanded") === "false") taskPicker.click();
+taskOption(addedTask).click();
+await wait(1);
+assert.equal(taskPicker.dataset.activeTaskId, addedTask);
+taskPicker.click();
+taskRemove(addedTask).click();
+modalAction("确认删除").click();
+await wait(1);
+assert.equal(calls.findLast(call => call.method === "DELETE").route, "/api/energy/tasks/" + addedTask);
+assert.equal(taskPicker.dataset.activeTaskId, "default");
+assert.equal(window.localStorage.getItem("ccagent.energy.task:" + workspace), "default");
+assert.equal(snapshot().state.values.area, "825");
+assert.equal(snapshots.has(taskScope(addedTask)), false);
+
+taskPicker.click();
+taskRemove("default").click();
+modalAction("确认删除").click();
+await wait(1);
+assert.match(root.querySelector(".energy-timeline").textContent, /暂无任务/);
+assert(!newTask.disabled);
+assert.equal(window.localStorage.getItem("ccagent.energy.task:" + workspace), null);
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+assert.match(root.querySelector(".energy-timeline").textContent, /暂无任务/);
+newTask.click();
+await wait(1);
+assert.equal(taskPicker.dataset.activeTaskId, freshTask);
+assert.deepEqual(snapshot(freshTask).state.values, {});
+
+button("编辑方案").click();
+await wait(1);
+const waterCard = () => anchor("p155").querySelector(".energy-formula");
+const calculateCalls = () => calls.filter(call => new URL(call.route, window.location.href).pathname.endsWith("/calculate"));
+const parameterPreview = () => taskModal().querySelector("p.energy-parameter-preview[role=status]");
+const saveStatusText = () => root.querySelector(".energy-save-status").textContent;
+assert.equal(waterCard().querySelector("summary").textContent, "节水率目标 待核");
+assert.equal(waterCard().querySelector(".energy-formula-detail p").textContent, "节水率目标＝目标节水率");
+assert.equal(field("waterTargetPct").getAttribute("contenteditable"), "plaintext-only");
+waterCard().querySelector("button").click();
+assert.deepEqual([...taskModal().querySelectorAll(".energy-parameter > label")].map(label => label.textContent), ["目标节水率（%）"]);
+assert(parameterPreview());
+const stalePreview = Promise.withResolvers();
+nextCalculation = () => stalePreview.promise;
+setInput(taskModal().querySelector(".energy-parameters textarea"), "91");
+await wait(260);
+assert.equal(calculateCalls().at(-1).body.values.waterTargetPct, "91");
+setInput(taskModal().querySelector(".energy-parameters textarea"), "98");
+await wait(260);
+assert.match(parameterPreview().textContent, /节水率目标\s+98\s+%/u);
+assert.equal(calculateCalls().at(-1).body.values.waterTargetPct, "98");
+stalePreview.resolve();
+await wait(1);
+assert.match(parameterPreview().textContent, /节水率目标\s+98\s+%/u, "A late preview cannot overwrite a newer value.");
+assert.equal(waterCard().querySelector("summary").textContent, "节水率目标 待核");
+assert.equal(field("proposalWaterTargetPct").textContent, "");
+assert.deepEqual(snapshot(freshTask).state.values, {});
+root.querySelector('[aria-label="关闭对话框"]').click();
+assert.equal(taskModal(), null);
+assert.equal(field("waterTargetPct").textContent, "");
+
+waterCard().querySelector("button").click();
+setInput(taskModal().querySelector(".energy-parameters textarea"), "3");
+const applying = Promise.withResolvers();
+nextCalculation = () => applying.promise;
+const beforeApply = calculateCalls().length;
+modalAction("应用参数").click();
+assert.equal(calculateCalls().length, beforeApply + 1, "Applying parameters submits the calculation before the editing debounce.");
+assert.equal(calculateCalls().at(-1).body.values.waterTargetPct, "3");
+assert.match(saveStatusText(), /正在重新计算/u);
+applying.resolve();
+await wait(1);
+assert.equal(waterCard().querySelector("summary").textContent, "节水率目标 3 %");
+assert.equal(paragraphText("p155").textContent, "节水率目标为3%。");
+assert.equal(waterCard().querySelector("button").textContent, "填写参数");
+assert.equal(field("proposalWaterTargetPct").textContent, "3");
+field("proposalWaterTargetPct").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+assert.deepEqual([...taskModal().querySelectorAll(".energy-parameter > label")].map(label => label.textContent), ["目标节水率（%）"]);
+assert.deepEqual(reviewValues(), ["3"], "The linked table value opens the existing target as its only parameter.");
+setInput(taskModal().querySelector(".energy-parameters textarea"), "4.5");
+nextCalculation = () => { throw new Error("测试计算服务不可用"); };
+modalAction("应用参数").click();
+await wait(1);
+assert.match(root.textContent, /公式计算失败/u);
+assert.equal(field("waterTargetPct").textContent, "4.5");
+assert.deepEqual(snapshot(freshTask).state.values, {});
+const beforeRetry = calculateCalls().length;
+button("重试计算").click();
+assert.equal(calculateCalls().length, beforeRetry + 1);
+assert.equal(calculateCalls().at(-1).body.values.waterTargetPct, "4.5");
+await wait(1);
+assert.doesNotMatch(root.textContent, /公式计算失败/u);
+assert.equal(waterCard().querySelector("summary").textContent, "节水率目标 4.5 %");
+assert.equal(paragraphText("p155").textContent, "节水率目标为4.5%。");
+assert.equal(field("proposalWaterTargetPct").textContent, "4.5");
+const editorFooter = root.querySelector(".energy-editor-footer");
+const reloadForSave = button("载入最新版本");
+nextSaveError = Object.assign(new Error("请核对段落内容。"), { status: 400, code: "ENERGY_EDIT" });
+button("确认保存").click();
+await wait(1);
+assert.match(editorFooter.querySelector('[role="status"]').textContent, /保存失败。请核对段落内容/u);
+assert.equal(reloadForSave.hidden, true);
+assert.equal(snapshot(freshTask).state.values.waterTargetPct, undefined);
+
+// The conversation (and its reload button) is hidden when the editor fills a narrow viewport.
+snapshot(freshTask).state.revision++;
+snapshot(freshTask).state.edits.p3 = "最新的方案备注。";
+button("确认保存").click();
+await wait(1);
+assert.match(saveStatusText(), /保存失败。方案已在其他页面更新/u);
+assert.equal(reloadForSave.closest("footer"), editorFooter);
+assert.equal(reloadForSave.hidden, false);
+assert.equal(field("waterTargetPct").textContent, "4.5");
+reloadForSave.click();
+await wait(350);
+assert.equal(reloadForSave.hidden, true);
+assert.equal(saveStatusText(), "待保存");
+assert.equal(paragraphText("p3").textContent, "最新的方案备注。");
+assert.equal(field("waterTargetPct").textContent, "4.5");
+button("确认保存").click();
+await wait(1);
+assert.deepEqual(snapshot(freshTask).state.values, { waterTargetPct: "4.5" });
+assert.equal(snapshot(freshTask).state.edits.p3, "最新的方案备注。");
+assert.equal(saveStatusText(), "已保存");
+
+snapshot(freshTask).projectDefaults = {
+  factor: { value: "20", description: "按同范围历史用电量折算。", requiresVerification: true,
+    sources: [{ label: "项目用电台账", url: "https://example.gov.cn/default-source" }] },
+  waterTargetPct: { value: "3", description: "采用项目设计目标。" },
+};
+button("确认保存").click();
+await wait(1);
+context("p155");
+byText(".energy-context button", "项目参数").click();
+const factorInput = taskModal().querySelector("#energy-parameter-factor");
+const factorRow = factorInput.closest(".energy-parameter");
+const factorDefault = factorRow.querySelector("button[aria-expanded]");
+assert.equal(factorInput.value, "20");
+assert.equal(factorDefault.textContent, "默认值");
+assert.equal(factorDefault.getAttribute("aria-expanded"), "false");
+factorDefault.click();
+assert.equal(factorDefault.getAttribute("aria-expanded"), "true");
+assert.equal(factorRow.querySelector(".energy-default-detail").hidden, false);
+assert.match(factorRow.querySelector(".energy-default-detail").textContent, /按同范围历史用电量折算/u);
+assert.equal(factorRow.querySelector("a").href, "https://example.gov.cn/default-source");
+assert.equal(taskModal().querySelector("#energy-parameter-waterTargetPct").value, "4.5");
+modalAction("应用参数").click();
+assert.deepEqual(calculateCalls().at(-1).body.values, { waterTargetPct: "4.5" }, "Applying untouched defaults must leave them out of stored inputs.");
+await wait(1);
+
+const openFactorParameter = () => {
+  context("p155");
+  byText(".energy-context button", "项目参数").click();
+  return taskModal().querySelector("#energy-parameter-factor");
+};
+const enteredFactor = openFactorParameter();
+setInput(enteredFactor, "20");
+assert.equal(enteredFactor.closest(".energy-parameter").querySelector("button[aria-expanded]").textContent, "查看默认值");
+modalAction("应用参数").click();
+assert.equal(calculateCalls().at(-1).body.values.factor, "20", "Re-entering a provisional preset must submit it as an explicit input.");
+await wait(1);
+button("确认保存").click();
+await wait(1);
+assert.equal(snapshot(freshTask).state.values.factor, "20");
+
+const savedFactor = openFactorParameter();
+const savedFactorRow = savedFactor.closest(".energy-parameter");
+savedFactorRow.querySelector("button[aria-expanded]").click();
+assert.equal(savedFactorRow.querySelector(".energy-default-detail button").hidden, false);
+savedFactorRow.querySelector(".energy-default-detail button").click();
+modalAction("应用参数").click();
+assert.deepEqual(calculateCalls().at(-1).body.values, { waterTargetPct: "4.5" });
+await wait(1);
+button("确认保存").click();
+await wait(1);
+assert.equal(snapshot(freshTask).state.values.factor, undefined);
+
+setInput(openFactorParameter(), "20");
+modalAction("应用参数").click();
+await wait(1);
+const clearedFactor = openFactorParameter();
+setInput(clearedFactor, "");
+clearedFactor.dispatchEvent(new Event("blur"));
+assert.equal(clearedFactor.value, "20");
+modalAction("应用参数").click();
+assert.deepEqual(calculateCalls().at(-1).body.values, { waterTargetPct: "4.5" });
+await wait(1);
+
+waterCard().querySelector("button").click();
+assert.equal(modalAction("查看默认值").getAttribute("aria-expanded"), "false");
+modalAction("查看默认值").click();
+modalAction("采用默认值").click();
+assert.deepEqual(reviewValues(), ["3"]);
+await wait(260);
+assert.match(parameterPreview().textContent, /节水率目标\s+3\s+%/u);
+modalAction("应用参数").click();
+assert.deepEqual(calculateCalls().at(-1).body.values, {});
+await wait(1);
+assert.equal(field("waterTargetPct").textContent, "3");
+fieldSlot("waterTargetPct").querySelector(".energy-inline-default").click();
+assert.equal(modalAction("默认值").getAttribute("aria-expanded"), "true");
+setInput(taskModal().querySelector("#energy-parameter-waterTargetPct"), "5");
+modalAction("应用参数").click();
+await wait(1);
+assert.equal(fieldSlot("waterTargetPct").querySelector(".energy-inline-default").hidden, true);
+button("确认保存").click();
+await wait(1);
+assert.deepEqual(snapshot(freshTask).state.values, { waterTargetPct: "5" });
+waterCard().querySelector("button").click();
+setInput(taskModal().querySelector("#energy-parameter-waterTargetPct"), "");
+modalAction("应用参数").click();
+await wait(1);
+assert.equal(field("waterTargetPct").textContent, "3");
+button("确认保存").click();
+await wait(1);
+assert.deepEqual(snapshot(freshTask).state.values, {});
+
+const totalCard = () => anchor("p2").querySelector(".energy-formula");
+assert.match(totalCard().querySelector(".energy-formula-detail").textContent, /需核对 建筑面积填写参数$/u);
+totalCard().querySelector("button").click();
+assert.deepEqual(reviewValues(), ["", "20"]);
+setInput(taskModal().querySelector("#energy-parameter-area"), "1000");
+modalAction("应用参数").click();
+await wait(1);
+assert.equal(totalCard().querySelector("summary").textContent, "年度用电量 20,000 kWh");
+assert.doesNotMatch(totalCard().querySelector(".energy-formula-detail").textContent, /待核|需核对/u);
+assert.equal(totalCard().querySelector("button").textContent, "调整参数");
+assert.match(field("total").title, /双击调整参数/u);
+totalCard().querySelector("button").click();
+assert.deepEqual(reviewValues(), ["20"]);
+assert.equal(modalAction("默认值").getAttribute("aria-expanded"), "false");
+root.querySelector('[aria-label="关闭对话框"]').click();
+field("total").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+assert.deepEqual(reviewValues(), ["20"]);
+root.querySelector('[aria-label="关闭对话框"]').click();
+field("total").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 30 }));
+byText(".energy-context button", "调整参数").click();
+assert.deepEqual(reviewValues(), ["20"]);
+setInput(taskModal().querySelector("#energy-parameter-factor"), "21");
+modalAction("应用参数").click();
+await wait(1);
+assert.equal(totalCard().querySelector("summary").textContent, "年度用电量 21,000 kWh");
+
+const financeDefaultOverrides = {};
+const financeDefaultInputs = [];
+const financeDefaultsUI = createEnergyFinanceUI({
+  onInput(id, value) {
+    financeDefaultInputs.push([id, value]);
+    if (!value) delete financeDefaultOverrides[id];
+  },
+  onBlur() {}, onResolve() {}, onSave() {},
+});
+document.body.append(financeDefaultsUI.panel);
+const financeDefaultDraft = {
+  workspace: "default-test", financeValues: financeDefaultOverrides,
+  snapshot: { state: {}, finance: { metrics: [], sections: [], conflicts: [], groups: [{ id: "default-test", label: "财务输入", fields: [
+    { id: "examplePct", label: "费率", unit: "%", value: "0", defaultValue: "0", usingDefault: true, defaultSource: "示例依据" },
+    { id: "linkedAmount", label: "联动金额", unit: "元", value: "30", calculated: true, usingDefault: true, defaultSource: "来自方案默认参数" },
+    { id: "requiredAmount", label: "核定金额", unit: "元", value: "", required: true },
+  ] }] } },
+};
+const financeField = id => financeDefaultsUI.panel.querySelector(`input[name=${id}]`).closest(".energy-finance-field");
+financeDefaultsUI.update(financeDefaultDraft);
+financeDefaultsUI.setStatus(financeDefaultDraft);
+const financeDefaultBadge = financeField("examplePct").querySelector("button[aria-controls]");
+const financeDefaultDetail = document.getElementById(financeDefaultBadge.getAttribute("aria-controls"));
+assert.equal(financeDefaultBadge.textContent, "默认值");
+assert.equal(financeField("examplePct").querySelector("label").control.name, "examplePct");
+financeDefaultBadge.click();
+assert.equal(financeDefaultBadge.getAttribute("aria-expanded"), "true");
+assert.match(financeDefaultDetail.textContent, /0 %。 示例依据/u);
+assert.equal(financeDefaultDetail.querySelector("button").hidden, true);
+assert.equal(financeField("linkedAmount").querySelector("button[aria-controls]").textContent, "默认值");
+assert.equal(financeField("requiredAmount").querySelector("button[aria-controls]").hidden, true);
+financeDefaultOverrides.examplePct = "8";
+financeDefaultsUI.update(financeDefaultDraft);
+assert.equal(financeDefaultBadge.textContent, "查看默认值");
+assert.equal(financeDefaultDetail.querySelector("button").hidden, false);
+financeDefaultDetail.querySelector("button").click();
+assert.deepEqual(financeDefaultInputs, [["examplePct", ""]]);
+financeDefaultsUI.update(financeDefaultDraft);
+assert.equal(financeField("examplePct").querySelector("input").value, "0");
+assert.equal(financeDefaultBadge.textContent, "默认值");
+financeDefaultsUI.panel.remove();
+
+energy.close();
+workspace = "C:\\刷新验证";
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+button("编辑方案").click();
+await wait(1);
+setField(field("area"), "500");
+snapshot().state.values.factor = "2";
+snapshot().state.revision++;
+energy.close();
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+button("编辑方案").click();
+await wait(1);
+assert.equal(field("area").textContent, "500", "Reopening preserves local unsaved inputs");
+await wait(350);
+assert.equal(field("total").textContent, "1,000", "Reopening recalculates using the latest saved inputs");
+
+root.querySelector('[aria-label="关闭方案编辑"]').click();
+snapshot().state.values.factor = "3";
+snapshot().state.revision++;
+button("编辑方案").click();
+await wait(350);
+assert.equal(field("total").textContent, "1,500", "Reopening the proposal editor loads the latest draft");
+
+snapshot().state.values.factor = "4";
+snapshot().state.revision++;
+window.dispatchEvent(new Event("focus"));
+await wait(350);
+assert.equal(field("area").textContent, "500", "Returning to the tab retains unsaved inputs");
+assert.equal(field("total").textContent, "2,000", "Returning to the tab loads and recalculates the draft");
+
+const snapshotReads = () => calls.filter(call => call.route === "/api/energy" && call.method === "GET").length;
+const readsBeforePoll = snapshotReads();
+const roleReadsBeforePoll = calls.filter(call => call.route === "/api/energy/admin").length;
+await pollProposal();
+assert.equal(snapshotReads(), readsBeforePoll);
+assert.equal(calls.filter(call => call.route === "/api/energy/admin").length, roleReadsBeforePoll + 1, "Visible admin surfaces revalidate the role");
+field("area").focus();
+window.getSelection().collapse(field("area").firstChild, 2);
+const unchangedRevision = snapshot().state.revision;
+formulaVersion++;
+await pollProposal();
+await wait(350);
+assert.equal(snapshot().state.revision, unchangedRevision);
+assert.equal(field("total").textContent, "初算 2,000【待核】", "Updating a formula refreshes the visible editor at the same draft revision");
+assert.equal(document.activeElement, field("area"));
+assert.equal(window.getSelection().focusOffset, 2);
+assert.match(field("total").title, /需|待核/);
+assert.match(totalCard().textContent, /须核定统计边界/);
+assert.equal(totalCard().querySelector("button").textContent, "核对参数");
+totalCard().querySelector("button").click();
+assert.match(parameterPreview().textContent, /初算 2,000【待核】.*须核定统计边界/);
+const parameter = taskModal().querySelector("#energy-parameter-waterTargetPct");
+setInput(parameter, "3");
+await wait(260);
+assert.match(parameterPreview().textContent, /年度用电量 2,000 kWh$/);
+const readsInModal = snapshotReads();
+await pollProposal();
+assert.equal(snapshotReads(), readsInModal);
+assert.equal(parameter.value, "3");
+modalAction("应用参数").click();
+await wait(1);
+assert.equal(field("total").textContent, "2,000");
+assert.doesNotMatch(totalCard().textContent, /初算|待核/);
+
+energy.close();
+workspace = "C:\\单台变压器参数";
+const transformerFixture = [
+  ["transformerOldModel", "原变压器型号", "S9-100/10-0.4"],
+  ["transformerNewModel", "拟选变压器型号", "S20-M-100/10"],
+  ["transformerCapacity", "单台额定容量", "100", "kVA"],
+  ["transformerLoadPct", "单台实际负载率", "70", "%"],
+  ["transformerActualKva", "单台实际负载", "70", "kVA"],
+];
+snapshot().projectDefaults = Object.fromEntries(transformerFixture.map(([id, label, value]) => [id, { value, description: label, requiresVerification: true }]));
+snapshot().state.values = { area: "500", factor: "2", waterTargetPct: "3", transformerCapacity: "125" };
+snapshot().template = { ...template,
+  fields: [...template.fields, ...transformerFixture.map(([id, label, , unit]) => ({ id, label, unit, classification: "input" }))],
+  blocks: [...template.blocks, paragraph("transformer", "p", ["单台容量", { field: "transformerCapacity" }])],
+};
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+button("编辑方案").click();
+await wait(1);
+const capacityBadge = () => fieldSlot("transformerCapacity").querySelector(".energy-inline-default");
+assert.equal(capacityBadge().textContent, "查看默认值");
+assert.equal(capacityBadge().hidden, false);
+field("total").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+assert.match(taskModal().textContent, /单台变压器参数/u);
+assert.deepEqual(reviewValues(), ["S9-100/10-0.4", "S20-M-100/10", "125", "70", "87.5"]);
+const transformerInput = id => taskModal().querySelector("#energy-parameter-" + id);
+setInput(transformerInput("transformerOldModel"), "实测型号");
+setInput(transformerInput("transformerLoadPct"), "60");
+await wait(260);
+assert.match(taskModal().querySelector(".energy-transformer-load-basis").textContent, /原变压器（实测型号）的单台负载率/u);
+assert.equal(transformerInput("transformerActualKva").value, "75");
+assert.equal(calculateCalls().at(-1).body.values.transformerActualKva, undefined);
+modalAction("应用参数").click();
+await wait(1);
+button("确认保存").click();
+await wait(1);
+assert.equal(snapshot().state.values.transformerLoadPct, "60");
+assert.equal(snapshot().state.values.transformerActualKva, undefined);
+capacityBadge().click();
+assert.equal(transformerInput("transformerCapacity").closest(".energy-parameter").querySelector("button").getAttribute("aria-expanded"), "true");
+transformerInput("transformerCapacity").closest(".energy-parameter").querySelector(".energy-default-detail button").click();
+await wait(260);
+assert.equal(transformerInput("transformerCapacity").value, "100");
+assert.equal(transformerInput("transformerActualKva").value, "60");
+modalAction("应用参数").click();
+await wait(1);
+assert.equal(capacityBadge().textContent, "默认值");
+
+energy.close();
+workspace = "C:\\调研清除验证";
+const clearFixture = snapshot();
+Object.assign(clearFixture.state, {
+  revision: 4,
+  values: { area: "735", factor: "20", waterTargetPct: "3" },
+  financeValues: { financeDiscountRate: "5" },
+  surveySavedAt: "2026-01-01T00:00:00Z",
+  edits: { p3: "保留的方案说明。" },
+  sources: [{ id: "survey-file", kind: "document", status: "processed", name: "调研.docx" }],
+});
+clearFixture.surveyFields.push({ id: "waterTargetPct", label: "雨水回收目标节水率", unit: "%", group: "用水参数" });
+clearFixture.surveySources = { area: "手动填写", factor: "调研.docx" };
+archives().push({ id: "survey-archive", name: "调研.docx", size: 99, sectionCount: 1, enabled: true });
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+button("调研报告").click();
+const clearPanel = root.querySelector("#energy-survey");
+const surveyAction = label => byText("#energy-survey button", label);
+const clearDialog = () => clearPanel.querySelector("dialog[open]");
+const clearCalls = () => calls.filter(call => call.route === "/api/energy/survey-clear");
+const surveyField = id => clearPanel.querySelector(`#energy-survey-field-${id}`);
+const clearCount = clearPanel.querySelector(".energy-survey-count");
+const clearButton = surveyAction("清除数据");
+assert.equal(surveyField("area").value, "735");
+assert.match(clearCount.textContent, /已填 3 \/ 3 项/u);
+clearButton.click();
+assert.match(clearDialog().textContent, /清除数据/u);
+surveyAction("取消").click();
+assert.equal(clearDialog(), null);
+assert.equal(clearCalls().length, 0);
+assert.equal(surveyField("area").value, "735");
+assert.equal(surveyField("factor").value, "20");
+
+surveyAction("编辑").click();
+setInput(surveyField("area"), "900");
+clearButton.click();
+surveyAction("确认清除").click();
+await wait(1);
+assert.equal(clearCalls().length, 1);
+assert.equal(clearCalls()[0].method, "POST");
+assert.deepEqual(clearCalls()[0].body, { revision: 4 });
+assert.equal(surveyField("area").value, "");
+assert.equal(surveyField("factor").value, "");
+assert.equal(surveyField("waterTargetPct").value, "");
+assert.match(clearCount.textContent, /已填 0 \/ 3 项/u);
+assert(clearButton.disabled);
+assert.equal(clearPanel.querySelector(".energy-survey-source").textContent, "");
+assert.deepEqual(clearFixture.state.values, {});
+assert.deepEqual(clearFixture.state.financeValues, { financeDiscountRate: "5" });
+assert.equal(clearFixture.state.surveySavedAt, undefined);
+assert.equal(clearFixture.state.sources[0].name, "调研.docx");
+assert.equal(archives()[0].name, "调研.docx");
+button("编辑方案").click();
+await wait(1);
+assert.equal(field("total").textContent, "");
+assert.equal(paragraphText("p3").textContent, "保留的方案说明。");
+energy.close();
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+button("调研报告").click();
+assert.equal(root.querySelector("#energy-survey-field-area").value, "");
+assert.match(root.querySelector(".energy-survey-count").textContent, /已填 0 \/ 3 项/u);
+
+energy.close();
+workspace = "C:\\照明工程量联动";
+const lightingFixture = snapshot();
+lightingFixture.template = { ...template,
+  fields: [...template.fields,
+    { id: "lamp1Count", label: "平板灯数量", unit: "盏/支", classification: "input", inputMode: "numeric" },
+    { id: "lamp1UnitCost", label: "平板灯含税单价", unit: "元/盏或支", classification: "input", inputMode: "decimal" },
+    { id: "lamp1Cost", label: "平板灯设备投资", unit: "元", classification: "calculated" }],
+  blocks: [...template.blocks, { kind: "table", id: "t12", rows: [[
+    ...[["t12-r1-c1-p0", "lamp1Count"], ["t12-r1-c4-p0", "lamp1UnitCost"], ["t12-r1-c5-p0", "lamp1Cost"]]
+      .map(([id, field]) => [{ ...paragraph(id, "p", [{ field }]), fixedText: true }]),
+  ]] }],
+};
+lightingFixture.state.values = { lamp1Count: "62", lamp1UnitCost: "180" };
+lightingFixture.state.edits = { "t12-r1-c5-p0": "旧的固定金额" };
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+button("编辑方案").click();
+await wait(1);
+const lampCount = field("lamp1Count"), lampUnitCost = field("lamp1UnitCost"), lampCost = field("lamp1Cost");
+assert.equal(lampCount.getAttribute("contenteditable"), "plaintext-only");
+assert.equal(lampCount.getAttribute("inputmode"), "numeric");
+assert.equal(lampUnitCost.getAttribute("contenteditable"), "plaintext-only");
+assert.equal(lampUnitCost.getAttribute("inputmode"), "decimal");
+assert.equal(lampCost.getAttribute("contenteditable"), "false");
+assert.equal(paragraphText("t12-r1-c5-p0").getAttribute("contenteditable"), "false");
+assert.equal(lampCost.textContent, "11,160.00", "A saved literal must not replace a fixed calculation.");
+setField(lampCount, "63");
+await wait(330);
+assert.deepEqual(calculateCalls().at(-1).body.values, { lamp1Count: "63", lamp1UnitCost: "180" });
+assert.equal(lampCost.textContent, "11,340.00");
+setField(lampUnitCost, "181.50");
+await wait(330);
+assert.deepEqual(calculateCalls().at(-1).body.values, { lamp1Count: "63", lamp1UnitCost: "181.50" });
+assert.equal(lampCost.textContent, "11,434.50");
+
+energy.close();
+workspace = "C:\\雨水测算";
+snapshot().state.values = { area: "500" };
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+button("编辑方案").click();
+await wait(1);
+setField(field("area"), "550");
+const rainwaterCalls = () => calls.filter(call => new URL(call.route, window.location.href).pathname === "/api/energy/rainwater");
+const rainCard = () => root.querySelector(".energy-rainwater-card");
+const rainButton = title => [...rainCard().querySelectorAll("button")].find(item => item.textContent === title);
+const rainInput = name => rainCard().querySelector(`[name="${name}"]`);
+const toolsToggle = () => root.querySelector(".energy-tool-toggle");
+const toolOptions = () => [...root.querySelectorAll(".energy-tool-menu [role='menuitem']")];
+const chooseTool = name => {
+  toolsToggle().click();
+  toolOptions().find(item => item.textContent.startsWith(name)).click();
+};
+assert.equal(toolsToggle().parentElement.previousElementSibling, null);
+assert.equal(toolsToggle().getAttribute("aria-expanded"), "false");
+toolsToggle().focus();
+key(toolsToggle(), "ArrowDown");
+assert.equal(toolsToggle().getAttribute("aria-expanded"), "true");
+const [waterToolOption, rainToolOption] = toolOptions();
+assert.match(waterToolOption.textContent, /节水改造投资比选.*节水量及投资/);
+assert.match(rainToolOption.textContent, /雨水回用测算.*设备数量及投资/);
+assert.equal(document.activeElement, waterToolOption);
+key(waterToolOption, "ArrowDown");
+assert.equal(document.activeElement, rainToolOption);
+key(rainToolOption, "Escape");
+assert.equal(toolsToggle().getAttribute("aria-expanded"), "false");
+assert.equal(document.activeElement, toolsToggle());
+async function startRainwater() {
+  chooseTool("雨水回用测算");
+  await wait(1);
+  assert.equal(rainCard().dataset.rainwaterStatus, "choose");
+}
+await startRainwater();
+assert.deepEqual(rainwaterCalls().map(call => call.body.op), ["start"]);
+rainButton("采用已有参数和默认值").click();
+await wait(1);
+assert.equal(rainCard().dataset.rainwaterStatus, "review");
+assert.deepEqual(rainwaterCalls().map(call => call.body.op), ["start", "review"]);
+assert.equal(rainwaterCalls().at(-1).body.useDefaults, true);
+assert.doesNotMatch(rainCard().textContent, /53,344\.00/u);
+rainButton("确认参数并测算").click();
+await wait(1);
+assert.equal(rainCard().dataset.rainwaterStatus, "done");
+assert.match(rainCard().textContent, /目标年节水量4,025 m³ × 3% = 120\.75 m³/u);
+assert.match(rainCard().textContent, /满足目标的设备数量16 桶/u);
+assert.match(rainCard().textContent, /设备投资16 桶 × 3,334\.00 元\/桶 = 53,344\.00 元/u);
+assert.doesNotMatch(rainCard().textContent, /固定费|投资分项/u);
+assert.equal(field("area").textContent, "550", "Rainwater chat preserves unsaved proposal edits.");
+assert.equal(snapshot().state.values.area, "500");
+
+await startRainwater();
+rainButton("采用已有参数和默认值").click();
+await wait(1);
+rainButton("修改参数").click();
+await wait(1);
+assert.equal(rainCard().querySelector("select").value, "sample");
+assert.equal(rainInput("fixedCost"), null);
+setInput(rainInput("unitCost"), "3600.125");
+rainButton("复核参数").click();
+await wait(1);
+assert.equal(rainwaterCalls().at(-1).body.inputs.unitCost, 3600.125);
+assert.match(rainCard().textContent, /设备供装单价（元）3,600\.125/u);
+assert.doesNotMatch(rainCard().textContent, /57,602\.00/u);
+rainButton("确认参数并测算").click();
+await wait(1);
+assert.match(rainCard().textContent, /设备投资16 桶 × 3,600\.125 元\/桶 = 57,602\.00 元/u);
+
+chooseTool("雨水回用测算");
+await wait(1);
+assert.equal(rainCard().dataset.rainwaterStatus, "choose");
+assert.equal(rainwaterCalls().at(-1).body.op, "start");
+assert.equal(field("area").textContent, "550", "Starting the tool from the shortcut preserves draft edits.");
+function openRainwaterSimulation() {
+  rainButton("输入项目参数").click();
+  const method = rainCard().querySelector("select");
+  method.value = "simulated";
+  method.dispatchEvent(new Event("change", { bubbles: true }));
+  setInput(rainInput("equipmentName"), "调蓄罐 A2");
+  setInput(rainInput("runoffCoefficient"), "0.8");
+  setInput(rainInput("tankM3"), "2");
+  setInput(rainInput("dailyDemandM3"), "0.5");
+  setInput(rainInput("dailyRainCsv"), "date,mm\n2025-01-01,1");
+}
+openRainwaterSimulation();
+assert.equal(Number(rainInput("connectedRoofM2").value), 550 / 3);
+setInput(rainInput("roofProjectedM2"), "600");
+assert.equal(rainInput("connectedRoofM2").value, "200");
+setInput(rainInput("connectedRoofM2"), "190");
+setInput(rainInput("roofProjectedM2"), "660");
+assert.equal(rainInput("connectedRoofM2").value, "190");
+setInput(rainInput("roofProjectedM2"), "570");
+rainButton("复核参数").click();
+await wait(1);
+assert.equal(rainwaterCalls().at(-1).body.inputs.connectedRoofM2, 190);
+assert.equal(rainwaterCalls().at(-1).body.inputs.equipmentName, "调蓄罐 A2");
+assert.equal(rainCard().dataset.rainwaterStatus, "review");
+rainButton("修改参数").click();
+await wait(1);
+assert.equal(rainCard().querySelector("form").hidden, false);
+setInput(rainInput("roofProjectedM2"), "600");
+assert.equal(rainInput("connectedRoofM2").value, "190", "Preserve explicit area even if it equaled one third at review.");
+setInput(rainInput("connectedRoofM2"), "");
+assert.equal(rainInput("connectedRoofM2").value, "200");
+rainButton("复核参数").click();
+await wait(1);
+assert.equal(rainwaterCalls().at(-1).body.inputs.roofProjectedM2, 600);
+assert.equal(Object.hasOwn(rainwaterCalls().at(-1).body.inputs, "connectedRoofM2"), false,
+  "Automatic catchment area must remain a server-computed default until the user overrides it.");
+rainButton("修改参数").click();
+await wait(1);
+setInput(rainInput("roofProjectedM2"), "660");
+assert.equal(rainInput("connectedRoofM2").value, "220");
+rainButton("取消").click();
+await wait(1);
+assert.equal(rainCard().dataset.rainwaterStatus, "cancelled");
+assert.deepEqual(rainwaterCalls().map(call => call.body.op),
+  ["start", "review", "confirm", "start", "review", "edit", "review", "confirm", "start", "review", "edit", "review", "edit", "cancel"]);
+const simulatedResult = createEnergyRainwaterCard({ status: "done", inputs: { connectedRoofM2: 190, equipmentName: "调蓄罐 A2" },
+  sources: { connectedRoofM2: "本次输入" }, result: { status: "unattainable", mode: "simulated", city: "辉县", baselineM3: 4025,
+    targetRatePct: 3, targetM3: 120.75, maxAnnualReuseM3: 110, shortfallM3: 10.75 } });
+assert.match(simulatedResult.element.textContent, /接入水箱的落水管所服务的屋面面积190 m²本次输入/u);
+assert.match(simulatedResult.element.textContent, /基准年自来水用量4,025 m³/u);
+assert.match(simulatedResult.element.textContent, /设备名称或型号调蓄罐 A2/u);
+assert.match(simulatedResult.element.textContent, /年节水量缺口10\.75 m³/u);
+const historicalResult = createEnergyRainwaterCard({ status: "done", inputs: { unitCost: 3334 },
+  result: { status: "feasible", mode: "sample", city: "辉县", baselineM3: 4025,
+    targetRatePct: 3, targetM3: 120.75, units: 16, annualReuseM3: 121.49185, savingRatePct: 3.0184, investment: 49819 } });
+assert.match(historicalResult.element.textContent, /历史测算投资49,819\.00 元/u);
+assert.doesNotMatch(historicalResult.element.textContent, /53,344\.00/u);
+
+energy.close();
+workspace = "C:\\模型节水项目";
+const waterTaskId = "82ae0f0c-e29e-4bed-aef6-f92d8ae07a5f";
+taskCatalogs.set(workspace, [{ id: "default", title: "原有任务" }, { id: waterTaskId, title: "模型发起的节水比选" }]);
+window.localStorage.setItem("ccagent.energy.task:" + workspace, "default");
+window.localStorage.setItem("ccagent.energy.project:" + JSON.stringify([workspace, waterTaskId]), "on");
+snapshot(waterTaskId).waterSaving = { id: "model-card", revision: 1, status: "review", inputs: waterToolInputs, defaults: waterToolInputs,
+  sources: {}, preview: { targetM3: 120.75, rows: [] } };
+const beforeWaterLink = calls.length;
+await energy.open(waterTaskId);
+const waterLinkCalls = calls.slice(beforeWaterLink);
+const loadedWaterTask = new URL(waterLinkCalls.find(call => call.route.startsWith("/api/energy?")).route, window.location.href);
+assert.equal(loadedWaterTask.searchParams.get("task"), waterTaskId);
+assert.equal(loadedWaterTask.searchParams.get("mode"), null, "The model handoff opens the standard draft");
+assert(waterLinkCalls.every(call => call.method === "GET"), "Viewing a handoff does not execute the solver");
+const handoffCard = root.querySelector(".energy-water-saving-card");
+assert.equal(handoffCard.dataset.waterSavingStatus, "review");
+assert.match(handoffCard.textContent, /120\.75 m³\/年/u);
+assert.equal(button("确认并求解").disabled, false);
+await energy.open("default");
+assert.equal(taskPicker.dataset.activeTaskId, "default", "A link to the original task selects it even when another task was last used");
+const beforeMissingWaterLink = calls.length;
+await assert.rejects(() => energy.open("0e4ee49a-cb36-4da4-9869-e848e99cb3a0"), /未找到/u);
+assert(calls.slice(beforeMissingWaterLink).every(call => call.route === "/api/energy/tasks"), "A missing linked task never opens a different task");
+await assert.rejects(() => energy.open("https://invalid.test/"), /链接无效/u);
+
+workspace = "C:\\权限测试";
+isAdmin = false;
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+assert.equal(field("area"), null);
+button("投资运营测算").click();
+await wait(1);
+assert.equal(calls.at(-1).surface, "finance");
+assert.equal(root.querySelector(".energy-status").textContent, "仅管理员可以进入投资运营测算");
+assert(root.querySelector("#energy-finance").classList.contains("hidden"));
+button("编辑方案").click();
+await wait(1);
+assert.equal(calls.at(-1).surface, "proposal");
+assert.equal(root.querySelector(".energy-status").textContent, "仅管理员可以进入编辑方案");
+assert(root.querySelector("#energy-drawer").classList.contains("hidden"));
+
+cloudLoginExpired = true;
+button("编辑方案").click();
+await wait(1);
+assert.match(root.querySelector(".energy-status").textContent, /云端登录已失效.*重新登录/u);
+assert(root.querySelector("#energy-drawer").classList.contains("hidden"));
+cloudLoginExpired = false;
+
+button("调研报告").click();
+const liveSurveyButton = label => byText("#energy-survey button", label);
+liveSurveyButton("编辑").click();
+setInput(root.querySelector("#energy-survey-field-area"), "42");
+await wait(330);
+assert.deepEqual(calls.findLast(call => call.route === "/api/energy/survey-calculate").body.values, { area: "42" });
+liveSurveyButton("保存").click();
+await wait(1);
+const savedSurvey = calls.findLast(call => call.route === "/api/energy/survey-save");
+assert.equal(savedSurvey.body.values.area, "42");
+assert(!Object.hasOwn(savedSurvey.body, "edits"));
+const reportRequests = () => calls.filter(call => call.route === "/api/energy/chat").length;
+const previousReports = reportRequests();
+liveSurveyButton("生成报告").click();
+await wait(1);
+assert.equal(reportRequests(), previousReports);
+assert.match(root.querySelector(".energy-status").textContent, /仅管理员可以进入编辑方案/u);
+root.querySelector('[aria-label="关闭调研报告"]').click();
+
+button("项目知识库").click();
+await wait(1);
+byText("#energy-library button", "公式图谱").click();
+const publicFormula = root.querySelector(".energy-library-graph-form select");
+publicFormula.value = "total";
+publicFormula.dispatchEvent(new Event("change", { bubbles: true }));
+root.querySelector(".energy-library-graph-form").requestSubmit();
+await wait(1);
+assert.deepEqual(calls.at(-1).body, { formulaId: "total" });
+assert.equal(calls.at(-1).surface, null);
+assert.match(root.querySelector(".energy-library-parameter-node").textContent, /建筑面积42 ㎡/u);
+root.querySelector('#energy-library [aria-label="关闭项目知识库"]').click();
+
+chooseTool("节水改造投资比选");
+await wait(1);
+const waterToolCard = () => root.querySelector(".energy-water-saving-card");
+assert.equal(waterToolCard().dataset.waterSavingStatus, "choose");
+waterToolCard().querySelector("form").requestSubmit();
+await wait(1);
+assert.equal(waterToolCard().dataset.waterSavingStatus, "review");
+button("确认并求解").click();
+await wait(1);
+assert.equal(waterToolCard().dataset.waterSavingStatus, "done");
+assert.match(waterToolCard().textContent, /当前施工条件下无法达到目标/u);
+
+isAdmin = true;
+button("编辑方案").click();
+await wait(1);
+assert.equal(field("area").textContent, "42");
+button("确认保存").click();
+await wait(1);
+assert(byText("a", "下载 DOCX").hasAttribute("href"));
+root.querySelector('[aria-label="方案编辑操作"]').click();
+byText(".energy-context button", "保存为报告模板").click();
+assert.match(taskModal().textContent, /本工作区的合同能源报告/u);
+modalAction("确认发布模板").click();
+await wait(1);
+assert.equal(calls.at(-1).route, "/api/energy/report-template");
+assert.match(root.querySelector(".energy-status").textContent, /报告模板已保存/u);
+isAdmin = false;
+await pollProposal();
+assert(root.querySelector("#energy-drawer").classList.contains("hidden"));
+assert.equal(field("area"), null, "Losing the role removes cached proposal content from the DOM.");
+assert(!byText("a", "下载 DOCX").hasAttribute("href"));
+assert.equal(root.querySelector(".energy-status").textContent, "仅管理员可以进入编辑方案");
+assert.equal(waterToolCard().dataset.waterSavingStatus, "done", "Role changes preserve tool history.");
+
+energy.close();
 await window.happyDOM.close();
-console.log("Energy UI passed: Tab prompt confirmation, chapter progress and polling cleanup, in-place text and cell edits, undo and redo, retained data fields, formulas, import, exports and project isolation.");
+console.log("Energy UI passed: office task creation, switching, renaming and removal, proposal editing, linked lighting table, survey workspace and clearing, administrator access, tool menu, archive search and controls, formula provenance, progress, exports, and confirmed rainwater calculations.");

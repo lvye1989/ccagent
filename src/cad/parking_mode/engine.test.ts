@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { resolveRules } from "./catalog.js";
+import { parkingDrawingFeatures } from "./drawing.js";
 import { generateParkingPlans, type ParkingCandidate, type ParkingInput } from "./engine.js";
-import { RingIndex, add, cleanRing, containsRing, left, midpoint, normalize, overlaps, rectangle, scale, subtract, type Point, type Ring } from "./geometry.js";
+import { EPSILON, RingIndex, add, cleanRing, containsRing, corridor, distance, left, midpoint, normalize, overlaps, rectangle, scale, subtract, type Point, type Ring } from "./geometry.js";
+import { routeDistances, type RouteParent } from "./routing.js";
+import { exploreParkingGenomes } from "./genetic.js";
 
 const publicRules = resolveRules({ city: "成都", scene: "outdoor", project: "new", use: "public" });
 const box: ParkingInput = {
@@ -25,12 +28,93 @@ function checkStalls(candidate: ParkingCandidate, boundary: Ring, obstacles: Rin
   assert.equal(candidate.metrics.total, candidate.metrics.connectedStalls);
 }
 
+test("small genetic recipe spaces are fully enumerated and skip already evaluated inputs", () => {
+  const visited = new Set(["1,2"]);
+  const { evaluated, summary } = exploreParkingGenomes({
+    sizes: [2, 3],
+    baseline: [{ genome: [1, 2], value: 99 }],
+    compare: (a, b) => b - a,
+    evaluate(genome) {
+      const key = genome.join(",");
+      assert(!visited.has(key));
+      visited.add(key);
+      return genome[0]! + genome[1]!;
+    },
+  });
+  assert.equal(evaluated.length, 5);
+  assert.equal(visited.size, 6);
+  assert.deepEqual({ method: summary.method, exhaustive: summary.exhaustive },
+    { method: "enumerate", exhaustive: true });
+});
+
+test("genetic search keeps the evaluated baseline and moves the swappable opening inside its surveyed edge", () => {
+  const rules = resolveRules({ scene: "outdoor", project: "new", use: "fleet" });
+  const fixed = { id: "exit", start: [64, 65], end: [73, 65], direction: "exit" } as const;
+  const input: ParkingInput = { boundary: rectangle(0, 0, 90, 65),
+    entrances: [{ ...fixed, start: [...fixed.start], end: [...fixed.end] }],
+    entranceRanges: [{ id: "entry", start: [8, 0], end: [59, 0], widthMeters: 8, direction: "entry" }],
+    goals: { total: 48, priority: "circulation" }, green: true,
+    layoutIds: ["perpendicular-double", "zoned-mixed"], floorSlopePercent: 1 };
+  const baseline = generateParkingPlans(input, rules, { genetic: false }).candidates[0]!;
+  const result = generateParkingPlans(input, rules, { genetic: true });
+  assert(result.candidates.some(candidate => candidate.id === baseline.id));
+  assert.equal(result.search?.method, "genetic");
+  assert.equal(result.search?.evaluated, 48);
+  assert.equal(result.search?.baselineBest?.candidateId, baseline.id);
+  assert.equal(result.search?.baselineBest?.reviewOnly, false);
+  assert(result.candidates[0]!.metrics.circulation!.averageAccessMeters < baseline.metrics.circulation!.averageAccessMeters);
+  assert.notDeepEqual(result.candidates[0]!.entrances, baseline.entrances);
+  for (const candidate of result.candidates) {
+    const [exit, entry] = candidate.entrances!;
+    assert.deepEqual(exit, fixed);
+    assert.equal(entry?.direction, "entry");
+    assert(Math.abs(Math.hypot(entry!.end[0] - entry!.start[0], entry!.end[1] - entry!.start[1]) - 8) < 1e-7);
+    assert([entry!.start, entry!.end].every(([x, y]) => x >= 8 && x <= 59 && y === 0));
+    assert.equal(candidate.diagnostics.some(issue => issue.severity === "error"), false);
+  }
+  const replay = generateParkingPlans(input, rules, { genetic: true });
+  assert.deepEqual(replay, result);
+});
+
+test("a proposed entrance range crossing the site corner is rejected before layout", () => {
+  const result = generateParkingPlans({ ...box, entranceRanges: [
+    { id: "wrong-edge", start: [0, 20], end: [10, 0], widthMeters: 8, direction: "entry" },
+  ] }, publicRules);
+  assert.equal(result.attempted, 0);
+  assert(result.diagnostics.some(issue => issue.code === "invalid_entrance_range"));
+});
+
 test("detects a concave crossing even when all stall corners are inside", () => {
   const notched = cleanRing([[0, 0], [6, 0], [6, 8], [4, 8], [4, 5], [2, 5], [2, 8], [0, 8]])!;
   assert.equal(containsRing(notched, rectangle(1, 6, 5, 7)), false);
   assert.equal(overlaps(rectangle(0, 0, 2, 2), rectangle(2, 0, 4, 2)), false);
   assert(overlaps(rectangle(0, 0, 2, 2), rectangle(0, 0, 2, 2)));
   assert.equal(cleanRing([[0, 0], [4, 4], [0, 4], [4, 0]]), undefined);
+});
+
+test("an installed charging quota scoped to small vehicles cannot be met on other vehicle bays", () => {
+  const entrances = box.entrances.map((gate, i) => ({ ...gate, direction: i === 0 ? "entry" as const : "exit" as const }));
+  const result = generateParkingPlans({ ...box, entrances, chargerEquipment: { width: 0.55, depth: 0.35 },
+    goals: { total: 20, vehicles: { small: 15, largeTruck: 5 }, chargingInstalled: 3, chargingSmallInstalled: 2 } },
+  resolveRules({ scene: "outdoor", project: "new", use: "fleet" }));
+  assert(result.candidates.length);
+  assert(result.candidates.every(plan => plan.metrics.chargingInstalled >= 3 && plan.features.filter(feature => feature.kind === "stall"
+    && feature.vehicle === "small" && (feature.charging === "installed" || feature.charging === "fast")).length >= 2));
+});
+
+test("weights legal lane transitions by metres in both directions", () => {
+  const moves = [[{ id: 1 }, { id: 2 }, { id: 5 }], [{ id: 4 }], [{ id: 3 }], [{ id: 4 }], [], [{ id: 4 }]];
+  const previous = [[], [{ id: 0 }], [{ id: 0 }], [{ id: 2 }], [{ id: 1 }, { id: 3 }, { id: 5 }], [{ id: 0 }]];
+  const active = new Set([0, 1, 2, 3, 4]);
+  const lengths = [3, 40, 6, 7, 4, 1];
+  const parents: (RouteParent<{ id: number }> | undefined)[] = [];
+  const inbound = routeDistances([0], moves, active, lengths, parents);
+  const outbound = routeDistances([4], previous, active, lengths);
+  assert.equal(inbound[4], 20, "prefer more short segments to fewer long ones");
+  assert.equal(parents[4]?.id, 3, "the shortest route must retain its selected movement");
+  assert.equal(inbound[5], Infinity, "a shortcut outside the retained road cannot be used");
+  assert.equal(inbound[2]! + outbound[2]! - lengths[2]!, 20, "the aisle segment must only be counted once");
+  assert.equal(routeDistances([4], moves, active, lengths)[0], Infinity, "a one-way route cannot be reversed");
 });
 
 test("separate ports support mixed vehicle quotas and a fast-charging layout", () => {
@@ -46,6 +130,9 @@ test("separate ports support mixed vehicle quotas and a fast-charging layout", (
   assert.equal(plan.metrics.vehicles.small, 15);
   assert.equal(plan.metrics.chargingFast, 1);
   assert(plan.features.some(feature => feature.kind === "charger"));
+  const access = plan.metrics.circulation!;
+  assert.equal(access.measuredStalls, 20);
+  assert(access.maxAccessMeters >= access.averageAccessMeters);
   checkStalls(plan, input.boundary);
 });
 
@@ -86,6 +173,34 @@ test("keeps proposed geometry outside the project-provided swept path", () => {
     assert(candidate.features.some(feature => feature.kind === "turnaround" && feature.retained));
     assert(candidate.features.filter(feature => !feature.retained).every(feature => !overlaps(feature.polygon, protectedRing)));
   }
+});
+
+test("reserves the fitted curb pavement and curb faces before packing final bays and parking paths", () => {
+  const input: ParkingInput = { ...box, goals: { total: 22, chargingReady: 3 }, layoutIds: ["perpendicular-double"] };
+  const result = generateParkingPlans(input, publicRules, {
+    maxCandidates: 1, capacityPreview: true, planCurbClearance: true, validateCandidate: plan => Boolean(plan.recipe?.curbClearance),
+  });
+  const plan = result.candidates[0];
+  assert(plan?.recipe?.curbClearance && plan.interiorProtection, JSON.stringify(result.diagnostics));
+  assert.equal(plan.metrics.total, 22);
+  assert.equal(plan.metrics.chargingReady, 3);
+  checkStalls(plan, input.boundary);
+
+  const patches = new RingIndex(), faces = new RingIndex();
+  const roadsAndExisting = plan.features.filter(f => f.retained || f.kind === "road" || f.kind === "turnaround" || f.kind === "green");
+  const fitted = parkingDrawingFeatures(roadsAndExisting, {
+    input, diagnostics: [], interiorProtection: { drive: plan.interiorProtection.drive, maneuvers: [] },
+    onInteriorEdit(changes, curb) {
+      for (const patch of changes) patches.add(patch);
+      for (const [i, from] of curb.slice(0, -1).entries()) {
+        const to = curb[i + 1]!;
+        if (distance(from, to) > EPSILON) faces.add(corridor(from, to, .018));
+      }
+    },
+  });
+  assert(fitted.some(f => f.curbRole));
+  for (const stall of plan.features.filter(f => f.kind === "stall")) assert(!patches.overlaps(stall.polygon));
+  for (const maneuver of plan.interiorProtection.maneuvers) assert(!faces.overlaps(maneuver));
 });
 
 test("aligns back-to-back stalls on a skewed parcel and prunes unused road branches", () => {

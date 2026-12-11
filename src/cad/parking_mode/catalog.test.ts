@@ -12,7 +12,8 @@ test("published schema matches runtime validation and all cited rule IDs resolve
     ...z.toJSONSchema(parkingCatalogSchema, { reused: "ref" }),
   });
   const groups = [parkingCatalog.layouts, Object.values(parkingCatalog.vehicles), Object.values(parkingCatalog.ramp),
-    parkingCatalog.chargingPolicies, parkingCatalog.turnarounds, parkingCatalog.engineeringReview];
+    parkingCatalog.chargingPolicies, parkingCatalog.turnarounds, parkingCatalog.engineeringReview,
+    [parkingCatalog.aisle, parkingCatalog.aisle.internalCurbFillets]];
   for (const group of groups) {
     for (const entry of group) {
       for (const { source } of entry.refs) assert.ok(Object.hasOwn(parkingCatalog.sources, source), source);
@@ -31,12 +32,17 @@ test("engineering checks keep source scope, required measurements and recommenda
   assert.equal(buildParkingEngineeringReview(rules, curb.inputs.map(input => input.id))
     .find(item => item.id === curb.id)!.status, "needs_review");
   assert.ok(!review.some(item => item.id === "garage-road-radius"));
+  assert.ok(rules.sources.some(ref => ref.source === "cjj37" && ref.clause.includes("组间消防通道")));
+  const curbRules = rules.aisle.internalCurbFillets;
+  assert.equal(curbRules.setbackRadius, 2);
+  assert.ok(curbRules.trialRadii.every((radius, i) => i === 0 || radius < curbRules.trialRadii[i - 1]!));
   assert.equal(review.find(item => item.id === "social-lot-cover")!.strength, "recommendation");
   assert.deepEqual(review.find(item => item.id === "social-lot-cover")!.limits?.map(x => [x.op, x.value]), [["gt", 0.3]]);
   assert.equal(review.find(item => item.id === "accessible-route")!.strength, "mandatoryCode");
   assert.ok(!review.find(item => item.id === "accessible-route")!.inputs.some(input => input.id === "siteSlopePercent"));
   const garage = resolveRules({ ...publicProject, scene: "underground", use: "residential" });
   assert.ok(garage.engineeringReview.some(item => item.id === "garage-road-radius"));
+  assert.ok(!garage.sources.some(ref => ref.source === "geometry" && ref.clause.includes("室外普通场内路缘")));
   assert.ok(!garage.engineeringReview.some(item => item.id === "social-lot-cover"));
   assert.ok(!resolveRules({ ...publicProject, asOf: "2026-04-30" }).engineeringReview.some(item => item.id === "traffic-markings"));
   const park = resolveRules({ ...publicProject, use: "park" });

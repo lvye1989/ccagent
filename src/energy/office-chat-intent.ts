@@ -1,13 +1,36 @@
 import { energyHeadingText, energyOutlineEntries } from "../../web/energy-outline.js";
 import type { EnergyParagraph, EnergyState, EnergyTemplate, OfficeChatMode } from "./types.js";
 
+export const RAINWATER_TOOL_REQUEST = "请采用雨水回用测算工具";
+export const WATER_SAVING_TOOL_REQUEST = "请使用节水改造投资比选工具";
+
+export function isWaterSavingToolRequest(request: unknown): boolean {
+  if (typeof request !== "string") return false;
+  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
+  if (/(?:雨水回用|雨水回收)(?:测算|计算|工具)/u.test(text) && !/(?:取消|排除|不考虑|不做)雨水/u.test(text)) return false;
+  const firstClause = text.split(/[,;:，；：。]/u, 1)[0]!;
+  return /^(?:请|帮我|帮忙|麻烦|直接|现在|开始)*(?:(?:采用|使用|用|调用|启动|打开|运行|执行|启用|进行)(?:一下)?)?(?:节水改造(?:投资比选|投资优化|组合比选|测算)?(?:工具|计算器)|节水改造(?:投资比选|投资优化|组合比选)|节水测算(?:工具|计算器))(?:进行测算|测算一下|测算|算一下|吧)?$/u.test(firstClause);
+}
+
+export function isRainwaterToolRequest(request: unknown): request is string {
+  if (typeof request !== "string" || isWaterSavingToolRequest(request)) return false;
+  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
+  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
+  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
+  if (/^(?:测算|计算|估算)(?:(?:本|该|这个|当前)?项目的?)?雨水(?:回用|回收)(?:量|率|节水量|方案|投资|设备数量)?(?:一下|吧)?$/u.test(clause)) return true;
+  if (/^(?:进行)?雨水(?:回用|回收)(?:测算|计算)(?:一下|吧)?$/u.test(clause)) return true;
+  const namedTool = /^(?:(?:采用|使用|用|调用|启动|打开|运行|执行|启用)(?:一下)?)?(?:独立)?(雨水(?:回用|回收)(?:测算|计算|节水)?|节水(?:改造(?:测算)?|测算))(?:工具|计算器)(?:接口)?(?:进行测算|测算一下|测算|进行计算|计算一下|计算|算一下|帮我测算|帮我算一下|吧)?$/u.exec(clause);
+  if (!namedTool) return false;
+  return !namedTool[1]!.startsWith("节水") || !/(水嘴|水龙头|冲厕|便器|检漏|漏点|四类|全组合)/u.test(command);
+}
+
 export function officeChatMode(request: string): OfficeChatMode {
   const text = request.normalize("NFKC").trim();
   const command = text.replace(/^(?:请\s*)?(?:(?:帮我|麻烦)\s*)?/u, "");
   const requestBody = command
-    .replace(/^(?:根据|依据|基于|结合|使用)\s*(?:(?:已)?上传的?|本项目的?|现有的?|相关的?)?\s*(?:调研|调查|现场|项目|相关)?资料\s*,?\s*/u, "")
+    .replace(/^(?:根据|依据|基于|结合|使用)\s*(?:(?:我|我们)?(?:已)?上传的?|本项目的?|现有的?|相关的?|这份|本次)?\s*(?:(?:调研|调查|现场|项目|相关)?资料|调研报告)\s*,?\s*/u, "")
     .replace(/^按(?:照)?(?:当前|内置|现有)?模板\s*,?\s*/u, "");
-  const generate = /^(?:(?:自动|重新)\s*)?(?:生成|编制|起草|撰写)\s*/u;
+  const generate = /^(?:(?:自动|重新|直接)\s*)?(?:生成|编制|起草|撰写)\s*/u;
   const wholeReport = /^(?:(?:一份|一篇|整份|完整的?|本项目的?|办公楼合同能源管理|合同能源管理|项目前期|前期|技术服务)\s*)*(?:报告|方案|整稿)(?:初稿|全文)?(?:吧)?(?:[。.!！,]|$)/u;
   if (generate.test(requestBody) && wholeReport.test(requestBody.replace(generate, ""))) return "report";
   const inquiry = /^(?:(?:只|仅)(?:需|做)?(?:读|查|看|说明|解释)|(?:不要|无需|不用|先别)(?:修改|改动|改写|编辑|生成)|问一下|为什么|为何|如何|怎么|是否|哪些|什么是|解释|说明(?:一下|为什么|如何|怎么)|核查一下|检查一下|建议如何)/u;

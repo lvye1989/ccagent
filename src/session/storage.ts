@@ -46,12 +46,15 @@ export interface SessionPaths {
   latestPath: string;
 }
 
+export type EnergySessionScope = { taskId: string; projectMode: boolean };
+
 export interface SessionMetadata {
   sessionId: string;
   cwd: string;
   startedAt: string;
   updatedAt: string;
   model: string;
+  energyScope?: EnergySessionScope;
 }
 
 export interface SessionSummary {
@@ -64,6 +67,7 @@ export interface SessionSummary {
   totalUsage: Usage;
   /** The first user prompt, used as a human-readable label (may be empty). */
   firstPrompt: string;
+  energyScope?: EnergySessionScope;
 }
 
 /**
@@ -84,7 +88,7 @@ export interface FileHistorySnapshotRecord {
 }
 
 export type TranscriptEntry =
-  | { type: "session_meta"; sessionId: string; cwd: string; startedAt: string; model: string }
+  | ({ type: "session_meta" } & Omit<SessionMetadata, "updatedAt">)
   | { type: "message"; timestamp: string; role: "user" | "assistant"; message: MessageParam; messageId?: string; executionScope?: ExecutionScope; steeringId?: string }
   | { type: "steering_queue"; timestamp: string; prompt: { id: string; text: string } }
   | { type: "steering_consumed"; timestamp: string; ids: string[] }
@@ -160,12 +164,16 @@ function parseJsonLine(line: string): TranscriptEntry | null {
         typeof parsed.startedAt === "string" &&
         typeof parsed.model === "string"
       ) {
+        const scope = parsed.energyScope as Partial<EnergySessionScope> | undefined;
+        const energyScope = scope && typeof scope.taskId === "string" && /^(?:default|[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/iu.test(scope.taskId)
+          && typeof scope.projectMode === "boolean" ? { taskId: scope.taskId, projectMode: scope.projectMode } : undefined;
         return {
           type: "session_meta",
           sessionId: parsed.sessionId,
           cwd: parsed.cwd,
           startedAt: parsed.startedAt,
           model: parsed.model,
+          ...(energyScope && { energyScope }),
         };
       }
       return null;
@@ -409,6 +417,7 @@ export async function initSessionStorage(metadata: SessionMetadata): Promise<Ses
     cwd: metadata.cwd,
     startedAt: metadata.startedAt,
     model: metadata.model,
+    ...(metadata.energyScope && { energyScope: metadata.energyScope }),
   };
 
   await appendJournalEntries(paths, [metaEntry]);
@@ -492,6 +501,7 @@ function foldSummary(summary: SessionSummary | null, entry: TranscriptEntry): Se
   if (entry.type === "session_meta") return summary ?? {
     sessionId: entry.sessionId, cwd: entry.cwd, startedAt: entry.startedAt, updatedAt: entry.startedAt,
     model: entry.model, messageCount: 0, totalUsage: createEmptyUsage(), firstPrompt: "",
+    ...(entry.energyScope && { energyScope: entry.energyScope }),
   };
   if (!summary) return null;
   const next = { ...summary };
@@ -751,6 +761,7 @@ export async function restoreSession(cwd: string, sessionId?: string): Promise<R
       messageCount: messages.length,
       totalUsage: latestUsage?.total ?? createEmptyUsage(),
       firstPrompt: extractFirstPrompt(messages),
+      ...(meta.energyScope && { energyScope: meta.energyScope }),
     },
     messages,
     steeringMessages,
@@ -912,7 +923,7 @@ async function listSessionsInDirectory(projectDir: string, limit: number): Promi
   }
 
   return sessions
-    .filter((session): session is SessionSummary => session !== null)
+    .filter((session): session is SessionSummary => session !== null && !session.energyScope?.projectMode)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, limit);
 }

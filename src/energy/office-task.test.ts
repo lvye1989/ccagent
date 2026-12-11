@@ -1,0 +1,421 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { strFromU8, unzipSync } from "fflate";
+import { parseEnergyXml, WORD_NS } from "./sourceDocuments.js";
+import type { EnergySnapshot } from "./types.js";
+import { OfficeEnergyTasks } from "./workbench.js";
+
+const context = { assertCurrent: async () => {}, signal: new AbortController().signal };
+
+async function fixture(webRoot = "") {
+  const account = await realpath(await mkdtemp(path.join(os.tmpdir(), "office-task-")));
+  const workspace = path.join(account, "workspace");
+  const normalized = process.platform === "win32" ? workspace.toLowerCase() : workspace;
+  const folder = (id?: string) => path.join(account, "energy-proposals", createHash("sha256")
+    .update(id ? normalized + "\0" + id : normalized).digest("hex"));
+  const open = () => new OfficeEnergyTasks(account, workspace, webRoot);
+  return { account, folder, open };
+}
+
+test("a second worker cannot delete a task during a write or restore it after deletion", async () => {
+  const { account, folder, open } = await fixture();
+  try {
+    const first = open();
+    const second = open();
+    const { taskId } = await first.create(context.assertCurrent, context.signal);
+    await first.use(taskId, true, async workbench => {
+      await assert.rejects(second.delete(taskId, context.assertCurrent, context.signal), { code: "ENERGY_BUSY" });
+      const saved = await workbench.mutate("save", { revision: 0, values: { projectName: "并行任务" } }, context);
+      assert.equal(saved.state.values.projectName, "并行任务");
+    });
+    await second.delete(taskId, context.assertCurrent, context.signal);
+    await assert.rejects(first.use(taskId, true, workbench => workbench.view()), { code: "ENERGY_TASK_NOT_FOUND" });
+    await assert.rejects(readFile(path.join(folder(taskId), "office.json")), { code: "ENOENT" });
+  } finally {
+    await rm(account, { recursive: true, force: true });
+  }
+});
+
+test("opening the list completes persisted deletion and keeps the empty catalog", async () => {
+  const { account, folder, open } = await fixture();
+  try {
+    const tasks = open();
+    await tasks.use(null, true, async workbench => {
+      await workbench.mutate("save", { revision: 0, values: { projectName: "旧任务" } }, context);
+    });
+    const original = folder();
+    const library = path.join(original, "project-library");
+    const catalogFile = path.join(original, "tasks.json");
+    await mkdir(library);
+    await writeFile(path.join(library, "archived.txt"), "old data");
+    await writeFile(path.join(original, "shared.txt"), "shared data");
+    await writeFile(catalogFile, JSON.stringify({ tasks: [], deleting: ["default"] }));
+    assert.deepEqual(await open().list(), { tasks: [] });
+    assert.deepEqual(JSON.parse(await readFile(catalogFile, "utf8")), { tasks: [], deleting: [] });
+    assert.equal(await readFile(path.join(original, "shared.txt"), "utf8"), "shared data");
+    await assert.rejects(readFile(path.join(original, "office.json")), { code: "ENOENT" });
+    await assert.rejects(readFile(path.join(library, "archived.txt")), { code: "ENOENT" });
+    await assert.rejects(open().use(null, false, workbench => workbench.view()), { code: "ENERGY_TASK_NOT_FOUND" });
+  } finally {
+    await rm(account, { recursive: true, force: true });
+  }
+});
+
+test("Hui County estimates flow from proposal inputs to finance and update with the selected site and sourced inputs", async () => {
+  const { account, open } = await fixture(path.resolve("web"));
+  const financeField = (snapshot: Pick<EnergySnapshot, "finance">, id: string) =>
+    snapshot.finance.groups.flatMap(group => group.fields).find(field => field.id === id)?.value;
+  try {
+    await open().use(null, true, async workbench => {
+      const values = {
+        projectName: "辉县市市委政府大院", solarAnnualElectricityKwh: "880000",
+        solarBudgetTotal: "800000", contingencyPct: "5",
+        monitorInvestment: "200000", monitorSoftwareCount: "1", monitorServerCount: "1", monitorGatewayCount: "4",
+        monitorNewElectricMeters: "6", monitorNewWaterMeters: "6", monitorCable: "1500",
+        transformerOtherMeasuresBaseCost: "333600", transformerCapacity: "100",
+      };
+      const saved = await workbench.mutate("save", { revision: 0, values, confirm: true }, context);
+      const snapshot = await workbench.view();
+      assert.deepEqual([snapshot.projectDefaults.solarEquivalentHours?.value, snapshot.projectDefaults.solarSelfUsePct?.value,
+        snapshot.projectDefaults.solarPanelWp?.value, snapshot.projectDefaults.solarDaytimeLoadPct?.value,
+        snapshot.projectDefaults.solarTargetDaytimeCoveragePct?.value], ["1100", "80", "550", "70", "78"]);
+      assert.equal(snapshot.linkedValues.solarTargetDaytimeCoveragePct, "78");
+      for (const id of ["solarCapacityKw", "solarGenerationKwh", "solarSelfUseKwh", "solarInvestmentUsed"]) {
+        assert.ok(snapshot.calculations[id]?.adjustableInputs?.includes("solarTargetDaytimeCoveragePct"), id);
+      }
+      assert.equal(snapshot.calculations.solarComprehensiveUnitCost?.value, 1.9);
+      assert.equal(snapshot.calculations.solarCapacityKw?.value, 546);
+      assert.equal(snapshot.calculations.solarPanelCount?.value, 993);
+      assert.equal(snapshot.projectDefaults.monitorIntegrationCost, undefined);
+      assert.equal(snapshot.linkedValues.monitorGatewayUnitCost, "2500");
+      assert.equal(snapshot.state.values.monitorGatewayUnitCost, undefined);
+      assert.equal(snapshot.calculations.monitorInvestmentUsed?.value, 165380);
+      const monitoringParagraph = snapshot.template.blocks.find(block => block.id === "p226");
+      assert.ok(monitoringParagraph?.kind === "paragraph");
+      assert.ok(monitoringParagraph.formulas?.includes("monitorInvestmentUsed"));
+      assert.ok(monitoringParagraph.parts.some(part => typeof part !== "string" && part.field === "monitorInvestmentUsed"));
+      assert.ok(Math.abs((snapshot.calculations.solarInvestmentUsed?.value ?? NaN) - 1037400) < .000001);
+      assert.equal(financeField(snapshot, "monitorInvestment"), "165380");
+      assert.ok(Math.abs(Number(financeField(snapshot, "solarInvestment")) - 1037400) < .000001);
+      assert.equal(snapshot.linkedValues.transformerBaseUnitCost, "30000");
+      assert.equal(snapshot.state.values.transformerBaseUnitCost, undefined);
+      assert.equal(snapshot.calculations.transformerInvestmentUsed?.value, 49200);
+      assert.deepEqual(snapshot.calculations.transformerInvestmentUsed?.adjustableInputs, ["transformerBaseUnitCost"]);
+      assert.equal(financeField(snapshot, "transformerInvestment"), "49200");
+      assert.equal(snapshot.linkedValues.transformerActualKva, "70");
+      assert.equal(snapshot.state.values.transformerActualKva, undefined);
+      assert.equal(snapshot.calculations.transformerLoadUsedPct?.value, 70);
+      assert.deepEqual(snapshot.calculations.transformerLoadUsedPct?.adjustableInputs, ["transformerActualKva", "transformerCapacity", "transformerLoadPct"]);
+      assert.equal(snapshot.calculations.transformerBasisSavingKwh?.value, null);
+      const graph = await workbench.libraryGraph({ formulaId: "monitorInvestmentUsed" });
+      assert.equal(graph.parameters.find(parameter => parameter.id === "monitorGatewayUnitCost")?.provenance, "默认值");
+      assert.ok(!graph.parameters.some(parameter => parameter.id === "monitorIntegrationCost"));
+
+      const overridden = await workbench.mutate("save", { revision: saved.state.revision,
+        values: { ...values, monitorGatewayUnitCost: "3000" }, confirm: true }, context);
+      assert.equal(overridden.state.values.monitorGatewayUnitCost, "3000");
+      assert.equal(overridden.linkedValues.monitorGatewayUnitCost, undefined);
+      assert.equal(overridden.calculations.monitorInvestmentUsed?.value, 167380);
+      assert.equal(financeField(overridden, "monitorInvestment"), "167380");
+      assert.equal(overridden.calculations.solarInvestmentUsed?.value, snapshot.calculations.solarInvestmentUsed?.value);
+      assert.equal(financeField(overridden, "solarInvestment"), financeField(snapshot, "solarInvestment"));
+
+      const ground = await workbench.mutate("save", { revision: overridden.state.revision,
+        values: { ...overridden.state.values, solarMountType: "地面" }, confirm: true }, context);
+      assert.equal(ground.calculations.solarComprehensiveUnitCost?.value, 2.7);
+      assert.equal(ground.calculations.solarCapacityKw?.value, 546);
+      assert.equal(ground.calculations.solarPanelCount?.value, 993);
+      assert.ok(Math.abs((ground.calculations.solarInvestmentUsed?.value ?? NaN) - 1474200) < .000001);
+      assert.ok(Math.abs(Number(financeField(ground, "solarInvestment")) - 1474200) < .000001);
+
+      await workbench.mutate("save", { revision: ground.state.revision,
+        values: { ...ground.state.values, solarTargetDaytimeCoveragePct: "60" }, confirm: true }, context);
+      const changedCoverage = await workbench.view();
+      assert.equal(changedCoverage.state.values.solarTargetDaytimeCoveragePct, "60");
+      assert.equal(changedCoverage.linkedValues.solarTargetDaytimeCoveragePct, undefined);
+      assert.equal(changedCoverage.calculations.solarCapacityKw?.value, 420);
+      assert.equal(changedCoverage.calculations.solarGenerationKwh?.value, 462000);
+      assert.equal(changedCoverage.calculations.solarSelfUseKwh?.value, 369600);
+      assert.equal(Number(financeField(changedCoverage, "solarInvestment")), 1134000);
+
+      await workbench.mutate("save", { revision: changedCoverage.state.revision,
+        values: { ...changedCoverage.state.values, solarAnnualElectricityKwh: "1100000" }, confirm: true }, context);
+      const changedElectricity = await workbench.view();
+      assert.equal(changedElectricity.calculations.solarCapacityKw?.value, 525);
+      assert.equal(changedElectricity.calculations.solarGenerationKwh?.value, 577500);
+      assert.equal(changedElectricity.calculations.solarSelfUseKwh?.value, 462000);
+      assert.equal(Number(financeField(changedElectricity, "solarInvestment")), 1417500);
+      const word = await workbench.export("docx", context.signal);
+      const xml = parseEnergyXml(strFromU8(unzipSync(word.bytes)["word/document.xml"]!));
+      const yieldParagraph = Array.from(xml.getElementsByTagNameNS(WORD_NS, "p"), paragraph =>
+        Array.from(paragraph.getElementsByTagNameNS(WORD_NS, "t"), element => element.textContent).join(""))
+        .find(line => line.includes("光伏测算采用年均用电量"));
+      assert.match(yieldParagraph ?? "", /白天用电占比按70%，目标白天用电覆盖率按60%/u);
+      assert.match(yieldParagraph ?? "", /估算装机容量为525\s*kWp.*光伏投资估算为141\.75\s*万元.*年可发电量为577500\s*kWh.*自用电量约46\.2\s*万kWh/u);
+
+      const replacementQuote = await workbench.calculate({ values: { ...values, transformerBaseUnitCost: "33000" } });
+      assert.equal(replacementQuote.calculations.transformerInvestmentUsed?.value, 53700);
+      assert.equal(financeField(replacementQuote, "transformerInvestment"), "53700");
+      const measuredLoad = await workbench.calculate({ values: { ...values, transformerActualKva: "60" } });
+      assert.equal(measuredLoad.calculations.transformerLoadUsedPct?.value, 60);
+
+      const reset = await workbench.calculate({ values: { ...values, monitorGatewayUnitCost: " " } });
+      assert.equal(reset.calculations.monitorInvestmentUsed?.value, 165380);
+      const otherProject = await workbench.calculate({ values: { ...values, projectName: "其他办公项目" } });
+      assert.deepEqual(Object.keys(otherProject.projectDefaults).sort(),
+        ["solarDaytimeLoadPct", "solarEquivalentHours", "solarPanelWp", "solarSelfUsePct", "solarTargetDaytimeCoveragePct"]);
+      assert.equal(otherProject.calculations.monitorInvestmentUsed?.value, 200000);
+    });
+  } finally {
+    await rm(account, { recursive: true, force: true });
+  }
+});
+
+test("the Hui County default heat rate reproduces the area-billed estimate without establishing savings", async () => {
+  const { account, open } = await fixture();
+  try {
+    await open().use(null, true, async workbench => {
+      const values = {
+        projectName: "辉县市市委政府大院", heatBillingMode: "面积计费", heatingBillingArea: "13000",
+        heatingDays: "120", heatingDailyPrice: "0.28", heatQuantityBasis: "按供热费用折算",
+        heatCoalFactor: "34.12", heatCarbonFactor: "110", otherSavingsHeatGj: "100",
+        solarBudgetTotal: "800000", contingencyPct: "5", monitorSoftwareCount: "1", monitorServerCount: "1",
+        monitorGatewayCount: "4", monitorNewElectricMeters: "6", monitorNewWaterMeters: "6", monitorCable: "1500",
+      };
+      const { calculations, linkedValues, projectDefaults, finance } = await workbench.calculate({ values });
+      assert.equal(linkedValues.heatPrice, projectDefaults.heatPrice?.value);
+      assert.equal(calculations.basisHeatCost?.value, 436800);
+      assert.ok(Math.abs((calculations.heatFromInvoice?.value ?? NaN) - 6115.2) < 0.000001);
+      assert.equal(calculations.heatFromInvoice?.directInput?.field, "heatPrice");
+      assert.equal(projectDefaults.heatRealizableSavingWan?.requiresVerification, true);
+      assert.equal(linkedValues.heatRealizableSavingWan, "0");
+      assert.equal(calculations.heatingSavingCost?.value, null);
+      assert.deepEqual(calculations.heatingSavingCost?.issues?.[0]?.fields, ["heatRealizableSavingWan"]);
+      assert.equal(calculations.heatingPayback?.value, null);
+      assert.deepEqual([linkedValues.heatingTargetPct, linkedValues.heatControlCount, linkedValues.heatValveCount,
+        linkedValues.heatUltrasonicCount, linkedValues.heatAdjustedBuildings], ["10", "1", "2", "2", "11"]);
+      assert.equal(linkedValues.heatingInvestmentBasis, "按明细估算");
+      assert.equal(linkedValues.heatingValveUnitCost, "800");
+      assert.equal(calculations.heatingBaseInvestment?.value, 12000);
+      assert.ok(Math.abs((calculations.heatingInvestmentUsedWan?.value ?? NaN) - 1.97) < .000001);
+      assert.ok(calculations.heatingInvestmentUsedWan?.adjustableInputs?.includes("heatingValveUnitCost"));
+      assert.equal(finance.groups.flatMap(group => group.fields).find(field => field.id === "heatingInvestment")?.value, "19700");
+      for (const [id, expected] of Object.entries({ heatingSavedGj: 611.52, heatingOnlyRetrofitGj: 5503.68,
+        heatingSavingCoal: 20.8650624, heatingSavingCarbon: 67.2672 })) {
+        assert.ok(Math.abs((calculations[id]?.value ?? NaN) - expected) < .000001, id);
+      }
+      assert.deepEqual(calculations.heatingMeasuredBaselineReview?.missing, ["measuredBaselineHeatGj"]);
+      assert.equal(calculations.proposalHeatingSavedGj?.value, null);
+      assert.equal(calculations.heatingForecastSavingCoal?.displayValue, "20.87");
+      assert.equal(calculations.heatingForecastSavingCarbon?.displayValue, "67.27");
+
+      const detailed = await workbench.calculate({ values: { ...values, heatingValveUnitCost: "900" } });
+      assert.equal(detailed.calculations.heatingBaseInvestment?.value, 12200);
+      assert.equal(detailed.calculations.heatingInvestmentUsed?.value, 20000);
+      const override = await workbench.calculate({ values: { ...values, heatPrice: "80", heatingInvestmentBasis: "按总额计列", heatingInvestment: "20000", heatingTargetPct: "12" } });
+      assert.equal(override.linkedValues.heatPrice, undefined);
+      assert.equal(override.calculations.heatFromInvoice?.value, 5460);
+      assert.equal(override.calculations.heatingSavingCost?.value, null);
+      assert.equal(override.calculations.heatingInvestmentUsedWan?.value, 2);
+      assert.ok(Math.abs((override.calculations.heatingSavedGj?.value ?? NaN) - 655.2) < .000001);
+
+      const verifiedZero = await workbench.calculate({ values: { ...values, heatRealizableSavingWan: "0" } });
+      assert.equal(verifiedZero.calculations.heatingSavingCost?.value, 0);
+      assert.equal(verifiedZero.calculations.heatingPayback?.displayValue, "—");
+      const verifiedSettlement = await workbench.calculate({ values: { ...values, heatRealizableSavingWan: "2000", heatingIncrementalOpexWan: "150" } });
+      assert.equal(verifiedSettlement.calculations.heatingSavingCost?.value, 2000);
+      assert.equal(verifiedSettlement.calculations.heatingPayback?.value, 19700 / 1850);
+
+      const meteredValues = { ...values, heatBillingMode: "热量计费", measuredBaselineHeatGj: "6000", heatCost: "436800" };
+      const metered = await workbench.calculate({ values: meteredValues });
+      assert.equal(metered.projectDefaults.heatPrice, undefined);
+      assert.equal(metered.projectDefaults.heatRealizableSavingWan, undefined);
+      assert.equal(metered.calculations.heatingSavingCost?.value, null);
+      assert.equal(metered.calculations.heatingMeasuredBaselineReview?.value, 6000);
+      assert.equal(metered.calculations.proposalHeatingSavedGj?.value, 600);
+      assert.equal(metered.calculations.heatingOnlyRetrofitGj?.value, 5400);
+      const contracted = await workbench.calculate({ values: { ...meteredValues, heatPrice: "50" } });
+      assert.equal(contracted.calculations.heatingSavingCost?.value, 30000);
+    });
+  } finally {
+    await rm(account, { recursive: true, force: true });
+  }
+});
+
+test("Hui County transformer defaults keep audit estimates separate from recalculated and metered savings", async () => {
+  const { account, open } = await fixture();
+  try {
+    await open().use(null, true, async workbench => {
+      const values = { projectName: "辉县市市委政府大院", electricityPrice: "0.66" };
+      const { calculations, linkedValues, projectDefaults } = await workbench.calculate({ values });
+      assert.equal(linkedValues.transformerOldModel, "S9-100/10-0.4");
+      assert.equal(linkedValues.transformerNewModel, "S20-M-100/10");
+      assert.equal(linkedValues.transformerCount, "4");
+      assert.equal(linkedValues.transformerRetrofitCount, "1");
+      assert.equal(linkedValues.transformerCapacity, "100");
+      assert.equal(linkedValues.transformerTotalCapacity, "1045");
+      assert.equal(linkedValues.transformerLoadPct, "70");
+      assert.equal(linkedValues.transformerActualKva, "70");
+      assert.equal(linkedValues.transformerInBaseline, "待核");
+      assert.equal(projectDefaults.transformerLoadPct?.requiresVerification, true);
+      assert.equal(projectDefaults.transformerActualKva?.requiresVerification, true);
+      assert.equal(calculations.transformerEfficiency?.value, null);
+      assert.equal(calculations.powerFactor?.value, null);
+      assert.equal(calculations.transformerBaselineBoundaryReview?.value, null);
+      assert.equal(linkedValues.transformerAuditSavingKwh, "2397");
+      assert.equal(linkedValues.transformerAuditElectricityPrice, "0.6818");
+      assert.equal(calculations.basisElectricityPrice?.value, .66);
+      for (const [id, expected] of Object.entries({ transformerRouteLossBeforeKwh: "8979", transformerRouteLossAfterKwh: "6612",
+        transformerRouteSavingKwh: "2367", transformerRefIdleSavingKwh: "1358", transformerRefLoadSavingKwh: "1009",
+        transformerAuditSavingCost: "1634", transformerAuditSavingCostDisplayWan: "0.16", transformerAuditSavingCoal: "0.29" })) {
+        assert.equal(calculations[id]?.displayValue, expected, id);
+      }
+      assert.ok(Math.abs(calculations.transformerAuditSavingDeltaKwh!.value! - 30.486) < .000001);
+      assert.ok(Math.abs(calculations.transformerRefIdleSavingKwh!.value! + calculations.transformerRefLoadSavingKwh!.value!
+        - calculations.transformerRouteSavingKwh!.value!) < .000001);
+      assert.equal(calculations.transformerBasisSavingKwh?.value, null);
+      assert.match(calculations.transformerBasisSavingKwh?.issues?.[0]?.message ?? "", /计费表位置和基准年电费清单/u);
+      assert.deepEqual(calculations.transformerAuditSavingCarbon?.missing, ["electricityCarbonFactor"]);
+
+      const metered = { ...values, transformerCapacity: "100", transformerInBaseline: "是", electricityCarbonFactor: "0.5884" };
+      const provisional = (await workbench.calculate({ values: metered })).calculations;
+      assert.equal(provisional.transformerLoadUsedPct?.value, 70);
+      assert.equal(provisional.transformerVerifiedLoadPct?.value, null);
+      assert.equal(provisional.transformerBaselineBoundaryReview?.displayValue, "原损耗已计入");
+      assert.equal(provisional.transformerBasisSavingKwh?.value, null);
+      assert.match(provisional.transformerBasisSavingKwh?.issues?.[0]?.message ?? "", /初算默认值/u);
+      const confirmedMeasure = (await workbench.calculate({ values: { ...metered, transformerActualKva: "70" } })).calculations;
+      assert.equal(confirmedMeasure.transformerVerifiedLoadPct?.value, 70);
+      assert.equal(confirmedMeasure.transformerBasisSavingKwh?.value, confirmedMeasure.transformerRouteSavingKwh?.value);
+      const measuredLoad = await workbench.calculate({ values: { ...metered, transformerCapacity: "125", transformerActualKva: "75" } });
+      assert.equal(measuredLoad.linkedValues.transformerLoadPct, "60");
+      assert.equal(measuredLoad.calculations.transformerLoadUsedPct?.value, 60);
+      assert.equal(measuredLoad.calculations.transformerVerifiedLoadPct?.value, 60);
+      const conflict = (await workbench.calculate({ values: { ...metered, transformerActualKva: "55", transformerLoadPct: "60" } })).calculations;
+      assert.equal(conflict.transformerLoadUsedPct?.value, null);
+      assert.match(conflict.transformerBasisSavingKwh?.issues?.[0]?.message ?? "", /单台负载率与该台实际负载÷额定容量不一致/u);
+      const referenceLoad = await workbench.calculate({ values: { ...metered, transformerCapacity: "125", transformerRefLoadPct: "60" } });
+      assert.equal(referenceLoad.linkedValues.transformerActualKva, "75");
+      assert.equal(referenceLoad.calculations.transformerLoadUsedPct?.value, 60);
+      assert.equal(referenceLoad.calculations.transformerBasisSavingKwh?.value, null);
+      const verified = (await workbench.calculate({ values: { ...metered, transformerLoadPct: "60" } })).calculations;
+      assert.equal(verified.transformerVerifiedLoadPct?.value, 60);
+      const verifiedSaving = (155 + 235 * .6 ** 2) * 8760 / 1000;
+      assert.ok(Math.abs(verified.transformerBasisSavingKwh!.value! - verifiedSaving) < .000001);
+      assert.ok(Math.abs(verified.transformerSavingCost!.value! - verifiedSaving * .66) < .000001);
+      const two = (await workbench.calculate({ values: { ...metered, transformerLoadPct: "60", transformerRetrofitCount: "2",
+        transformerCount: "7", transformerTotalCapacity: "2200" } })).calculations;
+      assert.equal(two.transformerAuditTotalSavingKwh?.value, 2397 * 2);
+      assert.equal(two.transformerLoadUsedPct?.value, 60);
+      assert.ok(Math.abs(two.transformerBasisSavingKwh!.value! - verifiedSaving * 2) < .000001);
+      assert.equal(verified.transformerRouteSavingKwh?.value, calculations.transformerRouteSavingKwh?.value);
+      assert.equal(verified.transformerAuditSavingCost?.value, calculations.transformerAuditSavingCost?.value);
+      const excluded = (await workbench.calculate({ values: { ...metered, transformerInBaseline: "否" } })).calculations;
+      assert.equal(excluded.transformerBaselineBoundaryReview?.displayValue, "原损耗未计入");
+      assert.equal(excluded.transformerBasisSavingKwh?.value, 0);
+      const unknown = (await workbench.calculate({ values: { ...metered, transformerInBaseline: "", transformerLoadPct: "60",
+        transformerNewIdleW: "290", transformerNewLoadW: "1500" } })).calculations;
+      assert.equal(unknown.transformerBasisSavingKwh?.value, null);
+      assert.deepEqual(unknown.transformerBasisSavingKwh?.issues?.[0]?.fields, ["transformerInBaseline"]);
+
+      const adjusted = await workbench.calculate({ values: { ...values, electricityCarbonFactor: "0.5884", transformerAuditElectricityPrice: "0.75",
+        transformerLoadPct: "70", transformerInBaseline: "是" } });
+      assert.equal(adjusted.calculations.transformerAuditSavingCarbon?.displayValue, "1.41");
+      assert.equal(adjusted.calculations.transformerAuditSavingCost?.displayValue, "1798");
+      assert.ok(Math.abs(adjusted.calculations.transformerBasisSavingKwh!.value! - 2366.514) < .000001);
+      assert.equal((await workbench.calculate({ values: { projectName: "其他办公楼" } })).projectDefaults.transformerAuditElectricityPrice, undefined);
+    });
+  } finally {
+    await rm(account, { recursive: true, force: true });
+  }
+});
+
+test("opening an existing draft restores linked transformer summaries and archives affected edits", async () => {
+  const { account, folder, open } = await fixture();
+  try {
+    const task = open();
+    await task.use(null, true, async workbench => {
+      await workbench.mutate("save", { revision: 0, values: { transformerLoadPct: "60", transformerInBaseline: "是" }, confirm: true }, context);
+      const file = path.join(folder(), "office.json");
+      const stored = JSON.parse(await readFile(file, "utf8"));
+      const superseded = { p252: "原节电测算", p270: "原汇总", "t15-r6-c1-p0": "旧值" };
+      stored.templateVersion = 23;
+      stored.state.edits = { ...superseded, p250: "原投资说明", p264: "原汇总说明" };
+      await writeFile(file, JSON.stringify(stored));
+      const migrated = await workbench.view();
+      assert.deepEqual(Object.keys(migrated.state.edits).sort(), ["p250", "p264"]);
+      assert.equal(migrated.state.edits.p250, "原投资说明");
+      const updatedNote = migrated.state.edits.p264;
+      assert.ok(Array.isArray(updatedNote));
+      assert.equal(updatedNote[0], "原汇总说明");
+      assert.ok(updatedNote.some(part => typeof part !== "string" && part.field === "rainDesignSavingCost"));
+      assert.ok(!updatedNote.some(part => typeof part !== "string" && ["annualWaterSavingCost", "annualIncrementalOpexUsed", "annualRealizableNetSaving"].includes(part.field)));
+      assert.equal(migrated.state.values.transformerLoadPct, "60");
+      assert.equal(migrated.state.values.transformerInBaseline, "是");
+      await workbench.mutate("save", { revision: migrated.state.revision, confirm: true }, context);
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")).retiredTemplateData.edits, superseded);
+    });
+  } finally {
+    await rm(account, { recursive: true, force: true });
+  }
+});
+
+test("Hui County design defaults drive the target, benchmarking and photovoltaic sizing checks", async () => {
+  const { account, open } = await fixture();
+  try {
+    await open().use(null, true, async workbench => {
+      const values = {
+        projectName: "辉县市市委政府大院", baselineYear: "2025", waterM3: "4025", waterPrice: "5.5", occupants: "1500",
+        applicableBenchmark: "DB41/T 1960.1—2020",
+        historyElectricityKwh1: "132000", historyElectricityKwh2: "140000", historyElectricityKwh3: "148000",
+        solarInverterCount: "2", solarInverterKw: "50", rainBuildings: "11", rainUnitsPerBuilding: "1",
+      };
+      const { calculations, linkedValues, projectDefaults, finance } = await workbench.calculate({ values });
+      assert.equal(linkedValues.waterTargetPct, "3");
+      assert.equal(calculations.proposalWaterTargetPct?.value, 3);
+      assert.equal(calculations.proposalTargetWaterSaving?.value, 120.75);
+      assert.equal(projectDefaults.rainBaseUnitCost?.value, "1049");
+      assert.equal(linkedValues.rainBaseUnitCost, "1049");
+      assert.equal(calculations.waterInvestmentUsed?.value, 11539);
+      assert.equal(calculations.rainInvestmentEstimateWan?.displayValue, "1.1539 万元");
+      assert.deepEqual(calculations.rainInvestmentEstimateWan?.adjustableInputs, ["rainBaseUnitCost"]);
+      assert.deepEqual(calculations.rainTotalUnits?.adjustableInputs, ["rainBuildings", "rainUnitsPerBuilding"]);
+      assert.equal(finance.groups.flatMap(group => group.fields).find(field => field.id === "waterInvestment")?.value, "11539");
+      assert.equal(calculations.rainSavedWater?.value, null);
+      assert.equal(calculations.rainWaterValue?.value, null);
+      assert.equal(calculations.waterPayback?.value, null);
+      assert.equal(calculations.rainDesignPayback?.value, 11539 / (120.75 * 5.5));
+      assert.deepEqual(calculations.rainDesignPayback?.adjustableInputs, ["waterTargetPct", "waterM3", "waterPrice"]);
+      assert.deepEqual(calculations.rainDesignSavingCost?.adjustableInputs, calculations.rainDesignPayback?.adjustableInputs);
+      assert.deepEqual(calculations.policy2030WaterPerPersonComparison?.missing, ["rainEffectiveReuseM3", "rainReplaceableDemandM3"]);
+      assert.equal(linkedValues.benchmarkAnnualUseHours, "2500");
+      assert.equal(calculations.benchmarkTimeCorrectionFactor?.value, 1);
+      assert.deepEqual(calculations.benchmarkTimeCorrectionFactor?.adjustableInputs, ["benchmarkAnnualUseHours"]);
+      assert.equal(linkedValues.solarHorizontalIrradiation, "1360");
+      assert.equal(projectDefaults.solarHorizontalIrradiation?.sources?.length, 2);
+      assert.equal(linkedValues.solarStorageMode, "无储能");
+      assert.equal(calculations.solarAnnualElectricityUsedKwh?.value, 140000);
+      assert.ok(Math.abs((calculations.solarCapacityKw?.value ?? NaN) - 86.86363636) < .000001);
+      assert.equal(calculations.solarPanelCount?.value, 158);
+      assert.equal(calculations.solarMaxDcAcRatio?.value, 1.8);
+      assert.deepEqual(calculations.solarMaxDcAcRatio?.adjustableInputs, ["solarHorizontalIrradiation", "solarStorageMode"]);
+
+      const overrides = await workbench.calculate({ values: { ...values, waterTargetPct: "4", benchmarkAnnualUseHours: "3500", solarHorizontalIrradiation: "1500", rainBaseUnitCost: "1000" } });
+      assert.equal(overrides.calculations.proposalTargetWaterSaving?.value, 161);
+      assert.equal(overrides.calculations.rainDesignPayback?.value, 11000 / (161 * 5.5));
+      assert.equal(overrides.calculations.annualWaterSavingCost?.value, 161 * 5.5);
+      assert.equal(overrides.calculations.waterInvestmentUsed?.value, 11000);
+      assert.equal(overrides.calculations.benchmarkTimeCorrectionFactor?.value, 0.8);
+      assert.equal(overrides.calculations.solarMaxDcAcRatio?.value, 1.5);
+      const withStorage = await workbench.calculate({ values: { ...values, solarStorageMode: "有储能" } });
+      assert.equal(withStorage.calculations.solarMaxDcAcRatio?.value, null);
+      assert.match(withStorage.calculations.solarDcAcRatioCheck?.displayValue ?? "", /按耦合方式/u);
+    });
+  } finally {
+    await rm(account, { recursive: true, force: true });
+  }
+});

@@ -16,9 +16,61 @@ const legacyEntrance = z.object({ start: point, end: point, direction }).strict(
 const entranceList = <T extends z.ZodType>(item: T) => z.array(item).min(1).max(24).optional()
   .describe("每个开口提交一组 center（图纸坐标）、widthMeters（净宽，米）、direction（方向）。程序沿场地边界计算开口。");
 const vehicleCountFields = Object.fromEntries(vehicleKinds.map(vehicle => [vehicle, count])) as Record<(typeof vehicleKinds)[number], typeof count>;
+const vehicleCounts = z.object(vehicleCountFields).partial().strict().optional();
+const fixedTags = z.array(z.object({ handle, vehicle: z.enum(vehicleKinds).optional(), accessible: z.boolean().optional(),
+  charging: z.enum(["ready", "direct", "installed", "fast"]).optional() }).strict()).max(260).optional();
+const floor = z.number().int().min(-30).max(150);
+const approachBuffer = z.number().nonnegative().max(1000).optional();
+const entranceRange = z.object({ start: point, end: point, widthMeters: size, direction }).strict();
+const floorPlan = z.object({
+  floor,
+  boundaryLayer: layer.optional(),
+  boundaryHandles: z.array(handle).min(1).max(256).optional(),
+  obstacleLayers: z.array(layer).max(24).optional(),
+  columnLayer: layer.optional(),
+  gridLayer: layer.optional(),
+  fixedLayer: layer.optional(),
+  fixedHandles: z.array(handle).min(1).max(260).optional(),
+  fixedTags,
+  entranceLayer: layer.optional(),
+  entranceDirection: direction.optional(),
+  entrances: entranceList(centerEntrance),
+  accessibleAnchor: point.optional(),
+  evAnchor: point.optional(),
+  clearHeight: size.optional(),
+  fireZoneLayer: layer.optional(),
+  evacuationPathLayer: layer.optional(),
+  evacuationExits: z.array(point).max(24).optional(),
+  evacuationMaxDistanceMeters: size.optional().describe("设计任务书确认的疏散距离控制值（米）"),
+  fireCompartmentMaxArea: z.number().positive().max(1e8).optional().describe("设计任务书确认的单个防火分区面积控制值（平方米）"),
+  total: count.optional(),
+  vehicleCounts,
+  accessible: count.optional(),
+  evInstalled: count.optional(),
+  evReady: count.optional(),
+  evFast: count.optional(),
+}).strict();
+const landing = z.object({ floor, center: point, approach: point.optional()
+  .describe("指向该楼层车道的场内接驳参考点，用于识别非边界坡道口的朝向") }).strict();
+const rampLink = z.object({
+  id: z.string().regex(/^[a-zA-Z0-9_-]{1,40}$/),
+  from: landing,
+  to: landing,
+  direction: z.enum(["both", "fromTo", "toFrom"]),
+  clearWidth: size,
+  clearHeight: size,
+  slopePercent: z.number().nonnegative().max(100),
+  shape: z.enum(["straight", "curved"]),
+  minInnerRadius: size.optional(),
+  bufferLength: approachBuffer,
+  exitBufferLength: approachBuffer,
+  lengthMeters: size.optional(),
+  centerlineLayer: layer.optional(),
+  footprintLayers: z.array(z.object({ floor, layer }).strict()).max(24).optional(),
+}).strict();
 
 export const parkingOptions = z.object({
-  scene: z.enum(scenes).describe("室外、地上室内或单层地下，使用用户确认的场景"),
+  scene: z.enum(scenes).describe("室外、地上室内或地下，使用用户确认的场景"),
   project: z.enum(["new", "retrofit", "existing"]),
   use: z.enum(uses),
   city: z.string().trim().max(80).optional().describe("项目所在地市。样本之外自动使用全国通用规则"),
@@ -32,6 +84,12 @@ export const parkingOptions = z.object({
   entranceLayer: layer.optional(),
   entranceDirection: direction.optional().describe("图层中所有口的角色。不同方向用 entrances 单独指定"),
   entrances: entranceList(z.union([centerEntrance, legacyEntrance])),
+  entranceRanges: z.array(entranceRange).min(1).max(24).optional()
+    .describe("室外可开口直边段。start/end 为用户确认的整段范围（图纸坐标），widthMeters 为开口净宽，程序在段内搜索"),
+  levels: z.array(floorPlan).min(2).max(31).optional()
+    .describe("同一图纸的地下楼层。每层分别指定边界，entrances 只填该层对外开口"),
+  rampLinks: z.array(rampLink).min(1).max(64).optional()
+    .describe("已有或用户指定的层间坡道，from/to 对应楼层及该层坡道口的图纸坐标"),
   entranceCurbRadius: size.optional().describe("指定室外出入口场内顺接圆弧的路缘半径，单位米。空间不足时提示复核，保持已确认的边界开口"),
   internalCurbRadius: size.optional().describe("室外场内车道交接处和尽端的指定路缘圆角半径，单位米。留空自动试配；指定值参与方案筛选"),
   obstacleLayers: z.array(layer).max(24).optional().describe("禁止停车和通行的闭合轮廓图层"),
@@ -42,8 +100,7 @@ export const parkingOptions = z.object({
   fixedHandles: z.array(handle).min(1).max(260).optional(),
   specialStallLayer: layer.optional().describe("按项目专用车辆模板预先确定的车位轮廓，沿用原位"),
   specialVehicleName: z.string().trim().min(1).max(50).optional(),
-  fixedTags: z.array(z.object({ handle, vehicle: z.enum(vehicleKinds).optional(), accessible: z.boolean().optional(),
-    charging: z.enum(["ready", "direct", "installed", "fast"]).optional() }).strict()).max(260).optional(),
+  fixedTags,
   greenLayer: layer.optional(),
   treeCanopyLayer: layer.optional().describe("已有或已设计的树冠投影图层，用于估算覆盖率"),
   rampLayer: layer.optional().describe("连接车库内通道的坡道中心线图层"),
@@ -51,11 +108,11 @@ export const parkingOptions = z.object({
     shape: z.enum(["straight", "curved"]), direction: z.enum(["one", "two"]), clearHeight: size.optional(),
     bufferLength: z.number().nonnegative().max(1000).optional() }).strict().optional(),
   clearHeight: size.optional().describe("停车层实际最小净高，单位米"),
-  floor: z.number().int().min(-30).max(150).optional(),
+  floor: floor.optional(),
   siteSlopePercent: z.number().nonnegative().max(100).optional(),
   metersPerUnit: z.number().finite().positive().max(100_000).optional(),
   total: count.optional().describe("总泊位目标含保留可用车位。省略为可用空间最大化"),
-  vehicleCounts: z.object(vehicleCountFields).partial().strict().optional(),
+  vehicleCounts,
   accessible: count.optional(),
   evInstalled: count.optional(),
   evReady: count.optional().describe("实装与预留条件的合计目标"),
@@ -75,6 +132,35 @@ export const parkingOptions = z.object({
 export type ParkingOptions = z.infer<typeof parkingOptions>;
 // Publish the current card format to models; stored tool calls can still be replayed.
 export const parkingToolOptions = parkingOptions.extend({ entrances: entranceList(centerEntrance) });
+
+export function parkingConfigurationIssue({ scene, entranceRanges, levels, rampLinks }: ParkingOptions) {
+  if (entranceRanges && scene !== "outdoor") return "允许开口的边段适用于室外场地。";
+  if (!levels && !rampLinks) return;
+  if (scene !== "underground") return "楼层组和层间坡道适用于地下项目。";
+  if (!levels || !rampLinks) return "请同时确认地下楼层组及楼层之间的坡道。";
+  const floors = new Set(levels.map(level => level.floor));
+  if (floors.size !== levels.length) return "各地下楼层编号必须唯一。";
+  for (const level of levels) {
+    if (!level.boundaryLayer && !level.boundaryHandles?.length) return `请确认楼层 ${level.floor} 的闭合边界。`;
+  }
+  const directions = levels.flatMap(level => [
+    ...(level.entrances?.map(gate => gate.direction) ?? []),
+    ...(level.entranceLayer ? [level.entranceDirection ?? "both"] : []),
+  ]);
+  if (!directions.some(value => value !== "exit") || !directions.some(value => value !== "entry")) {
+    return "请确认车库对外的入口和出口，可使用一个双向开口。";
+  }
+  if (new Set(rampLinks.map(link => link.id)).size !== rampLinks.length) return "层间坡道编号必须唯一。";
+  for (const link of rampLinks) {
+    if (link.from.floor === link.to.floor || !floors.has(link.from.floor) || !floors.has(link.to.floor)) {
+      return `坡道 ${link.id} 须连接两个已确认的不同楼层。`;
+    }
+    if (link.footprintLayers?.some(part => part.floor !== link.from.floor && part.floor !== link.to.floor)) {
+      return `坡道 ${link.id} 的占地层应归属相应接驳楼层。`;
+    }
+  }
+}
+
 export const interiorFilletSummary = z.object({ junctions: count, ends: count, unresolved: count,
   arcs: z.number().int().nonnegative(), radii: z.array(size).max(64) }).strict();
 export function interiorFilletCoverage({ junctions, ends, unresolved }: z.infer<typeof interiorFilletSummary>) {

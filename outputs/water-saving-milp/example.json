@@ -1,0 +1,82 @@
+{
+  "baseline_m3_per_year": 4025,
+  "target_saving_rate": 0.03,
+  "project_fixed_cost_cny": 600,
+  "contingency_rate": 0.05,
+  "packages": [
+    {
+      "id": "faucet-office",
+      "category": "faucet",
+      "name": "办公楼水嘴限流件供装",
+      "unit": "点",
+      "max_units": 60,
+      "unit_cost_cny": 50,
+      "estimate": {
+        "before_lpm": 6,
+        "after_lpm": 4,
+        "minutes_per_day": 5,
+        "days_per_year": 250
+      }
+    },
+    {
+      "id": "toilet-office",
+      "category": "toilet",
+      "name": "办公楼大便器冲洗阀供装",
+      "unit": "套",
+      "max_units": 20,
+      "unit_cost_cny": 500,
+      "estimate": {
+        "before_l_per_flush": 6,
+        "after_l_per_flush": 5,
+        "flushes_per_day": 30,
+        "days_per_year": 250
+      }
+    },
+    {
+      "id": "leak-light",
+      "category": "leak",
+      "name": "可达明管和接口漏点修复（待核实）",
+      "unit": "点",
+      "max_units": 0,
+      "unit_cost_cny": 800,
+      "fixed_cost_cny": 1500,
+      "estimate": {
+        "reduction_lpm": 0.25,
+        "hours_per_day": 24,
+        "days_per_year": 365
+      }
+    },
+    {
+      "id": "rainwater-11",
+      "category": "rainwater",
+      "name": "绿化雨水回用原配置（11桶）",
+      "unit": "整包",
+      "max_units": 1,
+      "unit_cost_cny": 36674,
+      "exclusive_group": "landscape-rain-design",
+      "estimate": {
+        "actual_reuse_m3_per_year": 76.595475
+      }
+    },
+    {
+      "id": "rainwater-16",
+      "category": "rainwater",
+      "name": "绿化雨水回用分区扩容（16桶）",
+      "unit": "整包",
+      "max_units": 1,
+      "unit_cost_cny": 49819,
+      "exclusive_group": "landscape-rain-design",
+      "annual_savings_m3_per_unit": 121.49185
+    },
+    {
+      "id": "rainwater-22",
+      "category": "rainwater",
+      "name": "绿化雨水回用全扩容（22桶）",
+      "unit": "整包",
+      "max_units": 1,
+      "unit_cost_cny": 60313,
+      "exclusive_group": "landscape-rain-design",
+      "annual_savings_m3_per_unit": 137.11555
+    }
+  ]
+}

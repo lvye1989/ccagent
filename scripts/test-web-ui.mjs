@@ -27,6 +27,10 @@ const skill = { name: "test-skill", description: "Skill", source: "project", ena
 const teams = [{ id: "qa-team", name: "QA Team", description: "Evidence", enabled: true, roles: [{ name: "reviewer", agentType: "qa", prompt: "Check facts" }] }];
 let teamEnabled = true;
 const sessionId = "11111111-1111-4111-8111-111111111111";
+const energyAgentId = "11111111-1111-4111-8111-999999999999";
+const secondEnergyTaskId = "22222222-2222-4222-8222-999999999999";
+let energyAgentCreated = false;
+const energyAgentMessages = [];
 const modelFile = { id: "44444444-4444-4444-8444-444444444444", name: "中国尊模型.3dm", path: "C:\\Users\\Test\\Desktop\\CCAGENT-Rhino\\中国尊\\models\\中国尊模型.3dm", persistent: true };
 modelFile.openUrl = `/api/sessions/${sessionId}/model-files/${modelFile.id}/open`;
 const removableSessionId = "33333333-3333-4333-8333-333333333333";
@@ -136,6 +140,23 @@ globalThis.fetch = async (route, options = {}) => {
     data = { ok: true };
   }
   else if (route === `/api/sessions/${sessionId}/interrupt`) data = { interrupted: true };
+  else if (route === "/api/energy/tasks") data = { tasks: [
+    { id: "default", title: "原有任务" }, { id: secondEnergyTaskId, title: "独立能源任务" },
+  ] };
+  else if (route === "/api/energy/agent" || route.startsWith("/api/energy/agent?")) {
+    if (options.method === "POST" && !route.includes("?")) energyAgentCreated = true;
+    data = { sessionId: energyAgentCreated && !route.includes("?") ? energyAgentId : null };
+  }
+  else if (/^\/api\/energy(?:\/(?:admin|chat(?:-progress)?)|\?|$)/.test(route)) data = {
+    template: { title: "合同能源方案", fields: [], blocks: [] }, products: [], calculations: {},
+    state: { revision: 1, values: {}, edits: {}, sources: [], messages: [], conflicts: [], exhibits: [], financeValues: {} },
+    chatMode: options.method === "POST" ? "report" : undefined,
+  };
+  else if (route === `/api/sessions/${energyAgentId}`) data = {
+    sessionId: energyAgentId, model: "fixture", mode: "default", messages: energyAgentMessages, team: "off", busy: false,
+  };
+  else if (route === `/api/sessions/${energyAgentId}/model`) data = { model: payload.model };
+  else if (route === `/api/sessions/${energyAgentId}/messages`) data = { accepted: true };
   else if (route === modelFile.openUrl) data = { opened: true };
   else if (route === "/api/composer-tools") data = { commands: [{ name: "test-skill", description: "Fixture skill", kind: "技能" }, { name: "help", description: "Help", kind: "命令" }] };
   else if (route === "/api/files/upload") { if (failUpload) throw new Error("Fixture upload failure"); data = { path: `.ccagent/attachments/id/${payload.name}`, name: payload.name, size: 4 }; }
@@ -544,6 +565,28 @@ try {
   assert.equal([...document.querySelectorAll(".tool-history")].at(-1).open, false);
   console.log("Detailed progress/image DOM: literal command summary, shared slot, actual stages, late callback guard, image previews, safe paths and replay deduplication passed.");
 
+  const energyTaskId = "82ae0f0c-e29e-4bed-aef6-f92d8ae07a5f";
+  const waterSavingReceipt = { type: "tool_result", tool_use_id: "water-saving-prepared", content: JSON.stringify({ status: "awaiting_confirmation", taskId: energyTaskId }) };
+  emit({ type: "turn_started", turnId: "water-saving-handoff", startedAt: new Date().toISOString() });
+  emit({ type: "tool_start", id: "water-saving-invalid", name: "WaterSavingRetrofit" });
+  emit({ type: "tool_result", message: { role: "user", content: [{ ...waterSavingReceipt, tool_use_id: "water-saving-invalid", content: JSON.stringify({ status: "awaiting_confirmation", taskId: "https://invalid.test/" }) }] } });
+  emit({ type: "tool_done", id: "water-saving-invalid", name: "WaterSavingRetrofit" });
+  assert.equal(document.querySelector(".water-saving-handoff"), null, "An invalid task link cannot be shown");
+  emit({ type: "tool_start", id: waterSavingReceipt.tool_use_id, name: "WaterSavingRetrofit" });
+  emit({ type: "tool_done", id: waterSavingReceipt.tool_use_id, name: "WaterSavingRetrofit" });
+  const waterSavingResult = { type: "tool_result", message: { role: "user", content: [waterSavingReceipt] } };
+  emit(waterSavingResult); emit(waterSavingResult);
+  emit({ type: "turn_complete", reason: "completed" });
+  const handoff = document.querySelector(".water-saving-handoff");
+  const handoffUrl = new URL(handoff.href);
+  assert.equal(document.querySelectorAll(".water-saving-handoff").length, 1, "Tool event replay preserves one handoff link");
+  assert.equal(handoff.textContent, "打开节水改造参数卡");
+  assert.equal(handoffUrl.origin, location.origin);
+  assert.equal(handoffUrl.searchParams.get("view"), "energy");
+  assert.equal(handoffUrl.searchParams.get("energyTask"), energyTaskId);
+  assert.equal(handoff.closest(".tool-history").open, true);
+  assert.equal(handoff.closest(".tool-card").querySelector(".tool-state").textContent, "待复核");
+
   const streamingBody = () => document.querySelector(".streaming .assistant-body");
   emit({ type: "turn_started", turnId: "stream-batching", startedAt: new Date().toISOString() });
   emit({ type: "text", text: "首段 <img src=x>" });
@@ -604,8 +647,8 @@ try {
     messages: [
       { role: "user", content: [{ type: "text", text: "断线前带图的任务" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }] },
       { role: "user", content: `请修改稿件\n\n${storedAttachmentTrailer}` },
-      { role: "assistant", content: [{ type: "tool_use", id: "historical-failure", name: "RhinoAction", input: {} }, { type: "tool_use", id: "historical-success", name: "RhinoObserve", input: {} }] },
-      { role: "user", content: [{ type: "tool_result", tool_use_id: "historical-failure", is_error: true, content: "原失败原因" }, { type: "tool_result", tool_use_id: "historical-success", content: "ok" }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "historical-failure", name: "RhinoAction", input: {} }, { type: "tool_use", id: "historical-success", name: "RhinoObserve", input: {} }, { type: "tool_use", id: waterSavingReceipt.tool_use_id, name: "WaterSavingRetrofit", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "historical-failure", is_error: true, content: "原失败原因" }, { type: "tool_result", tool_use_id: "historical-success", content: "ok" }, waterSavingReceipt] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "internal-result", content: "工具结果不能作为用户消息显示" }] },
       { role: "assistant", content: "断线期间完整回复" },
     ],
@@ -631,6 +674,7 @@ try {
   assert.equal(document.querySelector(".model-file-path").textContent, modelFile.path);
   assert.equal([...document.querySelectorAll(".tool-card")].find(row => row.textContent.includes("RhinoAction")).querySelector(".tool-state").textContent, "失败", "History restores the recorded failure rather than inventing execution success");
   assert.equal([...document.querySelectorAll(".tool-card")].find(row => row.textContent.includes("RhinoObserve")).querySelector(".tool-state").textContent, "已完成");
+  assert.equal(document.querySelector(".water-saving-handoff").href, handoffUrl.href, "Chat history restores the same parameter card link");
   assert.match($("timeline").textContent, /断线前带图的任务/);
   const historicalAttachmentMessage = $("timeline").querySelector(".message-attachments").parentElement;
   assert.equal(historicalAttachmentMessage.querySelector(".user-message-text").textContent, "请修改稿件");
@@ -1365,4 +1409,90 @@ try {
   });
   assert(!$("timeline").querySelector(".parking-question-card"), "Answered cards release their canvas callbacks");
   console.log("CAD Parking Chat DOM: inline question event, mixed direction answer, duplicate replay and structured chat submission passed.");
+
+  $("energy-entry").click();
+  await settle();
+  const energyButton = label => [...$("energy-view").querySelectorAll("button")].find(button => button.textContent.trim() === label);
+  energyButton("办公楼合同能源管理").click();
+  await settle();
+  const energyComposer = $("thread-form");
+  const energyPrompt = $("thread-input");
+  assert(energyComposer.closest(".energy-agent-host"));
+  assert(!$("energy-view").querySelector(".energy-composer"), "The generic form replaces the energy-only composer");
+  assert.equal(energyButton("对话").getAttribute("aria-pressed"), "true");
+  energyButton("投资运营测算").click();
+  await settle();
+  assert(!$("energy-finance").classList.contains("hidden"));
+  energyButton("投资运营测算").click();
+  assert(!energyComposer.closest(".energy-work").classList.contains("hidden"));
+  energyButton("编辑方案").click();
+  await settle();
+  assert(!$("energy-drawer").classList.contains("hidden"));
+  $("energy-view").querySelector('[aria-label="关闭方案编辑"]').click();
+  assert($("energy-drawer").classList.contains("hidden"));
+  assert.equal(energyPrompt.disabled, false, "Closing either privileged surface leaves the shared composer usable");
+  const sendEnergy = text => {
+    energyPrompt.value = text;
+    energyPrompt.dispatchEvent(new window.Event("input", { bubbles: true }));
+    energyComposer.requestSubmit();
+  };
+  const beforeTask = calls.length;
+  sendEnergy("读取合同工作区里的交付清单，整理成本说明。");
+  await settle();
+  assert($("thread-view").closest(".energy-agent-host"), "Generic CCAGENT conversation remains inside the energy workbench");
+  assert.equal(new URL(location.href).searchParams.get("view"), "energy");
+  assert(calls.slice(beforeTask).some(({ route }) => route === `/api/sessions/${energyAgentId}/messages`));
+  assert(!calls.slice(beforeTask).some(({ route }) => route === "/api/energy/chat"), "Ordinary tasks bypass report generation");
+  emit({ type: "turn_started", turnId: "energy-agent-turn", startedAt: new Date().toISOString() });
+  emit({ type: "tool_start", id: "energy-agent-read", name: "Read" });
+  assert.equal($("timeline").querySelector(".tool-name").textContent, "Read");
+  assert.equal($("stop-button").classList.contains("hidden"), false);
+  for (const [name, id, label] of [["WaterSavingRetrofit", "water", "节水改造"], ["RainwaterReuse", "rain", "雨水回用"]]) {
+    emit({ type: "tool_start", id, name });
+    emit({ type: "tool_result", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id,
+      content: JSON.stringify({ status: "awaiting_confirmation", taskId: "default" }) }] } });
+    await settle();
+    const toolHandoff = [...$("timeline").querySelectorAll(".water-saving-handoff")].find(node => node.textContent.includes(label));
+    assert(toolHandoff, `${name} surfaces the inline workbench handoff`);
+    assert.equal(energyButton("对话").getAttribute("aria-pressed"), "true", "Tool results leave the live assistant visible");
+    toolHandoff.click();
+    assert.equal(energyButton("方案与工具").getAttribute("aria-pressed"), "true");
+    energyButton("对话").click();
+  }
+  emit({ type: "turn_complete", reason: "completed" });
+  await settle();
+  sendEnergy("请根据调研资料生成报告");
+  await settle();
+  assert(calls.some(({ route, payload }) => route === `/api/sessions/${energyAgentId}/messages` && payload.text === "请根据调研资料生成报告"));
+  assert(!calls.some(({ route }) => route.startsWith("/api/energy/chat")), "Report requests follow the normal chat route");
+  $("thread-insert-tool").click();
+  const toolButtons = [...$("composer-tools").querySelectorAll("button")];
+  for (const label of ["合同能源报告编排工具", "节水改造投资比选", "雨水回用测算", "上传调研资料", "网络搜索", "添加照片和文件"]) {
+    assert(toolButtons.some(item => item.querySelector("strong")?.textContent === label), label);
+  }
+  toolButtons.find(item => item.querySelector("strong")?.textContent === "合同能源报告编排工具").click();
+  await settle();
+  assert(calls.some(({ route, payload }) => route === `/api/sessions/${energyAgentId}/messages` && payload.text.includes("EnergyReportCompose")));
+  const reportId = "12345678-1234-1234-1234-123456789012";
+  const reportUse = { type: "tool_use", id: "energy-report-tool", name: "EnergyReportCompose", input: {} };
+  const reportResult = { type: "tool_result", tool_use_id: reportUse.id, content: JSON.stringify({
+    status: "completed", taskId: "default", reportId, downloadUrl: "https://invalid.test/ignored",
+  }) };
+  energyAgentMessages.push({ role: "assistant", content: [reportUse] }, { role: "user", content: [reportResult] });
+  emit({ type: "tool_start", id: reportUse.id, name: reportUse.name });
+  emit({ type: "tool_result", message: { role: "user", content: [reportResult] } });
+  const reportLink = () => $("timeline").querySelector(".energy-report-handoff");
+  assert.equal(new URL(reportLink().href).pathname, "/api/energy/report-output");
+  assert.equal(new URL(reportLink().href).searchParams.get("id"), reportId);
+  $("energy-view").querySelector(".energy-task-select").click();
+  energyButton("独立能源任务").click();
+  await settle();
+  assert($("thread-view").closest(".energy-agent-host"), "A fresh task has the same generic composer before its first message");
+  assert.equal(reportLink(), null, "The prior task report stays with the prior conversation");
+  assert(calls.some(({ route }) => route === `/api/energy/agent?task=${secondEnergyTaskId}`));
+  $("energy-view").querySelector(".energy-task-select").click();
+  energyButton("原有任务").click();
+  await settle();
+  assert.equal(new URL(reportLink().href).searchParams.get("id"), reportId, "Reopening the conversation restores the report link");
+  console.log("Energy agent DOM: native composer and tool menu, unrestricted routing, tool card handoffs, report download and draft isolation passed.");
 } finally { await window.happyDOM.close(); }

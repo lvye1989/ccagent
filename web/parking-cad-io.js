@@ -118,32 +118,80 @@ const layerCodes = {
   evReady: ["EV_READY", 140], evDirect: ["EV_DIRECT", 150], road: ["ROAD", 4], turn: ["TURN", 30], green: ["GREEN", 3],
   perimeter: ["GREEN_BELT", 3],
   charger: ["CHARGER", 6], ramp: ["RAMP", 4],
-  curb: ["CURB", 30], internalCurb: ["INT_CURB", 30], marking: ["MARK", 2], label: ["LABEL", 7],
+  curb: ["CURB", 30], internalCurb: ["INT_CURB", 30], marking: ["MARK", 2],
+  stallCode: ["STALL_CODE", 7], label: ["LABEL", 7],
 };
 
 const chargingLabels = { installed: "EV", ready: "EV-READY", fast: "EV-FAST", direct: "EV-DIRECT" };
 const displayCharging = { ev: "installed", evReady: "ready", evFast: "fast", evDirect: "direct" };
 
-function parkingBayLabel(feature, number) {
-  // The accessible transfer strip has its own polygon and must not receive a bay number.
-  const charging = feature.charging ?? displayCharging[feature.kind];
-  if (!(feature.kind === "stall" || Object.hasOwn(displayCharging, feature.kind) || feature.kind === "accessible" && feature.accessible)
-    || !(feature.vehicle || charging || feature.accessible) || feature.polygon?.length !== 4) return;
+// Imported and retained bays can be irregular. Use an interior chord midpoint
+// with clearance to its nearest edge to fit the label inside the outline.
+function irregularLabelSpace(points) {
+  const heights = [...new Set(points.map(point => point[1]))].sort((a, b) => a - b);
+  let best;
+  const stride = Math.max(1, Math.ceil((heights.length - 1) / 32));
+  for (let i = 1; i < heights.length; i += stride) {
+    const y = (heights[i - 1] + heights[i]) / 2;
+    const crossings = points.flatMap(([ax, ay], j) => {
+      const [bx, by] = points[(j + 1) % points.length];
+      return (ay > y) !== (by > y) ? [ax + (y - ay) * (bx - ax) / (by - ay)] : [];
+    }).sort((a, b) => a - b);
+    let span = 0, x;
+    for (let j = 1; j < crossings.length; j += 2) {
+      if (crossings[j] - crossings[j - 1] <= span) continue;
+      span = crossings[j] - crossings[j - 1];
+      x = (crossings[j - 1] + crossings[j]) / 2;
+    }
+    if (x === undefined) continue;
+    let radius = Infinity;
+    for (let k = 0; k < points.length; k++) {
+      const [ax, ay] = points[k], [bx, by] = points[(k + 1) % points.length];
+      const dx = bx - ax, dy = by - ay, squared = dx * dx + dy * dy;
+      const t = squared ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / squared)) : 0;
+      radius = Math.min(radius, Math.hypot(x - ax - t * dx, y - ay - t * dy));
+    }
+    const size = radius * Math.SQRT2;
+    if (size > 0 && (!best || size > best.width)) best = { x, y, width: size, length: size };
+  }
+  return best;
+}
+
+function parkingBayLabels(feature, number) {
+  // The transfer strip uses "accessible" without the accessible-bay attribute.
   const polygon = feature.polygon;
-  const edges = polygon.map(([x, y], i) => [polygon[(i + 1) % 4][0] - x, polygon[(i + 1) % 4][1] - y]);
+  if (!(feature.kind === "stall" || feature.kind === "fixed" || Object.hasOwn(displayCharging, feature.kind)
+    || feature.kind === "accessible" && feature.accessible) || !(polygon?.length >= 3)) return;
+  const edges = polygon.map(([x, y], i) => [polygon[(i + 1) % polygon.length][0] - x, polygon[(i + 1) % polygon.length][1] - y]);
   const [dx, dy] = edges.reduce((a, b) => Math.hypot(...a) >= Math.hypot(...b) ? a : b);
-  const length = Math.hypot(dx, dy);
-  if (!(length > 0)) return;
-  const offsets = polygon.map(([x, y]) => ((y - polygon[0][1]) * dx - (x - polygon[0][0]) * dy) / length);
-  const width = Math.max(...offsets) - Math.min(...offsets);
-  const flags = [chargingLabels[charging], feature.accessible ? "A" : undefined].filter(Boolean);
-  const text = [`P${String(number).padStart(3, "0")}`, flags.join(" / ")].filter(Boolean).join(" ");
-  const height = Math.min(width * .22, length * .77 / (text.length * .8));
-  if (!(height > 0)) return;
-  const center = polygon.reduce(([x, y], p) => [x + p[0] / 4, y + p[1] / 4], [0, 0]);
+  if (!(Math.hypot(dx, dy) > 0)) return;
   let angle = (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 180;
   if (angle > 90) angle += 180;
-  return { text, center, height, angle };
+  const bearing = angle * Math.PI / 180, c = Math.cos(bearing), s = Math.sin(bearing);
+  const [bx, by] = polygon[0];
+  const points = polygon.map(([x, y]) => [(x - bx) * c + (y - by) * s, (y - by) * c - (x - bx) * s]);
+  const rectangular = polygon.length === 4 && edges.every(([x, y], i) => {
+    const [u, v] = edges[(i + 1) % 4];
+    return Math.abs(x * u + y * v) <= Math.hypot(x, y) * Math.hypot(u, v) * 1e-7;
+  });
+  const space = rectangular ? (() => {
+    const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+    const left = Math.min(...xs), right = Math.max(...xs), bottom = Math.min(...ys), top = Math.max(...ys);
+    return { x: (left + right) / 2, y: (bottom + top) / 2, length: right - left, width: top - bottom };
+  })() : irregularLabelSpace(points);
+  if (!space || !(space.length > 0 && space.width > 0)) return;
+  const prefix = Number.isInteger(feature.floor) ? `${parkingFloorLabel(feature.floor)}-` : "";
+  const code = `${prefix}P${String(number).padStart(3, "0")}`;
+  const flags = [chargingLabels[feature.charging ?? displayCharging[feature.kind]], feature.accessible ? "A" : undefined].filter(Boolean).join(" / ");
+  function placed(text, height, shift, definition) {
+    const y = space.y + shift;
+    return { text, center: [bx + space.x * c - y * s, by + space.x * s + y * c], height, angle, definition };
+  }
+  const height = Math.min(space.width * .22, space.length * .77 / (code.length * .8));
+  if (!flags) return [placed(code, height, 0, layerCodes.stallCode)];
+  const flagHeight = Math.min(height * .82, space.length * .77 / (flags.length * .8));
+  const shift = (height + flagHeight + space.width * .1) / 4;
+  return [placed(code, height, shift, layerCodes.stallCode), placed(flags, flagHeight, -shift, layerCodes.label)];
 }
 
 function parkingLayerPrefix(planId) {
@@ -159,22 +207,25 @@ function parkingDxf(items, layerFor) {
   };
   const counts = items.map((item, index) => {
     const before = lines.length;
-    let bayNumber = 0;
+    const bayNumbers = new Map();
     for (const feature of item.features) {
+      const nextBayNumber = (bayNumbers.get(feature.floor) ?? 0) + 1;
+      const bays = parkingBayLabels(feature, nextBayNumber);
+      if (bays) {
+        bayNumbers.set(feature.floor, nextBayNumber);
+        for (const bay of bays) {
+          const label = layerFor(bay.definition, index, feature), [x, y] = bay.center.map(format);
+          const ink = label.entityColor === undefined ? "" : `62\n${label.entityColor}\n`;
+          layers.set(label.layer, label.color);
+          lines.push(`0\nTEXT\n8\n${label.layer}\n${ink}10\n${x}\n20\n${y}\n30\n0\n40\n${format(bay.height)}\n1\n${bay.text}\n50\n${format(bay.angle)}\n72\n1\n73\n2\n11\n${x}\n21\n${y}\n31\n0\n`);
+        }
+      }
       let definition = layerCodes[feature.kind];
       if (feature.kind === "curb" && feature.curbRole) definition = layerCodes.internalCurb;
       if (feature.kind === "green" && feature.plantingForm === "perimeter") definition = layerCodes.perimeter;
       if (!definition || feature.retained) continue;
-      const { layer, color, entityColor } = layerFor(definition, index);
+      const { layer, color, entityColor } = layerFor(definition, index, feature);
       const entityColorGroup = entityColor === undefined ? "" : `62\n${entityColor}\n`;
-      const bay = parkingBayLabel(feature, bayNumber + 1);
-      if (bay) {
-        bayNumber++;
-        const label = layerFor(layerCodes.label, index), [x, y] = bay.center.map(format);
-        const ink = label.entityColor === undefined ? "" : `62\n${label.entityColor}\n`;
-        layers.set(label.layer, label.color);
-        lines.push(`0\nTEXT\n8\n${label.layer}\n${ink}10\n${x}\n20\n${y}\n30\n0\n40\n${format(bay.height)}\n1\n${bay.text}\n50\n${format(bay.angle)}\n72\n1\n73\n2\n11\n${x}\n21\n${y}\n31\n0\n`);
-      }
       // Each planted component has a closed outer polyline and a reverse-wound
       // closed polyline for each hole. Both keep the original drawing units.
       if (feature.kind === "green" && feature.polygon.length >= 3) {
@@ -217,9 +268,16 @@ function parkingDxf(items, layerFor) {
   return { data: btoa(dxf), count: lines.length, layers: [...layers.keys()], counts };
 }
 
+export function parkingFloorLabel(floor) {
+  return floor < 0 ? `B${-floor}` : `F${floor}`;
+}
+
 export function parkingPlanDxf(planId, features) {
   const prefix = `PK_${parkingLayerPrefix(planId).slice(0, 12)}_`;
-  const { data, count, layers } = parkingDxf([{ features }], ([suffix, color]) => ({ layer: prefix + suffix, color }));
+  const { data, count, layers } = parkingDxf([{ features }], ([suffix, color], _, { floor }) => {
+    const label = Number.isInteger(floor) ? `${parkingFloorLabel(floor)}_` : "";
+    return { layer: prefix + label + suffix, color };
+  });
   return { data, count, layers };
 }
 
@@ -228,7 +286,7 @@ export function parkingCandidateDxf(planId, candidates) {
     throw new Error("停车预览需要一至三个可区分的候选方案。");
   }
   const prefix = `PP_${parkingLayerPrefix(planId)}`;
-  const names = candidates.map((_, index) => `${prefix}_${index + 1}`);
+  const names = candidates.map((candidate, index) => `${prefix}_${candidate.ordinal ?? index + 1}`);
   const { data, count, layers, counts } = parkingDxf(candidates, ([, color], index) => ({ layer: names[index], color: 7, entityColor: color }));
   return { data, count, layers, owner: prefix, candidates: candidates.map(({ id }, index) => ({ id, layer: names[index], count: counts[index] })) };
 }

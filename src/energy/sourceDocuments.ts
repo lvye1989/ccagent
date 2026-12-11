@@ -19,6 +19,7 @@ const run = promisify(execFile);
 const officeSurveyTitle = "合同能源管理项目调研模板";
 const officeSurveyMarker = "办公楼合同能源管理调研填报表";
 const officeSurveyHeader = "数据项\t填写值\t单位\t数据来源\t字段编号";
+const compactOfficeSurveyHeader = "数据项\t填写值\t单位";
 
 export type EnergySourceContent = { text: string; officeSurveyText?: string };
 
@@ -34,7 +35,7 @@ export function wordChildren(element: Node, name?: string): Element[] {
   });
 }
 
-function wordParagraphText(element: Element): string {
+export function wordParagraphText(element: Element): string {
   let result = "";
   function read(node: Element) {
     if (node.namespaceURI !== WORD_NS) return;
@@ -47,7 +48,7 @@ function wordParagraphText(element: Element): string {
   return result;
 }
 
-function readWord(bytes: Uint8Array): EnergySourceContent {
+export function readEnergyWordBody(bytes: Uint8Array): Element {
   const files = unzipSync(bytes, { filter(entry) {
     if (entry.name !== "word/document.xml") return false;
     if (entry.originalSize > MAX_DOCUMENT_XML) throw new Error("Word 正文超出读取大小限制。");
@@ -58,6 +59,11 @@ function readWord(bytes: Uint8Array): EnergySourceContent {
   const document = parseEnergyXml(strFromU8(content));
   const body = document.getElementsByTagNameNS(WORD_NS, "body")[0];
   if (!body) throw new Error("未找到可读取的 Word 正文。");
+  return body;
+}
+
+function readWord(bytes: Uint8Array): EnergySourceContent {
+  const body = readEnergyWordBody(bytes);
   function rowCells(row: Element, clean = false): string[] {
     return wordChildren(row, "tc").map(cell => {
       const parts = blocks(cell);
@@ -77,24 +83,31 @@ function readWord(bytes: Uint8Array): EnergySourceContent {
   const text = blocks(body).join("\n");
   const front = wordChildren(body).slice(0, 6).filter(child => child.localName === "p").map(p => wordParagraphText(p).trim());
   const title = front.indexOf(officeSurveyTitle);
-  if (title < 0 || !front.includes(officeSurveyMarker, title + 1)) return { text };
+  if (title < 0) return { text };
 
+  const identifiedSurvey = front.includes(officeSurveyMarker, title + 1);
+  let foundCompactTable = false;
   const officeSurveyText = wordChildren(body, "tbl").flatMap(table => {
     const [header, ...rows] = wordChildren(table, "tr");
-    if (!header || rowCells(header, true).join("\t") !== officeSurveyHeader) return [];
-    return rows.map(row => rowCells(row, true)).filter(cells => cells[1]).map(cells => cells.join("\t"));
+    if (!header) return [];
+    const headings = rowCells(header, true).join("\t");
+    const compact = headings === compactOfficeSurveyHeader;
+    if (!compact && !(identifiedSurvey && headings === officeSurveyHeader)) return [];
+    foundCompactTable ||= compact;
+    const width = compact ? 3 : 5;
+    return rows.map(row => rowCells(row, true)).filter(cells => cells.length === width && cells[1]).map(cells => cells.join("\t"));
   }).join("\n");
-  return { text, officeSurveyText };
+  return identifiedSurvey || foundCompactTable ? { text, officeSurveyText } : { text };
 }
 
-function decodeText(bytes: Uint8Array) {
+export function decodeEnergyText(bytes: Uint8Array) {
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes);
   if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes);
   try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
   catch { return new TextDecoder("gb18030", { fatal: true }).decode(bytes); }
 }
 
-function readSpreadsheet(bytes: Uint8Array): string {
+export function readEnergyWorkbook(bytes: Uint8Array, includeFormulas = false) {
   let total = 0, entries = 0, hasWorkbook = false;
   unzipSync(bytes, { filter(entry) {
     total += entry.originalSize;
@@ -103,8 +116,13 @@ function readSpreadsheet(bytes: Uint8Array): string {
     return false;
   } });
   if (!hasWorkbook) throw new Error("未找到可读取的工作簿。");
-  const workbook = readWorkbook(bytes, { type: "array", dense: true, sheetRows: 2_001, cellFormula: false, bookVBA: false });
+  const workbook = readWorkbook(bytes, { type: "array", dense: true, sheetRows: 2_001, cellFormula: includeFormulas, sheetStubs: includeFormulas, bookVBA: false });
   if (workbook.SheetNames.length > 32) throw new Error("工作表过多，请将相关工作表另存为较小的工作簿。");
+  return workbook;
+}
+
+function readSpreadsheet(bytes: Uint8Array): string {
+  const workbook = readEnergyWorkbook(bytes);
   let length = 0;
   const sections: string[] = [];
   for (const name of workbook.SheetNames) {
@@ -134,7 +152,7 @@ async function withInputPdf<T>(bytes: Uint8Array, read: (dir: string, input: str
   } finally { await rm(dir, { recursive: true, force: true }).catch(() => {}); }
 }
 
-function readDrawText(bytes: Uint8Array) {
+function readDrawPages(bytes: Uint8Array): string[] {
   const files = unzipSync(bytes, { filter(entry) {
     if (entry.name !== "content.xml") return false;
     if (entry.originalSize > MAX_DOCUMENT_XML) throw new Error("PDF 转换正文超出资料读取限制。");
@@ -146,7 +164,7 @@ function readDrawText(bytes: Uint8Array) {
   type TextFrame = { text: string; x: number; y: number; height: number; width: number };
   const pages: string[] = [];
   let length = 0;
-  for (const [index, page] of Array.from(doc.getElementsByTagNameNS(DRAW_NS, "page")).entries()) {
+  for (const page of Array.from(doc.getElementsByTagNameNS(DRAW_NS, "page"))) {
     const frames = Array.from(page.getElementsByTagNameNS(DRAW_NS, "frame")).flatMap((frame): TextFrame[] => {
       const text = Array.from(frame.getElementsByTagNameNS(TEXT_NS, "p")).map((paragraph) => paragraph.textContent ?? "").join(" ");
       const coordinate = (key: string) => Number.parseFloat(frame.getAttributeNS(SVG_NS, key) || "0");
@@ -160,7 +178,6 @@ function readDrawText(bytes: Uint8Array) {
       if (first && Math.abs(first.y - frame.y) <= Math.max(0.09, Math.min(first.height, frame.height) * 0.45)) line!.push(frame);
       else lines.push([frame]);
     }
-    if (!lines.length) continue;
     const text = lines.map((line) => {
       line.sort((a, b) => a.x - b.x);
       return line.map((frame, i) => {
@@ -169,25 +186,32 @@ function readDrawText(bytes: Uint8Array) {
         return (gap >= 0.45 ? "\t" : gap >= 0.12 ? " " : "") + frame.text;
       }).join("");
     }).join("\n");
-    pages.push(`第 ${index + 1} 页\n${text}`);
+    pages.push(text);
     length += text.length;
     if (length > MAX_EXTRACTED_TEXT) throw new Error("PDF 文字量过大，请分批上传相关页面。");
   }
-  return pages.join("\n\n");
+  return pages;
+}
+
+async function readPopplerText(cwd: string, input: string, signal?: AbortSignal) {
+  const output = path.join(cwd, "source.txt");
+  await run(process.env.CCAGENT_PDFTOTEXT || "pdftotext", ["-layout", "-enc", "UTF-8", input, output], { cwd, windowsHide: true, timeout: 60_000, signal, maxBuffer: 512 * 1024 });
+  return readFile(output, "utf-8");
 }
 
 async function readPdf(bytes: Uint8Array, signal?: AbortSignal) {
   return withInputPdf(bytes, async (cwd, input) => {
-    const output = path.join(cwd, "source.txt");
     try {
-      await run(process.env.CCAGENT_PDFTOTEXT || "pdftotext", ["-layout", "-enc", "UTF-8", input, output], { cwd, windowsHide: true, timeout: 60_000, signal, maxBuffer: 512 * 1024 });
-      return await readFile(output, "utf-8");
+      return await readPopplerText(cwd, input, signal);
     } catch {
       if (signal?.aborted) throw signal.reason;
       try { return (await convertDocumentBytes(bytes, "pdf-to-markdown", signal)).toString("utf-8"); }
       catch (error) {
         if (signal?.aborted) throw signal.reason;
-        try { return readDrawText(await convertDocumentBytes(bytes, "pdf-to-odg", signal)); }
+        try {
+          return readDrawPages(await convertDocumentBytes(bytes, "pdf-to-odg", signal)).flatMap((page, index) =>
+            page ? [`第 ${index + 1} 页\n${page}`] : []).join("\n\n");
+        }
         catch {
           if (signal?.aborted) throw signal.reason;
           if (process.platform !== "win32") throw error;
@@ -198,11 +222,51 @@ async function readPdf(bytes: Uint8Array, signal?: AbortSignal) {
   });
 }
 
+export type EnergyPdfPage = { text: string; markdown?: string };
+
+export async function readEnergyPdfPages(bytes: Uint8Array, signal?: AbortSignal): Promise<EnergyPdfPage[]> {
+  return withInputPdf(bytes, async (cwd, input) => {
+    try {
+      const pages = (await readPopplerText(cwd, input, signal)).split("\f");
+      // Poppler terminates each physical page with a form feed.
+      if (pages.at(-1) === "") pages.pop();
+      if (pages.length) return pages.map(text => ({ text }));
+    } catch { signal?.throwIfAborted(); }
+    try {
+      const pages = readDrawPages(await convertDocumentBytes(bytes, "pdf-to-odg", signal));
+      if (pages.length) return pages.map(text => ({ text }));
+    } catch { signal?.throwIfAborted(); }
+    let pageCount = 0;
+    try {
+      const { stdout } = await run(process.env.CCAGENT_PDFINFO || "pdfinfo", [input], {
+        cwd, windowsHide: true, timeout: 15_000, signal, maxBuffer: 256 * 1024, env: { ...process.env, LC_ALL: "C" },
+      });
+      pageCount = Number(/^Pages:\s+(\d+)\s*$/mu.exec(stdout)?.[1]);
+      if (!Number.isInteger(pageCount) || pageCount > 3000) pageCount = 0;
+    } catch { signal?.throwIfAborted(); }
+    // Text-only conversions can lose page boundaries, so leave these pages to OCR.
+    return Array.from({ length: pageCount }, () => ({ text: "" }));
+  });
+}
+
 export async function rasterizeEnergyPdf(bytes: Uint8Array, signal?: AbortSignal): Promise<Uint8Array[]> {
   return withInputPdf(bytes, async (cwd, input) => {
     await run(process.env.CCAGENT_PDFTOPPM || "pdftoppm", ["-f", "1", "-l", "8", "-scale-to", "1680", "-png", input, path.join(cwd, "page")], { cwd, windowsHide: true, timeout: 90_000, signal, maxBuffer: 512 * 1024 });
     const pages = (await readdir(cwd)).filter((file) => /^page-\d+\.png$/.test(file)).sort((a, b) => Number(a.slice(5, -4)) - Number(b.slice(5, -4)));
     return Promise.all(pages.map((page) => readFile(path.join(cwd, page))));
+  });
+}
+
+export async function rasterizeEnergyPdfPages(bytes: Uint8Array, selected: readonly number[], signal?: AbortSignal): Promise<Uint8Array[]> {
+  return withInputPdf(bytes, async (cwd, input) => {
+    const pages: Uint8Array[] = [];
+    for (const page of selected) {
+      const target = path.join(cwd, `page-${page}`);
+      await run(process.env.CCAGENT_PDFTOPPM || "pdftoppm", ["-f", String(page), "-l", String(page), "-singlefile",
+        "-scale-to", "1680", "-png", input, target], { cwd, windowsHide: true, timeout: 30_000, signal, maxBuffer: 512 * 1024 });
+      pages.push(await readFile(`${target}.png`));
+    }
+    return pages;
   });
 }
 
@@ -220,7 +284,7 @@ export async function extractEnergySourceContent(file: EnergyDocumentUpload, sig
       result = readWord(await convertDocumentBytes(bytes, "doc-to-docx", signal));
     } else if (ext === ".pdf") result = { text: await readPdf(bytes, signal) };
     else if (ext === ".xlsx") result = { text: readSpreadsheet(bytes) };
-    else if ([".txt", ".md", ".csv", ".json"].includes(ext)) result = { text: decodeText(bytes) };
+    else if ([".txt", ".md", ".csv", ".json"].includes(ext)) result = { text: decodeEnergyText(bytes) };
     else throw new Error("不支持该资料格式。");
   } catch (error) {
     if (signal?.aborted) throw signal.reason;

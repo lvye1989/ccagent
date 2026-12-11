@@ -1,0 +1,314 @@
+export type RainwaterMode = "sample" | "known" | "simulated";
+
+export interface RainwaterInputs {
+  mode: RainwaterMode;
+  city: string;
+  baselineM3: number;
+  targetRatePct: number;
+  unitCost: number;
+  maxUnits: number;
+  equipmentName?: string;
+  unitAnnualM3?: number;
+  roofProjectedM2?: number;
+  connectedRoofM2?: number;
+  runoffCoefficient?: number;
+  firstFlushM3?: number;
+  tankM3?: number;
+  dailyDemandM3?: number;
+  pumpM3PerDay?: number;
+  dailyRainCsv?: string;
+}
+
+export interface RainwaterRainfall {
+  days: { date: string; mm: number }[];
+  label: string;
+  location: string;
+  years: number[];
+  sourceUrl?: string;
+}
+
+interface RainwaterItem {
+  label: string;
+  quantity: number;
+  unit: string;
+  unitCost: number;
+  subtotal: number;
+}
+
+interface RainwaterYear {
+  year: number;
+  reuseM3: number;
+  overflowM3: number;
+  unmetDemandM3: number;
+}
+
+export interface RainwaterResult {
+  status: "feasible" | "unattainable";
+  mode: RainwaterMode;
+  city: string;
+  baselineM3: number;
+  targetRatePct: number;
+  targetM3: number;
+  units: number;
+  annualReuseM3: number;
+  savingRatePct: number;
+  unitCost: number;
+  investment: number;
+  maxAnnualReuseM3: number;
+  shortfallM3: number;
+  items: RainwaterItem[];
+  rainfall?: Omit<RainwaterRainfall, "days">;
+  annualBreakdown?: RainwaterYear[];
+}
+
+// The default unit price and preset yields use the Hui County screening estimate.
+// The hydraulic defaults are explicitly editable illustrative parameters.
+export const defaultRainwaterInputs: Readonly<RainwaterInputs> = {
+  mode: "sample",
+  city: "辉县市",
+  baselineM3: 4025,
+  targetRatePct: 3,
+  unitCost: 3334,
+  maxUnits: 22,
+  roofProjectedM2: 550,
+  runoffCoefficient: 0.8,
+  firstFlushM3: 0.1,
+  tankM3: 1,
+  dailyDemandM3: 0.5,
+};
+
+export class RainwaterInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RainwaterInputError";
+  }
+}
+
+function blanks(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === "string" && !value.trim());
+}
+
+function quantity(value: unknown, label: string): number {
+  const numeric = typeof value === "string" ? Number(value.trim().normalize("NFKC")) : value;
+  if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric < 0) {
+    throw new RainwaterInputError(`${label}须填写有限的非负数。`);
+  }
+  return numeric === 0 ? 0 : numeric;
+}
+
+export function reviewRainwaterInputs(raw: unknown): RainwaterInputs {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new RainwaterInputError("请提供雨水回用测算参数。");
+  }
+  const entry = raw as Record<string, unknown>;
+  const mode = entry.mode ?? defaultRainwaterInputs.mode;
+  if (mode !== "sample" && mode !== "known" && mode !== "simulated") {
+    throw new RainwaterInputError("请选择有效的雨水回用测算方式。");
+  }
+  const city = blanks(entry.city) ? defaultRainwaterInputs.city : entry.city;
+  if (typeof city !== "string" || city.trim().length > 120) {
+    throw new RainwaterInputError("请填写有效的项目城市或区县。");
+  }
+  if (mode === "sample" && !/^(?:河南省?)?(?:新乡市?)?辉县市?$/u.test(city.normalize("NFKC").replace(/\s+/gu, ""))) {
+    throw new RainwaterInputError("辉县示例对应辉县市。其他项目地点可按日降雨模拟，或输入已核定的单套年回用量。");
+  }
+
+  const baselineM3 = quantity(blanks(entry.baselineM3) ? defaultRainwaterInputs.baselineM3 : entry.baselineM3, "年基准用水量");
+  const targetRatePct = quantity(blanks(entry.targetRatePct) ? defaultRainwaterInputs.targetRatePct : entry.targetRatePct, "目标节水率");
+  const unitCost = quantity(blanks(entry.unitCost) ? defaultRainwaterInputs.unitCost : entry.unitCost, "设备单价");
+  const maxUnits = quantity(blanks(entry.maxUnits) ? defaultRainwaterInputs.maxUnits : entry.maxUnits, "最大可安装数量");
+  if (baselineM3 <= 0) throw new RainwaterInputError("年基准用水量须大于 0。");
+  if (targetRatePct > 100) throw new RainwaterInputError("目标节水率须在 0% 到 100% 之间。");
+  if (!Number.isSafeInteger(maxUnits)) throw new RainwaterInputError("最大可安装数量须为非负整数。");
+  if (!Number.isFinite(unitCost * maxUnits)) throw new RainwaterInputError("请核对设备单价及数量。");
+
+  const inputs: RainwaterInputs = {
+    mode, city: mode === "sample" ? defaultRainwaterInputs.city : city.trim(),
+    baselineM3, targetRatePct, unitCost, maxUnits,
+  };
+  if (!blanks(entry.equipmentName)) {
+    if (typeof entry.equipmentName !== "string" || entry.equipmentName.trim().length > 100) {
+      throw new RainwaterInputError("设备型号或名称须为不超过 100 字的文本。");
+    }
+    inputs.equipmentName = entry.equipmentName.trim();
+  }
+  const unitAnnualM3 = blanks(entry.unitAnnualM3) ? undefined : quantity(entry.unitAnnualM3, "单套年有效回用量");
+  if (unitAnnualM3 !== undefined) inputs.unitAnnualM3 = unitAnnualM3;
+  if (mode === "known" && unitAnnualM3 === undefined) {
+    throw new RainwaterInputError("请填写本项目已核定的单套年有效回用量。");
+  }
+
+  const connectedOverride = !blanks(entry.connectedRoofM2);
+  const roofProjectedM2 = blanks(entry.roofProjectedM2)
+    ? (mode === "simulated" && !connectedOverride ? defaultRainwaterInputs.roofProjectedM2 : undefined)
+    : quantity(entry.roofProjectedM2, "屋面投影面积");
+  const connectedRoofM2 = connectedOverride
+    ? quantity(entry.connectedRoofM2, "接入水箱的落水管所服务的屋面面积")
+    : roofProjectedM2 === undefined ? undefined : roofProjectedM2 / 3;
+  if (roofProjectedM2 !== undefined) inputs.roofProjectedM2 = roofProjectedM2;
+  if (connectedRoofM2 !== undefined) inputs.connectedRoofM2 = connectedRoofM2;
+  if (roofProjectedM2 !== undefined && connectedRoofM2 !== undefined && connectedRoofM2 > roofProjectedM2) {
+    throw new RainwaterInputError("接入水箱的落水管所服务的屋面面积不能大于屋面投影面积。");
+  }
+
+  for (const [key, label] of [
+    ["runoffCoefficient", "径流系数"],
+    ["firstFlushM3", "有雨日弃流量"],
+    ["tankM3", "单套水箱有效容积"],
+    ["dailyDemandM3", "日可替代用水需求"],
+    ["pumpM3PerDay", "日供水能力"],
+  ] as const) {
+    const value = blanks(entry[key]) ? (mode === "simulated" ? defaultRainwaterInputs[key] : undefined) : entry[key];
+    if (value !== undefined) inputs[key] = quantity(value, label);
+  }
+  if (inputs.runoffCoefficient !== undefined && inputs.runoffCoefficient > 1) {
+    throw new RainwaterInputError("径流系数须在 0 到 1 之间。");
+  }
+  if (mode === "simulated" && (inputs.tankM3 === 0 || !Number.isFinite(inputs.tankM3! * maxUnits))) {
+    throw new RainwaterInputError("单套水箱有效容积须大于 0，请核对容积及数量。");
+  }
+  if (!blanks(entry.dailyRainCsv)) {
+    if (typeof entry.dailyRainCsv !== "string") throw new RainwaterInputError("请提交逐日降雨 CSV 文本。");
+    inputs.dailyRainCsv = entry.dailyRainCsv;
+  }
+  return inputs;
+}
+
+function money(value: number): number {
+  const cents = value * 100;
+  return cents < Number.MAX_SAFE_INTEGER ? Math.round(cents + cents * Number.EPSILON) / 100 : value;
+}
+
+function meets(actual: number, target: number): boolean {
+  return actual >= target || target - actual <= Math.max(Math.abs(actual), Math.abs(target)) * Number.EPSILON * 8;
+}
+
+function result(inputs: RainwaterInputs, targetM3: number, units: number, reuse: number, maximum: number): RainwaterResult {
+  const investment = money(units * inputs.unitCost);
+  return {
+    status: meets(reuse, targetM3) ? "feasible" : "unattainable",
+    mode: inputs.mode,
+    city: inputs.city,
+    baselineM3: inputs.baselineM3,
+    targetRatePct: inputs.targetRatePct,
+    targetM3,
+    units,
+    annualReuseM3: reuse,
+    savingRatePct: reuse / inputs.baselineM3 * 100,
+    unitCost: inputs.unitCost,
+    investment,
+    maxAnnualReuseM3: maximum,
+    shortfallM3: meets(reuse, targetM3) ? 0 : targetM3 - reuse,
+    items: units ? [{
+      label: inputs.equipmentName ?? "雨水回用设备",
+      quantity: units,
+      unit: inputs.mode === "sample" ? "桶" : "套",
+      unitCost: inputs.unitCost,
+      subtotal: investment,
+    }] : [],
+  };
+}
+
+function knownResult(inputs: RainwaterInputs, target: number): RainwaterResult {
+  const perUnit = inputs.unitAnnualM3!;
+  const maximum = Math.min(inputs.baselineM3, perUnit * inputs.maxUnits);
+  if (!maximum) return result(inputs, target, 0, 0, 0);
+  const achievable = Math.min(target, maximum);
+  const floor = Math.min(inputs.maxUnits, Math.floor(achievable / perUnit));
+  const units = meets(floor * perUnit, achievable) ? floor : floor + 1;
+  return result(inputs, target, units, Math.min(inputs.baselineM3, perUnit * units), maximum);
+}
+
+function sampleResult(inputs: RainwaterInputs, target: number): RainwaterResult {
+  const candidates = [
+    { units: 0, reuse: 0 },
+    { units: 11, reuse: 76.595475 },
+    { units: 16, reuse: 121.49185 },
+    { units: 22, reuse: 137.11555 },
+  ].filter(option => option.units <= inputs.maxUnits).map(option => ({
+    units: option.units, reuse: Math.min(inputs.baselineM3, option.reuse),
+  }));
+  const maximum = Math.max(...candidates.map(option => option.reuse));
+  const achievable = Math.min(target, maximum);
+  const selected = candidates.find(option => meets(option.reuse, achievable))!;
+  return result(inputs, target, selected.units, selected.reuse, maximum);
+}
+
+const DAY_MS = 86_400_000;
+
+function rainfallSteps(inputs: RainwaterInputs, days: RainwaterRainfall["days"]) {
+  let previous: number | undefined;
+  return days.map(({ date, mm }) => {
+    const timestamp = Date.parse(date);
+    if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString().slice(0, 10) !== date ||
+        (previous !== undefined && timestamp <= previous)) {
+      throw new RainwaterInputError("逐日降雨日期须有效、按日期排列且没有重复。");
+    }
+    const carry = previous !== undefined && timestamp - previous === DAY_MS;
+    previous = timestamp;
+    const inflow = quantity(mm, "逐日降雨量") / 1000 * (inputs.connectedRoofM2 ?? 0) * inputs.runoffCoefficient!;
+    if (!Number.isFinite(inflow)) throw new RainwaterInputError("请核对屋面面积和降雨量。");
+    return { year: Number(date.slice(0, 4)), carry, inflow: Math.max(0, inflow - inputs.firstFlushM3!) };
+  });
+}
+
+function waterBalance(inputs: RainwaterInputs, days: ReturnType<typeof rainfallSteps>, units: number): RainwaterYear[] {
+  const capacity = units * inputs.tankM3!;
+  const demand = inputs.dailyDemandM3!;
+  const deliverable = Math.min(demand, inputs.pumpM3PerDay ?? Infinity);
+  const years: RainwaterYear[] = [];
+  let stock = 0;
+  let annual: RainwaterYear | undefined;
+  for (const day of days) {
+    if (!day.carry) stock = 0;
+    if (annual?.year !== day.year) {
+      annual = { year: day.year, reuseM3: 0, overflowM3: 0, unmetDemandM3: 0 };
+      years.push(annual);
+    }
+    const available = stock + day.inflow;
+    const retained = Math.min(capacity, available);
+    const delivered = Math.min(retained, deliverable, Math.max(0, inputs.baselineM3 - annual.reuseM3));
+    annual.overflowM3 += available - retained;
+    annual.reuseM3 += delivered;
+    annual.unmetDemandM3 += demand - delivered;
+    stock = retained - delivered;
+  }
+  return years;
+}
+
+function simulatedResult(inputs: RainwaterInputs, target: number, rainfall: RainwaterRainfall): RainwaterResult {
+  if (!rainfall.days.length) throw new RainwaterInputError("请导入项目逐日降雨或安装相应地区的降雨数据包。");
+  const days = rainfallSteps(inputs, rainfall.days);
+  const evaluate = (units: number) => {
+    const annual = waterBalance(inputs, days, units);
+    const average = annual.reduce((sum, row) => sum + row.reuseM3 / annual.length, 0);
+    return { annual, average };
+  };
+  const largest = evaluate(inputs.maxUnits);
+  const achievable = Math.min(target, largest.average);
+  let lower = 0;
+  let upper = inputs.maxUnits;
+  // Roof, demand and pump are fixed. Increasing the number of equal-volume
+  // tanks cannot reduce usable water, so find the first sufficient count.
+  while (lower < upper) {
+    const middle = lower + Math.floor((upper - lower) / 2);
+    if (meets(evaluate(middle).average, achievable)) upper = middle;
+    else lower = middle + 1;
+  }
+  const selected = lower === inputs.maxUnits ? largest : evaluate(lower);
+  return {
+    ...result(inputs, target, lower, selected.average, largest.average),
+    annualBreakdown: selected.annual,
+    rainfall: { label: rainfall.label, location: rainfall.location, years: selected.annual.map(entry => entry.year),
+      ...(rainfall.sourceUrl ? { sourceUrl: rainfall.sourceUrl } : {}) },
+  };
+}
+
+export function calculateRainwater(confirmed: RainwaterInputs, rainfall?: RainwaterRainfall): RainwaterResult {
+  const inputs = reviewRainwaterInputs(confirmed);
+  const target = inputs.baselineM3 / 100 * inputs.targetRatePct;
+  if (inputs.mode === "sample") return sampleResult(inputs, target);
+  if (inputs.mode === "known") return knownResult(inputs, target);
+  if (!rainfall) throw new RainwaterInputError("请提供与项目地点对应的逐日降雨数据。");
+  return simulatedResult(inputs, target, rainfall);
+}

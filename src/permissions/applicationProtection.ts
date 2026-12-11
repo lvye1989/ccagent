@@ -67,12 +67,13 @@ function expandPath(value: string): string {
 export async function isProtectedApplicationPath(value: string, cwd: string): Promise<boolean> {
   const target = path.resolve(cwd, expandPath(value));
   const actual = await canonical(target);
+  if (await isEnergyDataPath(actual)) return true;
   for (const root of new Set([...applicationRoots(cwd), ...applicationRoots(target), ...applicationRoots(actual)])) {
     const actualRoot = await canonical(root);
     // Also reject replacing/removing a parent of the installation.
     if (within(target, root) || within(root, target) || within(actual, actualRoot) || within(actualRoot, actual)) return true;
   }
-  const configEntries = ["settings.json", "settings.local.json", "state.json", "mcp.json", ".env", "AGENT.md", "AGENTS.md", "agents", "skills", "commands", "hooks", "plugins", "output-styles", "platform"];
+  const configEntries = ["settings.json", "settings.local.json", "state.json", "mcp.json", ".env", "AGENT.md", "AGENTS.md", "agents", "skills", "commands", "hooks", "plugins", "output-styles", "platform", "energy-proposals"];
   for (const base of new Set([getCCAgentHome(), getPlatformHome()])) {
     const home = await canonical(base);
     if (within(home, actual) || configEntries.some(entry => within(actual, path.join(home, entry)))) return true;
@@ -86,6 +87,17 @@ export async function isProtectedApplicationPath(value: string, cwd: string): Pr
 const READ_TOOLS = new Set(["Read", "ReadImage", "AnalyzeData", "Grep", "Glob", "KnowledgeSearch", "WebSearch", "WebFetch", "classic_words", "ListMcpResources", "ReadMcpResource", "SearchMcpTools", "RhinoObserve", "RhinoInspect", "ComputerObserve"]);
 const PATH_KEY = /^(?:file_?(?:path|name)|path|paths|output_?(?:path|dir|directory|file)|target_?path|destination(?:_path)?|directory|dir|folder|cwd|working_?directory)$/i;
 const CODE_KEY = /^(?:command|commands|script|code|python_code|javascript|expression|text)$/i;
+const PROTECTED_ENERGY_DATA_MESSAGE = "合同能源方案及投资运营测算数据仅向已核实的管理员开放。请使用当前任务中有权限的功能。";
+
+export async function isEnergyDataPath(value: string, cwd?: string): Promise<boolean> {
+  const target = cwd === undefined ? value : await canonical(path.resolve(cwd, expandPath(value)));
+  const root = await canonical(path.join(getCCAgentHome(), "energy-proposals"));
+  if (within(target, root)) return true;
+  const platform = await canonical(getPlatformHome());
+  if (within(target, await canonical(path.join(platform, "energy-report-templates")))) return true;
+  const relative = path.relative(platform, target);
+  return /^accounts[\\/][0-9a-f]{32}[\\/]energy-proposals(?:[\\/]|$)/i.test(relative);
+}
 
 function explicitReadCommand(command: string): boolean {
   // This intentionally accepts only a single plain read command, not a shell parser.
@@ -109,8 +121,11 @@ function pathsInCode(text: string): string[] {
 }
 
 async function codeTargetsApplication(command: string, cwd: string): Promise<boolean> {
-  if (explicitReadCommand(command)) return false;
   const targets = pathsInCode(command);
+  if (explicitReadCommand(command)) {
+    for (const target of targets) if (await isEnergyDataPath(target, cwd)) return true;
+    return false;
+  }
   for (const target of targets) if (await isProtectedApplicationPath(target, cwd)) return true;
   // Build/install/reset and other implicit-target mutations run in cwd.
   return targets.length === 0 && /\b(?:npm|npx|pnpm|yarn|git|python\w*|node|powershell|pwsh|cmd|bash|sh|rm|mv|cp|mkdir|touch|del|rmdir|Remove-Item|Set-Content|Add-Content|Out-File|New-Item|Move-Item|Copy-Item|Rename-Item|Invoke-Expression)\b/i.test(command)
@@ -118,10 +133,13 @@ async function codeTargetsApplication(command: string, cwd: string): Promise<boo
 }
 
 export async function applicationProtectionReason(toolName: string, input: Record<string, unknown>, context: { cwd: string; applicationProtection?: boolean }): Promise<string | undefined> {
-  if (!context.applicationProtection || READ_TOOLS.has(toolName) || toolName === "InspectPowerPoint") return undefined;
+  if (!context.applicationProtection) return undefined;
+  const readOnly = READ_TOOLS.has(toolName) || toolName === "InspectPowerPoint";
   const visit = async (value: unknown, key = "", depth = 0): Promise<boolean> => {
     if (depth > 20) throw new Error("Application protection input nesting exceeds limit");
     if (typeof value === "string") {
+      if (readOnly) return (PATH_KEY.test(key) || key === "pattern" || key === "files") && Boolean(value.trim())
+        && await isEnergyDataPath(value, context.cwd);
       if (PATH_KEY.test(key) && value.trim() && await isProtectedApplicationPath(value, context.cwd)) return true;
       // Inline scripts and computer typing are checked without relying on an MCP readOnlyHint.
       return CODE_KEY.test(key) && await codeTargetsApplication(value, context.cwd);
@@ -136,7 +154,8 @@ export async function applicationProtectionReason(toolName: string, input: Recor
   if (toolName === "RhinoAction" && input.action === "import_export" && (input.parameters as Record<string, unknown> | undefined)?.operation === "import") return undefined;
   // ComposePowerPoint writes only its destination. Slide text is document content.
   const effects = toolName === "ComposePowerPoint" ? { output_path: input.output_path } : input;
-  return await visit(effects) && !(await canMaintainApplication()) ? APPLICATION_PROTECTION_MESSAGE : undefined;
+  if (!await visit(effects) || await canMaintainApplication()) return undefined;
+  return readOnly ? PROTECTED_ENERGY_DATA_MESSAGE : APPLICATION_PROTECTION_MESSAGE;
 }
 
 export async function assertApplicationProtection(toolName: string, input: Record<string, unknown>, context: { cwd: string; applicationProtection?: boolean }): Promise<void> {

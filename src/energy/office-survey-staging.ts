@@ -33,6 +33,19 @@ export class OfficeSurveyStaging {
     return readFile(this.file(batchId, sourceId, ".txt"), "utf8");
   }
 
+  async removeText(batchId: string, sourceId: string): Promise<void> {
+    const filename = this.file(batchId, sourceId, ".txt");
+    const info = await lstat(filename).catch((error: unknown) => {
+      if (!missing(error)) throw error;
+      return undefined;
+    });
+    if (!info) return;
+    const root = await realpath(this.root);
+    const directory = await realpath(path.dirname(filename));
+    if (!info.isFile() || path.relative(root, directory) !== batchId) throw new Error("调研资料的临时文本无效。");
+    await rm(filename, { force: true });
+  }
+
   async writeStructured(batchId: string, sourceId: string, result: StagedOfficeSurvey): Promise<void> {
     const payload = JSON.stringify({ sourceId, facts: result.facts, notes: result.notes });
     await writeFile(this.file(batchId, sourceId, ".json"), payload, { encoding: "utf8", mode: 0o600 });

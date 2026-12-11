@@ -15,7 +15,10 @@
 .energy-finance-group { border-top: 1px solid #e8ebef; }
 .energy-finance-group > summary { padding: 11px 13px; color: #303b4d; cursor: pointer; font-size: 13px; font-weight: 600; }
 .energy-finance-fields { display: grid; padding: 0 13px 11px; gap: 7px; }
+.energy-finance-group-help { margin: 0 0 4px; color: #526070; }
 .energy-finance-field { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, 1fr); gap: 9px; align-items: center; }
+.energy-finance-field-name { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.energy-finance-default-detail { grid-column: 1 / -1; font-size: 12px; }
 .energy-finance-label { font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 .energy-finance-control { display: flex; gap: 5px; align-items: center; min-width: 0; }
 .energy-finance-input, .energy-finance-schedule { min-width: 0; min-height: 32px; padding: 5px 7px; border: 1px solid #d8dfe7; border-radius: 6px; background: #fff; color: #262e3a; font: inherit; font-size: 12px; }

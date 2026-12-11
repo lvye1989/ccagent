@@ -47,7 +47,8 @@ assert.deepEqual(picked.map(({ signal, ...options }) => options), [
 assert.equal(card.element.querySelectorAll(".parking-card-gate-row").length, 2);
 assert.equal(field("gateCenter").value, "-116.5, 179");
 assert(!card.element.querySelector("textarea[name=entrances]"));
-assert.doesNotMatch(card.element.textContent, /端点|起点|终点/);
+for (const row of card.element.querySelectorAll(".parking-card-gate-row"))
+  assert.doesNotMatch(row.textContent, /端点|起点|终点/);
 card.element.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
 await setImmediate();
 assert.deepEqual(submitted, { scene: "outdoor", project: "new", use: "public", boundaryScope: "site", boundaryHandles: ["100"],
@@ -67,6 +68,10 @@ assert.equal(submitted.greenArea, 300);
 assert.equal(submitted.greenWidth, 4.5);
 assert.equal(submitted.entranceCurbRadius, 5.5);
 assert.equal(submitted.internalCurbRadius, 2);
+change("entranceRanges", "10,20 → 40,20  6 米  仅进");
+card.element.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+await setImmediate();
+assert.deepEqual(submitted.entranceRanges, [{ start: [10, 20], end: [40, 20], widthMeters: 6, direction: "entry" }]);
 change("scene", "indoor");
 card.element.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
 await setImmediate();
@@ -75,6 +80,7 @@ assert.equal(submitted.greenArea, undefined);
 assert.equal(submitted.greenWidth, undefined);
 assert.equal(submitted.entranceCurbRadius, undefined);
 assert.equal(submitted.internalCurbRadius, undefined);
+assert.equal(submitted.entranceRanges, undefined);
 
 const legacy = createParkingQuestionCard({ drawing, draft: { boundaryScope: "site", scene: "outdoor", use: "public",
   entrances: [{ start: [-120, 90], end: [-113, 90], direction: "both" }] } }, {
@@ -96,6 +102,25 @@ assert.deepEqual(submitted.entrances, [{ center: [-116.75, 90], widthMeters: 8, 
 legacy.element.querySelector('[aria-label="删除此出入口"]').click();
 assert.equal(legacy.element.querySelectorAll(".parking-card-gate-row").length, 0);
 legacy.dispose();
+
+const building = createParkingQuestionCard({ drawing, draft: { scene: "underground", use: "fleet", project: "new", metersPerUnit: 1,
+  levels: [{ floor: -1, boundaryLayer: "B1", clearHeight: 2.6, vehicleCounts: { small: 12 }, fireCompartmentMaxArea: 1000,
+    entrances: [{ center: [30, 0], widthMeters: 7, direction: "both" }],
+    fixedTags: [{ handle: "505", vehicle: "small", accessible: true }] }, { floor: -2, boundaryLayer: "B2", clearHeight: 2.6 }],
+  rampLinks: [{ id: "r1", from: { floor: -1, center: [30, 50] }, to: { floor: -2, center: [230, 0] },
+    direction: "both", clearWidth: 7, clearHeight: 2.6, slopePercent: 8, shape: "straight", lengthMeters: 15 }],
+} }, { onSubmit(options) { submitted = parseParkingQuestionAnswer(JSON.stringify(options)); }, onCancel() {} });
+window.document.body.append(building.element);
+building.element.querySelector('[name="boundaryLayer"]').value = "B1-FINAL";
+building.element.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+await setImmediate();
+assert(submitted.levels, building.element.querySelector("[role=status]").textContent);
+assert.equal(submitted.levels[0].boundaryLayer, "B1-FINAL");
+assert.equal(submitted.levels[0].fireCompartmentMaxArea, 1000);
+assert.deepEqual(submitted.levels[0].vehicleCounts, { small: 12 });
+assert.deepEqual(submitted.levels[0].fixedTags, [{ handle: "505", vehicle: "small", accessible: true }]);
+assert.deepEqual(submitted.rampLinks[0].to, { floor: -2, center: [230, 0] });
+building.dispose();
 
 let cancelledSignal;
 const pending = createParkingQuestionCard({ drawing, draft: { metersPerUnit: 1 } }, {

@@ -11,7 +11,10 @@ const counts = z.partialRecord(z.enum(vehicleKinds), count);
 const missingKey = z.enum(["siteSlopePercent", "accessibleAnchor", "evAnchor", "ramp", "floor", "regionClass", "housingType", "directBuild"]);
 const metrics = z.object({ total: count, newCount: count, retainedCount: count, byVehicle: counts,
   accessible: count, evInstalled: count, evReady: count, evFast: count,
-  greenArea: distance, routeLength: distance, minAisleWidth: distance }).strict();
+  greenArea: distance, routeLength: distance, minAisleWidth: distance,
+  circulation: z.object({ measuredStalls: count.min(1), averageAccessMeters: distance, maxAccessMeters: distance }).strict().optional(),
+  topology: z.object({ stronglyConnectedComponents: count, loopRegions: count, loopLaneMeters: distance }).strict().optional(),
+}).strict();
 
 export const parkingDecisionPayload = z.discriminatedUnion("stage", [
   z.object({ stage: z.literal("strategy"), scene: z.enum(scenes), use: z.enum(uses), retrofit: z.boolean(),
@@ -43,7 +46,7 @@ const inputLabels: Record<z.infer<typeof missingKey>, string> = {
 export async function decideParking(input: DecisionInput, signal?: AbortSignal, invoke = callOpenRouterJev) {
   const fallback = { source: "local" } as const;
   if (input.stage === "recommend" && input.preference === "internal-curbs" && input.candidates.every(c => c.interiorFillets)) {
-    const ranked = input.candidates.slice().sort((a, b) => interiorFilletCoverage(b.interiorFillets!) - interiorFilletCoverage(a.interiorFillets!)
+    const ranked = input.candidates.slice().sort((a, b) => a.interiorFillets!.unresolved - b.interiorFillets!.unresolved
       || b.metrics.total - a.metrics.total);
     return { ...fallback, candidateId: ranked[0]!.id };
   }
@@ -75,9 +78,15 @@ export async function decideParking(input: DecisionInput, signal?: AbortSignal, 
       instructions: "从已知未提供的字段中选择最影响本案选型的一项。",
     };
   } else {
+    const circulation = input.preference === "circulation"
+      ? "通行优先时，若各方案均统计了全部新增泊位，比较从入口经泊位临车道至出口的平均路径，距离相近时比较最长路径。routeLength 为车道中心线总长。"
+      : "";
+    const topology = input.candidates.some(candidate => candidate.metrics.topology)
+      ? "拓扑统计用于说明方案取舍。loopRegions 表示能从入口驶入、经环路绕行并驶向出口的区域，loopLaneMeters 是这些区域中可参与环行的车道总长。"
+      : "";
     request.questions.candidate = { type: "choice",
       criteria: Object.fromEntries(input.candidates.map(candidate => [candidate.id, "已经过本地校验的候选"])),
-      instructions: "按用户优先级比较泊位数、各布置方式的实际泊位数、绿地面积和通行指标。主要指标相当时优先考虑内部转角待复核处较少、排位对齐和本地排序靠前的候选。只选择候选编号。"
+      instructions: `按用户优先级比较泊位数、各布置方式的实际泊位数、绿地面积和通行指标。${circulation}${topology}主要指标相当时优先考虑内部转角待复核处较少、排位对齐和本地排序靠前的候选。只选择候选编号。`
     };
   }
 

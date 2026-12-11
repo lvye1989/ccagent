@@ -1,8 +1,10 @@
 import { officeFields, officeField } from "./office-fields.js";
 import { isOfficeCalculatedField } from "./office-formulas.js";
 import { paragraphFields, paragraphFormulas } from "./office-mapping.js";
+import { officeBaselineNoteFields, officeCooperationFeeRows, officeCooperationInputs, officeHeatingForecastInputs, officePvYieldInputs,
+  officeTransformerRouteInputs } from "./office-proposal-revision.js";
 import { officeSource, officeTableSpans } from "./office-source.js";
-import type { EnergyParagraph, EnergyTemplate } from "./types.js";
+import type { EnergyField, EnergyParagraph, EnergyTemplate } from "./types.js";
 
 export { calculateOfficeFields } from "./office-formulas.js";
 
@@ -26,6 +28,7 @@ function fallbackCaption(token: string, text: string, index: number, context: st
 
 function makeParagraph(id: string, style: string, text: string, context: string): EnergyParagraph {
   const paragraph: EnergyParagraph = { kind: "paragraph", id, style: styleOf(id, style, text), parts: [] };
+  if (/^t12-r(?:[1-5]-c[145]|6-c[15])-p0$/u.test(id)) paragraph.fixedText = true;
   let cursor = 0, count = 0;
   for (const match of text.matchAll(/【([^】]*)】/gu)) {
     const token = match[1].replace(/^（自动计算）/u, ""), position = match.index;
@@ -46,6 +49,8 @@ function makeParagraph(id: string, style: string, text: string, context: string)
     cursor = position + match[0].length;
   }
   if (cursor < text.length) paragraph.parts.push(text.slice(cursor));
+  if (id === "p157") paragraph.optionalLinkedFields = officeBaselineNoteFields;
+  if (id === "p206") paragraph.optionalLinkedFields = ["historyYear1", "historyYear3", "historyElectricityKwhAverage"];
   if (paragraphFormulas[id]) paragraph.formulas = paragraphFormulas[id];
   return paragraph;
 }
@@ -56,6 +61,23 @@ for (const [id, style, source] of officeSource) {
   if (style === "1" && typeof source === "string") inInstructions = /^附录\s*A(?:\s|$)/u.test(source);
   if (inInstructions || typeof source === "string" && source.startsWith("〔编写要点〕")) officeDraftNoteIds.add(id);
 }
+
+const zeroDisplayUnits = new Set([
+  "栋", "人", "匹", "台", "块", "套", "套/栋", "盏", "盏/支", "类", "个", "处", "串",
+  "㎡", "m", "m³", "万m³", "GJ", "L", "W", "Wp", "kW", "kWp", "kVA", "kWh", "万kWh", "tce",
+  "元", "元/年", "h", "天", "周",
+]);
+const zeroDisplayDurations = new Set(["statisticsPeriod", "contractYears", "transferLeadMonths", "warrantyMonths"]);
+const pendingInputs = new Set(["heatingSupplementCoal", "heatingElectricityKwh", "heatingGasM3", "benchmarkAnnualUseHours",
+  "solarBudgetTotal", "solarOtherMeasuresBaseCost", "transformerInputKw", "transformerOutputKw", "transformerActiveKw", "transformerApparentKva"]);
+const investmentPendingResults = new Set([
+  "solarAnnualElectricityUsedKwh", "solarCapacityKw", "solarPanelCount", "solarComprehensiveUnitCost", "solarMountTypeUsed",
+  "solarInvestmentEstimate", "solarInvestmentEstimateWan", "solarInvestmentUsed", "rainInvestmentEstimateWan", "waterInvestmentUsed",
+  "monitorInvestmentUsed", "heatingInvestmentUsed", "heatingInvestmentUsedWan", "transformerInvestmentUsed",
+  "solarPayback", "waterPayback", "rainDesignPayback", "heatingPayback", "transformerPayback", "staticPayback", "discountedPayback",
+  "proposalInvestmentSubtotal", "proposalContingencyCost", "proposalTotalInvestment",
+  "investmentSubtotal", "contingencyCost", "totalInvestment",
+]);
 
 function createOfficeTemplate(): EnergyTemplate {
   const blocks: EnergyTemplate["blocks"] = [];
@@ -69,17 +91,30 @@ function createOfficeTemplate(): EnergyTemplate {
       blocks.push(makeParagraph(id, style, source, context));
     } else {
       const cellSpans = officeTableSpans[id];
-      blocks.push({ kind: "table", id, ...(cellSpans ? { cellSpans } : {}), rows: source.map((row, rowIndex) => row.map((cell, columnIndex) => {
-        const heading = source[0]?.[columnIndex]?.join(" ").trim();
-        const rowName = row[0]?.join(" ").replace(/【([^】]*)】/gu, "$1").trim();
-        const cellContext = rowName && heading ? `${rowName} ${heading}` : rowName || heading || context;
-        return cell.map((text, index) => makeParagraph(`${id}-r${rowIndex}-c${columnIndex}-p${index}`, "", text, cellContext));
-      })) });
+      const rows = source.flatMap((row, rowIndex) => {
+        if (id === "t11" && !officeCooperationFeeRows.has(rowIndex)) return [];
+        return [row.map((cell, columnIndex) => {
+          const heading = source[0]?.[columnIndex]?.join(" ").trim();
+          const rowName = row[0]?.join(" ").replace(/【([^】]*)】/gu, "$1").trim();
+          const cellContext = rowName && heading ? `${rowName} ${heading}` : rowName || heading || context;
+          return cell.map((text, index) => makeParagraph(`${id}-r${rowIndex}-c${columnIndex}-p${index}`, "", text, cellContext));
+        })];
+      });
+      blocks.push({ kind: "table", id, ...(cellSpans ? { cellSpans } : {}), rows });
     }
   }
-  const fields = [...officeFields.values()].map(field => isOfficeCalculatedField(field.id)
-    ? { ...field, classification: "calculated" as const, automatic: true as const }
-    : { ...field, classification: "input" as const });
+  const fields = [...officeFields.values()].map((field): EnergyField => {
+    if (isOfficeCalculatedField(field.id)) return { ...field, classification: "calculated", automatic: true,
+      ...((investmentPendingResults.has(field.id) || field.id.endsWith("InvestmentPct")) && { pendingDisplay: "【待核】" }) };
+    if (officeCooperationInputs.has(field.id) || officePvYieldInputs.has(field.id) || officeHeatingForecastInputs.has(field.id)
+      || officeTransformerRouteInputs.has(field.id)) {
+      return { ...field, classification: "input", missingInputDisplay: "待输入" };
+    }
+    const showZero = !pendingInputs.has(field.id) && (zeroDisplayUnits.has(field.unit ?? "") || zeroDisplayDurations.has(field.id));
+    const lightingAmount = /^lamp[1-5](Count|UnitCost)$/u.exec(field.id)?.[1];
+    return { ...field, classification: "input", ...(showZero && { emptyDisplay: "0" }),
+      ...(lightingAmount && { inputMode: lightingAmount === "Count" ? "numeric" : "decimal" }) };
+  });
   return { title: "合同能源管理项目技术服务方案", fields, blocks };
 }
 

@@ -104,7 +104,7 @@ export const parkingCatalogSchema = z.object({
   aisle: z.object({
     oneWay: meters, twoWay: meters, minIndoorInnerRadius: meters, minSiteInnerRadius: meters,
     sweepClearance: meters, sweepWallClearance: meters, refs,
-    internalCurbFillets: z.object({ scene: z.literal("outdoor"), trialRadii: z.array(meters).min(1), scope: z.string(),
+    internalCurbFillets: z.object({ scene: z.literal("outdoor"), trialRadii: z.array(meters).min(1), setbackRadius: meters, scope: z.string(),
       method: z.string(), refs }).strict(),
   }).strict(),
   gates: z.object({ publicOutdoor: gate, garage: gate, siteSmall: gate, siteHeavy: gate }).strict(),
@@ -223,6 +223,8 @@ export function resolveRules(input: ParkingRuleInput) {
   const applicableRefs = [
     ...gates.refs, ...mostSpecificSlope.refs, ...accessibility.refs, ...charging.refs,
     ...greens.refs, ...(attachedGreenery?.refs ?? []), ...parkingCatalog.aisle.refs,
+    ...(input.scene === "outdoor" ? parkingCatalog.aisle.internalCurbFillets.refs.filter(ref =>
+      ref.source !== "cjj37" || gates === parkingCatalog.gates.publicOutdoor) : []),
     ...Object.values(parkingCatalog.vehicles).flatMap(entry => entry.refs),
     ...parkingCatalog.layouts.flatMap(entry => entry.refs),
     ...policies.flatMap(entry => entry.refs),

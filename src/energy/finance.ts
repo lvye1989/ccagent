@@ -1,15 +1,16 @@
 import { cashPayback, internalRate, netPresentValue, parseCashFlowSeries, parseFinanceNumber, separateVat, type DebtMethod } from "./finance-math.js";
 import { projectInvestment, projectOperations, type ProjectionInputs } from "./finance-projection.js";
 import { financeSchedules } from "./finance-schedules.js";
-import { calculateOfficeFields } from "./office-formulas.js";
+import { financeWorkbookDefaults, officeFinanceWorkbookInvestmentReference } from "./finance-workbook-defaults.js";
+import { calculateOfficeFields, hasPendingBudgetInvestment, usesBudgetInvestmentEstimate, usesSolarInvestmentEstimate } from "./office-formulas.js";
 import type { EnergyCalculations } from "./types.js";
 
 type Values = Record<string, string>;
 type FinanceValue = string | number | null;
 type Choice = { value: string; label: string };
-export type FinanceSection = { id: string; label: string; columns: string[]; rows: { label: string; unit: string; values: FinanceValue[] }[] };
+export type FinanceSection = { id: string; label: string; columns: string[]; rows: { label: string; unit: string; values: FinanceValue[]; pending?: boolean }[] };
 export type EnergyFinance = {
-  groups: { id: string; label: string; fields: FinanceField[] }[];
+  groups: { id: string; label: string; help?: string; fields: FinanceField[] }[];
   metrics: { id: string; label: string; unit: string; value: number | null }[];
   sections: FinanceSection[];
   conflicts: { id: string; label: string; proposal: string; finance: string; proposalField?: string }[];
@@ -23,20 +24,26 @@ type Definition = {
 };
 type FinanceField = Pick<Definition, "id" | "label" | "unit" | "proposalField" | "choices" | "type"> & {
   value: string; proposalValue?: string; required: boolean; conflict?: boolean; error?: string;
+  calculated?: boolean; missing?: string[];
+  defaultValue?: string; defaultSource?: string; usingDefault?: boolean;
 };
-type Group = { id: string; label: string; fields: Definition[] };
+type Group = { id: string; label: string; help?: string; fields: Definition[] };
 const numeric = (id: string, label: string, unit = "元", options: Omit<Definition, "id" | "label" | "unit"> = {}): Definition => ({ id, label, unit, ...options });
 const linked = (id: string, label: string, unit = "元", options: Omit<Definition, "id" | "label" | "unit" | "proposalField"> = {}) => numeric(id, label, unit, { proposalField: id, ...options });
 
 const componentFields = [
   linked("lightingInvestment", "照明改造投资", "元", { proposalCalculation: "lightingInvestmentUsed" }),
-  linked("solarInvestment", "屋顶分布式光伏投资"),
-  linked("waterInvestment", "雨水回收投资"),
-  linked("monitorInvestment", "能源监测平台投资"),
-  linked("heatingInvestment", "供暖气候补偿投资"),
-  linked("transformerInvestment", "变压器改造投资"),
-  linked("otherInvestment", "其他改造投资"),
+  linked("solarInvestment", "光伏投资", "元", { proposalCalculation: "solarInvestmentUsed" }),
+  linked("waterInvestment", "雨水回收投资", "元", { proposalCalculation: "waterInvestmentUsed" }),
+  linked("monitorInvestment", "能源监测平台投资", "元", { proposalCalculation: "monitorInvestmentUsed" }),
+  linked("heatingInvestment", "供暖气候补偿投资", "元", { proposalCalculation: "heatingInvestmentUsed" }),
+  linked("transformerInvestment", "变压器改造投资", "元", { proposalCalculation: "transformerInvestmentUsed" }),
+  linked("otherInvestment", "其他改造投资", "元", { proposalCalculation: "otherInvestmentUsed" }),
 ];
+const componentConstructionFields = componentFields.map(({ id, label }) => {
+  const component = id === "otherInvestment" ? "OtherMeasure" : id[0]!.toUpperCase() + id.slice(1, -"Investment".length);
+  return numeric(`finance${component}Construction`, label.replace(/投资$/u, "建安工程费"));
+});
 const groupDefinitions: Group[] = [
   { id: "basic", label: "项目周期", fields: [
     linked("contractYears", "运营期", "年", { minimum: 1, maximum: 40, integer: true, required: true }),
@@ -57,11 +64,14 @@ const groupDefinitions: Group[] = [
     numeric("financeDepreciableBase", "核定资产摊销计税基础"),
     numeric("financeDepreciationYears", "资产摊销期", "年", { minimum: 1, maximum: 60, integer: true }),
   ] },
+  { id: "engineering-split", label: "工程费分项拆分（含税）",
+    help: "按本次报价填写各项核定建安工程费，明确无建安费时填 0。同项设备购置费按投资差额计算。",
+    fields: componentConstructionFields },
   { id: "operating", label: "营业收入与运营成本", fields: [
     numeric("financeIncome", "首年托管收入（含税）", "元/年", { required: true }),
     numeric("financePayroll", "首年人员工资及福利", "元/年", { required: true }),
     linked("serviceStaff", "运维人员", "人", { integer: true }),
-    linked("serviceStaffCost", "人均工资及福利", "元/人·年"),
+    linked("serviceStaffCost", "人均工资及福利", "元/人·年", { proposalCalculation: "serviceStaffCostPerPerson" }),
     numeric("financePower", "首年电费（含税）", "元/年", { required: true }),
     numeric("financeUtilities", "首年水、气、暖费（含税）", "元/年", { required: true }),
     numeric("financeMaintenance", "首年维修运维费（含税）", "元/年"),
@@ -70,6 +80,7 @@ const groupDefinitions: Group[] = [
     numeric("financeManagement", "首年项目公司管理费", "元/年", { initial: "0" }),
     numeric("financeIncomeGrowthPct", "收入年变动率", "%", { initial: "0", minimum: -100, maximum: 100 }),
     numeric("financeOperatingGrowthPct", "运营成本年变动率", "%", { initial: "0", minimum: -100, maximum: 100 }),
+    linked("annualIncrementalOpexWan", "改造新增年运维费用", "元/年", { required: true }),
     linked("annualNetSaving", "核定年净节约费用", "元/年", { minimum: -Infinity }),
   ] },
   { id: "funding", label: "资金筹措与偿还", fields: [
@@ -111,6 +122,16 @@ const definitions = new Map(groupDefinitions.flatMap(group => group.fields).map(
 export const financeMonetaryInputUnits = new Map(groupDefinitions.flatMap(group => group.fields)
   .filter(field => /^元(?:\/|$)/u.test(field.unit)).map(field => [field.id, field.unit]));
 
+const workbookProposalInputs = new Set(["contractYears", "discountPct", "contingencyPct"]);
+const calculatedWorkbookDefaults = new Set([
+  "financeConstruction", "financeEquipment", "financeOtherConstruction", "financeConstructionInterest",
+  "financeDepreciableBase", "financeDepreciationYears", "financeInitialVatCredit",
+]);
+const optionalWorkbookFields = new Set([
+  "serviceStaff", "serviceStaffCost", "financeMaintenancePct", "financeOtherOperating", "financeVatOtherPct",
+  "financeInvestmentSchedule",
+]);
+
 function valueFor(values: Values, key: string): string { return Object.hasOwn(values, key) ? values[key]!.trim() : ""; }
 const finite = (value: number) => Number.isFinite(value);
 export const financeNumber = (value: number) => finite(value) ? value : null;
@@ -124,13 +145,18 @@ function readNumber(definition: Definition, value: string): number {
   return result;
 }
 
-export function getFinanceProposalInputs(values: Values, financeValues: Values): Values {
+export function getFinanceProposalInputs(values: Values, financeValues: Values, useWorkbookDefaults = true): Values {
   const additions: Values = {};
+  const workbook = useWorkbookDefaults ? financeWorkbookDefaults(values.projectName) : undefined;
   let originalCalculations: EnergyCalculations | undefined;
+  const hasPlanInput = (id: string) => Boolean(valueFor(values, id));
   for (const definition of definitions.values()) {
     const key = definition.proposalField;
     if (!key || valueFor(values, key)) continue;
-    const financeValue = valueFor(financeValues, definition.id);
+    if (key === "solarInvestment" && usesSolarInvestmentEstimate(hasPlanInput)
+      || usesBudgetInvestmentEstimate(key, hasPlanInput)) continue;
+    const financeValue = valueFor(financeValues, definition.id)
+      || (workbookProposalInputs.has(key) ? workbook?.[definition.id]?.value ?? "" : "");
     if (!finite(readNumber(definition, financeValue))) continue;
     if (definition.proposalCalculation) {
       originalCalculations ??= calculateOfficeFields(values);
@@ -151,16 +177,35 @@ function validateField(definition: Definition, value: string): string | undefine
   return finite(readNumber(definition, value)) ? undefined : definition.integer ? "请输入有效的整数" : "请输入有效的数值";
 }
 
-export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculations, financeValues: Values = {}): EnergyFinance {
+export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculations, financeValues: Values = {},
+  useWorkbookDefaults = true): EnergyFinance {
   const fields = new Map<string, FinanceField>();
   const conflicts: EnergyFinance["conflicts"] = [];
+  const hasPlanInput = (id: string) => Boolean(valueFor(rawPlan, id));
+  const workbook = useWorkbookDefaults ? financeWorkbookDefaults(rawPlan.projectName) : undefined;
+  const engineeringSource = "proposalInvestmentSubtotal";
+  const solarEstimateApplicable = usesSolarInvestmentEstimate(hasPlanInput);
+  const investmentPending = hasPendingBudgetInvestment(id => proposalAmount(proposal, id), hasPlanInput);
+  const sharedEngineering = solarEstimateApplicable || componentFields.some(field => usesBudgetInvestmentEstimate(field.id, hasPlanInput))
+    || finite(proposalAmount(proposal, engineeringSource));
+  const missing = (...ids: string[]) => [...new Set(ids.flatMap(id => {
+    const calculation = proposal[id];
+    return calculation?.value != null ? [] : [...calculation?.missing ?? [], ...calculation?.issues?.flatMap(issue => issue.fields) ?? []];
+  }))];
   function compare(id: string, proposalValue: string, financeValue: string, planField?: string) {
     const field = fields.get(id)!;
     if (proposalValue) field.proposalValue = proposalValue;
-    if (!proposalValue || !financeValue || field.error) return;
+    if (!financeValue || field.error) return;
+    if (!proposalValue) {
+      if (field.calculated) {
+        field.conflict = true;
+        conflicts.push({ id, label: field.label, proposal: "待核", finance: financeValue });
+      }
+      return;
+    }
     const planNumber = readNumber(definitions.get(id)!, proposalValue);
     const financeNumber = readNumber(definitions.get(id)!, financeValue);
-    if (!finite(planNumber) || !finite(financeNumber) || near(planNumber, financeNumber)) return;
+    if (!finite(planNumber) || finite(financeNumber) && near(planNumber, financeNumber)) return;
     field.conflict = true;
     conflicts.push({ id, label: field.label, proposal: proposalValue, finance: financeValue, ...(planField && { proposalField: planField }) });
   }
@@ -170,9 +215,30 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
     const manual = valueFor(financeValues, id);
     const text = numberString(candidate);
     compare(id, text, manual);
-    if (!manual) field.value = text;
+    if (!manual) {
+      field.value = text;
+      if (field.usingDefault) field.usingDefault = false;
+    }
+  }
+  function useCalculation(id: string, candidate: number, sources: string[] = []) {
+    const field = fields.get(id)!;
+    field.calculated = true;
+    delete field.proposalField;
+    delete field.error;
+    if (field.usingDefault) field.usingDefault = false;
+    const calculatedText = numberString(candidate);
+    field.value = finite(readNumber(definitions.get(id)!, calculatedText)) ? calculatedText : "";
+    if (!field.value && sources.length) field.missing = sources;
+    compare(id, field.value, valueFor(financeValues, id));
   }
   function error(id: string, message: string) { fields.get(id)!.error = message; }
+  function useWorkbookDefault(id: string, value = workbook?.[id]?.value) {
+    const field = fields.get(id)!;
+    if (!field.defaultSource || !value || valueFor(financeValues, id)) return;
+    field.value = value;
+    field.defaultValue = value;
+    field.usingDefault = true;
+  }
   function n(id: string) {
     const field = fields.get(id)!;
     return field.error ? NaN : readNumber(definitions.get(id)!, field.value);
@@ -180,60 +246,152 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
   const rate = (id: string) => n(id) / 100;
   const amounts = (ids: string[]) => ids.map(n).reduce((total, value) => total + value, 0);
 
-  const groups = groupDefinitions.map(group => ({ id: group.id, label: group.label, fields: group.fields.map(definition => {
+  const groups = groupDefinitions.map(group => ({ id: group.id, label: group.label, help: group.help, fields: group.fields.map(definition => {
     const { id, label, unit, proposalField, proposalCalculation, choices, type, required } = definition;
-    const estimate = proposalCalculation ? numberString(proposalAmount(proposal, proposalCalculation)) : "";
-    const proposalValue = estimate || (proposalField ? valueFor(rawPlan, proposalField) : "");
+    const calculationId = id === "annualNetSaving" ? "annualRealizableNetSaving" : proposalCalculation;
+    const amount = calculationId ? proposalAmount(proposal, calculationId) : NaN;
+    const estimate = numberString(amount);
+    const calculated = id === "annualNetSaving" || id === "solarInvestment" && solarEstimateApplicable
+      || usesBudgetInvestmentEstimate(id, hasPlanInput) || id === "serviceStaffCost" && estimate !== "";
+    const proposalValue = calculated ? estimate : estimate || (proposalField ? valueFor(rawPlan, proposalField) : "");
     const manual = valueFor(financeValues, id);
-    const value = manual || proposalValue || definition.initial || "";
-    const field: FinanceField = { id, label, unit, proposalField, choices, type, value, required: Boolean(required), error: validateField(definition, value) };
+    const reference = workbook?.[id];
+    const basisDefault = !calculatedWorkbookDefaults.has(id) ? reference?.value : undefined;
+    const value = proposalValue || manual || basisDefault || definition.initial || "";
+    const field: FinanceField = { id, label, unit, proposalField, choices, type, value, required: Boolean(required), error: validateField(definition, value),
+      ...(reference && { defaultValue: reference.value, defaultSource: reference.source, usingDefault: Boolean(!proposalValue && !manual && basisDefault) }) };
     fields.set(id, field);
-    if (proposalField) compare(id, proposalValue, manual, proposalField);
+    if (calculated) useCalculation(id, amount, calculationId ? missing(calculationId) : []);
+    else if (proposalField) compare(id, proposalValue, manual, proposalField);
     return field;
   }) }));
 
   const listedCosts = componentFields.map(field => n(field.id));
-  const listedSum = listedCosts.some(finite) && componentFields.every(field => !fields.get(field.id)!.error)
+  const listedSum = !investmentPending && listedCosts.some(finite) && componentFields.every(field => !fields.get(field.id)!.error)
     ? listedCosts.filter(finite).reduce((total, value) => total + value, 0) : NaN;
   const rawListed = componentFields.map(definition => {
     const entered = fields.get(definition.id)!.proposalValue ?? "";
     return { entered, value: readNumber(definition, entered) };
   });
-  const rawListedCost = rawListed.some(item => item.entered) && rawListed.every(item => !item.entered || finite(item.value))
+  const rawListedCost = !investmentPending && rawListed.some(item => item.entered) && rawListed.every(item => !item.entered || finite(item.value))
     ? rawListed.reduce((total, item) => total + (item.entered ? item.value : 0), 0) : NaN;
-  const planLinked = first(proposalAmount(proposal, "proposalInvestmentSubtotal"),
-    rawListedCost,
-    proposalAmount(proposal, "investmentSubtotal"));
+  const planLinked = first(proposalAmount(proposal, "proposalInvestmentSubtotal"), rawListedCost, proposalAmount(proposal, "investmentSubtotal"));
   const splitIds = ["financeConstruction", "financeEquipment"] as const;
   const taxableSplit = splitIds.map(n);
   const splitTotal = taxableSplit.every(finite) ? taxableSplit[0]! + taxableSplit[1]! : NaN;
-  suggest("financeEngineering", first(planLinked, listedSum));
   const engineeringField = fields.get("financeEngineering")!;
   const explicitEngineering = valueFor(financeValues, "financeEngineering") ? n("financeEngineering") : NaN;
   const linkedLineEdited = componentFields.some(field => valueFor(financeValues, field.id));
-  if (finite(explicitEngineering) && finite(splitTotal) && !near(explicitEngineering, splitTotal)) {
-    error("financeEngineering", "工程费合计须与建安工程费、设备购置费之和一致");
-  }
-  if (!engineeringField.error && !valueFor(financeValues, "financeEngineering")) {
-    engineeringField.value = numberString(first(splitTotal, linkedLineEdited ? listedSum : NaN, planLinked, listedSum));
-    if (finite(splitTotal) && !linkedLineEdited) compare("financeEngineering", numberString(planLinked), engineeringField.value);
+  const planHasInvestmentAmounts = componentFields.some(({ id }) => hasPlanInput(id) || valueFor(financeValues, id)
+    || proposalAmount(proposal, `${id}Used`) > 0);
+  if (sharedEngineering && !(workbook && !solarEstimateApplicable && !planHasInvestmentAmounts && !finite(planLinked))) {
+    useCalculation("financeEngineering", proposalAmount(proposal, engineeringSource), missing(engineeringSource));
+  } else {
+    suggest("financeEngineering", first(planLinked, listedSum));
+    if (finite(explicitEngineering) && finite(splitTotal) && !near(explicitEngineering, splitTotal)) {
+      error("financeEngineering", "工程费合计须与建安工程费、设备购置费之和一致");
+    }
+    if (!engineeringField.error && !valueFor(financeValues, "financeEngineering")) {
+      const inferred = first(splitTotal, linkedLineEdited ? listedSum : NaN, planLinked, listedSum);
+      if (finite(inferred)) {
+        engineeringField.value = numberString(inferred);
+        if (engineeringField.usingDefault) engineeringField.usingDefault = false;
+      } else useWorkbookDefault("financeEngineering");
+      if (finite(splitTotal) && !linkedLineEdited) compare("financeEngineering", numberString(planLinked), engineeringField.value);
+    }
   }
   engineeringField.required = true;
   const engineering = n("financeEngineering");
+  if (workbook && near(engineering, officeFinanceWorkbookInvestmentReference.engineering)
+      && splitIds.every(id => !valueFor(financeValues, id))) {
+    for (const id of splitIds) useWorkbookDefault(id);
+  }
+  if (sharedEngineering && finite(engineering) && finite(splitTotal) && !near(engineering, splitTotal)) {
+    for (const id of splitIds) error(id, "建安工程费及设备购置费之和须与方案工程费合计一致");
+  }
   for (const [index, id] of splitIds.entries()) {
     const cost = taxableSplit[index]!;
     if (cost > engineering && !near(cost, engineering)) error(id, "分项金额须小于或等于工程费合计");
+    if (!valueFor(financeValues, id) && finite(taxableSplit[1 - index]!) && !fields.get(splitIds[1 - index]!)!.error && finite(engineering)) {
+      useCalculation(id, Math.max(0, engineering - taxableSplit[1 - index]!));
+    }
   }
+  const lightingInstallation = proposalAmount(proposal, "lightingInstallationCostUsed");
+  const lightingEquipment = proposalAmount(proposal, "lightingEquipmentCost");
+  const lightingConstructionId = componentConstructionFields[0]!.id;
+  if (!valueFor(financeValues, lightingConstructionId) && lightingInstallation >= 0 && lightingEquipment >= 0
+      && near(lightingInstallation + lightingEquipment, n("lightingInvestment"))) {
+    suggest(lightingConstructionId, lightingInstallation);
+  }
+  const engineeringBreakdown = componentFields.map(({ id, label }, index) => {
+    const splitId = componentConstructionFields[index]!.id;
+    const entered = Boolean(valueFor(financeValues, splitId));
+    // The proposal treats an omitted, unselected other measure as zero.
+    const cost = id === "otherInvestment" && !hasPlanInput("otherMeasures") && !fields.get(id)!.value && sharedEngineering
+      && !fields.get(id)!.error ? 0 : n(id);
+    if (cost === 0 && !entered) useCalculation(splitId, 0);
+    if (n(splitId) > cost && !near(n(splitId), cost)) error(splitId, "建安工程费须小于或等于同项投资");
+    const construction = cost === 0 && !fields.get(splitId)!.error ? 0 : n(splitId);
+    const equipment = finite(cost) && finite(construction) ? Math.max(0, cost - construction) : NaN;
+    return { label, splitId, cost, construction: finite(cost) ? construction : NaN, equipment, entered };
+  });
+  const reviewedCost = engineeringBreakdown.reduce((total, item) => total + item.cost, 0);
+  const reviewedConstruction = engineeringBreakdown.reduce((total, item) => total + item.construction, 0);
+  const remaining = engineeringBreakdown.filter(item => !finite(item.construction)).map(item => item.splitId);
+  const reconciled = finite(reviewedCost) && finite(engineering) && near(reviewedCost, engineering);
+  const useBreakdown = engineeringBreakdown.some(item => item.entered)
+    || reconciled && !remaining.length && splitIds.every(id => !valueFor(financeValues, id));
+  if (useBreakdown) {
+    useCalculation("financeConstruction", reconciled ? reviewedConstruction : NaN, remaining.length ? remaining : ["financeEngineering"]);
+    useCalculation("financeEquipment", reconciled ? Math.max(0, engineering - reviewedConstruction) : NaN, remaining.length ? remaining : ["financeEngineering"]);
+    if (!remaining.length && finite(engineering) && !reconciled) {
+      error("financeConstruction", "各项改造投资合计须与本次工程费合计一致");
+      error("financeEquipment", "各项改造投资合计须与本次工程费合计一致");
+    }
+  } else if (finite(engineering)) {
+    for (const id of splitIds) if (!fields.get(id)!.value && remaining.length) fields.get(id)!.missing = remaining;
+  }
+  const constructionCosts = splitIds.map(n);
+  const engineeringSplit: FinanceSection = {
+    id: "engineering-split", label: "工程费分项拆分表", columns: ["含税合计", "建安工程费", "设备购置费"],
+    rows: [...engineeringBreakdown.map(({ label, cost, construction, equipment }) => ({
+      label, unit: "元", values: [cost, construction, equipment].map(financeNumber), pending: true,
+    })), { label: "合计", unit: "元", values: [engineering, ...constructionCosts].map(financeNumber), pending: true }],
+  };
 
   const otherCost = fields.get("financeOtherConstruction")!;
-  if (!otherCost.value) otherCost.value = numberString(engineering * rate("financeOtherConstructionPct"));
-  suggest("financeIncome", proposalAmount(proposal, "serviceFee"));
-  suggest("financePayroll", n("serviceStaff") === 0 ? 0 : n("serviceStaff") * n("serviceStaffCost"));
-  suggest("financePower", proposalAmount(proposal, "baselineElectricityCost") - proposalAmount(proposal, "annualElectricitySavingCost"));
-  const waterAfter = proposalAmount(proposal, "baselineWaterCost") - proposalAmount(proposal, "annualWaterSavingCost");
-  const heatAfter = proposalAmount(proposal, "basisHeatCost") - proposalAmount(proposal, "annualHeatSavingCost");
-  suggest("financeUtilities", waterAfter + heatAfter);
-  if (!fields.get("financeMaintenance")!.value) fields.get("financeMaintenance")!.value = numberString(engineering * rate("financeMaintenancePct"));
+  if (!otherCost.value) {
+    otherCost.value = numberString(engineering * rate("financeOtherConstructionPct"));
+    if (fields.get("financeOtherConstructionPct")?.usingDefault) useWorkbookDefault("financeOtherConstruction", otherCost.value);
+  }
+  const entrustedScope = hasPlanInput("serviceEnergyScope");
+  const electricityBasis = entrustedScope ? "historyElectricityCostAverage" : "baselineElectricityCost";
+  const waterBasis = entrustedScope ? "historyWaterCostAverage" : "baselineWaterCost";
+  const heatBasis = entrustedScope ? "serviceHeatCostUsed" : "basisHeatCost";
+  const electricitySaving = "annualElectricitySavingCost";
+  const waterSaving = "annualWaterSavingCost";
+  const heatSaving = "annualHeatSavingCost";
+  const heatExcluded = valueFor(rawPlan, "serviceHeatIncluded") === "否"
+    || (entrustedScope && proposalAmount(proposal, heatBasis) === 0);
+  const heatAfter = heatExcluded ? 0 : proposalAmount(proposal, heatBasis) - proposalAmount(proposal, heatSaving);
+  for (const [id, amount, sources] of [
+    ["financeIncome", proposalAmount(proposal, "serviceFee"), ["serviceFee"]],
+    ["financePayroll", first(proposalAmount(proposal, "serviceAnnualStaffCost"), n("serviceStaff") === 0 ? 0 : n("serviceStaff") * n("serviceStaffCost")), ["serviceAnnualStaffCost"]],
+    ["financeMaintenance", proposalAmount(proposal, "repairAverage"), ["repairAverage"]],
+    ["financePower", proposalAmount(proposal, electricityBasis) - proposalAmount(proposal, electricitySaving),
+      [electricityBasis, electricitySaving]],
+    ["financeUtilities", proposalAmount(proposal, waterBasis) - proposalAmount(proposal, waterSaving) + heatAfter,
+      [waterBasis, waterSaving, ...(heatExcluded ? [] : [heatBasis, heatSaving])]],
+  ] as const) {
+    // The workbook separates first-year maintenance expenses from the historical fees in the entrustment price.
+    if (workbook?.[id] && (id === "financeMaintenance" || !finite(amount))) continue;
+    if (finite(amount) || entrustedScope) {
+      useCalculation(id, amount, missing(...sources));
+    }
+  }
+  const maintenance = fields.get("financeMaintenance")!;
+  const maintenanceRate = rate("financeMaintenancePct");
+  if (!maintenance.calculated && !maintenance.value) maintenance.value = numberString(maintenanceRate === 0 ? 0 : engineering * maintenanceRate);
 
   const constructionMonths = n("financeConstructionMonths");
   const scheduleField = fields.get("financeInvestmentSchedule")!;
@@ -256,10 +414,12 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
     explicitInterest: interestField.value ? n(interestField.id) : undefined,
   });
   if (!interestField.value) interestField.value = numberString(investment.interest);
+  if (investment.interest === 0 && investment.bank === 0 && investment.shareholderDebt === 0) useWorkbookDefault(interestField.id, "0");
   if (finite(investment.total) && !finite(investment.bank)) error("financeShareholderDebt", "股东借款超过资本金以外的资金需求");
   const years = n("contractYears");
   const depreciation = fields.get("financeDepreciationYears")!;
   if (!depreciation.value) depreciation.value = numberString(years);
+  if (!valueFor(financeValues, depreciation.id)) useWorkbookDefault(depreciation.id, depreciation.value);
   const bankTerm = fields.get("financeBankTerm")!, shareholderTerm = fields.get("financeShareholderTerm")!;
   bankTerm.required = investment.bank > 0;
   shareholderTerm.required = investment.shareholderDebt > 0;
@@ -267,18 +427,27 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
     if (field.required && n(field.id) > years) error(field.id, "偿还期须在运营期内");
   }
   const recoverable = (type: "Construction" | "Equipment" | "OtherConstruction" | "Contingency", gross: number) => separateVat(gross, rate("financeVat" + type + "Pct"));
-  const [, specifiedEquipment] = taxableSplit;
-  const equipmentForVat = finite(specifiedEquipment) ? specifiedEquipment : finite(taxableSplit[0]!) ? Math.max(0, engineering - taxableSplit[0]!) : NaN;
+  const [, specifiedEquipment] = constructionCosts;
+  const equipmentForVat = finite(specifiedEquipment) ? specifiedEquipment : finite(constructionCosts[0]!) ? Math.max(0, engineering - constructionCosts[0]!) : NaN;
   const baseCredit = splitIds.some(id => fields.get(id)!.error) ? NaN : finite(equipmentForVat)
     ? recoverable("Equipment", equipmentForVat) + recoverable("Construction", engineering - equipmentForVat)
     : rate("financeVatEquipmentPct") === rate("financeVatConstructionPct") ? recoverable("Equipment", engineering) : NaN;
   const credit = fields.get("financeInitialVatCredit")!;
+  const originalTaxBasis = workbook && near(investment.capital, officeFinanceWorkbookInvestmentReference.capital)
+    && near(n("financeConstruction"), officeFinanceWorkbookInvestmentReference.construction)
+    && near(n("financeEquipment"), officeFinanceWorkbookInvestmentReference.equipment)
+    && ["financeVatConstructionPct", "financeVatEquipmentPct", "financeVatOtherConstructionPct", "financeVatContingencyPct"]
+      .every(id => n(id) === Number(workbook[id]?.value));
+  if (!credit.value && originalTaxBasis) useWorkbookDefault(credit.id);
   if (!credit.value) credit.value = numberString(baseCredit + recoverable("OtherConstruction", investment.otherConstruction) + recoverable("Contingency", investment.contingency));
   if (n(credit.id) > investment.capital) error(credit.id, "进项税额须小于或等于资本性支出");
   const creditMode = fields.get("financeVatCreditMode")!;
   credit.required = creditMode.value === "carry";
   const initialVatCredit = creditMode.error ? NaN : creditMode.value === "off" ? 0 : n(credit.id);
   const basis = fields.get("financeDepreciableBase")!;
+  if (!basis.value && originalTaxBasis && n(credit.id) === Number(workbook?.financeInitialVatCredit?.value) && creditMode.value === "carry") {
+    useWorkbookDefault(basis.id);
+  }
   const statedBasis = Boolean(basis.value);
   if (!statedBasis) basis.value = numberString(investment.capital - initialVatCredit);
   if (n(basis.id) > investment.capital) error(basis.id, "资产摊销计税基础须小于或等于资本性支出");
@@ -319,7 +488,12 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
   ].map(([id, label, unit, value]) => ({ id: String(id), label: String(label), unit: String(unit), value: financeNumber(Number(value)) }));
 
   const proposalValues: Values = {};
-  if (!conflicts.length && ![...fields.values()].some(field => field.conflict || field.error) && finite(engineering)) {
+  const incompatibleProjection = conflicts.some(({ id, proposal: source }) => {
+    const field = fields.get(id)!;
+    const definition = definitions.get(id)!;
+    return !field.calculated && !near(readNumber(definition, field.value), readNumber(definition, source));
+  });
+  if (!incompatibleProjection && ![...fields.values()].some(field => field.error) && finite(engineering)) {
     if (!valueFor(rawPlan, "contingencyPct") && !valueFor(financeValues, "contingencyPct")) {
       proposalValues.contingencyPct = fields.get("contingencyPct")!.value;
     }
@@ -331,6 +505,7 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
     if (finite(investment.unleveredInvestment) && projectFlows.length && projectFlows.every(finite)) {
       proposalValues._financeInitialProject = numberString(investment.unleveredInvestment);
       proposalValues._financeProjectCashFlows = projectFlows.map(numberString).join(", ");
+      if (sharedEngineering || entrustedScope) proposalValues._financeLinkedCashFlows = "是";
     }
   }
   const statedFlows = parseCashFlowSeries(valueFor(rawPlan, "annualCashFlows"));
@@ -343,11 +518,42 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
     }
   }
   const sections = financeSchedules({
-    projection, operations, schedule, discount,
-    constructionCosts: taxableSplit,
+    projection, operations, schedule, discount, workbookLayout: Boolean(workbook),
+    constructionCosts, engineeringSplit,
     engineeringItems: componentFields.map(field => [field.label, n(field.id)]),
     constructionVat: n(credit.id),
-    annualNetSaving: first(n("annualNetSaving"), proposalAmount(proposal, "annualProjectSaving")),
+    workbookInvestmentTax: workbook ? {
+      engineering: baseCredit,
+      construction: recoverable("Construction", constructionCosts[0]!),
+      equipment: recoverable("Equipment", constructionCosts[1]!),
+      otherConstruction: recoverable("OtherConstruction", investment.otherConstruction),
+      contingency: recoverable("Contingency", investment.contingency),
+    } : undefined,
+    annualSavings: [
+      ["可兑现年节约电费", proposalAmount(proposal, electricitySaving)],
+      ["预计年节约水费", proposalAmount(proposal, waterSaving)],
+      ["可兑现年节约水费", proposalAmount(proposal, "annualRealizableWaterSavingCost")],
+      ["可兑现年节约热费", proposalAmount(proposal, heatSaving)],
+      ["改造新增年运维费用", proposalAmount(proposal, "annualIncrementalOpexUsed")],
+      ["核定年净节约费用", n("annualNetSaving")],
+    ],
   });
-  return { groups, metrics, sections, conflicts, proposalValues };
+  const shownGroups = workbook ? groups.map(group => ({ ...group,
+    fields: group.fields.filter(field => !optionalWorkbookFields.has(field.id) || valueFor(financeValues, field.id)),
+  })) : groups;
+  if (workbook) {
+    const capitalIndicators = sections.find(section => section.id === "equity")?.rows;
+    const equitySources: Record<string, string> = {
+      equityIrr: "项目公司自有资金IRR（所得税后）",
+      equityIrrBeforeTax: "项目公司自有资金IRR（所得税前）",
+      equityNpv: "净现值（所得税后）",
+    };
+    for (const metric of metrics) {
+      if (!Object.hasOwn(equitySources, metric.id)) continue;
+      const amount = capitalIndicators?.find(row => row.label === equitySources[metric.id])?.values[0];
+      metric.value = typeof amount === "number" ? amount : null;
+      metric.label += "（首年进项税抵扣）";
+    }
+  }
+  return { groups: shownGroups, metrics, sections, conflicts, proposalValues };
 }

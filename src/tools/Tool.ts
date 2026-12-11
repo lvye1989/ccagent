@@ -56,6 +56,16 @@ export interface ToolContext {
   /** Current working directory */
   cwd: string;
   controlCadcraft?: (operation: import("./cadcraftTools.js").CadcraftOperation, turnId?: string, signal?: AbortSignal) => Promise<unknown>;
+  runWaterSavingWorkbench?: (
+    request: import("./waterSavingRetrofitTool.js").WaterSavingToolRequest,
+    signal?: AbortSignal,
+  ) => Promise<import("./waterSavingRetrofitTool.js").WaterSavingToolResponse>;
+  runRainwaterWorkbench?: (
+    request: import("./rainwaterReuseTool.js").RainwaterToolRequest,
+    signal?: AbortSignal,
+  ) => Promise<import("./rainwaterReuseTool.js").RainwaterToolResponse>;
+  readEnergyProject?: (request: import("./energyProjectContextTool.js").EnergyProjectContextRequest, signal?: AbortSignal) => Promise<unknown>;
+  composeEnergyReport?: (request: import("./energyReportComposeTool.js").EnergyReportComposeRequest, signal?: AbortSignal) => Promise<unknown>;
   /** Most recent parking card result from this chat's tool history. */
   getParkingConfirmation?: () => import("../cad/parking_mode/protocol.js").ParkingOptions | undefined;
   /** Entrypoint-owned durable audit writer, inherited by child agents. */

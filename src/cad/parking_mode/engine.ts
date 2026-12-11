@@ -1,24 +1,29 @@
 import { calculateAccessibleTarget, calculateChargingTargets, vehicleClasses, type ResolvedParkingRules, type VehicleClass } from "./catalog.js";
 import { perimeterGreenBelt } from "./landscape.js";
+import { parkingDrawingFeatures } from "./drawing.js";
 import {
   EPSILON, RingIndex, add, boundsOf, cleanRing, containsRing, convexHull, corridor, cross, distance, dot,
   left, locate, midpoint, normalize, pointSegmentDistance, radians, rectangle, rotate, scale, signedArea, subtract,
   overlaps, type Point, type Ring,
 } from "./geometry.js";
+import { routeDistances, type ParkingAccessMetrics, type RouteParent } from "./routing.js";
+import { analyzeParkingTopology, type ParkingTopology } from "./topology.js";
+import { exploreParkingGenomes, PARKING_SEARCH_LIMIT, PARKING_SEARCH_SEED, type Genome, type GenomeEvaluation, type ParkingSearchSummary } from "./genetic.js";
 
 export type { Point, Ring } from "./geometry.js";
 export type Charging = "installed" | "ready" | "fast" | "direct";
-export type ParkingEntrance = { id: string; start: Point; end: Point; direction: "entry" | "exit" | "both" };
+export type ParkingEntrance = { id: string; start: Point; end: Point; direction: "entry" | "exit" | "both"; portal?: boolean; inward?: Point };
+export type ParkingEntranceRange = { id: string; start: Point; end: Point; widthMeters: number; direction: ParkingEntrance["direction"] };
 export type FixedStall = {
   id: string; polygon: Ring; vehicle?: VehicleClass; accessible?: boolean; charging?: Charging; access?: [Point, Point]; specialType?: string;
 };
 export type ParkingGoals = {
   total?: number; vehicles?: Partial<Record<VehicleClass, number>>; accessible?: number;
-  chargingInstalled?: number; chargingReady?: number; chargingFast?: number; greenArea?: number;
+  chargingInstalled?: number; chargingReady?: number; chargingFast?: number; chargingDirectBuild?: number; chargingSmallInstalled?: number; greenArea?: number;
   priority?: "capacity" | "green" | "circulation";
 };
 export type ParkingInput = {
-  boundary: Ring; entrances: ParkingEntrance[]; obstacles?: Ring[]; columns?: Ring[]; preserveGreen?: Ring[];
+  boundary: Ring; entrances: ParkingEntrance[]; entranceRanges?: ParkingEntranceRange[]; obstacles?: Ring[]; columns?: Ring[]; preserveGreen?: Ring[];
   fixedStalls?: FixedStall[]; specialStalls?: FixedStall[]; protectedCirculation?: Ring[];
   accessibleAccess?: Point; chargerAccess?: Point; chargerZone?: Ring[];
   goals?: ParkingGoals; layoutIds?: string[]; orientations?: number[]; green?: boolean; greenWidth?: number; internalCurbRadius?: number;
@@ -26,7 +31,7 @@ export type ParkingInput = {
     path: Point[]; width: number; slopePercent?: number; curve?: boolean; twoWay?: boolean;
     entryTransitionLength?: number; exitTransitionLength?: number; innerRadius?: number;
   };
-  floorSlopePercent?: number; clearHeight?: number; floor?: number;
+  floorSlopePercent?: number; clearHeight?: number; floor?: number; transit?: boolean; projectPolicies?: boolean; designVehicles?: VehicleClass[];
   chargingContext?: Omit<Parameters<typeof calculateChargingTargets>[1], "total" | "smallPassenger">;
   chargerEquipment?: { width: number; depth: number; clearOperatingDepth?: number };
 };
@@ -34,24 +39,39 @@ export type ParkingDiagnostic = { code: string; message: string; severity: "erro
 export type ParkingFeature = {
   id: string; kind: "stall" | "road" | "green" | "charging" | "accessible" | "charger" | "pedestrian" | "turnaround" | "ramp";
   polygon: Ring; holes?: Ring[]; vehicle?: VehicleClass; layoutId?: string; accessible?: boolean; charging?: Charging; retained?: boolean; specialType?: string;
-  plantingForm?: "perimeter" | "betweenRows" | "endIsland";
+  plantingForm?: "perimeter" | "betweenRows" | "endIsland"; floor?: number;
 };
 export type ParkingMetrics = {
   total: number; newStalls: number; retained: number; vehicles: Partial<Record<VehicleClass, number>>;
   accessible: number; chargingInstalled: number; chargingReady: number; chargingFast: number; chargingDirectBuild?: number;
   greenArea: number; driveLength: number; minimumAisle: number; connectedStalls: number;
+  circulation?: ParkingAccessMetrics;
+  topology?: ParkingTopology;
   shortfall: Partial<Record<VehicleClass | "total" | "accessible" | "chargingInstalled" | "chargingReady" | "chargingFast" | "chargingDirectBuild" | "greenArea", number>>;
 };
 export type ParkingCandidate = {
   id: string; layoutIds: string[]; orientation: number; features: ParkingFeature[]; metrics: ParkingMetrics; diagnostics: ParkingDiagnostic[];
+  comparisonRole?: "capacity" | "internal-curbs";
   alignedRows?: boolean;
   curbManeuverEnvelopes?: Ring[];
   interiorProtection?: { drive: Ring[]; maneuvers: Ring[] };
+  entrances?: ParkingEntrance[];
+  recipe?: ParkingRecipe;
+  network?: ParkingMovementGraph;
 };
-export type ParkingResult = { candidates: ParkingCandidate[]; diagnostics: ParkingDiagnostic[]; attempted: number };
+export type ParkingRecipe = { layoutId: string; orientation: number; phase: number; aisleExtra: number; rowOffset: number;
+  compact: boolean; alignedRows: boolean; adaptive: boolean; protectJunctionManeuvers: boolean; curbClearance?: boolean };
+export type ParkingMovementGraph = {
+  nodes: Point[]; edges: { from: number; to: number; width: number; gateId?: string; entrance?: boolean; exit?: boolean }[];
+  active: number[]; next: { id: number; reverse?: boolean }[][]; stalls: { id: string; enter: number[]; exit: number[] }[];
+};
+export type ParkingResult = { candidates: ParkingCandidate[]; diagnostics: ParkingDiagnostic[]; attempted: number; search?: ParkingSearchSummary };
 export type ParkingOptions = { maxCandidates?: number; capacityPreview?: boolean; onProgress?: (done: number, total: number) => void;
   validateCandidate?: (candidate: ParkingCandidate) => boolean;
-  interiorCoverage?: (candidate: ParkingCandidate) => number; preferCompleteFillets?: boolean };
+  interiorCoverage?: (candidate: ParkingCandidate) => number; preferCompleteFillets?: boolean;
+  interiorComparison?: (candidate: ParkingCandidate) => { unresolved: number; rounded: number } | undefined;
+  prioritizeParkingFunctions?: boolean;
+  genetic?: boolean; captureNetwork?: boolean; planCurbClearance?: boolean };
 
 type Layout = ResolvedParkingRules["layouts"][number];
 type Vehicle = ResolvedParkingRules["vehicles"][VehicleClass];
@@ -62,7 +82,8 @@ type Site = {
   existingRamp?: { path: Point[]; width: number; twoWay: boolean };
   staticIndex: RingIndex; blocked: Ring[]; entrances: Gate[];
 };
-type Frame = { input: ParkingInput; site: Site; mapOut: (p: Point) => Point; angle: number; beltSource: PerimeterBelt; curbSetbacks?: Ring[]; curbManeuverSetbacks?: Ring[] };
+type Frame = { input: ParkingInput; site: Site; mapOut: (p: Point) => Point; mapIn: (p: Point) => Point; angle: number; beltSource: PerimeterBelt; curbSetbacks?: Ring[];
+  curbManeuverSetbacks?: Ring[]; plannedCurbs?: boolean };
 type Profile = { length: number; width: number; depth: number; pitch: number; lane: number; vehicle: Vehicle };
 type Line = { axis: 0 | 1; coordinate: number; width: number; direction: -1 | 0 | 1; row: number | undefined };
 type Run = Line & { lo: number; hi: number; points: number[] };
@@ -70,7 +91,11 @@ type Edge = { from: number; to: number; line?: Run; polygon: Ring; width: number
 type TurnArc = { start: Point; heading: number; delta: number; direction: 1 | -1 };
 type Movement = { id: number; envelope?: Ring; reverse?: boolean; arcs?: TurnArc[] };
 type Network = { nodes: Point[]; edges: Edge[]; active: Set<number>; turns: Movement[]; next: Movement[][]; previous: Movement[][] };
-type Slot = { feature: ParkingFeature; parked: Ring; front: Point; longitudinal: Point; sides: 1 | -1; maneuver: Ring[]; aisle: Run; oppositeAisle?: Run };
+type PlanningJob = { frame: Frame; layout: Layout; phase: number; extra: number; compact: boolean; alignedRows: boolean;
+  adaptive?: boolean; rowOffset?: number; protectJunctionManeuvers?: boolean; curbClearance?: boolean };
+type SlotAccess = { position: number; direction: 1 | -1 };
+type Slot = { feature: ParkingFeature; parked: Ring; front: Point; longitudinal: Point; sides: 1 | -1; maneuver: Ring[]; aisle: Run;
+  access: SlotAccess; departure?: SlotAccess; oppositeAisle?: Run };
 
 const DIAGNOSTIC = (code: string, message: string, severity: ParkingDiagnostic["severity"] = "error", featureIds?: string[]): ParkingDiagnostic => ({
   code, message, severity, ...(featureIds && { featureIds }),
@@ -86,10 +111,20 @@ function vehicleOrder(input: ParkingInput): VehicleClass[] {
   return [...new Set([...(requested.length ? requested : ["small" as const]), ...existing])];
 }
 
+function trafficClasses(input: ParkingInput, bays: VehicleClass[]) {
+  return [...new Set([...bays, ...(input.designVehicles ?? [])])];
+}
+
 function makeGate(entry: ParkingEntrance, boundary: Ring, width: number): Gate | undefined {
   const span = distance(entry.start, entry.end);
-  if (!Number.isFinite(span) || span + EPSILON < width) return;
+  if (!Number.isFinite(span) || span <= EPSILON || span + EPSILON < width) return;
   const raw = normalize(subtract(entry.end, entry.start));
+  if (entry.portal && entry.inward) {
+    if (!entry.inward.every(Number.isFinite) || Math.hypot(...entry.inward) <= EPSILON) return;
+    const inward = normalize(entry.inward);
+    if (Math.abs(dot(inward, raw)) > 0.001 || locate(entry.start, boundary) < 0 || locate(entry.end, boundary) < 0) return;
+    return { ...entry, from: midpoint(entry.start, entry.end), inward, width: span };
+  }
   for (let index = 0; index < boundary.length; index++) {
     const start = boundary[index]!, end = boundary[(index + 1) % boundary.length]!;
     if (pointSegmentDistance(entry.start, start, end) > 0.025 || pointSegmentDistance(entry.end, start, end) > 0.025) continue;
@@ -100,7 +135,88 @@ function makeGate(entry: ParkingEntrance, boundary: Ring, width: number): Gate |
   }
 }
 
+function overlapsGate(first: ParkingEntrance, second: ParkingEntrance) {
+  const axis = normalize(subtract(first.end, first.start));
+  const relative = [subtract(second.start, first.start), subtract(second.end, first.start)];
+  if (relative.some(point => Math.abs(cross(axis, point)) > 0.025)) return false;
+  const projections = relative.map(point => dot(axis, point));
+  return Math.min(distance(first.start, first.end), Math.max(...projections)) - Math.max(0, Math.min(...projections)) > EPSILON;
+}
+
+function entranceRangeChoices(input: ParkingInput, rules: ResolvedParkingRules, palette: VehicleClass[], diagnostics: ParkingDiagnostic[]) {
+  const ranges = input.entranceRanges ?? [];
+  if (!ranges.length) return [];
+  if (rules.scene !== "outdoor") {
+    diagnostics.push(DIAGNOSTIC("entrance_range_scene", "允许开口边段适用于室外场地。"));
+    return [];
+  }
+  const boundary = input.boundary.length <= 5000 && cleanRing(input.boundary);
+  if (!boundary) {
+    diagnostics.push(DIAGNOSTIC("invalid_boundary", "请提供无自交的停车场边界。"));
+    return [];
+  }
+  const gateRules = trafficClasses(input, palette).some(klass => !["micro", "small"].includes(klass)) ? rules.heavySiteGate : rules.gates;
+  return ranges.map(range => {
+    const minimum = range.direction === "both" ? gateRules.twoWay : gateRules.oneWay;
+    const surveyed = range.start.every(Number.isFinite) && range.end.every(Number.isFinite)
+      && Number.isFinite(range.widthMeters) && range.widthMeters >= minimum - EPSILON;
+    for (const [index, start] of surveyed ? boundary.entries() : []) {
+      const end = boundary[(index + 1) % boundary.length]!;
+      if (pointSegmentDistance(range.start, start, end) > 0.025 || pointSegmentDistance(range.end, start, end) > 0.025) continue;
+      const axis = normalize(subtract(end, start)), length = distance(start, end);
+      const limits = [range.start, range.end].map(point => Math.max(0, Math.min(length, dot(subtract(point, start), axis))));
+      const lower = Math.min(...limits), upper = Math.max(...limits);
+      if (upper - lower + EPSILON < range.widthMeters) break;
+      const slack = Math.max(0, upper - lower - range.widthMeters);
+      const offsets = [slack / 2, slack / 4, slack * 3 / 4, 0, slack, slack / 8, slack * 3 / 8, slack * 5 / 8, slack * 7 / 8];
+      // Include placements immediately beside fixed openings, even when spaced
+      // samples straddle the narrow feasible interval.
+      for (const gate of input.entrances) {
+        const relative = [gate.start, gate.end].map(point => subtract(point, start));
+        if (relative.some(point => Math.abs(cross(axis, point)) > 0.025)) continue;
+        const projections = relative.map(point => dot(axis, point));
+        offsets.push(Math.min(...projections) - lower - range.widthMeters, Math.max(...projections) - lower);
+      }
+      const seen = new Set<number>();
+      return offsets.flatMap(offset => {
+        if (offset < -EPSILON || offset > slack + EPSILON) return [];
+        const inset = lower + Math.max(0, Math.min(slack, offset));
+        const key = Math.round(inset / EPSILON);
+        if (seen.has(key)) return [];
+        seen.add(key);
+        return [{ id: range.id, direction: range.direction, start: add(start, scale(axis, inset)),
+          end: add(start, scale(axis, inset + range.widthMeters)) } satisfies ParkingEntrance];
+      });
+    }
+    diagnostics.push(DIAGNOSTIC("invalid_entrance_range", `开口边段 ${range.id} 须位于同一条边界边上，且可容纳至少 ${minimum} m 的所选开口。`,
+      "error", [range.id]));
+    return [];
+  });
+}
+
+function baselineRangePositions(fixed: ParkingEntrance[], choices: ParkingEntrance[][]) {
+  if (!choices.length) return [];
+  const order = choices.map((_, index) => index).sort((left, right) => choices[left]!.length - choices[right]!.length);
+  const picks: number[] = [], gates = fixed.slice();
+  let visited = 0;
+  function fit(depth: number): boolean {
+    if (depth === order.length) return true;
+    const range = order[depth]!;
+    for (const [index, gate] of choices[range]!.entries()) {
+      if (++visited > 20_000) return false;
+      if (gates.some(previous => overlapsGate(previous, gate))) continue;
+      picks[range] = index;
+      gates.push(gate);
+      if (fit(depth + 1)) return true;
+      gates.pop();
+    }
+    return false;
+  }
+  return fit(0) ? picks : undefined;
+}
+
 function prepareInput(input: ParkingInput, rules: ResolvedParkingRules, angle: number, classes: VehicleClass[], diagnostics: ParkingDiagnostic[], preparedBelt?: PerimeterBelt): Frame | undefined {
+  classes = trafficClasses(input, classes);
   const origin = input.boundary?.[0];
   if (!origin?.every(Number.isFinite)) {
     diagnostics.push(DIAGNOSTIC("boundary_required", "请指定一个闭合、无自交的停车场边界。"));
@@ -154,11 +270,16 @@ function prepareInput(input: ParkingInput, rules: ResolvedParkingRules, angle: n
   }
   const gates = classes.some(klass => !["micro", "small"].includes(klass)) ? rules.heavySiteGate : rules.gates;
   const entrances = (input.entrances ?? []).flatMap(entry => {
-    const required = entry.direction === "both" ? gates.twoWay : gates.oneWay;
-    const gate = makeGate({ ...entry, start: map(entry.start), end: map(entry.end) }, boundary, required);
-    if (!gate) diagnostics.push(DIAGNOSTIC("invalid_entrance", `出入口 ${entry.id} 须落在同一条边界边上，净宽至少 ${required} m。`, "error", [entry.id]));
+    const required = entry.portal ? 0 : entry.direction === "both" ? gates.twoWay : gates.oneWay;
+    const gate = makeGate({ ...entry, start: map(entry.start), end: map(entry.end), inward: entry.inward && rotate(entry.inward, -rotation) }, boundary, required);
+    if (!gate) diagnostics.push(DIAGNOSTIC("invalid_entrance", entry.portal ? `坡道口 ${entry.id} 的位置或通行方向无效。`
+      : `出入口 ${entry.id} 须落在同一条边界边上，净宽至少 ${required} m。`, "error", [entry.id]));
     return gate ? [gate] : [];
   });
+  for (const [index, gate] of entrances.entries()) for (const previous of entrances.slice(0, index)) {
+    if (gate.id === previous.id || overlapsGate(previous, gate)) diagnostics.push(DIAGNOSTIC("overlapping_entrances",
+      `开口 ${previous.id} 与 ${gate.id} 重叠，或使用了相同编号。`, "error", [previous.id, gate.id]));
+  }
   if (!entrances.some(e => e.direction !== "exit") || !entrances.some(e => e.direction !== "entry")) {
     diagnostics.push(DIAGNOSTIC("entrance_required", "请确认至少一处可进入和一处可驶出的边界开口，可使用一个双向开口。"));
   }
@@ -210,7 +331,7 @@ function prepareInput(input: ParkingInput, rules: ResolvedParkingRules, angle: n
       }
     }
   }
-  if (rules.scene === "underground" && !input.ramp) diagnostics.push(DIAGNOSTIC("ramp_review", "未提供本层坡道资料，本次仅核对本层平面。", "warning"));
+  if (rules.scene === "underground" && !input.ramp && !entrances.some(gate => gate.portal)) diagnostics.push(DIAGNOSTIC("ramp_review", "未提供本层坡道资料，本次仅核对本层平面。", "warning"));
   if (rules.scene !== "outdoor" && input.clearHeight == null) diagnostics.push(DIAGNOSTIC("height_review", "未提供净高，需核对本层和坡道的实际净高。", "warning"));
   if (input.clearHeight != null && classes.some(klass => input.clearHeight! + EPSILON < rules.vehicles[klass].clearHeight)) {
     diagnostics.push(DIAGNOSTIC("height", "给定净高低于拟服务车辆对应的最小净高。"));
@@ -244,7 +365,7 @@ function prepareInput(input: ParkingInput, rules: ResolvedParkingRules, angle: n
       accessibleAccess: input.accessibleAccess && map(input.accessibleAccess),
       chargerAccess: input.chargerAccess && map(input.chargerAccess), chargerZone: check(input.chargerZone, "充电区") },
     site: { boundary, columns, walls: obstacles, green, perimeterGreen, fixed, blocked, staticIndex: new RingIndex(blocked), entrances, ramps, protectedCirculation, existingRamp },
-    angle, mapOut, beltSource,
+    angle, mapIn: map, mapOut, beltSource,
   };
 }
 
@@ -416,7 +537,7 @@ function network(frame: Frame, layout: Layout, depth: number, aisle: number, col
     const style = mixed && mixedZone(frame, y) ? mixed : layout;
     addLine(0, y, aisle, style.oneWay ? (row % 2 ? -1 : 1) : 0, row);
   }
-  if (!lines.length) return;
+  if (!lines.length && !frame.input.transit) return;
   const inside = Math.max(collector / 2 + 0.1, vehicle.halfWidth + vehicle.radius / 2) + setback;
   const singleSpine = compact && adaptive;
   if (!compact) {
@@ -445,7 +566,7 @@ function network(frame: Frame, layout: Layout, depth: number, aisle: number, col
   }
   const runs = lines.flatMap(line => lineRuns(line, roadSite));
   const horizontal = runs.filter(run => run.axis === 0), vertical = runs.filter(run => run.axis === 1);
-  if (!horizontal.some(run => run.row != null)) return;
+  if (!horizontal.some(run => run.row != null) && !frame.input.transit) return;
   const nodes: Point[] = [], edges: Edge[] = [];
   const nodeIds = new Map<string, number>();
   const nodeId = (point: Point) => {
@@ -576,13 +697,14 @@ function aisleManeuvers(curb: number, side: 1 | -1, sign: 1 | -1, slotProfile: P
     const { corners, paths } = poseAlongAisle(shape, run, slotProfile, layout.entry === "through" ? "forward" : layout.entry, direction, layout.angle === 0);
     const neighbors = [-slotProfile.pitch, slotProfile.pitch].map(offset => corners.map(([x, y]): Point => [x + offset, y]));
     const ranked = paths.map(path => ({ ...path, conflicts: neighbors.filter(other => path.swept.some(piece => overlaps(piece, other))).length }));
-    return { corners, paths: ranked.sort((a, b) => a.conflicts - b.conflicts) };
+    return { direction, corners, paths: ranked.sort((a, b) => a.conflicts - b.conflicts) };
   });
   const rearward = designVehicle(slotProfile.vehicle).rearward;
-  return (x: number) => templates.map(({ corners, paths }) => ({
+  return (x: number) => templates.map(({ direction, corners, paths }) => ({
+    direction,
     corners: corners.map(([px, py]): Point => [px + x, py]),
     paths: paths.filter(path => path.startX + x >= run.lo + rearward && path.startX + x <= run.hi - rearward)
-      .map(path => path.swept.map(piece => piece.map(([px, py]): Point => [px + x, py]))),
+      .map(path => ({ position: path.startX + x, swept: path.swept.map(piece => piece.map(([px, py]): Point => [px + x, py])) })),
   }));
 }
 
@@ -613,7 +735,7 @@ function activeRuns(net: Network, collectors = false) {
 
 // Keep the vehicle routes that actually serve the chosen bays. Other feasible
 // connections were tested during placement, but aren't needed in the final plan.
-function occupiedNetwork(net: Network, slots: Slot[], fixed: FixedStall[]): Network {
+function occupiedNetwork(net: Network, slots: Slot[], fixed: FixedStall[], preferShortRoutes: boolean): Network {
   const { edges, nodes, active, next, previous } = net;
   const aisleEdges = new Map<string, number[]>();
   const required = new Set<number>();
@@ -655,17 +777,23 @@ function occupiedNetwork(net: Network, slots: Slot[], fixed: FixedStall[]): Netw
     access.forEach(id => required.add(id));
   }
 
-  // Traverse the directed movement graph in both directions. At equal depth,
-  // continuing straight is preferred to a turn and reversing is the last option.
+  const lengths = preferShortRoutes ? edges.map(edge => distance(nodes[edge.from]!, nodes[edge.to]!)) : undefined;
   const buildWitness = (seeds: number[], adjacent: Movement[][]) => {
-    const parent = new Map<number, Movement | null>(seeds.map(id => [id, null]));
+    const parent = new Array<RouteParent<Movement> | undefined>(edges.length);
+    if (lengths) {
+      routeDistances(seeds, adjacent, active, lengths, parent);
+      return parent;
+    }
+    // The compact witness follows fewer segments. For equal choices, prefer a straight continuation.
+    const visited = new Set(seeds);
     const queue = seeds.slice();
     const priority = (move: Movement) => move.reverse ? 2 : move.envelope ? 1 : 0;
     for (let i = 0; i < queue.length; i++) {
       const current = queue[i]!;
       for (const step of adjacent[current]!.slice().sort((a, b) => priority(a) - priority(b))) {
-        if (!active.has(step.id) || parent.has(step.id)) continue;
-        parent.set(step.id, { ...step, id: current });
+        if (!active.has(step.id) || visited.has(step.id)) continue;
+        visited.add(step.id);
+        parent[step.id] = { id: current, move: step };
         queue.push(step.id);
       }
     }
@@ -673,21 +801,102 @@ function occupiedNetwork(net: Network, slots: Slot[], fixed: FixedStall[]): Netw
   };
   const connected = new Set<number>();
   const turns: Movement[] = [];
-  for (const witness of [buildWitness(entrances, next), buildWitness(exits, previous)]) {
+  const serviceNext = edges.map(() => [] as Movement[]), servicePrevious = edges.map(() => [] as Movement[]);
+  for (const [forward, seeds, adjacent] of [[true, entrances, next], [false, exits, previous]] as const) {
+    const witness = buildWitness(seeds, adjacent), roots = new Set(seeds);
     const checked = new Set<number>();
     for (const target of required) {
-      if (!witness.has(target)) return net;
+      if (!roots.has(target) && !witness[target]) return net;
       for (let edge = target; !checked.has(edge);) {
         connected.add(edge);
         checked.add(edge);
-        const step = witness.get(edge);
+        const step = witness[edge];
         if (!step) break;
-        if (step.envelope) turns.push(step);
+        if (step.move.envelope) turns.push(step.move);
+        const [from, to] = forward ? [step.id, edge] : [edge, step.id];
+        serviceNext[from]!.push({ id: to, reverse: step.move.reverse });
+        servicePrevious[to]!.push({ id: from, reverse: step.move.reverse });
         edge = step.id;
       }
     }
   }
-  return { ...net, active: connected, turns };
+  return { ...net, active: connected, turns, next: serviceNext, previous: servicePrevious };
+}
+
+function measureParkingAccess(net: Network, slots: Slot[]): ParkingAccessMetrics | undefined {
+  if (!slots.length) return;
+  const { edges, nodes, active, next, previous } = net;
+  const lengths = edges.map(edge => distance(nodes[edge.from]!, nodes[edge.to]!));
+  const entrances: number[] = [], exits: number[] = [];
+  const byAisle = new Map<string, { id: number; lo: number; hi: number }[]>();
+  for (const id of active) {
+    const edge = edges[id]!;
+    if (edge.entrance) entrances.push(id);
+    if (edge.exit) exits.push(id);
+    if (!edge.line) continue;
+    const key = lineKey(edge.line);
+    let segments = byAisle.get(key);
+    if (!segments) byAisle.set(key, segments = []);
+    const from = nodes[edge.from]![edge.line.axis], to = nodes[edge.to]![edge.line.axis];
+    segments.push({ id, lo: Math.min(from, to), hi: Math.max(from, to) });
+  }
+  const inbound = routeDistances(entrances, next, active, lengths);
+  const outbound = routeDistances(exits, previous, active, lengths);
+  let measuredStalls = 0, totalMeters = 0, maxAccessMeters = 0;
+  for (const { aisle, front, oppositeAisle } of slots) {
+    if (oppositeAisle) continue; // Through bays use a separate departure aisle.
+    const station = front[aisle.axis];
+    let best = Infinity;
+    for (const { id, lo, hi } of byAisle.get(lineKey(aisle)) ?? []) {
+      if (station < Math.max(aisle.lo, lo) - EPSILON || station > Math.min(aisle.hi, hi) + EPSILON) continue;
+      // Use the same directed segment on both sides of the visit. It is counted once.
+      best = Math.min(best, inbound[id]! + outbound[id]! - lengths[id]!);
+    }
+    if (!Number.isFinite(best)) continue;
+    measuredStalls++;
+    totalMeters += best;
+    maxAccessMeters = Math.max(maxAccessMeters, best);
+  }
+  if (measuredStalls) return { measuredStalls, averageAccessMeters: totalMeters / measuredStalls, maxAccessMeters };
+}
+
+function captureMovementGraph(net: Network, frame: Frame, slots: Slot[]): ParkingMovementGraph {
+  const { nodes, edges, next } = net;
+  const active = [...net.active].sort((left, right) => left - right);
+  const aisleEdges = new Map<string, number[]>();
+  for (const id of active) {
+    const line = edges[id]!.line;
+    if (!line) continue;
+    const key = lineKey(line);
+    if (!aisleEdges.has(key)) aisleEdges.set(key, []);
+    aisleEdges.get(key)!.push(id);
+  }
+  function states(aisle: Run, { position, direction }: SlotAccess) {
+    return (aisleEdges.get(lineKey(aisle)) ?? []).filter(id => {
+      const edge = edges[id]!;
+      const from = nodes[edge.from]![aisle.axis], to = nodes[edge.to]![aisle.axis];
+      return Math.sign(to - from) === direction
+        && position >= Math.max(aisle.lo, Math.min(from, to)) - EPSILON
+        && position <= Math.min(aisle.hi, Math.max(from, to)) + EPSILON;
+    });
+  }
+  const stalls = slots.map(slot => {
+    const enter = states(slot.aisle, slot.access);
+    const exit = slot.oppositeAisle && slot.departure ? states(slot.oppositeAisle, slot.departure) : enter;
+    return { id: slot.feature.id, enter, exit };
+  });
+  for (const stall of frame.site.fixed) {
+    const aprons = stall.access ? [] : fixedDoorAprons(stall.polygon);
+    const states = active.filter(id => {
+      const polygon = edges[id]!.polygon;
+      return stall.access ? stall.access.some(point => locate(point, polygon) >= 0) : aprons.some(apron => overlaps(apron, polygon));
+    });
+    stalls.push({ id: stall.id, enter: states, exit: states });
+  }
+  return { nodes: nodes.map(frame.mapOut), active, stalls,
+    edges: edges.map(({ from, to, width, gate, entrance, exit }) => ({ from, to, width, gateId: gate?.id, entrance, exit })),
+    next: next.map((movements, id) => net.active.has(id) ? movements.filter(move => net.active.has(move.id))
+      .map(({ id, reverse }) => ({ id, reverse })) : []) };
 }
 
 function roadFeatures(net: Network) {
@@ -797,6 +1006,59 @@ function internalCurbSetbacks(net: Network, radius: number, protectJunctionManeu
   return { placement: pockets, maneuvers };
 }
 
+function driveClearance(net: Network, vehicle: DesignVehicle) {
+  const lanes = new Set([...net.active].map(id => net.edges[id]!.polygon));
+  const arcs = new Set(net.turns.flatMap(turn => turn.arcs ?? []));
+  return [...lanes, ...[...arcs].flatMap(({ start, heading, delta, direction }) => parkingArc(start, heading, delta, direction, vehicle))];
+}
+
+function retainedManeuvers(site: Site, rules: ResolvedParkingRules) {
+  return site.fixed.flatMap(stall => stall.access && distance(...stall.access) > EPSILON
+    ? [corridor(...stall.access, rules.vehicles[stall.vehicle ?? "small"].width + 0.25)] : fixedDoorAprons(stall.polygon));
+}
+
+function greeneryFeatures(site: Site): ParkingFeature[] {
+  return [
+    ...site.green.map((polygon, i) => ({ id: `green-existing-${i + 1}`, kind: "green" as const, polygon, retained: true })),
+    ...site.perimeterGreen.map((surface, i) => ({ id: `green-perimeter-${i + 1}`, kind: "green" as const, ...surface, plantingForm: "perimeter" as const })),
+  ];
+}
+
+function drawingFeatures(frame: Frame, features: ParkingFeature[]) {
+  return features.map(feature => ({ ...feature, polygon: feature.polygon.map(frame.mapOut),
+    ...(feature.holes && { holes: feature.holes.map(ring => ring.map(frame.mapOut)) }) }));
+}
+
+/** Fit the union of actual vehicle and lane envelopes before selecting any new bay. */
+function planInteriorClearance(frame: Frame, rules: ResolvedParkingRules, roads: ParkingFeature[], drive: Ring[], retained: Ring[]) {
+  const { site } = frame;
+  const placement: Ring[] = [], maneuvers: Ring[] = [];
+  const existing = [
+    ...site.fixed.map(({ id, polygon }) => ({ id, polygon, kind: "stall" as const, retained: true })),
+    ...site.ramps.map((polygon, i) => ({ id: `ramp-${i + 1}`, polygon, kind: "ramp" as const, retained: true })),
+  ];
+  const plot = drawingFeatures(frame, [...roads, ...greeneryFeatures(site), ...existing]);
+  const toDrawing = (ring: Ring) => ring.map(frame.mapOut);
+  parkingDrawingFeatures(plot, {
+    input: frame.input, diagnostics: [],
+    interiorProtection: { drive: drive.map(toDrawing), maneuvers: retained.map(toDrawing) }, internalCurbRadius: frame.input.internalCurbRadius,
+    internalTrialRadii: rules.aisle.internalCurbFillets.trialRadii,
+    onInteriorEdit(patches, curb) {
+      // The changed surface belongs to the road. Vehicle bodies also need to
+      // clear the final face, including between the sampled points on a curve.
+      placement.push(...patches.map(patch => patch.map(frame.mapIn)));
+      const localCurb = curb.map(frame.mapIn);
+      for (const [i, from] of localCurb.slice(0, -1).entries()) {
+        const to = localCurb[i + 1]!;
+        if (distance(from, to) <= EPSILON) continue;
+        const edge = corridor(from, to, 0.02);
+        maneuvers.push(edge);
+      }
+    },
+  });
+  return { placement, maneuvers };
+}
+
 function placeSlots(frame: Frame, rules: ResolvedParkingRules, layout: Layout, palette: VehicleClass[], active: ReturnType<typeof activeRuns>, roads: ParkingFeature[], phase: number, alignedRows: boolean, existing: Slot[] = []) {
   const immutable = [...frame.site.blocked, ...frame.site.ramps, ...(rules.scene === "outdoor" ? entranceShoulders(frame.site.entrances) : [])];
   const clearObstacles = new RingIndex([...immutable, ...(frame.curbManeuverSetbacks ?? [])]);
@@ -858,12 +1120,12 @@ function placeSlots(frame: Frame, rules: ResolvedParkingRules, layout: Layout, p
                 continue;
               }
             }
-            for (const { paths, corners } of movesAt(x)) {
+            for (const { paths, corners, direction } of movesAt(x)) {
               if (swept.overlaps(corners) || !containsRing(stall.polygon, corners)) continue;
               const clearMovement = (pieces: Ring[]) => pieces.every(piece => containsRing(frame.site.boundary, piece) && !clearObstacles.overlaps(piece) && !vehicles.overlaps(piece));
-              const approach = paths.find(clearMovement);
+              const approach = paths.find(path => clearMovement(path.swept));
               if (!approach) continue;
-              let maneuver = approach, oppositeAisle: Run | undefined;
+              let maneuver = approach.swept, oppositeAisle: Run | undefined, departure: SlotAccess | undefined;
               if (layout.entry === "through") {
                 const opposite = active.find(candidate => candidate.run.coordinate > run.coordinate
                   && Math.abs(candidate.run.coordinate - candidate.run.width / 2 - curb - slotProfile.depth) < 0.08
@@ -871,14 +1133,16 @@ function placeSlots(frame: Frame, rules: ResolvedParkingRules, layout: Layout, p
                 if (!opposite) continue;
                 const rearward = designVehicle(slotProfile.vehicle).rearward;
                 const depart = opposite.directions.flatMap(direction => poseAlongAisle({ ...stall, axis: scale(stall.axis, -1) }, opposite.run,
-                  slotProfile, "reverse", direction, false).paths).filter(path => path.startX >= opposite.run.lo + rearward && path.startX <= opposite.run.hi - rearward)
-                  .map(path => path.swept).find(clearMovement);
+                  slotProfile, "reverse", direction, false).paths.map(path => ({ ...path, direction })))
+                  .find(path => path.startX >= opposite.run.lo + rearward && path.startX <= opposite.run.hi - rearward && clearMovement(path.swept));
                 if (!depart) continue;
-                maneuver = [...approach, ...depart];
+                maneuver = [...approach.swept, ...depart.swept];
                 oppositeAisle = opposite.run;
+                departure = { position: depart.startX, direction: depart.direction };
               }
               filled.push({ feature: { id: `stall-${filled.length + 1}`, kind: "stall", polygon: stall.polygon, vehicle: klass, layoutId: layout.id },
-                parked: corners, front: stall.front, longitudinal: stall.axis, sides: side, maneuver, aisle: run, oppositeAisle });
+                parked: corners, front: stall.front, longitudinal: stall.axis, sides: side, maneuver, aisle: run, oppositeAisle,
+                access: { position: approach.position, direction }, departure });
               noStalls.add(stall.polygon);
               vehicles.add(corners);
               maneuver.forEach(piece => swept.add(piece));
@@ -907,6 +1171,7 @@ function fillCollectorEdges(frame: Frame, rules: ResolvedParkingRules, styles: L
   if (!localFrame) return slots;
   localFrame.curbSetbacks = frame.curbSetbacks?.map(ring => ring.map(toLocal));
   localFrame.curbManeuverSetbacks = frame.curbManeuverSetbacks?.map(ring => ring.map(toLocal));
+  localFrame.plannedCurbs = frame.plannedCurbs;
   const project = (slot: Slot, transform: (p: Point) => Point) => ({
     ...slot, feature: { ...slot.feature, polygon: slot.feature.polygon.map(transform) },
     parked: slot.parked.map(transform), front: transform(slot.front), longitudinal: transform(slot.longitudinal),
@@ -917,8 +1182,9 @@ function fillCollectorEdges(frame: Frame, rules: ResolvedParkingRules, styles: L
   const localRoads = roads.map(road => ({ ...road, polygon: road.polygon.map(toLocal) }));
   let placed = existing;
   for (const style of styles) placed = placeSlots(localFrame, rules, style, palette, runs, localRoads, 0, false, placed);
+  const restoreCollector = (aisle: Run): Run => ({ ...aisle, axis: 1, coordinate: -aisle.coordinate });
   return slots.concat(placed.slice(existing.length).map(slot => ({
-    ...project(slot, toSite), aisle: { ...slot.aisle, axis: 1 as const, coordinate: -slot.aisle.coordinate },
+    ...project(slot, toSite), aisle: restoreCollector(slot.aisle), oppositeAisle: slot.oppositeAisle && restoreCollector(slot.oppositeAisle),
   })));
 }
 
@@ -1018,10 +1284,10 @@ function allocateSpecial(frame: Frame, rules: ResolvedParkingRules, slots: Slot[
   const hard = new RingIndex([...site.blocked, ...site.ramps, ...(frame.curbSetbacks ?? [])]);
   const roadIndex = new RingIndex(roads.map(feature => feature.polygon));
   const stalls = new Set(slots);
-  const accessibleGoal = Math.max(goals.accessible ?? 0, calculateAccessibleTarget(rules, intendedTotal));
+  const accessibleGoal = Math.max(goals.accessible ?? 0, input.projectPolicies ? 0 : calculateAccessibleTarget(rules, intendedTotal));
   let accessible = fixed.filter(feature => feature.accessible).length;
   const primaryGate = site.entrances.find(e => e.direction !== "exit");
-  const pedestrianAnchors = input.accessibleAccess ? [input.accessibleAccess] : site.entrances.flatMap(gate => {
+  const pedestrianAnchors = input.accessibleAccess ? [input.accessibleAccess] : site.entrances.filter(gate => !gate.portal).flatMap(gate => {
     const offset = Math.max(input.ramp?.width ?? 0, gate.width) / 2 + 0.75;
     const side = left(gate.inward);
     return [-offset, offset, 0].map(x => add(add(gate.from, scale(side, x)), scale(gate.inward, 1.2)));
@@ -1090,19 +1356,21 @@ function allocateSpecial(frame: Frame, rules: ResolvedParkingRules, slots: Slot[
       }));
       assignAccessible(new RingIndex([...immutable, ...returns, ...(frame.curbSetbacks ?? [])]));
     }
-    if (accessible < accessibleGoal) assignAccessible(new RingIndex(immutable));
+    if (accessible < accessibleGoal) assignAccessible(new RingIndex(frame.plannedCurbs ? [...immutable, ...(frame.curbSetbacks ?? [])] : immutable));
   }
-  const counts = calculateChargingTargets(rules, { total: intendedTotal,
+  const counts = input.projectPolicies ? undefined : calculateChargingTargets(rules, { total: intendedTotal,
     smallPassenger: Math.min(intendedTotal, [...stalls, ...fixed].filter(entry => ("feature" in entry ? entry.feature.vehicle : entry.vehicle) === "small").length),
     ...(rules.use === "residential" && rules.project === "new" && { fixedResidential: intendedTotal }), ...input.chargingContext });
-  const fromPolicy = counts.targets;
+  const fromPolicy = counts?.targets ?? {};
   const fastGoal = Math.max(goals.chargingFast ?? 0, fromPolicy.fast ?? 0);
-  const installedGoal = Math.max(goals.chargingInstalled ?? 0, fromPolicy.installed ?? 0, fromPolicy.functional ?? 0, fastGoal);
-  const directGoal = Math.max(fromPolicy.directBuild ?? 0, 0);
+  const smallGoal = Math.max(goals.chargingSmallInstalled ?? 0, ...(counts?.details ?? []).flatMap(rule =>
+    rule.denominator === "smallPassenger" && rule.metric === "installed" && !rule.advisory ? [rule.count] : []));
+  const installedGoal = Math.max(goals.chargingInstalled ?? 0, fromPolicy.installed ?? 0, fromPolicy.functional ?? 0, fastGoal, smallGoal);
+  const directGoal = Math.max(fromPolicy.directBuild ?? 0, goals.chargingDirectBuild ?? 0);
   const readyGoal = Math.max(goals.chargingReady ?? 0, fromPolicy.coverage ?? 0, installedGoal, directGoal);
-  if (counts.missing.length) diagnostics.push(DIAGNOSTIC("charging_inputs", `以下充电规则仍需项目数据：${counts.missing.join("、")}。`, "warning"));
-  if (counts.minimumPowerKw != null || (fromPolicy.electricalCapacity ?? 0) > 0 || (fromPolicy.meterBox ?? 0) > 0) {
-    diagnostics.push(DIAGNOSTIC("charging_power_review", [counts.minimumPowerKw != null ? `设备总功率下限 ${counts.minimumPowerKw} kW` : "",
+  if (counts?.missing.length) diagnostics.push(DIAGNOSTIC("charging_inputs", `以下充电规则仍需项目数据：${counts.missing.join("、")}。`, "warning"));
+  if (counts?.minimumPowerKw != null || (fromPolicy.electricalCapacity ?? 0) > 0 || (fromPolicy.meterBox ?? 0) > 0) {
+    diagnostics.push(DIAGNOSTIC("charging_power_review", [counts?.minimumPowerKw != null ? `设备总功率下限 ${counts.minimumPowerKw} kW` : "",
       fromPolicy.electricalCapacity ? `配电容量按 ${fromPolicy.electricalCapacity} 个泊位计` : "",
       fromPolicy.meterBox ? `电表箱 ${fromPolicy.meterBox} 个` : ""].filter(Boolean).join("，") + "，需结合供配电资料核对。", "warning"));
   }
@@ -1110,6 +1378,8 @@ function allocateSpecial(frame: Frame, rules: ResolvedParkingRules, slots: Slot[
   let installed = fixed.filter(feature => feature.charging === "installed" || feature.charging === "fast").length;
   let ready = fixed.filter(feature => feature.charging).length;
   let direct = fixed.filter(feature => feature.charging === "direct" || feature.charging === "installed" || feature.charging === "fast").length;
+  const smallInstalled = (features: ParkingFeature[]) => features.filter(feature => feature.vehicle === "small"
+    && (feature.charging === "installed" || feature.charging === "fast")).length;
   if (!rules.charging.permittedOnFloor) {
     if (installed > 0 || installedGoal > 0 || directGoal > 0) diagnostics.push(DIAGNOSTIC("charging_floor", "该地下楼层需要把直接建设或实装充电泊位移至适用的其他楼层。"));
   } else {
@@ -1124,10 +1394,7 @@ function allocateSpecial(frame: Frame, rules: ResolvedParkingRules, slots: Slot[
     if ((readyGoal || installedGoal) && rules.scene !== "outdoor") {
       diagnostics.push(DIAGNOSTIC("charging_fire_review", "室内充电车位需由项目资料核对楼层、防火单元及消防设施。", "warning"));
     }
-    for (const slot of eligible) {
-      const quota: Charging | undefined = fast < fastGoal ? "fast" : installed < installedGoal ? "installed"
-        : direct < directGoal ? "direct" : ready < readyGoal ? "ready" : undefined;
-      if (!quota) break;
+    function assign(slot: Slot, quota: Charging) {
       if (quota === "fast" || quota === "installed") {
         const equipment = input.chargerEquipment ?? { width: quota === "fast" ? 0.85 : 0.45, depth: quota === "fast" ? 0.55 : 0.25 };
         const depth = equipment.depth + Math.max(rules.charging.operatingDepth, equipment.clearOperatingDepth ?? 0);
@@ -1138,7 +1405,7 @@ function allocateSpecial(frame: Frame, rules: ResolvedParkingRules, slots: Slot[
         const stop = add(start, scale(direction, depth));
         const footprint = corridor(start, stop, equipment.width + 0.1);
         if (!containsRing(site.boundary, footprint) || hard.overlaps(footprint) || roadIndex.overlaps(footprint) || maneuverIndex.overlaps(footprint)
-          || [...stalls].some(other => other !== slot && overlapsSlot(footprint, other))) continue;
+          || [...stalls].some(other => other !== slot && overlapsSlot(footprint, other))) return false;
         addSpecial(slot, { id: `${slot.feature.id}-device`, kind: "charger", polygon: corridor(start, add(start, scale(direction, equipment.depth)), equipment.width) });
         addSpecial(slot, { id: `${slot.feature.id}-service`, kind: "charging", polygon: footprint });
         installed++;
@@ -1147,6 +1414,19 @@ function allocateSpecial(frame: Frame, rules: ResolvedParkingRules, slots: Slot[
       } else if (quota === "direct") direct++;
       slot.feature.charging = quota;
       ready++;
+      return true;
+    }
+    let smallNeeded = smallGoal - smallInstalled(fixed);
+    for (const slot of eligible) {
+      if (smallNeeded <= 0) break;
+      if (slot.feature.vehicle === "small" && assign(slot, fast < fastGoal ? "fast" : "installed")) smallNeeded--;
+    }
+    for (const slot of eligible) {
+      if (slot.feature.charging) continue;
+      const quota: Charging | undefined = fast < fastGoal ? "fast" : installed < installedGoal ? "installed"
+        : direct < directGoal ? "direct" : ready < readyGoal ? "ready" : undefined;
+      if (!quota) break;
+      assign(slot, quota);
     }
   }
   const selected = trimSlots([...stalls], intendedTotal, fixed, goals);
@@ -1165,11 +1445,13 @@ function allocateSpecial(frame: Frame, rules: ResolvedParkingRules, slots: Slot[
   direct = all.filter(feature => feature.charging === "fast" || feature.charging === "installed" || feature.charging === "direct").length;
   ready = all.filter(feature => feature.charging).length;
   fast = all.filter(feature => feature.charging === "fast").length;
+  const missingSmall = smallGoal - smallInstalled(all);
   if (!canAccessible && accessible < accessibleGoal) diagnostics.push(DIAGNOSTIC("accessible_slope", `场地坡度大于无障碍车位 ${maximumSlope}% 的限值。`));
   if (accessible < accessibleGoal) diagnostics.push(DIAGNOSTIC("accessible_shortfall", `无障碍车位尚差 ${accessibleGoal - accessible} 个，需净宽 ${sideWidthMessage(rules)} 的侧通道及连续步行路线。`));
   if (installed < installedGoal || ready < readyGoal || fast < fastGoal || direct < directGoal) diagnostics.push(DIAGNOSTIC("charging_shortfall",
     `充电指标差额：实装 ${Math.max(0, installedGoal - installed)}、快充 ${Math.max(0, fastGoal - fast)}、直接建设 ${Math.max(0, directGoal - direct)}、具备安装条件 ${Math.max(0, readyGoal - ready)}。`));
-  for (const rule of counts.details) if (!rule.advisory && rule.maximum !== undefined) {
+  if (missingSmall > 0) diagnostics.push(DIAGNOSTIC("charging_small_vehicle_shortfall", `小型车实装充电泊位专项尚差 ${missingSmall} 位。`));
+  for (const rule of counts?.details ?? []) if (!rule.advisory && rule.maximum !== undefined) {
     const actual = rule.metric === "coverage" ? ready : rule.metric === "directBuild" ? direct : rule.metric === "functional" || rule.metric === "installed" ? installed : undefined;
     if (actual !== undefined && actual > rule.maximum) diagnostics.push(DIAGNOSTIC("charging_maximum", `充电配建超出 ${rule.id} 设定的 ${rule.maximum} 个上限。`));
   }
@@ -1187,7 +1469,9 @@ function mixedZone(frame: Frame, y: number) {
   return y >= box.minY + (box.maxY - box.minY) * 0.62;
 }
 
-function runCandidate(frame: Frame, rules: ResolvedParkingRules, layout: Layout, palette: VehicleClass[], phase: number, additionalWidth: number, compact: boolean, alignedRows: boolean, id: string, adaptive: boolean, rowOffset: number, includeInterior = false, protectJunctionManeuvers = false): ParkingCandidate | undefined {
+function runCandidate(frame: Frame, rules: ResolvedParkingRules, layout: Layout, palette: VehicleClass[], phase: number, additionalWidth: number,
+  compact: boolean, alignedRows: boolean, id: string, adaptive: boolean, rowOffset: number, includeInterior = false,
+  protectJunctionManeuvers = false, captureNetwork = false, curbClearance = false): ParkingCandidate | undefined {
   const { input, site } = frame, goals = input.goals ?? {};
   const sameClass = palette.filter(klass => layout.vehicleClasses.includes(klass));
   if (sameClass.length !== palette.length || !sameClass.length || (layout.positioning === "columns" && !site.columns.length)
@@ -1197,45 +1481,70 @@ function runCandidate(frame: Frame, rules: ResolvedParkingRules, layout: Layout,
     && variant.angle > 0 && variant.angle < 90 && sameClass.every(klass => variant.vehicleClasses.includes(klass))))[0] : undefined;
   const profileSet = sameClass.flatMap(klass => [profile(klass, layout, rules), ...(mixed ? [profile(klass, mixed, rules)] : [])]);
   const depth = Math.max(...profileSet.map(item => item.depth));
-  const lane = Math.max(...profileSet.map(item => item.lane)) + additionalWidth;
-  const design = sharedDesign(palette.map(klass => rules.vehicles[klass]), rules.aisle.sweepClearance);
+  const traffic = trafficClasses(input, palette);
+  const lane = Math.max(...profileSet.map(item => item.lane), ...traffic.filter(klass => !palette.includes(klass))
+    .map(klass => profile(klass, layout, rules).lane)) + additionalWidth;
+  const design = sharedDesign(traffic.map(klass => rules.vehicles[klass]), rules.aisle.sweepClearance);
   const collector = Math.max(rules.aisle.twoWay, design.halfWidth * 4 + 0.4);
   const net = network(frame, layout, depth, lane, collector, design, phase, mixed, compact, adaptive, rowOffset);
   if (!net) return;
-  const trialRadii = rules.aisle.internalCurbFillets.trialRadii;
-  const curbRadius = input.internalCurbRadius ?? trialRadii[1] ?? trialRadii[0]!;
-  const setbacks = rules.scene === "outdoor" ? internalCurbSetbacks(net, curbRadius, protectJunctionManeuvers) : undefined;
-  if (setbacks) frame = { ...frame, curbSetbacks: setbacks.placement, curbManeuverSetbacks: setbacks.maneuvers };
-  const active = activeRuns(net);
-  const roadNetwork = roadFeatures(net);
-  const diagnostics: ParkingDiagnostic[] = [];
-  const fixed = fixedFeatures(frame, net, roadNetwork, diagnostics);
-  const mainRows = mixed ? active.filter(({ run }) => !mixedZone(frame, run.coordinate)) : active;
+  const curbRadius = input.internalCurbRadius ?? rules.aisle.internalCurbFillets.setbackRadius;
   const primary = layout.positioning === "zoned" ? rules.layouts.find(item => item.id === "perpendicular-double") ?? layout : layout;
-  let placed = placeSlots(frame, rules, primary, sameClass, mainRows, roadNetwork, phase, alignedRows);
-  if (mixed) placed = placeSlots(frame, rules, mixed, sameClass, active.filter(({ run }) => mixedZone(frame, run.coordinate)), roadNetwork, phase, false, placed);
-  if (layout.positioning === "zoned") {
-    const infillStyles = ["angled-60-herringbone", "angled-45-herringbone", "angled-30-herringbone"].flatMap(id =>
-      rules.layouts.filter(item => item.id === id && sameClass.every(klass => item.vehicleClasses.includes(klass))));
-    if (adaptive) {
-      for (const style of infillStyles) placed = placeSlots(frame, rules, style, sameClass, active, roadNetwork, phase, false, placed);
+  const makePlacement = (lanes: Network, roads: ParkingFeature[], planned?: ReturnType<typeof planInteriorClearance>) => {
+    const setbacks = planned ?? (rules.scene === "outdoor" ? internalCurbSetbacks(lanes, curbRadius, protectJunctionManeuvers) : undefined);
+    const placementFrame = setbacks ? { ...frame,
+      curbSetbacks: setbacks.placement, curbManeuverSetbacks: setbacks.maneuvers, plannedCurbs: Boolean(planned),
+    } : frame;
+    const active = activeRuns(lanes);
+    const diagnostics: ParkingDiagnostic[] = [];
+    const fixed = fixedFeatures(placementFrame, lanes, roads, diagnostics);
+    const mainRows = mixed ? active.filter(({ run }) => !mixedZone(placementFrame, run.coordinate)) : active;
+    let placed = input.transit ? [] : placeSlots(placementFrame, rules, primary, sameClass, mainRows, roads, phase, alignedRows);
+    if (!input.transit && mixed) placed = placeSlots(placementFrame, rules, mixed, sameClass, active.filter(({ run }) => mixedZone(placementFrame, run.coordinate)), roads, phase, false, placed);
+    if (!input.transit && layout.positioning === "zoned") {
+      const infillStyles = ["angled-60-herringbone", "angled-45-herringbone", "angled-30-herringbone"].flatMap(id =>
+        rules.layouts.filter(item => item.id === id && sameClass.every(klass => item.vehicleClasses.includes(klass))));
+      if (adaptive) {
+        for (const style of infillStyles) placed = placeSlots(placementFrame, rules, style, sameClass, active, roads, phase, false, placed);
+      }
+      const edge = rules.layouts.find(candidate => candidate.id === "edge-infill");
+      if (edge && sameClass.every(klass => edge.vehicleClasses.includes(klass))) {
+        placed = placeSlots(placementFrame, rules, edge, sameClass, active, roads, phase, false, placed);
+        if (adaptive) placed = fillCollectorEdges(placementFrame, rules, [primary, ...infillStyles, edge], sameClass, lanes, roads, placed);
+      }
     }
-    const edge = rules.layouts.find(candidate => candidate.id === "edge-infill");
-    if (edge && sameClass.every(klass => edge.vehicleClasses.includes(klass))) {
-      placed = placeSlots(frame, rules, edge, sameClass, active, roadNetwork, phase, false, placed);
-      if (adaptive) placed = fillCollectorEdges(frame, rules, [primary, ...infillStyles, edge], sameClass, net, roadNetwork, placed);
+    if (!placed.length && !fixed.length && !input.transit) return;
+    const intendedTotal = goals.total ?? placed.length + fixed.length;
+    const allocation = allocateSpecial(placementFrame, rules, placed, fixed, roads, lanes, diagnostics, intendedTotal);
+    return { allocation, fixed, diagnostics };
+  };
+  const roadNetwork = roadFeatures(net);
+  const pilot = makePlacement(net, roadNetwork);
+  if (!pilot) return;
+  // A trial packing identifies the branches that serve this recipe. The exact
+  // fit is done on that physical network before the final packing pass.
+  const serviceNetwork = captureNetwork ? net : occupiedNetwork(net, pilot.allocation.slots, site.fixed, goals.priority === "circulation");
+  const roads = serviceNetwork === net ? roadNetwork : roadFeatures(serviceNetwork);
+  const plannedDrive = curbClearance ? driveClearance(serviceNetwork, design) : undefined;
+  const plannedRetained = curbClearance ? retainedManeuvers(site, rules) : undefined;
+  let placement = pilot;
+  if (plannedDrive && plannedRetained) {
+    try {
+      const planned = planInteriorClearance(frame, rules, roads, plannedDrive, plannedRetained);
+      if (!planned.placement.length) return;
+      const repacked = makePlacement(serviceNetwork, roads, planned);
+      if (!repacked) return;
+      placement = repacked;
+    } catch {
+      return; // This road variant could not be merged into a checked surface.
     }
   }
-  if (!placed.length && !fixed.length) return;
-  const intendedTotal = goals.total ?? placed.length + fixed.length;
-  const allocation = allocateSpecial(frame, rules, placed, fixed, roadNetwork, net, diagnostics, intendedTotal);
-  const serviceNetwork = occupiedNetwork(net, allocation.slots, site.fixed);
-  const roads = serviceNetwork === net ? roadNetwork : roadFeatures(serviceNetwork);
+  const { allocation, fixed, diagnostics } = placement;
+  const circulation = measureParkingAccess(serviceNetwork, allocation.slots);
+  const topology = analyzeParkingTopology(serviceNetwork.nodes, serviceNetwork.edges, serviceNetwork.active, serviceNetwork.next);
+  topology.examples = topology.examples.map(path => path.map(frame.mapOut));
   const stalls = [...fixed, ...allocation.slots.map(slot => slot.feature)];
-  const greenery: ParkingFeature[] = [
-    ...site.green.map((polygon, i) => ({ id: `green-existing-${i + 1}`, kind: "green" as const, polygon, retained: true })),
-    ...site.perimeterGreen.map((surface, i) => ({ id: `green-perimeter-${i + 1}`, kind: "green" as const, ...surface, plantingForm: "perimeter" as const })),
-  ];
+  const greenery = greeneryFeatures(site);
   const greenArea = Math.round(greenery.reduce((area, feature) => area + Math.abs(signedArea(feature.polygon))
     - (feature.holes ?? []).reduce((sum, hole) => sum + Math.abs(signedArea(hole)), 0), 0) * 1e6) / 1e6;
   const vehicles: ParkingMetrics["vehicles"] = {};
@@ -1279,9 +1588,7 @@ function runCandidate(frame: Frame, rules: ResolvedParkingRules, layout: Layout,
     activeLengths.set([edge.from, edge.to].sort((a, b) => a - b).join(":"), distance(serviceNetwork.nodes[edge.from]!, serviceNetwork.nodes[edge.to]!));
     if (edge.line) widths.push(edge.width);
   }
-  const all: ParkingFeature[] = [...stalls, ...roads, ...greenery, ...allocation.features, ...rampFeatures, ...protectedFeatures];
-  const features = all.map(feature => ({ ...feature, polygon: feature.polygon.map(frame.mapOut),
-    ...(feature.holes && { holes: feature.holes.map(ring => ring.map(frame.mapOut)) }) }));
+  const features = drawingFeatures(frame, [...stalls, ...roads, ...greenery, ...allocation.features, ...rampFeatures, ...protectedFeatures]);
   const curbManeuverEnvelopes = allocation.slots.flatMap(slot => {
     return slot.maneuver.flatMap(piece => {
       const box = boundsOf(piece);
@@ -1294,27 +1601,19 @@ function runCandidate(frame: Frame, rules: ResolvedParkingRules, layout: Layout,
   let interiorProtection: ParkingCandidate["interiorProtection"];
   if (includeInterior && rules.scene === "outdoor") {
     const toDrawing = (ring: Ring) => ring.map(frame.mapOut);
-    const lanes = new Set([...serviceNetwork.active].map(id => serviceNetwork.edges[id]!.polygon));
-    const drive = [...lanes].map(toDrawing);
-    const arcs = new Set(serviceNetwork.turns.flatMap(turn => turn.arcs ?? []));
-    for (const { start, heading, delta, direction } of arcs) {
-      for (const part of parkingArc(start, heading, delta, direction, design)) drive.push(toDrawing(part));
-    }
-    const maneuvers = allocation.slots.flatMap(slot => slot.maneuver.map(toDrawing));
-    for (const stall of site.fixed) {
-      const access = stall.access && distance(...stall.access) > EPSILON
-        ? [corridor(...stall.access, rules.vehicles[stall.vehicle ?? "small"].width + 0.25)] : fixedDoorAprons(stall.polygon);
-      maneuvers.push(...access.map(toDrawing));
-    }
+    const drive = (plannedDrive ?? driveClearance(serviceNetwork, design)).map(toDrawing);
+    const maneuvers = [...allocation.slots.flatMap(slot => slot.maneuver), ...(plannedRetained ?? retainedManeuvers(site, rules))].map(toDrawing);
     interiorProtection = { drive, maneuvers };
   }
   return { id, layoutIds, orientation: (frame.angle + 180) % 180, features, diagnostics,
     curbManeuverEnvelopes, ...(interiorProtection && { interiorProtection }),
+    ...(captureNetwork && { network: captureMovementGraph(serviceNetwork, frame, allocation.slots) }),
     ...(alignedRows && sameClass.length === 1 && allocation.slots.every(slot => slot.feature.layoutId === primary.id) && { alignedRows }),
     metrics: { total: stalls.length, newStalls: allocation.slots.length, retained: fixed.length, vehicles,
       accessible: allocation.accessible, chargingInstalled: allocation.installed, chargingReady: allocation.ready, chargingFast: allocation.fast,
       chargingDirectBuild: allocation.direct, greenArea, driveLength: [...activeLengths.values()].reduce((sum, length) => sum + length, 0),
-      minimumAisle: widths.length ? Math.min(...widths) : 0, connectedStalls: stalls.length - diagnostics.filter(item => item.code === "fixed_disconnected").length, shortfall } };
+      minimumAisle: widths.length ? Math.min(...widths) : 0, connectedStalls: stalls.length - diagnostics.filter(item => item.code === "fixed_disconnected").length,
+      ...(circulation && { circulation }), topology, shortfall } };
 }
 
 function angleCandidates(input: ParkingInput) {
@@ -1334,12 +1633,15 @@ function angleCandidates(input: ParkingInput) {
   return choices;
 }
 
-function compareCandidates(a: ParkingCandidate, b: ParkingCandidate, goals: ParkingGoals, referenceAngle: number) {
-  const errors = (candidate: ParkingCandidate) => candidate.diagnostics.filter(item => item.severity === "error").length;
-  const misses = (candidate: ParkingCandidate) => Object.values(candidate.metrics.shortfall).reduce((sum, value) => sum + value, 0);
+function compareCandidates(a: ParkingCandidate, b: ParkingCandidate, goals: ParkingGoals, referenceAngle: number, prioritizeParkingFunctions = false) {
+  const errors = (candidate: ParkingCandidate) => candidate.diagnostics.filter(item => item.severity === "error"
+    && (!prioritizeParkingFunctions || item.code !== "parking_shortfall")).length;
+  const misses = (candidate: ParkingCandidate) => Object.entries(candidate.metrics.shortfall).reduce((sum, [key, value]) =>
+    sum + (prioritizeParkingFunctions && key === "greenArea" ? 0 : value), 0);
   const quality = errors(a) - errors(b) || misses(a) - misses(b);
   if (quality) return quality;
   const deltaGreen = b.metrics.greenArea - a.metrics.greenArea, deltaCapacity = b.metrics.total - a.metrics.total;
+  if (prioritizeParkingFunctions && deltaCapacity) return deltaCapacity;
   const aligned = Number(Boolean(b.alignedRows)) - Number(Boolean(a.alignedRows));
   const deltaDrive = a.metrics.driveLength / Math.max(1, a.metrics.connectedStalls) - b.metrics.driveLength / Math.max(1, b.metrics.connectedStalls);
   const structure = (plan: ParkingCandidate) => {
@@ -1350,13 +1652,28 @@ function compareCandidates(a: ParkingCandidate, b: ParkingCandidate, goals: Park
   };
   const compactness = deltaDrive + structure(a) - structure(b);
   if (goals.priority === "green") return deltaGreen || deltaCapacity || aligned || compactness;
-  if (goals.priority === "circulation") return deltaDrive || deltaCapacity || aligned || compactness || deltaGreen;
+  if (goals.priority === "circulation") {
+    const complete = (metric: ParkingMetrics) => metric.circulation?.measuredStalls === metric.newStalls ? metric.circulation : undefined;
+    const aAccess = complete(a.metrics), bAccess = complete(b.metrics);
+    const accessRank = aAccess && bAccess
+      ? (aAccess.averageAccessMeters - bAccess.averageAccessMeters || aAccess.maxAccessMeters - bAccess.maxAccessMeters)
+      : Number(Boolean(bAccess)) - Number(Boolean(aAccess));
+    return accessRank || deltaDrive || deltaCapacity || aligned || compactness || deltaGreen;
+  }
   if (goals.total !== undefined && goals.priority !== "capacity") return deltaGreen || aligned || compactness || deltaCapacity;
   return deltaCapacity || deltaGreen || aligned || compactness;
 }
 
-function physicalSignature(candidate: ParkingCandidate) {
+function physicalSignature(candidate: ParkingCandidate, includeCirculation = false) {
   const stalls = candidate.features.filter(feature => feature.kind === "stall");
+  if (includeCirculation) {
+    const positions = (ring: Ring) => ring.map(point => point.map(value => Math.round(value * 100)).join(",")).sort().join(";");
+    const openings = (candidate.entrances ?? []).map(gate => `${gate.id}:${gate.direction}:${positions([gate.start, gate.end])}`).sort();
+    const circulation = candidate.features.filter(feature => feature.kind === "road" || feature.kind === "turnaround")
+      .map(feature => `${feature.kind}:${positions(feature.polygon)}`).sort();
+    const placements = stalls.map(feature => `${feature.vehicle}:${feature.charging ?? ""}:${Boolean(feature.accessible)}:${positions(feature.polygon)}`).sort();
+    return [...openings, ...circulation, ...placements, Math.round(candidate.metrics.greenArea * 100)].join("|");
+  }
   return [stalls.length, Math.round(candidate.metrics.greenArea * 10), ...stalls.slice(0, 12).flatMap(feature =>
     feature.polygon[0]!.map(value => Math.round(value * 100)))].join(":");
 }
@@ -1369,10 +1686,20 @@ export function generateParkingPlans(input: ParkingInput, rules: ResolvedParking
   const minimumTotal = fixed.length + vehicleClasses.reduce((sum, klass) => sum
     + Math.max(0, (goals.vehicles?.[klass] ?? 0) - fixed.filter(slot => slot.vehicle === klass).length), 0);
   if (goals.total !== undefined && (minimumTotal > goals.total
-    || Math.max(goals.accessible ?? 0, goals.chargingInstalled ?? 0, goals.chargingReady ?? 0, goals.chargingFast ?? 0) > goals.total
+    || Math.max(goals.accessible ?? 0, goals.chargingInstalled ?? 0, goals.chargingReady ?? 0, goals.chargingFast ?? 0,
+      goals.chargingDirectBuild ?? 0, goals.chargingSmallInstalled ?? 0) > goals.total
   )) {
     return { candidates: [], diagnostics: [DIAGNOSTIC("goal_conflict", "总车位目标低于分项配额或必须保留的车位数。")], attempted: 0 };
   }
+  const ranges = entranceRangeChoices(input, rules, palette, diagnostics);
+  if (diagnostics.some(item => item.severity === "error")) return { candidates: [], diagnostics, attempted: 0 };
+  const fixedEntrances = input.entrances;
+  const baselinePositions = baselineRangePositions(fixedEntrances, ranges);
+  if (!baselinePositions) return { candidates: [], diagnostics: [DIAGNOSTIC("entrance_range_overlap",
+    "在允许边段的候选位置中未找到互不重叠的开口。请核对各段长度、重叠范围和净宽。")], attempted: 0 };
+  const gatesAt = (positions: Genome) => [...fixedEntrances, ...positions.map((position, index) => ranges[index]![position]!)];
+  if (ranges.length) input = { ...input, entrances: gatesAt(baselinePositions) };
+  const genetic = options.genetic ?? ranges.length > 0;
   const normalized = prepareInput(input, rules, 0, palette, diagnostics);
   if (!normalized || diagnostics.some(item => item.severity === "error")) return { candidates: [], diagnostics, attempted: 0 };
   const defaults = [
@@ -1387,7 +1714,7 @@ export function generateParkingPlans(input: ParkingInput, rules: ResolvedParking
     const frame = angle === 0 ? normalized : prepareInput(input, rules, angle, palette, [], normalized.beltSource);
     return frame ? [frame] : [];
   });
-  const jobs: { frame: Frame; layout: Layout; phase: number; extra: number; compact: boolean; alignedRows: boolean; adaptive?: boolean; rowOffset?: number }[] = [];
+  const jobs: PlanningJob[] = [];
   for (const [phase, extra] of [[0, 0], [1, 1.5], [0, 3]] as const) {
     const first = phase === 0 && extra === 0;
     for (const layout of first ? layouts : layouts.slice(0, 4)) {
@@ -1431,25 +1758,38 @@ export function generateParkingPlans(input: ParkingInput, rules: ResolvedParking
   }
   // Try a second parking approach at junctions. Keeping its curb pocket free of bay
   // maneuvers can complete the fillet even when the bay itself clears the corner.
-  const ordinaryJobCount = jobs.length;
   if (rules.scene === "outdoor" && (options.interiorCoverage || options.validateCandidate)
     && Math.abs(signedArea(normalized.site.boundary)) < 20_000) {
     const variants = jobs.filter(job => job.adaptive && job.compact && (job.alignedRows || (job.rowOffset ?? 0) <= -.5));
-    jobs.push(...(variants.length ? variants : jobs.filter(job => job.compact)).slice(0, 8));
+    jobs.push(...(variants.length ? variants : jobs.filter(job => job.compact)).slice(0, 8)
+      .map(job => ({ ...job, protectJunctionManeuvers: true })));
     if (normalized.site.perimeterGreen.length) {
       // Inset row ends leave less space for a return. Compare an intermediate
       // aisle width with aligned bays and a tightly staggered row at each bearing.
       for (const base of variants.filter(job => job.alignedRows && job.extra === 3)) {
-        jobs.push({ ...base, extra: 2.25 }, { ...base, extra: 1.5, alignedRows: false, rowOffset: -.875 });
+        jobs.push({ ...base, extra: 2.25, protectJunctionManeuvers: true },
+          { ...base, extra: 1.5, alignedRows: false, rowOffset: -.875, protectJunctionManeuvers: true });
       }
     }
   }
-  const attempted = jobs.length;
+  const baselineCount = jobs.length;
+  let attempted = baselineCount;
+  let search: ParkingSearchSummary = { seed: PARKING_SEARCH_SEED, baseline: baselineCount, evaluated: 0, method: "enumerate", exhaustive: false };
+  const dominantEdge = input.boundary.map((point, i, ring) => subtract(ring[(i + 1) % ring.length]!, point))
+    .reduce((best, edge) => dot(edge, edge) > dot(best, best) ? edge : best);
+  const referenceAngle = input.orientations?.find(Number.isFinite) ?? Math.atan2(dominantEdge[1], dominantEdge[0]) * 180 / Math.PI;
+  const compare = (a: ParkingCandidate, b: ParkingCandidate) => compareCandidates(a, b, goals, referenceAngle, options.prioritizeParkingFunctions);
   const generated: ParkingCandidate[] = [];
   const jobByCandidate = new Map<ParkingCandidate, number>();
   const generate = (i: number, includeInterior: boolean) => {
-    const { frame, layout, phase, extra, compact, alignedRows, adaptive, rowOffset } = jobs[i]!;
-    return runCandidate(frame, rules, layout, palette, phase, extra, compact, alignedRows, `plan-${i + 1}`, adaptive ?? false, rowOffset ?? 0, includeInterior, i >= ordinaryJobCount);
+    const { frame, layout, phase, extra, compact, alignedRows, adaptive = false, rowOffset = 0, protectJunctionManeuvers = false, curbClearance = false } = jobs[i]!;
+    const plan = runCandidate(frame, rules, layout, palette, phase, extra, compact, alignedRows, `plan-${i + 1}`, adaptive, rowOffset,
+      includeInterior || curbClearance, protectJunctionManeuvers, options.captureNetwork, curbClearance);
+    if (!plan) return;
+    if (rules.scene === "outdoor") plan.entrances = frame.input.entrances;
+    if (genetic || ranges.length || options.captureNetwork || curbClearance) plan.recipe = { layoutId: layout.id, orientation: frame.angle, phase, aisleExtra: extra, rowOffset,
+      compact, alignedRows, adaptive, protectJunctionManeuvers, ...(curbClearance && { curbClearance }) };
+    return plan;
   };
   function materialize(candidate: ParkingCandidate) {
     if (rules.scene === "outdoor" && !candidate.interiorProtection) {
@@ -1457,38 +1797,141 @@ export function generateParkingPlans(input: ParkingInput, rules: ResolvedParking
     }
     return candidate;
   }
-  for (let i = 0; i < jobs.length; i++) {
+  const checkDetailedFit = (candidate: ParkingCandidate) => {
+    if (!options.validateCandidate) return true;
+    return options.validateCandidate(materialize(candidate));
+  };
+  function fitnessCandidate(candidate: ParkingCandidate | undefined) {
+    if (candidate && candidate.diagnostics.every(issue => issue.severity !== "error" || issue.code === "parking_shortfall")
+      && checkDetailedFit(candidate)) return candidate;
+  }
+  const filletScores = new WeakMap<ParkingCandidate, number>();
+  function filletScore(candidate: ParkingCandidate) {
+    if (!filletScores.has(candidate)) filletScores.set(candidate, options.interiorCoverage!(materialize(candidate)));
+    return filletScores.get(candidate)!;
+  }
+  function compareFitness(first: ParkingCandidate, second: ParkingCandidate) {
+    if (options.preferCompleteFillets && options.interiorCoverage) {
+      const firstMisses = Object.values(first.metrics.shortfall).reduce((sum, deficit) => sum + deficit, 0);
+      const secondMisses = Object.values(second.metrics.shortfall).reduce((sum, deficit) => sum + deficit, 0);
+      const fillets = firstMisses - secondMisses || filletScore(second) - filletScore(first);
+      if (fillets) return fillets;
+    }
+    return compare(first, second);
+  }
+  const budget = genetic && baselineCount ? PARKING_SEARCH_LIMIT : 0;
+  const curbBudget = rules.scene === "outdoor" && options.planCurbClearance && baselineCount ? 8 : 0;
+  const maximumAttempts = baselineCount + budget + curbBudget;
+  const results: (ParkingCandidate | undefined)[] = [];
+  const record = (i: number) => {
     const candidate = generate(i, false);
     if (candidate) {
       generated.push(candidate);
       jobByCandidate.set(candidate, i);
     }
-    options.onProgress?.(i + 1, attempted);
-  }
-  const dominantEdge = input.boundary.map((point, i, ring) => subtract(ring[(i + 1) % ring.length]!, point))
-    .reduce((best, edge) => dot(edge, edge) > dot(best, best) ? edge : best);
-  const referenceAngle = input.orientations?.find(Number.isFinite) ?? Math.atan2(dominantEdge[1], dominantEdge[0]) * 180 / Math.PI;
-  generated.sort((a, b) => compareCandidates(a, b, goals, referenceAngle));
-  const checkDetailedFit = (candidate: ParkingCandidate) => {
-    if (!options.validateCandidate) return true;
-    materialize(candidate);
-    return options.validateCandidate(candidate);
+    return candidate;
   };
-  let best = generated.filter(candidate => !candidate.diagnostics.some(item => item.severity === "error"));
+  for (let i = 0; i < baselineCount; i++) {
+    results.push(record(i));
+    options.onProgress?.(i + 1, maximumAttempts);
+  }
+  if (budget) {
+    const angleOptions = [...new Set(jobs.map(job => job.frame.angle))];
+    const extraOptions = [...new Set([...jobs.map(job => job.extra), 0.75])];
+    const phaseKey = ({ phase, rowOffset = 0 }: Pick<PlanningJob, "phase" | "rowOffset">) => `${phase}:${rowOffset}`;
+    const modeKey = (job: PlanningJob) => [job.compact, job.alignedRows, job.adaptive, job.protectJunctionManeuvers].map(Boolean).join(":");
+    const phaseOptions = [...new Map([...jobs.map(({ phase, rowOffset }) => ({ phase, rowOffset })),
+      { phase: 0, rowOffset: 0.25 }, { phase: 0, rowOffset: -0.125 }].map(phase => [phaseKey(phase), phase])).values()];
+    const modeOptions = [...new Map(jobs.map(job => [modeKey(job), job])).values()];
+    const sizes = [layouts.length, angleOptions.length, extraOptions.length, phaseOptions.length, modeOptions.length, ...ranges.map(range => range.length)];
+    const baseline: GenomeEvaluation<ParkingCandidate>[] = jobs.map((job, index) => ({
+      genome: [layouts.indexOf(job.layout), angleOptions.indexOf(job.frame.angle), extraOptions.indexOf(job.extra),
+        phaseOptions.findIndex(phase => phaseKey(phase) === phaseKey(job)), modeOptions.findIndex(mode => modeKey(mode) === modeKey(job)),
+        ...baselinePositions],
+      value: fitnessCandidate(results[index]),
+    }));
+    const baselineKey = baselinePositions.join(",");
+    const gateFrames = new Map<string, Frame | undefined>([[baselineKey, normalized]]);
+    const angleFrames = new Map<string, Frame | undefined>(jobs.map(job => [`${baselineKey}/${job.frame.angle}`, job.frame]));
+    const frameAt = (positions: Genome, angle: number) => {
+      const key = positions.join(","), angleKey = `${key}/${angle}`;
+      if (angleFrames.has(angleKey)) return angleFrames.get(angleKey);
+      const variant = { ...input, entrances: gatesAt(positions) };
+      if (!gateFrames.has(key)) gateFrames.set(key, prepareInput(variant, rules, 0, palette, []));
+      const base = gateFrames.get(key);
+      const frame = base && (angle === 0 ? base : prepareInput(variant, rules, angle, palette, [], base.beltSource));
+      angleFrames.set(angleKey, frame);
+      return frame;
+    };
+    const outcome = exploreParkingGenomes({ sizes, baseline, budget, compare: compareFitness, evaluate(genome) {
+      attempted++;
+      options.onProgress?.(attempted, maximumAttempts);
+      const [layoutIndex, angleIndex, widthIndex, phaseIndex, modeIndex, ...positions] = genome;
+      const frame = frameAt(positions, angleOptions[angleIndex!]!);
+      if (!frame) return;
+      const mode = modeOptions[modeIndex!]!;
+      jobs.push({ frame, layout: layouts[layoutIndex!]!, extra: extraOptions[widthIndex!]!, ...phaseOptions[phaseIndex!]!,
+        compact: mode.compact, alignedRows: mode.alignedRows, adaptive: mode.adaptive,
+        protectJunctionManeuvers: mode.protectJunctionManeuvers });
+      return fitnessCandidate(record(jobs.length - 1));
+    } });
+    search = outcome.summary;
+  }
+  if (curbBudget) {
+    const ranked = generated.filter(plan => plan.diagnostics.every(issue => issue.severity !== "error" || issue.code === "parking_shortfall"))
+      .sort((a, b) => b.metrics.total - a.metrics.total || compare(a, b));
+    const seen = new Set<string>();
+    const seeds = [...ranked.slice(0, 4), ...ranked.filter(plan => jobs[jobByCandidate.get(plan)!]!.protectJunctionManeuvers).slice(0, 4)]
+      .flatMap(plan => {
+        const signature = physicalSignature(plan, true);
+        if (seen.has(signature)) return [];
+        seen.add(signature);
+        return [jobs[jobByCandidate.get(plan)!]!];
+      }).slice(0, 4);
+    const variants = [...seeds, ...seeds.flatMap(job => [{ ...job, extra: job.extra + .5 },
+      { ...job, phase: 0, rowOffset: (job.rowOffset ?? 0) + .03125 }])].slice(0, curbBudget);
+    for (const job of variants) {
+      jobs.push({ ...job, curbClearance: true });
+      attempted++;
+      record(jobs.length - 1);
+      options.onProgress?.(attempted, maximumAttempts);
+    }
+  }
+  if (attempted < maximumAttempts) options.onProgress?.(attempted, attempted);
+  generated.sort(compare);
+  const quotas = Object.entries(goals.vehicles ?? {}).filter(([, count]) => count > 0);
+  const sameTarget = quotas.length === 1 && quotas[0]?.[1] === goals.total ? quotas[0][0] : undefined;
+  const hasErrors = (candidate: ParkingCandidate) => candidate.diagnostics.some(item => item.severity === "error");
+  const totalOnlyDeficit = (candidate: ParkingCandidate) => candidate.metrics.total > 0 && Boolean(candidate.metrics.shortfall.total)
+    && Object.keys(candidate.metrics.shortfall).every(key => key === "total" || key === sameTarget)
+    && candidate.diagnostics.every(issue => issue.severity !== "error" || issue.code === "parking_shortfall");
+  function markTotalDeficit(candidate: ParkingCandidate) {
+    if (!candidate.diagnostics.some(issue => issue.code === "parking_shortfall")) return;
+    candidate.diagnostics = candidate.diagnostics.filter(issue => issue.code !== "parking_shortfall");
+    candidate.diagnostics.push(DIAGNOSTIC("total_shortfall_preview",
+      `目标 ${goals.total} 位，本方案 ${candidate.metrics.total} 位，少 ${candidate.metrics.shortfall.total} 位。`, "warning"));
+  }
+  function baselineValidated(candidate: ParkingCandidate) {
+    return jobByCandidate.get(candidate)! < baselineCount && checkDetailedFit(candidate)
+      && (!options.interiorCoverage || filletScore(candidate) >= 0);
+  }
+  const baselinePool = genetic || ranges.length ? generated.filter(candidate => jobByCandidate.get(candidate)! < baselineCount
+    && (!hasErrors(candidate) || totalOnlyDeficit(candidate))) : [];
+  if (options.preferCompleteFillets && options.interiorCoverage) baselinePool.sort(compareFitness);
+  const eligibleBaseline = baselinePool.find(baselineValidated);
+  if (eligibleBaseline) {
+    const { total, shortfall, circulation } = eligibleBaseline.metrics;
+    search.baselineBest = { candidateId: eligibleBaseline.id, total, shortfallTotal: shortfall.total ?? 0,
+      averageAccessMeters: circulation?.averageAccessMeters, maxAccessMeters: circulation?.maxAccessMeters,
+      reviewOnly: Boolean(shortfall.total) };
+  }
+  let best = generated.filter(candidate => !hasErrors(candidate));
   if (options.validateCandidate && !best.some(checkDetailedFit)) best = [];
   if (!best.length && options.capacityPreview && goals.total !== undefined) {
-    const quotas = Object.entries(goals.vehicles ?? {}).filter(([, count]) => count > 0);
-    const sameTarget = quotas.length === 1 && quotas[0]?.[1] === goals.total ? quotas[0][0] : undefined;
-    best = generated.filter(candidate => candidate.metrics.total > 0 && candidate.metrics.shortfall.total
-      && Object.keys(candidate.metrics.shortfall).every(key => key === "total" || key === sameTarget)
-      && candidate.diagnostics.every(issue => issue.severity !== "error" || issue.code === "parking_shortfall"));
+    best = generated.filter(totalOnlyDeficit);
     if (options.validateCandidate && !best.some(checkDetailedFit)) best = [];
     if (best.length) {
-      for (const candidate of best) {
-        candidate.diagnostics = candidate.diagnostics.filter(issue => issue.code !== "parking_shortfall");
-        candidate.diagnostics.push(DIAGNOSTIC("total_shortfall_preview",
-          `目标 ${goals.total} 位，本方案 ${candidate.metrics.total} 位，少 ${candidate.metrics.shortfall.total} 位。`, "warning"));
-      }
+      best.forEach(markTotalDeficit);
       diagnostics.push(DIAGNOSTIC("preview_capacity_shortfall", `没有找到满足 ${goals.total} 位目标的布局，以下展示其余校验通过的备选。`, "warning"));
     }
   }
@@ -1498,7 +1941,7 @@ export function generateParkingPlans(input: ParkingInput, rules: ResolvedParking
     else diagnostics.push(DIAGNOSTIC("no_layout", normalized.site.perimeterGreen.length
       ? `预留 ${normalized.input.greenWidth} m 周界绿带后，剩余空间未找到同时满足出入口连通、车辆转弯和泊位净距的布局。请核对场地尺寸、开口和禁布区。`
       : "未找到可连接出入口并满足转弯、净距和避让条件的排布。请检查出入口、柱网和禁布区。"));
-    return { candidates: [], diagnostics, attempted };
+    return { candidates: [], diagnostics, attempted, search };
   }
   const candidates: ParkingCandidate[] = [];
   const max = Math.max(1, Math.min(3, options.maxCandidates ?? 3));
@@ -1509,13 +1952,22 @@ export function generateParkingPlans(input: ParkingInput, rules: ResolvedParking
   const greenPool = goals.priority === "capacity" || (goals.total !== undefined && goals.priority !== "green")
     ? best.filter(plan => plan.metrics.total >= capacity.metrics.total * 0.9) : best;
   const green = greenPool.reduce((a, b) => b.metrics.greenArea > a.metrics.greenArea ? b : a);
-  const alternative = designedGreen && goals.priority !== "green" ? green : capacity;
+  const alternative = designedGreen && goals.priority !== "green" && goals.priority !== "circulation" ? green : capacity;
   const mixed = greenPool.find(plan => new Set(plan.features.filter(feature => feature.kind === "stall" && feature.layoutId)
     .map(feature => feature.layoutId)).size > 1);
   const seen = new Set<string>();
+  const signatures = new WeakMap<ParkingCandidate, string>();
+  function signatureOf(candidate: ParkingCandidate) {
+    const existing = signatures.get(candidate);
+    if (existing !== undefined) return existing;
+    const signature = physicalSignature(candidate, genetic || ranges.length > 0);
+    signatures.set(candidate, signature);
+    return signature;
+  }
+  const isProtectionTrial = (candidate: ParkingCandidate) => jobs[jobByCandidate.get(candidate)!]!.protectJunctionManeuvers;
   for (const candidate of [primary, alternative, ...(mixed ? [mixed] : []), ...best]) {
     if (candidates.length >= max) break;
-    const signature = physicalSignature(candidate);
+    const signature = signatureOf(candidate);
     if (seen.has(signature) || !checkDetailedFit(candidate)) continue;
     seen.add(signature);
     materialize(candidate);
@@ -1526,14 +1978,14 @@ export function generateParkingPlans(input: ParkingInput, rules: ResolvedParking
     const score = (plan: ParkingCandidate) => options.interiorCoverage!(materialize(plan));
     let winner = candidates[0]!, coverage = score(winner);
     if (coverage < 1) {
-      const pool = [...new Set([...candidates, ...best.filter(plan => jobByCandidate.get(plan)! >= ordinaryJobCount),
+      const pool = [...new Set([...candidates, ...best.filter(isProtectionTrial),
         ...best.filter(plan => plan.metrics.total >= capacity.metrics.total * .9)])];
       const limit = capacity.metrics.total <= 250 ? 9 : candidates.length;
-      const checked = new Set<string>([physicalSignature(winner)]);
+      const checked = new Set<string>([signatureOf(winner)]);
       for (const contender of pool) {
         if (checked.size >= limit || coverage >= 1) break;
         if (contender.metrics.total < capacity.metrics.total * .9) continue;
-        const signature = physicalSignature(contender);
+        const signature = signatureOf(contender);
         if (checked.has(signature)) continue;
         checked.add(signature);
         const next = score(contender);
@@ -1551,7 +2003,7 @@ export function generateParkingPlans(input: ParkingInput, rules: ResolvedParking
     // Keep a fully resolved alternative even when it costs more stalls than the
     // capacity shortlist allows. These variants were already solved and sorted.
     if (coverage < 1 && (max > 1 || options.preferCompleteFillets)) {
-      const complete = best.filter(plan => jobByCandidate.get(plan)! >= ordinaryJobCount)
+      const complete = best.filter(isProtectionTrial)
         .sort((a, b) => b.metrics.total - a.metrics.total).find(plan => score(plan) === 1);
       if (complete && !candidates.includes(complete)) {
         if (candidates.length === max) candidates.pop();
@@ -1562,5 +2014,71 @@ export function generateParkingPlans(input: ParkingInput, rules: ResolvedParking
       candidates.sort((a, b) => score(b) - score(a) || b.metrics.total - a.metrics.total);
     }
   }
-  return { candidates, diagnostics, attempted };
+  if (search.evaluated > 0 && max > 1) {
+    const baseline = eligibleBaseline && best.includes(eligibleBaseline) ? eligibleBaseline : best.find(baselineValidated);
+    if (baseline && !candidates.some(candidate => signatureOf(candidate) === signatureOf(baseline))) {
+      if (candidates.length === max) {
+        let discard = candidates.length - 1;
+        if (discard > 1 && options.interiorCoverage && filletScore(candidates[discard]!) === 1
+          && filletScore(candidates[discard - 1]!) !== 1) discard--;
+        candidates.splice(discard, 1);
+      }
+      candidates.push(materialize(baseline));
+    }
+  }
+  if (options.interiorComparison && max > 1 && candidates.length) {
+    const measure = options.interiorComparison;
+    const compared = new Set<string>();
+    function assess(pool: ParkingCandidate[], limit: number) {
+      const checked: { plan: ParkingCandidate; unresolved: number; rounded: number }[] = [];
+      let attempts = 0;
+      for (const plan of pool) {
+        if (attempts >= limit) break;
+        const signature = signatureOf(plan);
+        if (compared.has(signature)) continue;
+        compared.add(signature);
+        attempts++;
+        const report = measure(materialize(plan));
+        if (report) checked.push({ plan, ...report });
+      }
+      return checked;
+    }
+    const plannedCurbs = (plan: ParkingCandidate) => Boolean(plan.recipe?.curbClearance) || isProtectionTrial(plan);
+    const topCapacity = best.filter(plan => plan.metrics.total === capacity.metrics.total);
+    const equalCapacity = assess([...candidates.filter(plan => plan.metrics.total === capacity.metrics.total),
+      ...topCapacity.filter(plannedCurbs), ...topCapacity], 8);
+    equalCapacity.sort((a, b) => a.unresolved - b.unresolved || b.rounded - a.rounded);
+    const keepCapacity = equalCapacity[0];
+    if (keepCapacity) {
+      const bestCurbs = keepCapacity.unresolved > 0 ? (() => {
+        const lowerCapacity = generated.filter(plan => plan.metrics.total > 0 && plan.metrics.total < keepCapacity.plan.metrics.total
+          && (!hasErrors(plan) || totalOnlyDeficit(plan)));
+        lowerCapacity.sort((a, b) => b.metrics.total - a.metrics.total);
+        // Retain a few slots for a fresh layout that set aside curb space before packing bays.
+        const assessed = [...assess(lowerCapacity.filter(plannedCurbs), 9), ...assess(lowerCapacity, 6)];
+        return assessed.filter(({ rounded, unresolved }) => rounded > 0 && unresolved < keepCapacity.unresolved)
+          .sort((a, b) => a.unresolved - b.unresolved || b.plan.metrics.total - a.plan.metrics.total || b.rounded - a.rounded)[0];
+      })() : undefined;
+      const first = candidates[0]!;
+      const preserveFirst = (!bestCurbs || max > 2) && !options.prioritizeParkingFunctions
+        && !options.preferCompleteFillets && goals.priority && goals.priority !== "capacity";
+      const shortlist = [...(preserveFirst ? [first] : []), keepCapacity.plan, ...candidates];
+      if (bestCurbs) {
+        const { plan } = bestCurbs;
+        markTotalDeficit(plan);
+        keepCapacity.plan.comparisonRole = "capacity";
+        plan.comparisonRole = "internal-curbs";
+        if (options.preferCompleteFillets && !options.prioritizeParkingFunctions && !plan.metrics.shortfall.total) shortlist.unshift(plan);
+        else shortlist.splice(preserveFirst ? 2 : 1, 0, plan);
+      }
+      const kept = new Set<string>();
+      candidates.splice(0, candidates.length, ...shortlist.filter(plan => {
+        const signature = signatureOf(plan);
+        if (kept.has(signature)) return false;
+        kept.add(signature);
+        return true;
+      }).slice(0, max));
+    }
+  }
+  return { candidates, diagnostics, attempted, search };
 }

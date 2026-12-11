@@ -39,6 +39,7 @@ function mergeRoadOutlines(rings: Ring[]): ParkingDrawingFeature[] {
 export function parkingDrawingFeatures(features: ParkingFeature[], entrances?: {
   input: ParkingInput; diagnostics: ParkingDiagnostic[]; radius?: number; maneuverEnvelopes?: Ring[];
   interiorProtection?: InteriorProtection; internalCurbRadius?: number; internalTrialRadii?: readonly number[]; interiorReport?: InteriorReport;
+  onInteriorEdit?: (patches: Ring[], curb: Ring) => void;
 }): ParkingDrawingFeature[] {
   const road: Ring[] = [], visible: ParkingDrawingFeature[] = [];
   for (const feature of features) {
@@ -52,6 +53,7 @@ export function parkingDrawingFeatures(features: ParkingFeature[], entrances?: {
     input: entrances.input, protection: entrances.interiorProtection, radius: entrances.internalCurbRadius,
     trialRadii: entrances.internalTrialRadii ?? standards.aisle.internalCurbFillets.trialRadii,
     report: entrances.interiorReport ?? { ends: 0, junctions: 0, unresolved: 0 },
+    onEdit: entrances.onInteriorEdit,
   }));
   return [...roads, ...visible, ...details];
 }
