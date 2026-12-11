@@ -6,7 +6,7 @@ import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransacti
 import { normalizeEnergyValue } from "./agent.js";
 import { exportEnergyProposal } from "./documents.js";
 import { EnergyError } from "./energy-error.js";
-import { officeEditHash, OFFICE_DRAFT_TEMPLATE_VERSION, type StoredEnergy } from "./office-draft-migration.js";
+import { currentTransformerInvestmentEdit, officeEditHash, OFFICE_DRAFT_TEMPLATE_VERSION, type StoredEnergy } from "./office-draft-migration.js";
 import { paragraphFormulas } from "./office-mapping.js";
 import { officeSurveyFields } from "./office-survey-form.js";
 import { officeTemplate } from "./template.js";
@@ -44,6 +44,15 @@ async function readStored<T>(file: string, fallback: T): Promise<T> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return fallback;
     throw new EnergyError("报告编排资料无法读取。", 500, "ENERGY_REPORT_STORAGE");
   }
+}
+
+async function readSharedTemplate(file: string): Promise<SharedTemplate> {
+  const template = await readStored<SharedTemplate>(file, publicTemplate);
+  const edits = Object.fromEntries(Object.entries(template.edits).flatMap(([id, edit]) => {
+    const revised = currentTransformerInvestmentEdit(id, edit);
+    return revised === undefined ? [] : [[id, revised]];
+  }));
+  return { ...template, edits };
 }
 
 function checkFields(fields: CompositionField[] = []): Record<string, string> {
@@ -141,7 +150,7 @@ export class OfficeReportComposition {
   }
 
   private async inspect(request: Extract<OfficeReportCompositionRequest, { operation: "inspect" }>, survey: Record<string, string>) {
-    const template = await readStored<SharedTemplate>(this.templateFile, publicTemplate);
+    const template = await readSharedTemplate(this.templateFile);
     const draft = await readStored<CompositionDraft>(this.draftFile, { values: {} });
     const entries = reportEntries(template);
     const offset = request.offset ?? 0;
@@ -178,7 +187,7 @@ export class OfficeReportComposition {
         await writeJsonAtomically(this.draftFile, draft);
         return { status: "updated" as const, updated: Object.keys(updates).length };
       }
-      const template = await readStored<SharedTemplate>(this.templateFile, publicTemplate);
+      const template = await readSharedTemplate(this.templateFile);
       const values = mergeSurvey(survey, draft.values);
       const dependencies = new Map<string, Set<string>>();
       const { calculations, projectDefaults: defaults, linkedValues } = this.evaluate(values, dependencies);

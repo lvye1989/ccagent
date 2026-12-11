@@ -489,6 +489,38 @@ test("finance and proposal calculations share the entered total rainwater invest
   close(metric(revised.finance, "totalInvestment"), 409815);
 });
 
+test("transformer investment remains pending until its confirmed amount is entered", () => {
+  const plan = {
+    transformerRetrofitCount: "2", transformerBaseUnitCost: "30000", transformerOtherMeasuresBaseCost: "333600", solarBudgetTotal: "800000",
+    lightingInvestment: "100", solarInvestment: "0", waterInvestment: "0", monitorInvestment: "0", heatingInvestment: "0", contingencyPct: "5",
+  };
+  const inputs = { contractYears: "10", financeConstructionMonths: "0", financeOtherConstruction: "0" };
+  const pending = evaluate(plan, { ...inputs, financeEngineering: "55000" });
+  assert.equal(field(pending.finance, "transformerInvestment")?.value, "");
+  assert.deepEqual(row(pending.finance, "investment", "变压器改造投资"), [null]);
+  assert.equal(field(pending.finance, "financeEngineering")?.value, "");
+  assert.ok(field(pending.finance, "financeEngineering")?.missing?.includes("transformerInvestment"));
+  assert.equal(metric(pending.finance, "totalInvestment"), null);
+  assert.deepEqual(pending.calculations.transformerInvestmentUsed.missing, ["transformerInvestment"]);
+
+  const verified = evaluate({ ...plan, transformerInvestment: "46400" }, { ...inputs, transformerInvestment: "80000" });
+  close(verified.calculations.transformerInvestmentUsed.value, 46400);
+  assert.equal(field(verified.finance, "transformerInvestment")?.value, "46400");
+  assert.deepEqual(row(verified.finance, "investment", "变压器改造投资"), [46400]);
+  assert.ok(verified.finance.conflicts.some(item => item.id === "transformerInvestment" && item.proposal === "46400" && item.finance === "80000"));
+  assert.equal(field(verified.finance, "financeEngineering")?.value, "46500");
+  close(metric(verified.finance, "totalInvestment"), 48825);
+  close(verified.calculations.proposalTotalInvestment.value, 48825);
+
+  const enteredInFinance = evaluate(plan, { ...inputs, transformerInvestment: "42000" });
+  close(enteredInFinance.calculations.transformerInvestmentUsed.value, 42000);
+  assert.deepEqual(row(enteredInFinance.finance, "investment", "变压器改造投资"), [42000]);
+  const zero = evaluate({ ...plan, transformerInvestment: "0" }, inputs);
+  close(zero.calculations.transformerInvestmentUsed.value, 0);
+  assert.deepEqual(row(zero.finance, "investment", "变压器改造投资"), [0]);
+  close(metric(zero.finance, "totalInvestment"), 105);
+});
+
 test("climate compensation item prices update the shared heating investment and total", () => {
   const plan = {
     heatingInvestmentBasis: "按明细估算", heatingInvestment: "17500",

@@ -25,7 +25,6 @@ const budgetInvestmentInputs = new Map<string, string[]>([
   ["lightingInvestment", ["lightingInstallationUnitCost", ...lampIds.map(id => `${id}Count`)]],
   ["monitorInvestment", [...monitorCostItems.map(([, price]) => price), "monitorInvestmentBasis"]],
   ["heatingInvestment", ["heatingInvestmentBasis", ...heatingCostItems.map(([, price]) => price), "heatingIntegrationCost", "heatingOtherMeasuresBaseCost"]],
-  ["transformerInvestment", ["transformerBaseUnitCost", "transformerOtherMeasuresBaseCost"]],
 ]);
 export function usesBudgetInvestmentEstimate(field: string, hasInput: InputPresence): boolean {
   return budgetInvestmentInputs.get(field)?.some(hasInput) ?? false;
@@ -41,12 +40,13 @@ export function usesSolarInvestmentEstimate(hasInput: InputPresence): boolean {
   return solarEstimateInputs.some(hasInput) || hasSolarBills(hasInput);
 }
 
-export function hasPendingBudgetInvestment(read: NumberReader, hasInput: InputPresence): boolean {
+export function hasPendingBudgetInvestment(read: NumberReader, hasInput: InputPresence, readInput = read): boolean {
   // Read every configured line so totals report all outstanding inputs.
   const estimates = [...budgetInvestmentInputs.keys()].filter(field => usesBudgetInvestmentEstimate(field, hasInput))
     .map(field => read(`${field}Used`));
   if (usesSolarInvestmentEstimate(hasInput)) estimates.push(read("solarInvestmentUsed"));
   if (hasInput("rainTotalUnits")) estimates.push(read("waterInvestmentUsed"));
+  if (hasInput("transformerRetrofitCount") && readInput("transformerRetrofitCount") > 0) estimates.push(read("transformerInvestmentUsed"));
   return estimates.some(value => !Number.isFinite(value));
 }
 type NotApplicable = { displayValue: string };
@@ -293,12 +293,14 @@ rule("basisHeatCost", "基准年热费", "元", "账单热费优先；按适用�
   return !billing || billing.includes("面积") ? r("heatingCostCalculated") : r("heatCost");
 });
 ratio("heatFromInvoice", "按账单折算年供热量", "GJ", "basisHeatCost", "heatPrice", "年供热费用 ÷ 单位热量热价");
-rule("baselineHeat", "基准年供热量", "GJ", "实测供热量；或对应年度热量；或按账单折算", (r, supplied, _, hasInput) => {
-  if (hasInput("measuredBaselineHeatGj")) return r("measuredBaselineHeatGj");
-  if (hasInput("heatGj")) return r("heatGj");
+function statedHeatBaseline(read: NumberReader, supplied: NumberReader, hasInput: InputPresence): number | undefined {
+  if (hasInput("measuredBaselineHeatGj")) return read("measuredBaselineHeatGj");
+  if (hasInput("heatGj")) return read("heatGj");
   const value = annualBasis(supplied, hasInput, "heatGj", "historyHeat");
-  return Number.isFinite(value) ? value : r("heatFromInvoice");
-});
+  return Number.isFinite(value) ? value : undefined;
+}
+rule("baselineHeat", "基准年供热量", "GJ", "实测供热量；或对应年度热量；或按账单折算", (r, supplied, _, hasInput) =>
+  statedHeatBaseline(r, supplied, hasInput) ?? r("heatFromInvoice"));
 scaled("basisHeatCostWan", "基准年供热费用", "元", "basisHeatCost", 1, "按元计列");
 scaled("gasolineCostWan", "公务车辆汽油费用", "元", "gasolineCost", 1, "按元计列");
 rule("baselineGasoline", "基准年公务车辆汽油用量", "L", "基准年实报用量或对应年度台账", (r, s, _, hasInput) =>
@@ -680,21 +682,23 @@ rule("heatingOnlyRetrofitGj", "气候补偿改造后预计供热量", "GJ", "基
   r => r("baselineHeat") - r("heatingSavedGj"));
 rule("heatingMeasuredBaselineReview", "同计量边界实测供热基线", "GJ", "按基准年热量表或同口径计量台账核定",
   { field: "measuredBaselineHeatGj", label: "经核定的同口径基准年实测供热量" });
-function heatSavingCost(read: NumberReader, hasInput: InputPresence, text: (field: string) => string, volume: string, contractValue: string) {
-  if (hasInput(contractValue)) return read(contractValue);
-  const heat = read(volume);
+function heatSavingCost(read: NumberReader, text: (field: string) => string, hasInput: InputPresence, hasConfirmedInput: InputPresence,
+  savedHeat: () => number, contractValue: string) {
+  if (hasInput(contractValue)) {
+    if (hasConfirmedInput(contractValue)) return read(contractValue);
+    return { issue: { message: "默认值用于初步预算，请按合同填写已核定的可结算金额。", fields: [contractValue] } };
+  }
+  const heat = savedHeat();
   if (heat === 0) return 0;
   const billing = text("heatBillingMode");
-  const areaRates = hasInput("heatingSeasonPrice") || hasInput("heatingDailyPrice");
-  return /^(?:按)?(?:热量|计量)/u.test(billing) || (!billing && !areaRates) ? heat * read("heatPrice") : read(contractValue);
+  if (!hasConfirmedInput("heatBillingMode") || /待核|未知|未确认|未定/u.test(billing)) {
+    return { issue: { message: "供热计费方式待核，请按供热合同确认计费方式。", fields: ["heatBillingMode"] } };
+  }
+  return /^(?:按)?(?:热量(?:计量)?|热计量|表计量|计量)(?:计费|收费|计价|结算)?$/u.test(billing) ? heat * read("heatPrice") : read(contractValue);
 }
-rule("heatingSavingCost", "气候补偿年节约热费", "元", "取合同核定的可结算收益。按热量计价时以节热量 × 热量单价计算。", (r, _, t, hasInput, hasConfirmedInput) => {
-  const contractValue = "heatRealizableSavingWan";
-  if (hasInput(contractValue) && !hasConfirmedInput(contractValue)) return { issue: {
-    message: "默认值用于初步预算，请按合同填写已核定的可结算金额。", fields: [contractValue],
-  } };
-  return heatSavingCost(r, hasInput, t, "heatingSavedGj", contractValue);
-});
+rule("heatingSavingCost", "气候补偿年节约热费", "元", "取合同核定的可结算收益。确认按热量计价且供热基线非费用折算时，以节热量 × 热量单价测算。",
+  (r, _, t, hasInput, hasConfirmedInput) => heatSavingCost(r, t, hasInput, hasConfirmedInput,
+    () => r("heatingTargetPct") === 0 ? 0 : r("proposalHeatingSavedGj"), "heatRealizableSavingWan"));
 
 rule("heatingBaseInvestment", "供暖气候补偿基础投资", "元",
   "主控柜、阀门、热量表、测点、控制线缆及分栋平衡调试的工程量分别乘含税基础单价，再加安装、局部保温及培训等未含配套费用。",
@@ -709,14 +713,8 @@ rule("heatingInvestmentUsed", "供暖气候补偿投资", "元", heatingInvestme
 scaled("heatingInvestmentUsedWan", "供热气候补偿改造投资", "万元", "heatingInvestmentUsed", .0001,
   heatingInvestmentMethod + "计列金额（元）÷ 10,000 换算为万元。");
 
-rule("transformerInvestmentUsed", "变压器改造投资", "元",
-  "基础投资＝更换数量×核定单台购置、运输、安装及试验调试基础投资。投资估算＝（项目总预算÷（1＋基本预备费率）－单列能源监测平台投资）×基础投资÷（基础投资＋其他参与分摊措施的基础成本），四舍五入至百元。",
-  (r, _, __, hasInput) => {
-    if (!usesBudgetInvestmentEstimate("transformerInvestment", hasInput) && hasInput("transformerInvestment")) return r("transformerInvestment");
-    const count = r("transformerRetrofitCount");
-    if (count === 0) return 0;
-    return budgetAllocatedCost(r, count * r("transformerBaseUnitCost"), r("transformerOtherMeasuresBaseCost"));
-  });
+rule("transformerInvestmentUsed", "变压器改造投资", "元", "取核定的变压器改造投资总额",
+  { field: "transformerInvestment", label: "变压器改造投资总额" });
 
 rule("transformerLoadCalculatedPct", "按计量推算的单台负载率", "%", "该台实际负载 ÷ 该台额定容量 × 100%", r => {
   const actual = r("transformerActualKva"), capacity = r("transformerCapacity");
@@ -777,6 +775,10 @@ for (const [id, label, suffix, loadField] of [
 }
 rule("transformerRefSavingKwh", "变压器按底稿参考负载率初算的年节电量", "kWh", "原初算年损耗量－新初算年损耗量",
   r => r("transformerRefLossBeforeKwh") - r("transformerRefLossAfterKwh"));
+rule("transformerRefSavingCoal", "按参考负载率复算的年节约标准煤量", "tce", "复算年节电量 × 电力折标煤系数 ÷ 1,000",
+  r => coalElectricity(r, "transformerRefSavingKwh"));
+rule("transformerRefSavingCarbon", "按参考负载率复算的年减碳量", "tCO₂", "复算年节电量 × 电网排放因子 ÷ 1,000",
+  r => converted(r, "transformerRefSavingKwh", "electricityCarbonFactor"));
 rule("transformerAuditTotalSavingKwh", "按审计参数折算的改造年节电量", "kWh", "审计报告载明单台年节电量 × 同型号同工况更换台数", r => {
   const count = r("transformerRetrofitCount");
   return count === 0 ? 0 : r("transformerAuditSavingKwh") * count;
@@ -962,10 +964,12 @@ for (const [id, label, baseline, retrofit] of [
 ] as const) rule(id, label, "%", "（基准年强度 − 改造后同口径强度）÷ 基准年强度 × 100%", r => changeRate(r(baseline) - r(retrofit), r(baseline)));
 for (const [id, source] of proposalHeatBaselineRules) {
   const field = rules.get(source)!;
-  rule(id, field.label, field.unit, `${field.expression}。供热基线按费用折算时列示初算值，实测热量核定后重算。`, (r, _, text, hasInput, _confirmed, estimating) => {
+  rule(id, field.label, field.unit, `${field.expression}。供热基线按费用折算时列示初算值，实测热量核定后重算。`, (r, supplied, text, hasInput, _confirmed, estimating) => {
     const value = r(source);
-    const fromCost = hasInput("heatQuantityBasis") && /(?:费用|热费|账单).*折算/u.test(text("heatQuantityBasis"));
-    if (fromCost && !hasInput("measuredBaselineHeatGj") && !estimating) return r("measuredBaselineHeatGj");
+    if (estimating || hasInput("measuredBaselineHeatGj")) return value;
+    const markedAsEstimate = hasInput("heatQuantityBasis") && /(?:费用|热费|账单).*折算/u.test(text("heatQuantityBasis"));
+    const fromInvoice = supplied("heatPrice") > 0 && statedHeatBaseline(supplied, supplied, hasInput) === undefined && Number.isFinite(r("baselineHeat"));
+    if (markedAsEstimate || fromInvoice) return r("measuredBaselineHeatGj");
     return value;
   });
 }
@@ -1030,9 +1034,9 @@ ratio("contingencyInvestmentPct", "基本预备费占比", "%", "proposalConting
 amount("annualElectricitySavingCost", "年节约电费", "元", "annualElectricitySaving", "basisElectricityPrice", "减少外购电量 × 测算电价");
 amount("annualWaterSavingCost", "预计年节约水费", "元", "proposalTargetAnnualWaterSaving", "basisWaterPrice",
   "表3-4年节水合计（基准年用水量 × 设计节水率 ＋ 其他措施节水量）× 测算水价");
-rule("otherHeatingSavingCost", "其他措施年节约热费", "元", "按合同实际可兑现的收益；按热量计价时用节热量 × 热量单价", (r, _, t, hasInput) => {
+rule("otherHeatingSavingCost", "其他措施年节约热费", "元", "按合同实际可兑现的收益；按热量计价时用节热量 × 热量单价", (r, _, t, hasInput, hasConfirmedInput) => {
   if (!hasInput("otherSavingsHeatGj") && !hasInput("otherHeatRealizableSavingWan")) return 0;
-  return heatSavingCost(r, hasInput, t, "otherSavingsHeatGj", "otherHeatRealizableSavingWan");
+  return heatSavingCost(r, t, hasInput, hasConfirmedInput, () => r("otherSavingsHeatGj"), "otherHeatRealizableSavingWan");
 });
 rule("annualHeatSavingCost", "年节约热费", "元", "汇总各项措施按合同可兑现的热费节约；按量计价时以同口径节热量为依据", (r, _, __, hasInput) => {
   const heating = r("heatingSavingCost"), other = r("otherHeatingSavingCost");

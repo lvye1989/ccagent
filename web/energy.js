@@ -8,6 +8,8 @@ import { createEnergyRainwaterCard } from "./energy-rainwater.js";
 import { createEnergyWaterSavingCard } from "./energy-water-saving.js";
 import { createEnergyLightingOptimizationCard } from "./energy-lighting-optimization.js";
 import { createEnergyMonitoringPlatformCard } from "./energy-monitoring-platform.js";
+import { createEnergySolarPvCard } from "./energy-solar-pv.js";
+import { createEnergyTransformerEfficiencyCard } from "./energy-transformer-efficiency.js";
 
 const TYPES = [
   { id: "office", label: "办公楼合同能源管理", icon: "office" },
@@ -42,6 +44,8 @@ const ENERGY_TOOLS = [
   { action: "rainwater", field: "rainwater", name: "雨水回用测算", description: "根据降雨、汇水面积和用水需求测算年回用量、设备数量及投资。", pending: "正在打开雨水回用参数卡…" },
   { action: "lighting-optimization", field: "lightingOptimization", name: "照明系统优化工具", description: "测算照明改造节电与投资，或求解达到节电目标的最低投资组合。", pending: "正在打开照明优化参数卡…" },
   { action: "monitoring-platform", field: "monitoringPlatform", name: "能源监测平台系统", description: "复核计量配备率、点位缺口和监测平台投资。", pending: "正在打开监测平台参数卡…" },
+  { action: "solar-pv", field: "solarPv", name: "分布式光伏测算", description: "测算屋顶、地面和建筑墙面光伏的分项投资、预计发电量及自用电量。", pending: "正在打开光伏测算参数卡…" },
+  { action: "transformer-efficiency", field: "transformerEfficiency", name: "变压器能效提升测算", description: "复算变压器损耗、节电量、折标煤及减碳量，核对审计值和购电计量边界。", pending: "正在打开变压器能效参数卡…" },
 ];
 const ENERGY_REPORT_TOOL = {
   name: "合同能源报告编排工具",
@@ -63,7 +67,7 @@ const FORMATTED_MONEY = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 
 const FORMATTED_RATE = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 const transformerDeviceFields = ["transformerOldModel", "transformerNewModel", "transformerCapacity"];
 const transformerLoadFields = ["transformerLoadPct", "transformerActualKva"];
-const transformerInventoryFields = new Set(["transformerModel", "transformerCount", "transformerTotalCapacity"]);
+const transformerProjectFields = new Set(["transformerModel", "transformerCount", "transformerTotalCapacity", "transformerInvestment"]);
 const paragraphLimit = 6000;
 
 function formulaValue(formula) {
@@ -489,6 +493,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     ["library", "项目库", "energy-library-host"],
     ["products", "产品库", ""],
     ["baseline", "项目数据包与基线核定", ""],
+    ["processing", "数据处理", ""],
     ["rainfall", "降水数据", ""],
   ];
   const databaseItems = new Map(databasePages.map(([key, label, className]) => {
@@ -546,6 +551,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     onSave() { void mutate("save", { confirm: true }, "正在保存测算…"); },
   });
   const databasePanels = createEnergyDatabasePanels({
+    api,
+    getWorkspace,
     request: (record, resource, params = {}, body) => api(taskURL(record, resource, params, body === undefined),
       body === undefined ? undefined : { method: "POST", body: JSON.stringify(body) }),
     openModal,
@@ -1146,6 +1153,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (page && (!databaseItems.has(page) || !draft?.snapshot || !currentOffice(draft))) return;
     if (page && financeOpen) setFinance(false);
     const wasOpen = Boolean(databasePage);
+    if (databasePage !== page) databasePanels.close(databasePage);
     databasePage = page;
     productPlacement = page === "products" ? after : undefined;
     for (const [key, { host, tab }] of databaseItems) {
@@ -1581,10 +1589,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     const waterSaving = draft.snapshot?.waterSaving;
     const lightingOptimization = draft.snapshot?.lightingOptimization;
     const monitoringPlatform = draft.snapshot?.monitoringPlatform;
+    const solarPv = draft.snapshot?.solarPv;
+    const transformerEfficiency = draft.snapshot?.transformerEfficiency;
     const previousScroll = timeline.scrollTop;
     let newParameterCard;
     timeline.replaceChildren();
-    if (!messages.length && !sources.length && !rainwater && !waterSaving && !lightingOptimization && !monitoringPlatform) {
+    if (!messages.length && !sources.length && !rainwater && !waterSaving && !lightingOptimization && !monitoringPlatform && !solarPv && !transformerEfficiency) {
       const empty = element("div", "energy-chat-empty");
       const mark = element("div", "energy-chat-mark");
       mark.append(icon("bolt"));
@@ -1711,10 +1721,45 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       record.monitoringPlatformCard.setBusy(Boolean(record.pending));
       timeline.append(record.monitoringPlatformCard.element);
     }
+    if (solarPv) {
+      const key = JSON.stringify([solarPv.id, solarPv.revision, solarPv.status]);
+      const record = draft;
+      if (record.solarPvCard?.key !== key) {
+        const card = createEnergySolarPvCard(solarPv, (op, extra) => {
+          if (!currentOffice(record) || record.snapshot.solarPv?.id !== solarPv.id) return;
+          const pending = { review: "正在复核光伏测算参数…", edit: "正在打开光伏测算参数卡…",
+            confirm: "正在测算光伏装机、发电量和投资…", cancel: "正在取消光伏测算…", restart: "正在重新打开光伏测算参数卡…" };
+          return mutate("solar-pv", { op, id: solarPv.id, solarPvRevision: solarPv.revision, ...extra }, pending[op]);
+        });
+        record.solarPvCard = { key, ...card };
+        newParameterCard = card.element;
+      }
+      record.solarPvCard.setBusy(Boolean(record.pending));
+      timeline.append(record.solarPvCard.element);
+    }
+    if (transformerEfficiency) {
+      const key = JSON.stringify([transformerEfficiency.id, transformerEfficiency.revision, transformerEfficiency.status]);
+      const record = draft;
+      if (record.transformerEfficiencyCard?.key !== key) {
+        const card = createEnergyTransformerEfficiencyCard(transformerEfficiency, (op, extra) => {
+          if (!currentOffice(record) || record.snapshot.transformerEfficiency?.id !== transformerEfficiency.id) return;
+          const pending = { review: "正在复核变压器能效参数…", edit: "正在打开变压器能效参数卡…",
+            confirm: "正在测算变压器损耗、节电量和减碳量…", cancel: "正在取消变压器能效测算…", restart: "正在重新打开变压器能效参数卡…" };
+          return mutate("transformer-efficiency", {
+            op, id: transformerEfficiency.id, transformerEfficiencyRevision: transformerEfficiency.revision, ...extra,
+          }, pending[op]);
+        });
+        record.transformerEfficiencyCard = { key, ...card };
+        newParameterCard = card.element;
+      }
+      record.transformerEfficiencyCard.setBusy(Boolean(record.pending));
+      timeline.append(record.transformerEfficiencyCard.element);
+    }
     if (newParameterCard) {
       timeline.scrollTop += newParameterCard.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
     } else {
-      const editingParameters = [waterSaving, lightingOptimization, monitoringPlatform].some(operation => ["choose", "review"].includes(operation?.status));
+      const editingParameters = [waterSaving, lightingOptimization, monitoringPlatform, solarPv, transformerEfficiency]
+        .some(operation => ["choose", "review"].includes(operation?.status));
       timeline.scrollTop = editingParameters ? previousScroll : timeline.scrollHeight;
     }
   }
@@ -1885,7 +1930,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     const control = element("span", "energy-field");
     control.setAttribute("role", "textbox");
     control.dataset.fieldLabel = `${field.label}${field.unit ? `（${field.unit}）` : ""}`;
-    if (calculated) control.setAttribute("aria-label", `${control.dataset.fieldLabel}（自动计算）`);
+    if (calculated) control.setAttribute("aria-label", `${control.dataset.fieldLabel}${field.id === "transformerInvestmentUsed" ? "（核定总额）" : "（自动计算）"}`);
     control.dataset.energyField = field.id;
     control.dataset.calculated = String(calculated);
     if (!calculated && field.inputMode) control.setAttribute("inputmode", field.inputMode);
@@ -2502,7 +2547,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (draft?.pending) return;
     const record = draft;
     const focusedDefault = openDefault ? ids?.[0] : undefined;
-    const singleTransformer = ids?.some(id => id.startsWith("transformer") && !transformerInventoryFields.has(id));
+    const singleTransformer = ids?.some(id => id.startsWith("transformer") && !transformerProjectFields.has(id));
     if (singleTransformer) {
       const load = ids.some(id => transformerLoadFields.includes(id) || id === "transformerCapacity");
       ids = [...new Set([...transformerDeviceFields, ...(load ? transformerLoadFields : []), ...ids])];
@@ -2917,7 +2962,9 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       ];
     },
     workspaceChanged() {
-      if (view === "office" && draft?.workspace !== (getWorkspace() || "")) {
+      const workspace = getWorkspace() || "";
+      databasePanels.workspaceChanged(workspace);
+      if (view === "office" && draft?.workspace !== workspace) {
         if (modal.open) modal.close();
         if (financeOpen) setFinance(false);
         if (databasePage) setDatabase(null);

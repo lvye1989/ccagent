@@ -148,6 +148,12 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
     url.searchParams.delete("surface");
     calls.push({ route: pathname + url.search, body, workspace, method, surface });
     const taskId = url.searchParams.get("task") || "default";
+    if (pathname === "/api/data/processing") {
+      assert.equal(url.searchParams.get("workspace"), workspace);
+      assert.equal(url.searchParams.has("task"), false);
+      assert.equal(method, "GET");
+      return { runs: [] };
+    }
     if (pathname === "/api/energy/tasks") {
       if (!taskCatalogs.has(workspace)) taskCatalogs.set(workspace, [{ id: "default", title: "原有任务" }]);
       const tasks = taskCatalogs.get(workspace);
@@ -343,6 +349,32 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
           assert.equal(body.op, "confirm");
           assert.equal(body.inputs, undefined);
           assert.equal(card.status, "review");
+          Object.assign(card, { status: "done", result: card.preview });
+        }
+      }
+      state.revision++;
+      return publicSnapshot();
+    }
+    if (pathname === "/api/energy/solar-pv") {
+      assert.equal(body.revision, state.revision);
+      if (body.op === "start") {
+        current.solarPv = { id: "menu-solar", revision: 0, status: "choose",
+          inputs: { solarRoofCapacityKw: "40", solarRoofUnitCost: "1.9", solarAnnualElectricityKwh: "142792.33" } };
+      } else {
+        const card = current.solarPv;
+        assert.equal(body.solarPvRevision, card.revision);
+        assert.equal(body.id, card.id);
+        card.revision++;
+        if (body.op === "review") {
+          assert.equal(card.status, "choose");
+          assert.deepEqual(body.inputs, { solarMountType: "建筑墙面", solarAnnualElectricityKwh: "142792.33" });
+          Object.assign(card, { status: "review", inputs: body.inputs, preview: { status: "partial", calculations: {
+            solarMountTypeUsed: { displayValue: "建筑墙面" }, solarInvestmentUsed: { value: null, missing: ["solarWallUnitCost"] },
+          } } });
+        } else {
+          assert.equal(body.op, "confirm");
+          assert.equal(card.status, "review");
+          assert.equal(body.inputs, undefined);
           Object.assign(card, { status: "done", result: card.preview });
         }
       }
@@ -943,7 +975,17 @@ openDatabasePage("调研报告");
 const survey = root.querySelector("#energy-survey");
 assert(survey && root.querySelector(".energy-work").classList.contains("hidden"));
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "降水数据"]);
+  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "数据处理", "降水数据"]);
+openDatabasePage("数据处理");
+await wait(1);
+const processingHost = root.querySelector("#energy-database-processing");
+assert.equal(databaseTab("数据处理").getAttribute("aria-current"), "page");
+assert.equal(processingHost.hidden, false);
+assert.equal(survey.closest(".energy-database-host").hidden, true);
+assert.match(processingHost.textContent, /导入办公楼资料.*暂无处理记录/su);
+assert(calls.some(({ route }) => route.startsWith("/api/data/processing?")));
+openDatabasePage("调研报告");
+assert(processingHost.hidden);
 assert.equal(byText(".energy-bar-actions button", "调研报告"), undefined);
 assert.equal(byText(".energy-bar-actions button", "项目知识库"), undefined);
 const formButton = title => [...survey.querySelectorAll("button")].find(node => node.textContent.trim() === title);
@@ -1675,9 +1717,21 @@ await wait(1);
 assert.equal(rainCard().querySelector("select").value, "sample");
 assert.equal(rainInput("fixedCost"), null);
 setInput(rainInput("unitCost"), "3600.125");
+setInput(rainInput("waterPrice"), "4.5");
+setInput(rainInput("annualFixedOperatingCost"), "0");
+setInput(rainInput("analysisYears"), "12");
+setInput(rainInput("discountRatePct"), "-1");
+setInput(rainInput("netEnergySavingKwhPerM3"), "-0.2");
+setInput(rainInput("sourceIds"), "W-10\nE-20");
 rainButton("复核参数").click();
 await wait(1);
 assert.equal(rainwaterCalls().at(-1).body.inputs.unitCost, 3600.125);
+assert.deepEqual(rainwaterCalls().at(-1).body.inputs.tierAssumptions, {
+  waterPrice: 4.5, annualFixedOperatingCost: 0, analysisYears: 12, discountRatePct: -1,
+  netEnergySavingKwhPerM3: -0.2, sourceIds: ["W-10", "E-20"],
+});
+assert.match(rainCard().textContent, /节水单价（元\/m³）4\.5/u);
+assert.match(rainCard().textContent, /其他来源编号（每行一项）W-10、E-20/u);
 assert.match(rainCard().textContent, /设备供装单价（元）3,600\.125/u);
 assert.doesNotMatch(rainCard().textContent, /57,602\.00/u);
 rainButton("确认参数并测算").click();
@@ -1746,6 +1800,31 @@ const historicalResult = createEnergyRainwaterCard({ status: "done", inputs: { u
     targetRatePct: 3, targetM3: 120.75, units: 16, annualReuseM3: 121.49185, savingRatePct: 3.0184, investment: 49819 } });
 assert.match(historicalResult.element.textContent, /历史测算投资49,819\.00 元/u);
 assert.doesNotMatch(historicalResult.element.textContent, /53,344\.00/u);
+const tieredRainwaterResult = createEnergyRainwaterCard({ status: "done", inputs: { unitCost: 3334 }, result: {
+  status: "feasible", mode: "sample", city: "辉县", baselineM3: 4025, targetRatePct: 3, targetM3: 120.75,
+  units: 16, annualReuseM3: 121.49185, savingRatePct: 3.0184, investment: 53344, unitCost: 3334,
+  tiers: [
+    { id: "sample-0", units: 0, investment: 0, annualOperatingCost: 0, annualNetBenefit: 0, annualWaterSavingM3: 0,
+      annualEnergySavingKwh: 0, annualCarbonReductionTons: 0, npv: 0, paybackYears: null, paybackStatus: "not_applicable",
+      sourceIds: ["RAINWATER-HUIXIAN-PRESET-V1"], missing: [], eligible: true, meetsTarget: false, selected: false },
+    { id: "sample-16", units: 16, investment: 53344, annualOperatingCost: 100, annualNetBenefit: 400, annualWaterSavingM3: 121.49185,
+      annualEnergySavingKwh: -24.29837, annualCarbonReductionTons: null, npv: -48000, paybackYears: null, paybackStatus: "no_recovery",
+      sourceIds: ["RAINWATER-HUIXIAN-PRESET-V1", "W-10"], missing: ["净减碳系数"], eligible: true, meetsTarget: true, selected: true },
+    { id: "sample-22", units: 22, investment: 73348, annualOperatingCost: null, annualNetBenefit: null, annualWaterSavingM3: 137.11555,
+      annualEnergySavingKwh: null, annualCarbonReductionTons: null, npv: null, paybackYears: null, paybackStatus: "pending",
+      sourceIds: ["RAINWATER-HUIXIAN-PRESET-V1"], missing: ["运维费"], eligible: false, meetsTarget: true, selected: false },
+  ],
+} });
+const tierHeaders = [...tieredRainwaterResult.element.querySelectorAll("th")].map(cell => cell.textContent);
+assert.deepEqual(tierHeaders, ["设备档位", "投资（元）", "年运维费（元）", "年净收益（元）", "年节水（m³）", "年节能（kWh）",
+  "年减碳（tCO₂e）", "NPV（元）", "静态回收期（年）", "来源编号"]);
+const tierRows = tieredRainwaterResult.element.querySelectorAll("tbody tr");
+assert.match(tierRows[0].textContent, /0 桶（不建设）.*不适用/u);
+assert.deepEqual([...tierRows[1].querySelectorAll("td")].map(cell => cell.textContent),
+  ["16 桶（选中）", "53,344.00", "100.00", "400.00", "121.4919", "-24.2984", "待核", "-48,000.00", "无法回收",
+    "RAINWATER-HUIXIAN-PRESET-V1、W-10"]);
+assert.match(tierRows[2].textContent, /22 桶（超过安装上限）73,348\.00待核/u);
+assert.match(tieredRainwaterResult.element.textContent, /待补参数 净减碳系数、运维费/u);
 
 energy.close();
 workspace = "C:\\模型节水项目";
@@ -1924,6 +2003,28 @@ assert.equal(monitorCard().dataset.monitoringPlatformStatus, "done");
 assert.match(monitorCard().textContent, /拟接入既有电表5.*核定投资总额1,200.00 元/u);
 assert.deepEqual(monitorCalls().map(call => call.body.op), ["start", "review", "edit", "review", "confirm"]);
 
+chooseTool("分布式光伏测算");
+await wait(1);
+const solarCard = () => root.querySelector(".energy-solar-pv-card");
+const solarMode = solarCard().querySelector('[name="solarPvMode"]');
+assert.equal(solarCard().dataset.solarPvStatus, "choose");
+assert.equal(solarMode.value, "explicit");
+solarMode.value = "estimate";
+solarMode.dispatchEvent(new Event("change", { bubbles: true }));
+const selectedMount = solarCard().querySelector('[name="solarMountType"]');
+selectedMount.value = "建筑墙面";
+selectedMount.dispatchEvent(new Event("change", { bubbles: true }));
+assert(solarCard().querySelector('[name="solarRoofCapacityKw"]').disabled);
+assert(solarCard().querySelector('[name="solarRoofUnitCost"]').disabled);
+solarCard().querySelector("form").requestSubmit();
+await wait(1);
+assert.equal(solarCard().dataset.solarPvStatus, "review");
+assert.match(solarCard().textContent, /光伏投资合计待核.*待补参数 建筑墙面综合单价/u);
+[...solarCard().querySelectorAll("button")].find(button => button.textContent === "确认并测算").click();
+await wait(1);
+assert.equal(solarCard().dataset.solarPvStatus, "done");
+assert.match(solarCard().textContent, /部分测算结果待核/u);
+
 isAdmin = true;
 button("编辑方案").click();
 await wait(1);
@@ -2007,4 +2108,4 @@ closeDatabase();
 
 energy.close();
 await window.happyDOM.close();
-console.log("Energy UI passed: office tasks and proposal editing, database navigation, survey field alignment, project archives, product CRUD, baseline approval, rainfall upload and lookup, permissions, and lighting and monitoring tool card review and results.");
+console.log("Energy UI passed: office tasks and proposal editing, database navigation, survey field alignment, project archives, product CRUD, baseline approval, rainfall upload and lookup, permissions, and lighting, monitoring and photovoltaic card reviews.");

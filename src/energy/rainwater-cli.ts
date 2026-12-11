@@ -1,7 +1,32 @@
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { calculateRainwater, defaultRainwaterInputs, reviewRainwaterInputs } from "./rainwater.js";
+import { calculateRainwater, defaultRainwaterInputs, reviewRainwaterInputs, type RainwaterResult } from "./rainwater.js";
 import { readRainfall } from "./rainwater-data.js";
+
+const yuan = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const quantity = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 6 });
+
+function tierMetric(value: number | null, format: Intl.NumberFormat): string {
+  return value === null ? "待核" : format.format(value);
+}
+
+function printTiers(tiers: RainwaterResult["tiers"]): void {
+  if (!tiers?.length) return;
+  console.log("分档测算结果");
+  console.log(["设备档位", "投资（元）", "年运维费（元）", "年净收益（元）", "年节水（m³）", "年节能（kWh）",
+    "年减碳（tCO₂e）", "NPV（元）", "静态回收期（年）", "来源编号"].join("\t"));
+  for (const tier of tiers) {
+    const status = !tier.eligible ? "超过安装上限" : tier.selected ? "选中" : tier.units === 0 ? "不建设" : tier.meetsTarget ? "达标" : "未达标";
+    const payback = tier.paybackStatus === "not_applicable" ? "不适用"
+      : tier.paybackStatus === "no_recovery" ? "无法回收" : tierMetric(tier.paybackYears, quantity);
+    console.log([`${tier.units} 桶（${status}）`, tierMetric(tier.investment, yuan), tierMetric(tier.annualOperatingCost, yuan),
+      tierMetric(tier.annualNetBenefit, yuan), tierMetric(tier.annualWaterSavingM3, quantity), tierMetric(tier.annualEnergySavingKwh, quantity),
+      tierMetric(tier.annualCarbonReductionTons, quantity), tierMetric(tier.npv, yuan), payback,
+      tier.sourceIds.join("、") || "待核"].join("\t"));
+  }
+  const missing = [...new Set(tiers.flatMap(tier => tier.missing))];
+  if (missing.length) console.log(`待补参数 ${missing.join("、")}`);
+}
 
 export async function runRainwaterCommand(args: string[]): Promise<number> {
   try {
@@ -35,6 +60,7 @@ export async function runRainwaterCommand(args: string[]): Promise<number> {
       const price = result.unitCost.toLocaleString("zh-CN", { maximumFractionDigits: 20 });
       const investmentLabel = result.status === "feasible" ? "初始投资" : "上限方案投资";
       console.log(`设备数量 ${result.units}${unit} × 单价 ${price} 元/${unit} = ${investmentLabel} ${result.investment.toFixed(2)} 元`);
+      printTiers(result.tiers);
     }
     return result.status === "feasible" ? 0 : 2;
   } catch (error) {

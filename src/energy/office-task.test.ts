@@ -76,7 +76,7 @@ test("Hui County estimates flow from proposal inputs to finance and update with 
         solarBudgetTotal: "800000", contingencyPct: "5",
         monitorInvestment: "200000", monitorSoftwareCount: "1", monitorServerCount: "1", monitorGatewayCount: "4",
         monitorNewElectricMeters: "6", monitorNewWaterMeters: "6", monitorCable: "1500",
-        transformerOtherMeasuresBaseCost: "333600", transformerCapacity: "100",
+        transformerInvestment: "46400", transformerCapacity: "100",
       };
       const saved = await workbench.mutate("save", { revision: 0, values, confirm: true }, context);
       const snapshot = await workbench.view();
@@ -101,11 +101,10 @@ test("Hui County estimates flow from proposal inputs to finance and update with 
       assert.ok(Math.abs((snapshot.calculations.solarInvestmentUsed?.value ?? NaN) - 1037400) < .000001);
       assert.equal(financeField(snapshot, "monitorInvestment"), "165380");
       assert.ok(Math.abs(Number(financeField(snapshot, "solarInvestment")) - 1037400) < .000001);
-      assert.equal(snapshot.linkedValues.transformerBaseUnitCost, "30000");
-      assert.equal(snapshot.state.values.transformerBaseUnitCost, undefined);
-      assert.equal(snapshot.calculations.transformerInvestmentUsed?.value, 49200);
-      assert.deepEqual(snapshot.calculations.transformerInvestmentUsed?.adjustableInputs, ["transformerBaseUnitCost"]);
-      assert.equal(financeField(snapshot, "transformerInvestment"), "49200");
+      assert.equal(snapshot.projectDefaults.transformerBaseUnitCost, undefined);
+      assert.equal(snapshot.calculations.transformerInvestmentUsed?.value, 46400);
+      assert.equal(snapshot.calculations.transformerInvestmentUsed?.directInput?.field, "transformerInvestment");
+      assert.equal(financeField(snapshot, "transformerInvestment"), "46400");
       assert.equal(snapshot.linkedValues.transformerActualKva, "70");
       assert.equal(snapshot.state.values.transformerActualKva, undefined);
       assert.equal(snapshot.calculations.transformerLoadUsedPct?.value, 70);
@@ -157,7 +156,7 @@ test("Hui County estimates flow from proposal inputs to finance and update with 
       assert.match(yieldParagraph ?? "", /白天用电占比按70%，目标白天用电覆盖率按60%/u);
       assert.match(yieldParagraph ?? "", /估算装机容量为525\s*kWp.*光伏投资估算为141\.75\s*万元.*年可发电量为577500\s*kWh.*自用电量约46\.2\s*万kWh/u);
 
-      const replacementQuote = await workbench.calculate({ values: { ...values, transformerBaseUnitCost: "33000" } });
+      const replacementQuote = await workbench.calculate({ values: { ...values, transformerInvestment: "53700" } });
       assert.equal(replacementQuote.calculations.transformerInvestmentUsed?.value, 53700);
       assert.equal(financeField(replacementQuote, "transformerInvestment"), "53700");
       const measuredLoad = await workbench.calculate({ values: { ...values, transformerActualKva: "60" } });
@@ -406,6 +405,52 @@ test("a saved rainwater draft retains confirmed investment and archives retired 
       assert.deepEqual(archived.values, retired);
       assert.deepEqual(archived.edits.p215, formerSetup);
       assert.deepEqual(archived.edits.p217, formerSavings);
+    });
+  } finally {
+    await rm(account, { recursive: true, force: true });
+  }
+});
+
+test("transformer investment migration archives estimated costs and preserves a confirmed total", async () => {
+  const { account, folder, open } = await fixture();
+  try {
+    await open().use(null, true, async workbench => {
+      await workbench.mutate("save", { revision: 0, values: { transformerInvestment: "46400", transformerRetrofitCount: "1" }, confirm: true }, context);
+      const file = path.join(folder(), "office.json");
+      const stored = JSON.parse(await readFile(file, "utf8"));
+      const retired = { transformerBaseUnitCost: "30000", transformerOtherMeasuresBaseCost: "333600" };
+      const oldInvestment = [
+        "保留现场核查记录。单台购置、运输、安装和试验调试基础费用预计为", { field: "transformerBaseUnitCost" },
+        "元/台。按项目预算分摊，本项投资预计为", { field: "transformerInvestmentUsed" }, "元。保留设备核验要求。",
+      ];
+      stored.templateVersion = 38;
+      Object.assign(stored.state.values, retired);
+      stored.provenance = { transformerInvestment: "核定报价", transformerBaseUnitCost: "旧分摊底稿" };
+      stored.state.edits = { p250: oldInvestment, "t14-r6-c2-p0": "49200", "t15-r6-c6-p0": "49200", p248: "保留技术路线。" };
+      await writeFile(file, JSON.stringify(stored));
+
+      const migrated = await workbench.view();
+      assert.deepEqual(migrated.state.values, { transformerInvestment: "46400", transformerRetrofitCount: "1" });
+      assert.deepEqual(migrated.state.edits, {
+        p248: "保留技术路线。",
+        p250: ["保留现场核查记录。变压器改造投资按核定含税总额计列，金额为", { field: "transformerInvestmentUsed" }, "元。保留设备核验要求。"],
+      });
+      assert.equal(migrated.calculations.transformerInvestmentUsed?.value, 46400);
+      assert.equal(migrated.finance.groups.flatMap(group => group.fields).find(field => field.id === "transformerInvestment")?.value, "46400");
+
+      await workbench.mutate("save", { revision: migrated.state.revision, confirm: true }, context);
+      const persisted = JSON.parse(await readFile(file, "utf8"));
+      assert.deepEqual(persisted.retiredTemplateData.values, retired);
+      assert.equal(persisted.retiredTemplateData.provenance.transformerBaseUnitCost, "旧分摊底稿");
+      assert.equal(persisted.provenance.transformerInvestment, "核定报价");
+      assert.deepEqual(persisted.retiredTemplateData.edits, { p250: oldInvestment, "t14-r6-c2-p0": "49200", "t15-r6-c6-p0": "49200" });
+
+      delete stored.state.values.transformerInvestment;
+      await writeFile(file, JSON.stringify(stored));
+      const unconfirmed = await workbench.view();
+      assert.equal(unconfirmed.calculations.transformerInvestmentUsed?.value, null);
+      assert.ok(unconfirmed.calculations.transformerInvestmentUsed?.missing.includes("transformerInvestment"));
+      assert.equal(unconfirmed.finance.groups.flatMap(group => group.fields).find(field => field.id === "transformerInvestment")?.value, "");
     });
   } finally {
     await rm(account, { recursive: true, force: true });

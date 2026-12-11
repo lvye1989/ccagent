@@ -1,3 +1,5 @@
+import { createDataProcessingUI } from "./data-processing.js";
+
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -514,10 +516,19 @@ function createRainfallPanel(options, record) {
   };
 }
 
+function createProcessingPanel({ api, getWorkspace }) {
+  const panel = element("section", "data-processing-page");
+  panel.setAttribute("aria-label", "数据处理");
+  const { open, close, workspaceChanged } = createDataProcessingUI({ root: panel, api, getWorkspace });
+  return { panel, refresh: open, close, workspaceChanged };
+}
+
 export function createEnergyDatabasePanels(options) {
   const builders = { products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel };
   const pages = new WeakMap();
+  let processing;
   function pageFor(page, record) {
+    if (page === "processing") return processing ??= createProcessingPanel(options);
     let panels = pages.get(record);
     if (!panels) { panels = new Map(); pages.set(record, panels); }
     if (!panels.has(page)) panels.set(page, builders[page](options, record));
@@ -530,6 +541,8 @@ export function createEnergyDatabasePanels(options) {
       if (host.firstChild !== view.panel) host.replaceChildren(view.panel);
     },
     refresh: (page, record) => pageFor(page, record).refresh(),
+    close(page) { if (page === "processing") processing?.close(); },
+    workspaceChanged: (workspace) => processing?.workspaceChanged(workspace),
     inspectRainfall: (record, result) => pageFor("rainfall", record).inspect(result),
   };
 }

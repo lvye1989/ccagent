@@ -652,6 +652,48 @@ test("generates directly from a structured survey uploaded through the chat path
   assert.equal(Object.keys(report.state.edits).length, 4);
 });
 
+test("imports audit report chapters independently and keeps original evidence in the conflict review", async hooks => {
+  const workbench = await testWorkbench(hooks);
+  const overview = `项目名称为${project}，审计范围为整个办公楼。`;
+  const waterRow = "| 基准年用水量 | 1400 | m³ |";
+  const otherWaterRow = "| 基准年用水量 | 1500 | m³ |";
+  const report = [
+    "# 办公楼能源审计报告", "## 目录", "1 项目概况 ...... 12", "2 能源消费 ...... 27", "3 用水系统 ...... 32",
+    "## 1 项目概况", overview,
+    "## 2 能源消费", "基准年度购买电量为 85000 kWh。",
+    "## 3 用水系统", "| 数据项 | 数值 | 单位 |", "| --- | --- | --- |", waterRow, otherWaterRow,
+    "## 4 审计单位资质", "此处为审计机构的人员资质和联系信息。",
+  ].join("\n");
+  const observed: string[] = [];
+  const imported = await workbench.mutate("import", { revision: 0, files: [{
+    name: "审计报告.md", data: Buffer.from(report).toString("base64"),
+  }] }, {
+    ...context,
+    ask: async (system, payload) => {
+      const { chapter, evidence } = payload as { chapter: string; evidence: string };
+      assert.match(system, /单个章节/u);
+      assert.doesNotMatch(evidence, /单位资质|\.\.\.\.\.\./u);
+      observed.push(chapter);
+      if (evidence.includes(waterRow)) return { facts: [
+        { field: "waterM3", value: 1400, unit: "m³", quote: waterRow },
+        { field: "waterM3", value: 1500, unit: "m³", quote: otherWaterRow },
+        { field: "waterM3", value: 140, unit: "m³", quote: waterRow },
+        { field: "waterM3", value: 2000, unit: "m³", quote: "基准年用水量为 2000 m³。" },
+      ] };
+      if (evidence.includes(overview)) return { facts: [{ field: "projectName", value: project, quote: overview }] };
+      return { facts: [] };
+    },
+  });
+  assert.equal(imported.state.sources[0]?.status, "processed");
+  assert.equal(observed.length, 3);
+  assert.equal(imported.state.values.projectName, project);
+  assert.equal(imported.state.values.waterM3, "1400");
+  const conflict = imported.state.conflicts.find(item => item.field === "waterM3");
+  assert.deepEqual(conflict?.options.map(item => item.value), ["1400", "1500"]);
+  assert(conflict?.options[0]?.source.includes(waterRow));
+  assert(conflict?.options[1]?.source.includes(otherWaterRow));
+});
+
 test("imports and archives the three-column survey by full field label without invoking the model", async hooks => {
   const workbench = await testWorkbench(hooks);
   const paragraph = (value: string) => `<w:p><w:r><w:t>${value}</w:t></w:r></w:p>`;

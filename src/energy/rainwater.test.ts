@@ -22,6 +22,7 @@ test("sizes independent units from eligible annual savings and checks installati
   assert.equal(proposal.status, "feasible");
   assert.equal(proposal.units, 13);
   assert.equal(proposal.unitCost, 3334);
+  assert.equal(proposal.tiers, undefined);
   assert.equal(proposal.investment, 13 * 3334);
   assert.equal(proposal.items[0]?.label, "K-100");
   const limited = calculateRainwater({ ...inputs, maxUnits: 12 });
@@ -38,6 +39,17 @@ test("sizes the approved Hui County tiers and prices them at the confirmed unit 
   assert.equal(proposal.annualReuseM3, 121.49185);
   assert.equal(proposal.unitCost, 3334);
   assert.equal(proposal.investment, 53344);
+  assert.deepEqual(proposal.tiers?.map(tier => [tier.units, tier.selected, tier.annualOperatingCost]), [
+    [0, false, 0], [11, false, null], [16, true, null], [22, false, null],
+  ]);
+  for (const tier of proposal.tiers?.slice(1) ?? []) {
+    assert.equal(tier.annualEnergySavingKwh, null);
+    assert.equal(tier.annualCarbonReductionTons, null);
+    assert.equal(tier.npv, null);
+    assert.equal(tier.paybackStatus, "pending");
+    assert.deepEqual(tier.sourceIds, ["RAINWATER-HUIXIAN-PRESET-V1"]);
+    assert.ok(tier.missing.includes("测算参数来源编号"));
+  }
   assert.deepEqual(proposal.items, [{
     label: "雨水回用设备", quantity: 16, unit: "桶", unitCost: 3334, subtotal: 53344,
   }]);

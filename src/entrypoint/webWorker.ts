@@ -93,6 +93,7 @@ import { getRunningAsyncAgents } from "../state/asyncAgentStore.js";
 import { browseWorkingFolders, listFolderLocations, pickNativeWorkingFolder, resolveWorkingFolder } from "./webWorkspaces.js";
 import { browseWorkspaceFiles, previewWorkspaceFile, serveWorkspaceFile, saveWorkspaceAttachment, resolveWorkspaceFile, MAX_UPLOAD } from "./webFiles.js";
 import { handleVisualization } from "./webVisualization.js";
+import { AuditProcessingError, AuditReportProcessing, MAX_AUDIT_REPORT_BYTES } from "../services/data/audit-report-processing.js";
 import { getAllUserCommands } from "../commands/userCommands/registry.js";
 import { isBuiltinCommandName, isTimedTurn } from "../commands/builtinCommandNames.js";
 import { requireCurrentPlatformAccess, requirePlatformScope, withVerifiedPlatformRequest } from "../platform/account.js";
@@ -117,12 +118,14 @@ import { sanitizeToolProgress, toolProgressSummary } from "../tools/toolProgress
 import { ENERGY_DRAFT_LIMIT, ENERGY_IMPORT_REQUEST_TIMEOUT_MS, ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS, ENERGY_REQUEST_LIMIT, EnergyError, OfficeEnergyTasks, publicEnergySnapshot, type ProjectRainfallOffer } from "../energy/workbench.js";
 import type { CompletedEnergyMeasurement, EnergySnapshot } from "../energy/types.js";
 import type { EnergyWorkbenchRequest, EnergyWorkbenchResponse } from "../tools/energyWorkbenchRequest.js";
-import { isLightingOptimizationToolRequest, isMonitoringPlatformToolRequest, isRainwaterToolRequest, isWaterSavingToolRequest, officeChatMode } from "../energy/office-chat-intent.js";
+import { isLightingOptimizationToolRequest, isMonitoringPlatformToolRequest, isRainwaterToolRequest, isSolarPvToolRequest,
+  isTransformerEfficiencyToolRequest, isWaterSavingToolRequest, officeChatMode } from "../energy/office-chat-intent.js";
 import { isOfficeSurveySearchRequest } from "../energy/office-survey-search.js";
 import { enableWaterSavingRetrofitTool } from "../tools/waterSavingRetrofitTool.js";
 import { enableRainwaterReuseTool } from "../tools/rainwaterReuseTool.js";
 import { enableLightingOptimizationTool } from "../tools/lightingOptimizationTool.js";
 import { enableMonitoringPlatformTool } from "../tools/monitoringPlatformTool.js";
+import { enableDistributedPhotovoltaicTool } from "../tools/distributedPhotovoltaicTool.js";
 import { enableEnergyProjectContextTool, type EnergyProjectContextRequest } from "../tools/energyProjectContextTool.js";
 import { enableEnergyReportComposeTool, type EnergyReportComposeRequest } from "../tools/energyReportComposeTool.js";
 import { enableEnergySurveyReviewTool, type EnergySurveyReviewRequest } from "../tools/energySurveyReviewTool.js";
@@ -170,6 +173,8 @@ const publicEnergyInputs: Readonly<Record<string, readonly string[]>> = {
   "water-saving": ["op", "id", "waterSavingRevision", "inputs", "useDefaults"],
   "lighting-optimization": ["op", "id", "lightingOptimizationRevision", "inputs"],
   "monitoring-platform": ["op", "id", "monitoringPlatformRevision", "inputs"],
+  "solar-pv": ["op", "id", "solarPvRevision", "inputs"],
+  "transformer-efficiency": ["op", "id", "transformerEfficiencyRevision", "inputs"],
 };
 
 const energyDatabaseRoutes = new Map([
@@ -590,10 +595,12 @@ export async function runWebWorker(args: string[]): Promise<void> {
   const amap = createAmapService();
   let activeCadcraftToken: string | undefined;
   const energyTasks = new OfficeEnergyTasks(getCCAgentPath(), workspace, webRoot);
+  const dataProcessing = new AuditReportProcessing();
   enableWaterSavingRetrofitTool();
   enableRainwaterReuseTool();
   enableLightingOptimizationTool();
   enableMonitoringPlatformTool();
+  enableDistributedPhotovoltaicTool();
   enableEnergyProjectContextTool();
   enableEnergyReportComposeTool();
   enableEnergySurveyReviewTool();
@@ -606,7 +613,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
   type WorkbenchToolOpened = EnergyWorkbenchCard & { status: "awaiting_confirmation" };
   const workbenchToolTitles: Record<WorkbenchTool, string> = {
     "water-saving": "节水改造比选", rainwater: "雨水回用测算", "lighting-optimization": "照明系统优化",
-    "monitoring-platform": "能源监测平台系统",
+    "monitoring-platform": "能源监测平台系统", "solar-pv": "分布式光伏测算", "transformer-efficiency": "变压器能效提升测算",
   };
   const preparedEnergyTools = new WeakMap<WebSession, { turnId: string; tasks: Map<string, Promise<WorkbenchToolOpened>> }>();
 
@@ -880,6 +887,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runRainwaterWorkbench: (request, signal) => runEnergyWorkbench(session, "rainwater", request, snapshot => snapshot.rainwater, signal),
         runLightingOptimizationWorkbench: (request, signal) => runEnergyWorkbench(session, "lighting-optimization", request, snapshot => snapshot.lightingOptimization, signal),
         runMonitoringPlatformWorkbench: (request, signal) => runEnergyWorkbench(session, "monitoring-platform", request, snapshot => snapshot.monitoringPlatform, signal),
+        runDistributedPhotovoltaicWorkbench: (request, signal) => runEnergyWorkbench(session, "solar-pv", request, snapshot => snapshot.solarPv, signal),
+        runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
@@ -946,6 +955,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runRainwaterWorkbench: (request, signal) => runEnergyWorkbench(session, "rainwater", request, snapshot => snapshot.rainwater, signal),
         runLightingOptimizationWorkbench: (request, signal) => runEnergyWorkbench(session, "lighting-optimization", request, snapshot => snapshot.lightingOptimization, signal),
         runMonitoringPlatformWorkbench: (request, signal) => runEnergyWorkbench(session, "monitoring-platform", request, snapshot => snapshot.monitoringPlatform, signal),
+        runDistributedPhotovoltaicWorkbench: (request, signal) => runEnergyWorkbench(session, "solar-pv", request, snapshot => snapshot.solarPv, signal),
+        runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
@@ -1614,7 +1625,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
             return res.end(file.bytes);
           }
           const supported = ["calculate", "survey-calculate", "save", "survey-save", "survey-clear", "chat", "survey-search",
-            "rainwater", "water-saving", "lighting-optimization", "monitoring-platform", "import", "media", "visualize", "resolve", "product", "remove-exhibit"];
+            "rainwater", "water-saving", "lighting-optimization", "monitoring-platform", "solar-pv", "transformer-efficiency",
+            "import", "media", "visualize", "resolve", "product", "remove-exhibit"];
           if (req.method !== "POST" || !supported.includes(action)) return json(res, 404, { error: "未知的方案操作。" });
           const body = await readJson(req, ["import", "media"].includes(action) ? ENERGY_REQUEST_LIMIT : ENERGY_DRAFT_LIMIT);
           if (action === "calculate") {
@@ -1628,7 +1640,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
           if (action === "chat" && body.quick !== undefined) throw retiredEnergyProject();
           const chat = action === "chat" || action === "survey-search";
           const toolRequest = chat && (isLightingOptimizationToolRequest(body.message) || isMonitoringPlatformToolRequest(body.message) ||
-            isRainwaterToolRequest(body.message) || isWaterSavingToolRequest(body.message));
+            isRainwaterToolRequest(body.message) || isSolarPvToolRequest(body.message) || isTransformerEfficiencyToolRequest(body.message) ||
+            isWaterSavingToolRequest(body.message));
           const surveySearch = chat && typeof body.message === "string" && officeChatMode(body.message) !== "report"
             && isOfficeSurveySearchRequest(body.message) && !toolRequest;
           if (action === "survey-search" && !surveySearch) throw new EnergyError("请输入调研资料联网查询指令。");
@@ -1696,6 +1709,34 @@ export async function runWebWorker(args: string[]): Promise<void> {
             return json(res, 200, result);
           } finally { pluginMutationBusy = false; }
         }
+      }
+      if (route === "/api/data/processing") {
+        if (url.searchParams.get("workspace") !== workspace || pluginMutationBusy) {
+          return json(res, 409, { error: "工作文件夹已切换或正在配置，请重新打开数据处理。" });
+        }
+        if (req.method !== "GET" && req.headers["x-ccagent-web"] !== "1") return json(res, 403, { error: "Missing local request header" });
+        const scope = { workspace, accountId: account.user.id };
+        const id = url.searchParams.get("id");
+        if (req.method === "GET") {
+          if (!id) return json(res, 200, { runs: await dataProcessing.list(scope) });
+          if (url.searchParams.get("source") !== "1") return json(res, 200, { run: await dataProcessing.get(scope, id) });
+          const { name, bytes } = await dataProcessing.source(scope, id);
+          res.writeHead(200, { "content-type": "application/octet-stream", "content-length": bytes.length, "cache-control": "no-store",
+            "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name).replaceAll("'", "%27")}`,
+            "x-content-type-options": "nosniff" });
+          return res.end(bytes);
+        }
+        if (req.method === "PUT" && id) return json(res, 200, { run: await dataProcessing.review(scope, id, await readJson(req, 4096)) });
+        if (req.method === "POST" && !id) {
+          const body = await readJson(req, Math.ceil(MAX_AUDIT_REPORT_BYTES / 3) * 4 + 4096);
+          const context = await energyModelContext(effectiveModelHandle(model), true, new AbortController().signal);
+          if (!context?.importModel) return json(res, 409, { error: "当前没有可用的主模型，请在设置中选择主模型后重试。" });
+          const authorize = async () => {
+            if ((await requirePlatformScope(0)).user.id !== scope.accountId) throw new AuditProcessingError("处理报告的账号已切换。", 403);
+          };
+          return json(res, 202, { run: await dataProcessing.start(scope, body, context.importModel.ask, authorize) });
+        }
+        return json(res, 405, { error: "不支持的数据处理操作。" });
       }
       if (route === "/api/visualization" || route.startsWith("/api/visualization/")) {
         const body = req.method === "GET" ? Object.fromEntries(url.searchParams) : await readJson(req, Math.ceil(MAX_UPLOAD / 3) * 4 + 4096);
@@ -2472,6 +2513,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       if (error instanceof CadcraftError || error instanceof GisPoiError || error instanceof AmapError) return json(res, error.status, { error: error.message });
       if (error instanceof EnergyError || error instanceof WhiteboardDesignError || error instanceof DesignImageError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof WhiteboardAIError) return json(res, error.status, { error: error.message, code: error.code });
+      if (error instanceof AuditProcessingError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof WhiteboardError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof AccountError) return json(res, error.status || 503, { error: error.message, code: error.code });
       const message = error instanceof Error ? error.message : String(error);
@@ -2495,7 +2537,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
   });
   const notificationFallback = setInterval(() => notificationDispatcher?.request(), 1000);
   notificationFallback.unref();
-  server.once("close", () => { notificationDispatcher?.dispose(); clearInterval(notificationFallback); });
+  server.once("close", () => { notificationDispatcher?.dispose(); dataProcessing.dispose(); clearInterval(notificationFallback); });
   if (process.env.CCAGENT_DESKTOP_TOKEN && process.send) {
     let stopping = false;
     const shutdownDesktopService = async () => {

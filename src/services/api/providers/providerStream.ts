@@ -261,7 +261,8 @@ export function prepareRequest(profile: ModelProfile, params: StreamRequestParam
     if (Array.isArray(body.tools)) {
       body.tools = body.tools.map(tool => tool.type === "function" &&
         (tool.name === "CadCraftParkingPreview" || tool.name === "CadCraftParkingQuestions" ||
-          tool.name === "EnergyProjectContext" || schemaUsesRegexLookaround(tool.parameters))
+          tool.name === "EnergyProjectContext" || tool.name === "HeatingClimateCompensation" ||
+          schemaUsesRegexLookaround(tool.parameters))
         ? { ...tool, strict: false } : tool);
     }
     // Rebuild `input[]` from the universal IR so multi-turn tool calls keep

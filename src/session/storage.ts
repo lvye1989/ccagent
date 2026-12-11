@@ -47,7 +47,8 @@ export interface SessionPaths {
 }
 
 export type EnergySessionScope = { taskId: string; projectMode: boolean };
-export type EnergyWorkbenchCard = { tool: "water-saving" | "rainwater" | "lighting-optimization" | "monitoring-platform"; taskId: string; taskTitle?: string; operationId: string; message: string; sequence?: number };
+export type EnergyWorkbenchCard = { tool: "water-saving" | "rainwater" | "lighting-optimization" | "monitoring-platform" | "solar-pv" | "transformer-efficiency";
+  taskId: string; taskTitle?: string; operationId: string; message: string; sequence?: number };
 const energyOperationId = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu;
 export const ENERGY_WORKBENCH_CARD_LIMIT = 20;
 
@@ -215,7 +216,8 @@ function parseJsonLine(line: string): TranscriptEntry | null {
     if (parsed.type === "energy_workbench_card") {
       const card = parsed.card as Partial<EnergyWorkbenchCard> | undefined;
       if (typeof parsed.timestamp !== "string" ||
-        (card?.tool !== "water-saving" && card?.tool !== "rainwater" && card?.tool !== "lighting-optimization" && card?.tool !== "monitoring-platform") ||
+        (card?.tool !== "water-saving" && card?.tool !== "rainwater" && card?.tool !== "lighting-optimization" &&
+          card?.tool !== "monitoring-platform" && card?.tool !== "solar-pv" && card?.tool !== "transformer-efficiency") ||
         typeof card.taskId !== "string" || card.taskId !== "default" && !energyOperationId.test(card.taskId) ||
         typeof card.operationId !== "string" || !energyOperationId.test(card.operationId) ||
         typeof card.message !== "string" || card.message.length > 1000) return null;

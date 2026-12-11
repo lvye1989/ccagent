@@ -17,6 +17,8 @@ import { createEnergyRainwaterCard } from "./energy-rainwater.js";
 import { createEnergyWaterSavingCard } from "./energy-water-saving.js";
 import { createEnergyLightingOptimizationCard } from "./energy-lighting-optimization.js";
 import { createEnergyMonitoringPlatformCard } from "./energy-monitoring-platform.js";
+import { createEnergySolarPvCard } from "./energy-solar-pv.js";
+import { createEnergyTransformerEfficiencyCard } from "./energy-transformer-efficiency.js";
 import { bindSplitPane } from "./split-pane.js";
 import { createWhiteboardUI } from "./whiteboard.js";
 import { createCadcraftUI } from "./cadcraft.js";
@@ -83,6 +85,16 @@ const energyToolCardTypes = new Map([
     toolName: "MonitoringPlatform", title: "能源监测平台系统", label: "监测平台",
     field: "monitoringPlatform", revisionField: "monitoringPlatformRevision", revisionError: "ENERGY_MONITORING_PLATFORM_REVISION",
     render: createEnergyMonitoringPlatformCard, running: "正在测算监测点位和投资…",
+  }],
+  ["solar-pv", {
+    toolName: "DistributedPhotovoltaic", title: "分布式光伏测算", label: "分布式光伏",
+    field: "solarPv", revisionField: "solarPvRevision", revisionError: "ENERGY_SOLAR_PV_REVISION",
+    render: createEnergySolarPvCard, running: "正在测算光伏装机、发电量和投资…",
+  }],
+  ["transformer-efficiency", {
+    toolName: "TransformerEfficiency", title: "变压器能效提升测算", label: "变压器能效",
+    field: "transformerEfficiency", revisionField: "transformerEfficiencyRevision", revisionError: "ENERGY_TRANSFORMER_EFFICIENCY_REVISION",
+    render: createEnergyTransformerEfficiencyCard, running: "正在测算变压器损耗、节电量和减碳量…",
   }],
 ]);
 const STALE_WORKSPACE = "工作区已切换，忽略原项目响应";
@@ -958,7 +970,9 @@ const toolLabels = {
   WhiteboardRead: "读取画布", WhiteboardDraw: "绘制画布", AskUserQuestion: "询问用户",
   CadCraftParkingQuestions: "确认停车条件", CadCraftParkingPreview: "生成停车预览", CadCraftParkingApply: "应用停车方案",
   EnergyProjectContext: "检索合同能源数据库", WaterSavingRetrofit: "节水改造投资比选", RainwaterReuse: "雨水回用测算",
-  MonitoringPlatform: "能源监测平台系统",
+  MonitoringPlatform: "能源监测平台系统", DistributedPhotovoltaic: "分布式光伏测算",
+  HeatingClimateCompensation: "供热气候补偿",
+  TransformerEfficiency: "变压器能效提升测算",
   EnergyReportCompose: "合同能源报告编排",
 };
 

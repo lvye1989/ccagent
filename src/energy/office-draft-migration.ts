@@ -38,7 +38,8 @@ const solarEstimationRevisionVersion = 32;
 const lightingInvestmentRevisionVersion = 33;
 const monitorInvestmentRevisionVersion = 35;
 const solarSizingInputsRevisionVersion = 36;
-export const OFFICE_DRAFT_TEMPLATE_VERSION = 38;
+const solarPlacementRevisionVersion = 38;
+export const OFFICE_DRAFT_TEMPLATE_VERSION = 39;
 
 const revisedSolarCapacityLinks: Readonly<Record<string, string>> = {
   p204: "solarCapacityKw", p206: "solarCapacityKw", p266: "solarDcCapacity", "t14-r2-c1-p0": "solarCapacityKw",
@@ -633,6 +634,64 @@ function migrateRainwaterScheme(stored: StoredEnergy): StoredEnergy {
   };
 }
 
+const retiredTransformerInvestmentFields = new Set(["transformerBaseUnitCost", "transformerOtherMeasuresBaseCost"]);
+const transformerInvestmentCells = new Set(["t14-r6-c2-p0", "t15-r6-c6-p0"]);
+
+export function currentTransformerInvestmentEdit(id: string, edit: EnergyParagraphEdit): EnergyParagraphEdit | undefined {
+  if (transformerInvestmentCells.has(id)) return;
+  const parts = typeof edit === "string" ? [edit] : edit;
+  const original = parts.map(part => typeof part === "string" ? part : `\0${part.field}\0`).join("");
+  let revised = original;
+  if (id === "p250") {
+    revised = revised
+      .replace(/单台购置、运输、安装和试验调试基础费用预计为[^。\n]+元\s*[\/／]\s*台。\s*按项目预算分摊，本项投资预计为\s*(?:\x00(?:transformerInvestmentUsed|transformerInvestment)\x00|【[^】]+】|[\d,.，]+)\s*元。/u,
+        "变压器改造投资按核定含税总额计列，金额为\0transformerInvestmentUsed\0元。")
+      .replace(/购置、运输、安装和试验调试费用预计为\s*(?:\x00(?:transformerInvestmentUsed|transformerInvestment)\x00|【[^】]*】|[\d,.，]+)\s*元。/u,
+        "变压器改造投资按核定含税总额计列，金额为\0transformerInvestmentUsed\0元。");
+  }
+  if (id === "p250" || id === "p270") revised = revised.replaceAll("\0transformerInvestment\0", "\0transformerInvestmentUsed\0");
+  revised = revised.replace(/\x00(\w+)\x00/gu, (marker, field: string) =>
+    retiredTransformerInvestmentFields.has(field) ? "待核" : marker);
+  if (revised === original) return edit;
+  return revised.split(/(\x00\w+\x00)/u).filter(Boolean)
+    .map(part => part.startsWith("\0") ? { field: part.slice(1, -1) } : part);
+}
+
+function migrateTransformerInvestment(stored: StoredEnergy): StoredEnergy {
+  const { state, retiredTemplateData } = stored;
+  const archived: DraftArchive = {
+    values: { ...retiredTemplateData?.values }, edits: { ...retiredTemplateData?.edits },
+    conflicts: [...retiredTemplateData?.conflicts ?? []], provenance: { ...retiredTemplateData?.provenance },
+  };
+  const retain = (id: string) => retiredTransformerInvestmentFields.has(id) ? undefined : id;
+  const values = remapRecord(state.values, retain, archived.values);
+  const provenance = remapRecord(stored.provenance, retain, archived.provenance);
+  const conflicts = state.conflicts.filter(conflict => {
+    if (retain(conflict.field)) return true;
+    archived.conflicts.push(conflict);
+    return false;
+  });
+  const edits = { ...state.edits };
+  const hashes = { ...stored.reportParagraphHashes };
+  for (const [id, edit] of Object.entries(edits)) {
+    const revised = currentTransformerInvestmentEdit(id, edit);
+    if (revised === edit) continue;
+    archived.edits[id] ??= edit;
+    if (revised === undefined) {
+      delete edits[id];
+      delete hashes[id];
+    } else {
+      edits[id] = revised;
+      if (hashes[id] === officeEditHash(edit)) hashes[id] = officeEditHash(revised);
+    }
+  }
+  return {
+    ...stored, state: { ...state, values, conflicts, edits }, provenance,
+    ...(stored.reportParagraphHashes ? { reportParagraphHashes: hashes } : {}),
+    ...(Object.values(archived).some(items => Object.keys(items).length) ? { retiredTemplateData: archived } : {}),
+  };
+}
+
 const sectionWaterDesignLinks: Record<string, string> = {
   annualWaterSaving: "proposalTargetAnnualWaterSaving", retrofitWater: "proposalTotalRetrofitWater",
   waterSavingsPct: "proposalTotalWaterSavingsPct", retrofitWaterPerPerson: "proposalTotalRetrofitWaterPerPerson",
@@ -650,7 +709,8 @@ export function migrateOfficeDraft(stored: StoredEnergy, template: EnergyTemplat
       ...stored, templateVersion: OFFICE_DRAFT_TEMPLATE_VERSION, state: { ...state, edits, revision: state.revision + 1 },
       ...(stored.reportParagraphHashes ? { reportParagraphHashes: hashes } : {}),
     };
-    return migrateSolarPlacements(version < 37 ? migrateRainwaterScheme(migrated) : migrated);
+    const rainMigrated = version < 37 ? migrateRainwaterScheme(migrated) : migrated;
+    return migrateTransformerInvestment(version < solarPlacementRevisionVersion ? migrateSolarPlacements(rainMigrated) : rainMigrated);
   }
   const migratePreviousLayout = version < previousProposalLayoutVersion;
   const migrateCooperation = version < cooperationRevisionVersion;
@@ -858,7 +918,7 @@ export function migrateOfficeDraft(stored: StoredEnergy, template: EnergyTemplat
     archived.conflicts.push(conflict);
     return false;
   });
-  return migrateSolarPlacements(migrateRainwaterScheme({
+  return migrateTransformerInvestment(migrateSolarPlacements(migrateRainwaterScheme({
     ...revised,
     templateVersion: OFFICE_DRAFT_TEMPLATE_VERSION,
     // Refresh old editor tabs before they can save with the previous paragraph fields.
@@ -867,5 +927,5 @@ export function migrateOfficeDraft(stored: StoredEnergy, template: EnergyTemplat
     provenance,
     ...(revised.reportParagraphHashes ? { reportParagraphHashes: hashes } : {}),
     ...(Object.values(archived).some(items => Object.keys(items).length) ? { retiredTemplateData: archived } : {}),
-  }));
+  })));
 }

@@ -88,7 +88,7 @@ test("lighting, rain, solar and transformer use confirmed engineering inputs", (
     lamp1Count: "10", lamp1BeforeW: "40", lamp1AfterW: "20", lamp1UnitCost: "80", lamp2Count: "0", lamp3Count: "0", lamp4Count: "0", lightingHours: "2000",
     solarCapacityKw: "88", solarEquivalentHours: "1100", solarSelfUsePct: "80%", solarActualKwh: "96800", solarTheoryKwh: "110000",
     electricityPrice: "0.75", electricityCarbonFactor: "0.5", waterM3: "10000", waterPrice: "4", waterTargetPct: "3",
-    rainEffectiveReuseM3: "380", rainReplaceableDemandM3: "500", heatGj: "5000", heatingTargetPct: "10", heatPrice: "70",
+    rainEffectiveReuseM3: "380", rainReplaceableDemandM3: "500", heatGj: "5000", heatingTargetPct: "10", heatPrice: "70", heatBillingMode: "热量计费",
     transformerOldIdleW: "290", transformerOldLoadW: "1500", transformerNewIdleW: "135", transformerNewLoadW: "1265", transformerLoadPct: "70", transformerHours: "8760", transformerRetrofitCount: "1",
     transformerInBaseline: "是", transformerActiveKw: "80", transformerApparentKva: "100", transformerInputKw: "90", transformerOutputKw: "86.4",
   });
@@ -934,41 +934,57 @@ test("rainwater investment verification controls proposal totals and investment 
   near(revised.staticPayback, 651210 / 50000);
 });
 
-test("monitoring and transformer investments use verified quantities and costs in the project budget", () => {
+test("monitoring investment uses verified equipment quantities and costs", () => {
   const input = {
     monitorInvestmentBasis: "按工程量与核定单价估算",
-    monitorInvestment: "200000", transformerInvestment: "46400",
+    monitorInvestment: "200000",
     monitorSoftwareCount: "1", monitorServerCount: "1", monitorGatewayCount: "4",
     monitorElectricMeters: "32", monitorWaterMeters: "24",
     monitorNewElectricMeters: "6", monitorNewWaterMeters: "6", monitorCable: "1500",
     monitorSoftwareUnitCost: "110000", monitorServerUnitCost: "25000", monitorGatewayUnitCost: "5000",
     monitorElectricMeterUnitCost: "1000", monitorWaterPointUnitCost: "1500", monitorIntegrationCost: "15000",
-    transformerRetrofitCount: "1", transformerOtherMeasuresBaseCost: "333600", transformerBaseUnitCost: "30000",
-    solarBudgetTotal: "800000", contingencyPct: "5",
   };
   const pending = calculateOfficeFields(input);
-  for (const result of [pending.monitorInvestmentUsed, pending.transformerInvestmentUsed]) {
-    assert.equal(result.value, null, result.label);
-    assert.ok(result.missing.includes("monitorCableUnitCost"), result.label);
-  }
-
+  assert.equal(pending.monitorInvestmentUsed.value, null);
+  assert.deepEqual(pending.monitorInvestmentUsed.missing, ["monitorCableUnitCost"]);
   const verifiedInput = { ...input, monitorCableUnitCost: "10" };
-  const verified = calculateOfficeFields(verifiedInput);
-  near(verified.monitorInvestmentUsed, 185000);
-  near(verified.transformerInvestmentUsed, 47600);
-
-  const pendingTransformer = calculateOfficeFields({ ...verifiedInput, transformerBaseUnitCost: "" });
-  near(pendingTransformer.monitorInvestmentUsed, 185000);
-  assert.equal(pendingTransformer.transformerInvestmentUsed.value, null);
-  assert.ok(pendingTransformer.transformerInvestmentUsed.missing.includes("transformerBaseUnitCost"));
-
-  near(calculateOfficeFields({ ...verifiedInput, transformerBaseUnitCost: "33000" }).transformerInvestmentUsed, 51900);
-  const revisedMonitoring = calculateOfficeFields({ ...verifiedInput, monitorGatewayUnitCost: "7500" });
-  near(revisedMonitoring.monitorInvestmentUsed, 195000);
-  near(revisedMonitoring.transformerInvestmentUsed, 46800);
+  near(calculateOfficeFields(verifiedInput).monitorInvestmentUsed, 185000);
+  near(calculateOfficeFields({ ...verifiedInput, monitorGatewayUnitCost: "7500" }).monitorInvestmentUsed, 195000);
 
   const legacyTotal = calculateOfficeFields({ monitorInvestment: "200000", monitorIntegrationCost: "34620" });
   near(legacyTotal.monitorInvestmentUsed, 200000);
+});
+
+test("transformer investment uses only the confirmed total in the proposal, tables and payback", () => {
+  const oldEstimate = {
+    transformerRetrofitCount: "2", transformerOtherMeasuresBaseCost: "333600", transformerBaseUnitCost: "30000",
+    solarBudgetTotal: "800000", contingencyPct: "5", monitorInvestment: "200000", transformerNetSavingWan: "2000",
+    lightingInvestment: "0", solarInvestment: "0", waterInvestment: "0", heatingInvestment: "0",
+  };
+  const inputs = new Map<string, Set<string>>();
+  const pending = calculateOfficeFields(oldEstimate, inputs);
+  for (const result of [pending.transformerInvestmentUsed, pending.proposalInvestmentSubtotal, pending.transformerPayback]) {
+    assert.equal(result.value, null, result.label);
+    assert.deepEqual(result.missing, ["transformerInvestment"], result.label);
+  }
+  assert.deepEqual([...inputs.get("transformerInvestmentUsed")!], ["transformerInvestment"]);
+  assert.equal(pending.transformerInvestmentUsed.directInput?.field, "transformerInvestment");
+  for (const id of ["transformerBaseUnitCost", "transformerOtherMeasuresBaseCost"]) {
+    assert.ok(!officeTemplate.fields.some(field => field.id === id), id);
+  }
+
+  const verified = calculateOfficeFields({ ...oldEstimate, transformerInvestment: "46400" });
+  near(verified.transformerInvestmentUsed, 46400);
+  near(verified.proposalInvestmentSubtotal, 246400);
+  near(verified.transformerPayback, 23.2);
+  const changedBasis = calculateOfficeFields({ ...oldEstimate, transformerInvestment: "46400", transformerRetrofitCount: "5", transformerBaseUnitCost: "80000", solarBudgetTotal: "1000000" });
+  near(changedBasis.transformerInvestmentUsed, 46400);
+  near(calculateOfficeFields({ ...oldEstimate, transformerInvestment: "0" }).transformerInvestmentUsed, 0);
+
+  for (const id of ["p250", "p270", "t14-r6-c2-p0", "t15-r6-c6-p0"]) {
+    assert.ok(paragraphFields[id]?.includes("transformerInvestmentUsed"), id);
+    assert.ok(!paragraphFields[id]?.includes("transformerBaseUnitCost"), id);
+  }
 });
 
 test("heating compensation investment and returns wait for verified engineering prices", () => {
@@ -1024,6 +1040,35 @@ test("the investment and effects summary distinguishes estimated heat from the m
   near(measured.proposalAnnualHeatSaving, 600);
   near(measured.proposalHeatingSavingCoal, 20.472);
   near(measured.proposalRetrofitHeat, 5400);
+});
+
+test("heat inferred from bills stays provisional and a tariff calculation requires a confirmed billing mode", () => {
+  const values = { heatCost: "420000", heatPrice: "70", heatingTargetPct: "10", heatingInvestment: "84000",
+    heatingIncrementalOpexWan: "0", heatCoalFactor: "34.12", heatCarbonFactor: "110" };
+  const provisional = calculateOfficeFields({ ...values, heatBillingMode: "热量计费" });
+  near(provisional.baselineHeat, 6000);
+  near(provisional.heatingSavedGj, 600);
+  assert.equal(provisional.proposalAnnualHeatSaving.value, null);
+  assert.equal(provisional.proposalAnnualHeatSaving.estimate, 600);
+  for (const id of ["heatingSavingCost", "annualHeatSavingCost", "heatingPayback"]) {
+    assert.equal(provisional[id].value, null, id);
+    assert.ok(provisional[id].missing.includes("measuredBaselineHeatGj"), id);
+  }
+  near(calculateOfficeFields({ ...values, heatingTargetPct: "0" }).annualHeatSavingCost, 0);
+
+  const history = { ...values, historyYear3: "2025", historyHeat3: "6000" };
+  const missingMode = calculateOfficeFields(history);
+  near(missingMode.proposalAnnualHeatSaving, 600);
+  assert.equal(missingMode.heatingSavingCost.value, null);
+  assert.deepEqual(missingMode.heatingSavingCost.issues?.[0]?.fields, ["heatBillingMode"]);
+  const meteredBilling = { ...history, heatBillingMode: "热量计费" };
+  const defaultMode = calculateOfficeFields(meteredBilling, undefined, new Set(["heatBillingMode"]));
+  assert.equal(defaultMode.heatingSavingCost.value, null);
+  const mixedMode = calculateOfficeFields({ ...meteredBilling, heatBillingMode: "热量计费与面积计费" });
+  assert.equal(mixedMode.heatingSavingCost.value, null);
+  const confirmed = calculateOfficeFields(meteredBilling);
+  near(confirmed.annualHeatSavingCost, 42000);
+  near(confirmed.heatingPayback, 2);
 });
 
 test("separate purchasing, billing and policy intensity boundaries drive Word-facing results", () => {

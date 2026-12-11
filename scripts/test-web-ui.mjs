@@ -47,6 +47,8 @@ const rainwaterCards = new Map([[genericWaterTaskId, {
 }]]);
 const lightingCards = new Map();
 const monitoringCards = new Map();
+const solarCards = new Map();
+const transformerCards = new Map();
 const energyCardProjectValues = { projectName: "西安市政府合同能源管理项目" };
 let energyAgentCreated = false;
 const energyAgentMessages = [];
@@ -242,12 +244,72 @@ globalThis.fetch = async (route, options = {}) => {
     }
     data = { state: { revision: payload.revision + 1, values: energyCardProjectValues }, monitoringPlatform: card };
   }
-  else if (route.startsWith("/api/energy?") && [waterCards, rainwaterCards, lightingCards, monitoringCards].some(cards => cards.has(new URL(route, "http://offline-ui.test").searchParams.get("task")))) {
+  else if (route.startsWith("/api/energy/solar-pv?") && options.method === "POST") {
+    const taskId = new URL(route, "http://offline-ui.test").searchParams.get("task");
+    const card = solarCards.get(taskId);
+    assert.equal(payload.id, card.id);
+    assert.equal(payload.solarPvRevision, card.revision);
+    card.revision++;
+    if (payload.op === "review") {
+      assert.deepEqual(payload.inputs, card.inputs);
+      const metric = (value, unit) => ({ value, unit });
+      Object.assign(card, { status: "review", preview: { status: "complete", calculations: {
+        solarMountTypeUsed: { displayValue: "屋顶、地面、建筑墙面" }, solarCapacityKw: metric(90, "kWp"), solarPanelCount: metric(165, "块"),
+        solarGenerationKwh: metric(99000, "kWh"), solarSelfUseKwh: metric(79200, "kWh"), solarCurtailedWan: metric(1.98, "万kWh"),
+        solarRoofCapacityUsedKw: metric(40, "kWp"), solarRoofUnitCostUsed: metric(1.9, "元/Wp"), solarRoofInvestment: metric(76000, "元"),
+        solarGroundCapacityUsedKw: metric(30, "kWp"), solarGroundUnitCostUsed: metric(2.7, "元/Wp"), solarGroundInvestment: metric(81000, "元"),
+        solarWallCapacityUsedKw: metric(20, "kWp"), solarWallUnitCostUsed: metric(3.5, "元/Wp"), solarWallInvestment: metric(70000, "元"),
+        solarInvestmentUsed: metric(227000, "元"),
+      } } });
+    } else {
+      assert.equal(payload.op, "confirm");
+      assert.equal(card.status, "review");
+      assert.equal(payload.inputs, undefined);
+      Object.assign(card, { status: "done", result: card.preview });
+    }
+    data = { state: { revision: payload.revision + 1, values: energyCardProjectValues }, solarPv: card };
+  }
+  else if (route.startsWith("/api/energy/transformer-efficiency?") && options.method === "POST") {
+    const taskId = new URL(route, "http://offline-ui.test").searchParams.get("task");
+    const card = transformerCards.get(taskId);
+    assert.equal(payload.id, card.id);
+    assert.equal(payload.transformerEfficiencyRevision, card.revision);
+    card.revision++;
+    if (payload.op === "review") {
+      assert.equal(payload.inputs.transformerOldModel, "S9-100/10");
+      assert.equal(payload.inputs.transformerAuditSavingKwh, "2397");
+      const directTotal = payload.inputs.transformerInvestment;
+      const hasBoundary = payload.inputs.transformerInBaseline === "是";
+      Object.assign(card, { status: "review", inputs: payload.inputs, preview: {
+        status: directTotal && hasBoundary ? "complete" : "partial",
+        calculations: {
+          transformerAuditTotalSavingKwh: { value: 2397, unit: "kWh" },
+          transformerRefSavingKwh: { value: 2366.514, unit: "kWh" },
+          transformerAuditSavingDeltaKwh: { value: 30.486, unit: "kWh" },
+          transformerBaselineBoundaryReview: hasBoundary ? { displayValue: "原损耗已计入" } : { missing: ["transformerInBaseline"] },
+          transformerBasisSavingKwh: hasBoundary ? { value: 2366.514, unit: "kWh" } : { value: null, estimate: 0, displayValue: "【待核】初算 0" },
+          transformerInvestmentUsed: directTotal ? { value: Number(directTotal), unit: "元" } : { missing: ["transformerInvestment"] },
+        },
+      } });
+    } else if (payload.op === "edit") {
+      assert.equal(card.status, "review");
+      Object.assign(card, { status: "choose", preview: undefined });
+    } else {
+      assert.equal(payload.op, "confirm");
+      assert.equal(card.status, "review");
+      assert.equal(payload.inputs, undefined);
+      Object.assign(card, { status: "done", result: card.preview });
+    }
+    data = { state: { revision: payload.revision + 1, values: energyCardProjectValues }, transformerEfficiency: card };
+  }
+  else if (route.startsWith("/api/energy?") && [waterCards, rainwaterCards, lightingCards, monitoringCards, solarCards, transformerCards].some(cards => cards.has(new URL(route, "http://offline-ui.test").searchParams.get("task")))) {
     const taskId = new URL(route, "http://offline-ui.test").searchParams.get("task");
     const waterSaving = waterCards.get(taskId), rainwater = rainwaterCards.get(taskId);
-    const lightingOptimization = lightingCards.get(taskId), monitoringPlatform = monitoringCards.get(taskId);
+    const lightingOptimization = lightingCards.get(taskId), monitoringPlatform = monitoringCards.get(taskId), solarPv = solarCards.get(taskId);
+    const transformerEfficiency = transformerCards.get(taskId);
     data = { state: { revision: 1 + Math.max(waterSaving?.revision ?? 0, rainwater?.revision ?? 0, lightingOptimization?.revision ?? 0,
-      monitoringPlatform?.revision ?? 0), values: energyCardProjectValues }, waterSaving, rainwater, lightingOptimization, monitoringPlatform };
+      monitoringPlatform?.revision ?? 0, solarPv?.revision ?? 0, transformerEfficiency?.revision ?? 0), values: energyCardProjectValues },
+    waterSaving, rainwater, lightingOptimization, monitoringPlatform, solarPv, transformerEfficiency };
   }
   else if (/^\/api\/energy(?:\/(?:admin|chat(?:-progress)?)|\?|$)/.test(route)) data = {
     template: { title: "合同能源方案", fields: [], blocks: [] }, products: [], calculations: {},
@@ -1704,6 +1766,56 @@ try {
   assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "done");
   assert.match(inlineMonitor().textContent, /核定投资总额1,800.00 元.*分户电表4250%2/u);
   assert(energyActivity().classList.contains("hidden"));
+  const solarOperationId = "82ae0f0c-e29e-4bed-aef6-f92d8ae07a58";
+  solarCards.set("default", { id: solarOperationId, revision: 0, status: "choose", sources: { solarRoofCapacityKw: "当前任务调查表" },
+    inputs: { solarRoofCapacityKw: "40", solarRoofUnitCost: "1.9", solarGroundCapacityKw: "30", solarGroundUnitCost: "2.7",
+      solarWallCapacityKw: "20", solarWallUnitCost: "3.5" } });
+  const solarEvent = { type: "energy_workbench_card", tool: "solar-pv", taskId: "default", operationId: solarOperationId, sequence: 102 };
+  emit(solarEvent); emit(solarEvent);
+  await settle();
+  const inlineSolar = () => $("timeline").querySelector(".chat-solar-pv-card .energy-solar-pv-card");
+  assert.equal($("timeline").querySelectorAll(".chat-solar-pv-card").length, 1);
+  assert.equal(inlineSolar().dataset.solarPvStatus, "choose");
+  assert.match(inlineSolar().textContent, /当前任务调查表/u);
+  inlineSolar().querySelector("form").requestSubmit();
+  await settle();
+  assert.equal(inlineSolar().dataset.solarPvStatus, "review");
+  await click([...inlineSolar().querySelectorAll("button")].find(button => button.textContent === "确认并测算"));
+  assert.equal(inlineSolar().dataset.solarPvStatus, "done");
+  assert.match(inlineSolar().textContent, /光伏投资合计227,000\.00 元/u);
+  assert.match(inlineSolar().querySelector("tbody").textContent, /屋顶40 kWp1\.9 元\/Wp76,000\.00 元地面30 kWp2\.7 元\/Wp81,000\.00 元建筑墙面20 kWp3\.5 元\/Wp70,000\.00 元/u);
+  assert(energyActivity().classList.contains("hidden"));
+  const transformerOperationId = "82ae0f0c-e29e-4bed-aef6-f92d8ae07a60";
+  transformerCards.set("default", { id: transformerOperationId, revision: 0, status: "choose",
+    sources: { transformerAuditSavingKwh: "能源审计报告" }, inputs: { transformerOldModel: "S9-100/10", transformerAuditSavingKwh: "2397" } });
+  const transformerEvent = { type: "energy_workbench_card", tool: "transformer-efficiency", taskId: "default", operationId: transformerOperationId, sequence: 103 };
+  emit(transformerEvent); emit(transformerEvent);
+  await settle();
+  const inlineTransformer = () => $("timeline").querySelector(".chat-transformer-efficiency-card .energy-transformer-efficiency-card");
+  assert.equal($("timeline").querySelectorAll(".chat-transformer-efficiency-card").length, 1);
+  assert.equal(inlineTransformer().dataset.transformerEfficiencyStatus, "choose");
+  assert.equal(inlineTransformer().querySelector('[name="transformerInBaseline"]').value, "待核");
+  assert.equal(inlineTransformer().querySelector('[name="transformerInvestment"]').value, "");
+  assert.match(inlineTransformer().textContent, /能源审计报告/u);
+  inlineTransformer().querySelector("form").requestSubmit();
+  await settle();
+  assert.equal(inlineTransformer().dataset.transformerEfficiencyStatus, "review");
+  const resultSection = label => [...inlineTransformer().querySelectorAll("section")].find(section => section.querySelector("h4").textContent === label);
+  assert.match(resultSection("审计报告口径").textContent, /年节电量2,397 kWh/u);
+  assert.match(resultSection("参考工况复算").textContent, /年节电量2,366\.514 kWh.*差额（审计减复算）30\.486 kWh/u);
+  assert.match(resultSection("购电计量边界核定").textContent, /纳入购电基线的年节电量待核/u);
+  assert.match(resultSection("改造投资").textContent, /核定投资总额待核/u);
+  await click([...inlineTransformer().querySelectorAll("button")].find(button => button.textContent === "返回修改"));
+  assert.equal(inlineTransformer().dataset.transformerEfficiencyStatus, "choose");
+  inlineTransformer().querySelector('[name="transformerInvestment"]').value = "46400";
+  inlineTransformer().querySelector('[name="transformerInBaseline"]').value = "是";
+  inlineTransformer().querySelector("form").requestSubmit();
+  await settle();
+  await click([...inlineTransformer().querySelectorAll("button")].find(button => button.textContent === "确认并测算"));
+  assert.equal(inlineTransformer().dataset.transformerEfficiencyStatus, "done");
+  assert.match(resultSection("购电计量边界核定").textContent, /原损耗已计入.*纳入购电基线的年节电量2,366\.514 kWh/u);
+  assert.match(resultSection("改造投资").textContent, /核定投资总额46,400\.00 元/u);
+  assert(energyActivity().classList.contains("hidden"));
   emit({ type: "turn_complete", reason: "completed" });
   await settle();
   const surveyReviewPrompt = (id, stale = false) => ({
@@ -1767,7 +1879,7 @@ try {
   assert(!calls.some(({ route }) => route.startsWith("/api/energy/chat")), "Report requests follow the normal chat route");
   $("thread-insert-tool").click();
   const toolButtons = [...$("composer-tools").querySelectorAll("button")];
-  for (const label of ["合同能源报告编排工具", "节水改造投资比选", "雨水回用测算", "照明系统优化工具", "能源监测平台系统", "上传调研资料", "网络搜索", "添加照片和文件"]) {
+  for (const label of ["合同能源报告编排工具", "节水改造投资比选", "雨水回用测算", "照明系统优化工具", "能源监测平台系统", "分布式光伏测算", "变压器能效提升测算", "上传调研资料", "网络搜索", "添加照片和文件"]) {
     assert(toolButtons.some(item => item.querySelector("strong")?.textContent === label), label);
   }
   toolButtons.find(item => item.querySelector("strong")?.textContent === "合同能源报告编排工具").click();
@@ -1794,5 +1906,5 @@ try {
   energyButton("原有任务").click();
   await settle();
   assert.equal(new URL(reportLink().href).searchParams.get("id"), reportId, "Reopening the conversation restores the report link");
-  console.log("Energy agent DOM: native composer and tool menu, lighting and monitoring tool card review and confirmation, survey signoff, report download and draft isolation passed.");
+  console.log("Energy agent DOM: native composer and tool menu, lighting, monitoring, photovoltaic and transformer tool card review and confirmation, survey signoff, report download and draft isolation passed.");
 } finally { await window.happyDOM.close(); }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -50,6 +50,15 @@ test("a published authoring template refreshes across accounts, while each repor
   await assert.rejects(administrator.publishReportTemplate(0, context), { code: "ENERGY_REVISION" });
   const published = await administrator.publishReportTemplate(administrativeDraft.state.revision, context);
   assert.notEqual(published.version, initial.templateVersion);
+  const templateDirectory = path.join(process.env.CCAGENT_PLATFORM_HOME!, "energy-report-templates");
+  const [legacyFile] = await readdir(templateDirectory);
+  const publishedPath = path.join(templateDirectory, legacyFile!);
+  const legacy = JSON.parse(await readFile(publishedPath, "utf8"));
+  legacy.edits.p250 = ["保留现场核查。单台购置、运输、安装和试验调试基础费用预计为",
+    { field: "transformerBaseUnitCost" }, "元/台。按项目预算分摊，本项投资预计为", { field: "transformerInvestmentUsed" }, "元。"];
+  legacy.edits["t14-r6-c2-p0"] = "旧表3-3金额49200";
+  legacy.edits["t15-r6-c6-p0"] = "旧表3-4金额49200";
+  await writeFile(publishedPath, JSON.stringify(legacy));
   const publishedView = await respondent.composeReport({ operation: "inspect", section: headingId }, context);
   assert.equal(publishedView.status, "inspected");
   assert.equal(publishedView.templateVersion, published.version);
@@ -59,7 +68,8 @@ test("a published authoring template refreshes across accounts, while each repor
   assert.equal(isolated.templateVersion, initial.templateVersion);
 
   const survey = await respondent.mutate("survey-save", {
-    revision: 0, values: { projectName: "辉县市市委政府大院调研项目", baselineYear: "2025", waterM3: "4025", occupants: "1500" },
+    revision: 0, values: { projectName: "辉县市市委政府大院调研项目", baselineYear: "2025", waterM3: "4025", occupants: "1500",
+      transformerInvestment: "46400" },
   }, context);
   assert.equal(survey.linkedValues.contractYears, "10");
   await assert.rejects(respondent.composeReport({
@@ -76,6 +86,9 @@ test("a published authoring template refreshes across accounts, while each repor
   assert.match(firstContents, /内部验收流程模板/u);
   assert.match(firstContents, /辉县市市委政府大院调研项目/u);
   assert.match(firstContents, /托管期限为待输入/u);
+  assert.match(firstContents, /保留现场核查。变压器改造投资按核定含税总额计列，金额为46,?400(?:\.00)?元/u);
+  assert.doesNotMatch(firstContents, /按项目预算分摊|旧表3-[34]金额/u);
+  assert.equal(JSON.parse(await readFile(publishedPath, "utf8")).edits["t14-r6-c2-p0"], "旧表3-3金额49200");
   assert.doesNotMatch(firstContents, /专用项目甲方内部名称|99999/u);
   await assert.rejects(administrator.exportComposedReport(report.id, context.signal), { code: "ENERGY_REPORT_NOT_FOUND" });
 

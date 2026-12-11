@@ -17,12 +17,24 @@ const simulationFields = [
   { id: "tankM3", label: "单套水箱有效容积（m³）", required: true, min: 0.000001 },
   { id: "dailyDemandM3", label: "本组日可替代自来水需求（m³）", required: true },
   { id: "pumpM3PerDay", label: "本组日供水上限（m³）" },
-  { id: "dailyRainCsv", label: "逐日降雨 CSV", type: "textarea", hint: "可粘贴日期和毫米雨量。留空时按项目市县查找降水数据库。" },
+  { id: "dailyRainCsv", label: "逐日降雨 CSV", type: "textarea", placeholder: "date,mm\n2025-01-01,0",
+    hint: "可粘贴日期和毫米雨量。留空时按项目市县查找降水数据库。" },
+];
+const tierAssumptionFields = [
+  { id: "waterPrice", label: "节水单价（元/m³）" },
+  { id: "annualFixedOperatingCost", label: "每年固定运维费（元/年）" },
+  { id: "annualOperatingCostPerUnit", label: "单桶年运维费（元/桶·年）" },
+  { id: "analysisYears", label: "测算年限（年）", min: 1, max: 40, step: 1 },
+  { id: "discountRatePct", label: "折现率（%）", min: -99.99 },
+  { id: "netEnergySavingKwhPerM3", label: "每立方米净节能（kWh/m³）", signed: true },
+  { id: "netCarbonReductionKgCo2ePerM3", label: "每立方米净减碳（kgCO₂e/m³）", signed: true },
+  { id: "sourceIds", label: "其他来源编号（每行一项）", type: "textarea", rows: 2 },
 ];
 
 const decimal = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4 });
 const money = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const price = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 20 });
+const emissions = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 6 });
 
 function fieldsForMode(mode) {
   return [...commonFields, ...(mode === "simulated" ? simulationFields : mode === "known" ? knownFields : [])];
@@ -46,17 +58,18 @@ function fieldGrid(fields, inputs, sources, controls) {
     const wrapper = node("label", fullWidth ? "energy-rainwater-wide" : "", spec.label);
     const control = node(spec.type === "textarea" ? "textarea" : "input");
     control.name = spec.id;
-    control.value = inputs[spec.id] ?? "";
+    const value = inputs[spec.id];
+    control.value = Array.isArray(value) ? value.join("\n") : value ?? "";
     control.required = Boolean(spec.required);
     if (spec.type === "textarea") {
-      control.rows = 4;
+      control.rows = spec.rows ?? 4;
       control.spellcheck = false;
-      control.placeholder = "date,mm\n2025-01-01,0";
+      if (spec.placeholder) control.placeholder = spec.placeholder;
     } else if (spec.type === "text") {
       control.type = "text";
     } else {
       control.type = "number";
-      control.min = spec.min ?? 0;
+      if (!spec.signed) control.min = spec.min ?? 0;
       control.step = spec.step ?? "any";
       if (spec.max !== undefined) control.max = spec.max;
     }
@@ -113,8 +126,38 @@ function reviewCard(card, inputs, sources) {
   if (inputs.mode === "simulated" && inputs.roofProjectedM2 !== undefined && inputs.connectedRoofM2 === undefined) {
     rows.push([simulationFields[1].label, decimal.format(inputs.roofProjectedM2 / 3), "暂按屋面投影面积的三分之一"]);
   }
+  if (inputs.mode === "sample") {
+    for (const { id, label } of tierAssumptionFields) {
+      const value = inputs.tierAssumptions?.[id];
+      if (Number.isFinite(value) || Array.isArray(value) && value.length) {
+        rows.push([label, Array.isArray(value) ? value.join("、") : decimal.format(value), sources[`tierAssumptions.${id}`]]);
+      }
+    }
+  }
   card.append(summary(rows));
   if (inputs.mode === "known") card.append(node("p", "energy-rainwater-note", independentUse));
+}
+
+function metric(value, format) {
+  return Number.isFinite(value) ? format.format(value) : "待核";
+}
+
+function tierTable(card, tiers) {
+  if (!tiers?.length) return;
+  const rows = tiers.map(tier => [
+    `${tier.units} 桶（${!tier.eligible ? "超过安装上限" : tier.selected ? "选中" : tier.units === 0 ? "不建设" : tier.meetsTarget ? "达标" : "未达标"}）`,
+    metric(tier.investment, money), metric(tier.annualOperatingCost, money), metric(tier.annualNetBenefit, money),
+    metric(tier.annualWaterSavingM3, decimal), metric(tier.annualEnergySavingKwh, decimal), metric(tier.annualCarbonReductionTons, emissions),
+    metric(tier.npv, money), tier.paybackStatus === "no_recovery" ? "无法回收"
+      : tier.paybackStatus === "not_applicable" ? "不适用" : metric(tier.paybackYears, decimal),
+    tier.sourceIds?.join("、") || "待核",
+  ]);
+  card.append(node("h4", "", "分档测算结果"), rowsTable([
+    "设备档位", "投资（元）", "年运维费（元）", "年净收益（元）", "年节水（m³）", "年节能（kWh）",
+    "年减碳（tCO₂e）", "NPV（元）", "静态回收期（年）", "来源编号",
+  ], rows));
+  const missing = [...new Set(tiers.flatMap(tier => tier.missing ?? []))];
+  if (missing.length) card.append(node("p", "energy-rainwater-note", `待补参数 ${missing.join("、")}`));
 }
 
 function resultCard(card, result, inputs, sources) {
@@ -163,6 +206,7 @@ function resultCard(card, result, inputs, sources) {
     }
     card.append(citation);
   }
+  tierTable(card, result.tiers);
   if (result.annualBreakdown?.length) {
     const breakdown = node("details", "energy-rainwater-breakdown");
     breakdown.append(node("summary", "", "查看逐年水量"), rowsTable(["年份", "回用量（m³）", "溢流量（m³）", "未满足需求（m³）"],
@@ -213,7 +257,7 @@ export function createEnergyRainwaterCard(state, onAction) {
     const modeLabel = node("label", "", "节水量来源");
     form.hidden = state.revision === 0;
     const editingSample = !form.hidden && inputs.mode === "sample";
-    for (const key of editingSample ? ["sample", "known", "simulated"] : ["known", "simulated"]) {
+    for (const key of inputs.mode === "sample" ? ["sample", "known", "simulated"] : ["known", "simulated"]) {
       const option = node("option", "", methodLabels[key]);
       option.value = key;
       select.append(option);
@@ -223,8 +267,15 @@ export function createEnergyRainwaterCard(state, onAction) {
     const common = fieldGrid(commonFields, inputs, sources, controls);
     const known = node("fieldset", "energy-rainwater-fieldset");
     const simulated = node("fieldset", "energy-rainwater-fieldset");
+    const tierAssumptions = node("fieldset", "energy-rainwater-fieldset");
     known.append(fieldGrid(knownFields, inputs, sources, controls));
     simulated.append(fieldGrid(simulationFields, inputs, sources, controls));
+    const tierControls = new Map();
+    const tierSources = Object.fromEntries(tierAssumptionFields.map(({ id }) => [id, sources[`tierAssumptions.${id}`]]));
+    tierAssumptions.append(
+      node("legend", "", "分档费用及节能减碳参数"),
+      fieldGrid(tierAssumptionFields, inputs.tierAssumptions || {}, tierSources, tierControls),
+    );
     const projection = controls.get("roofProjectedM2");
     const connected = controls.get("connectedRoofM2");
     const roofNote = node("small", "energy-rainwater-note");
@@ -249,6 +300,7 @@ export function createEnergyRainwaterCard(state, onAction) {
       const verified = select.value === "known";
       known.hidden = known.disabled = !verified;
       simulated.hidden = simulated.disabled = !daily;
+      tierAssumptions.hidden = tierAssumptions.disabled = select.value !== "sample";
       for (const field of knownFields) controls.get(field.id).disabled = !verified;
       for (const field of simulationFields) controls.get(field.id).disabled = !daily;
     }
@@ -259,7 +311,7 @@ export function createEnergyRainwaterCard(state, onAction) {
     next.type = "submit";
     const formActions = node("div", "energy-rainwater-actions");
     formActions.append(next);
-    formFields.append(modeLabel, common, known, simulated, formActions);
+    formFields.append(modeLabel, common, known, simulated, tierAssumptions, formActions);
     form.append(formFields);
     interactive.push(formFields);
     form.addEventListener("submit", event => {
@@ -270,6 +322,14 @@ export function createEnergyRainwaterCard(state, onAction) {
         if (field.id === "connectedRoofM2" && !roofOverridden) continue;
         const value = inputValue(controls.get(field.id));
         if (value !== "") selected[field.id] = field.type ? value : Number(value);
+      }
+      if (selected.mode === "sample") {
+        const assumptions = {};
+        for (const [id, control] of tierControls) {
+          const value = inputValue(control);
+          if (value) assumptions[id] = id === "sourceIds" ? value.split(/\r?\n/u).map(item => item.trim()).filter(Boolean) : Number(value);
+        }
+        if (Object.keys(assumptions).length) selected.tierAssumptions = assumptions;
       }
       void send("review", { inputs: selected });
     });

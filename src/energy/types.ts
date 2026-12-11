@@ -3,6 +3,8 @@ import type { RainwaterInputs, RainwaterResult } from "./rainwater.js";
 import type { WaterSavingInputs, WaterSavingPreview, WaterSavingResult } from "./water-saving.js";
 import type { LightingOptimizationInputs, LightingOptimizationResult, previewLightingOptimization } from "./lighting-optimization.js";
 import type { MonitoringPlatformInputs, MonitoringPlatformResult } from "./monitoring-platform.js";
+import type { SolarPvInputs, SolarPvResult } from "./solar-pv.js";
+import type { TransformerEfficiencyInputs, TransformerEfficiencyResult } from "./transformer-efficiency.js";
 
 export type EnergyField = {
   id: string;
@@ -122,6 +124,10 @@ export type EnergyLightingOptimizationOperation = ReviewedEnergyMeasurement<
 export type EnergyMonitoringPlatformOperation = ReviewedEnergyMeasurement<
   MonitoringPlatformInputs, MonitoringPlatformResult, MonitoringPlatformResult
 >;
+export type EnergySolarPvOperation = ReviewedEnergyMeasurement<SolarPvInputs, SolarPvResult, SolarPvResult>;
+export type EnergyTransformerEfficiencyOperation = ReviewedEnergyMeasurement<
+  TransformerEfficiencyInputs, TransformerEfficiencyResult, TransformerEfficiencyResult
+>;
 export type EnergyReportCitation = { documentId: string; name: string; locator: string; page?: number; quote: string; marker?: string };
 export type EnergyReportEvidence = { chapterId: string; title: string; sources: EnergyReportCitation[] };
 export type OfficeChatMode = "report" | "edit" | "query" | "survey-search";
@@ -156,6 +162,8 @@ export type EnergyState = {
   waterSaving?: EnergyWaterSavingOperation;
   lightingOptimization?: EnergyLightingOptimizationOperation;
   monitoringPlatform?: EnergyMonitoringPlatformOperation;
+  solarPv?: EnergySolarPvOperation;
+  transformerEfficiency?: EnergyTransformerEfficiencyOperation;
 };
 export type EnergyProjectInputDefault = {
   value: string;
@@ -178,4 +186,6 @@ export type EnergySnapshot = {
   waterSaving?: EnergyWaterSavingOperation;
   lightingOptimization?: EnergyLightingOptimizationOperation;
   monitoringPlatform?: EnergyMonitoringPlatformOperation;
+  solarPv?: EnergySolarPvOperation;
+  transformerEfficiency?: EnergyTransformerEfficiencyOperation;
 };

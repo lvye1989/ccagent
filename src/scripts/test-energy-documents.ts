@@ -359,12 +359,12 @@ assert.match(combinedPvItems, /屋顶铺设投资＝.*容量40\s*kWp.*投资76,?
 assert.match(combinedPvItems, /地面铺设投资＝.*容量30\s*kWp.*投资81,?000(?:\.00)?\s*元/u);
 assert.match(combinedPvItems, /建筑墙面铺设投资＝.*容量20\s*kWp.*投资70,?000(?:\.00)?\s*元/u);
 assert.match(combinedPvItems, /光伏投资合计227,?000(?:\.00)?\s*元/u);
-const combinedPvRows = (document: Document) => wordChildren(document.getElementsByTagNameNS(WORD_NS, "body")[0]!, "tbl").map(rowsOf);
+const tableRows = (document: Document) => wordChildren(document.getElementsByTagNameNS(WORD_NS, "body")[0]!, "tbl").map(rowsOf);
 for (const [heading, column] of [["投资估算（元）", 2], ["回收期（年）", 6]] as const) {
-  const row = combinedPvRows(combinedPvDocument).find(rows => rows[0]?.includes(heading))?.find(row => row[0] === "分布式光伏");
+  const row = tableRows(combinedPvDocument).find(rows => rows[0]?.includes(heading))?.find(row => row[0] === "分布式光伏");
   assert.equal(Number(row?.[column]?.replaceAll(",", "")), 227000);
 }
-const combinedPvFinanceRows = combinedPvRows(docXml(combinedPvFinanceWord.bytes));
+const combinedPvFinanceRows = tableRows(docXml(combinedPvFinanceWord.bytes));
 assert.ok(combinedPvFinanceRows.some(rows => rows.some(row => row[0] === "光伏投资" && row[1] === "元" && Number(row[2]?.replaceAll(",", "")) === 227000)));
 assert.ok(filledParagraphs.some(line => /雨水回收节水投资21000\.00元。设计节水率为10%，以2024年用水10000m³计，目标节水量为1000m³\/年。/u.test(line)));
 assert.equal(findTable("投资估算（元）").find(row => row[0] === "雨水回收节水")?.[2], "21000.00");
@@ -412,20 +412,35 @@ const comparisonContents = proposalContents(comparisonDocument);
 assert.ok(comparisonContents.some(line => /平台投资【待核】元。$/u.test(line)));
 assert.ok(comparisonContents.some(line => /供热气候补偿改造投资按【待核】计列.*年节热量为0GJ/u.test(line)));
 assert.ok(comparisonContents.some(line => /供暖气候补偿：投资【待核】元，/u.test(line)));
-const quoteReviewValues = { ...comparisonValues, transformerRetrofitCount: "1", transformerOtherMeasuresBaseCost: "333600" };
+const quoteReviewValues = {
+  ...comparisonValues, transformerRetrofitCount: "1", transformerOtherMeasuresBaseCost: "333600", transformerBaseUnitCost: "30000",
+  solarBudgetTotal: "800000", contingencyPct: "5", monitorInvestment: "200000",
+};
 const quoteReviewWord = await exportEnergyProposal({
   ...input, template: officeTemplate, state: { ...blankState, values: quoteReviewValues },
   calculations: calculateOfficeFields(quoteReviewValues),
 }, "docx");
-assert.ok(proposalContents(docXml(quoteReviewWord.bytes)).some(line => /单台购置、运输、安装和试验调试基础费用预计为.*按项目预算分摊，本项投资预计为【待核】元。$/u.test(line)));
-const pricedTransformerValues = { ...quoteReviewValues, transformerBaseUnitCost: "30000", solarBudgetTotal: "800000",
-  contingencyPct: "5", monitorInvestment: "200000" };
-const pricedTransformerWord = await exportEnergyProposal({
-  ...input, template: officeTemplate, state: { ...blankState, values: pricedTransformerValues },
-  calculations: calculateOfficeFields(pricedTransformerValues),
-}, "docx");
-assert.ok(proposalContents(docXml(pricedTransformerWord.bytes)).some(line =>
-  /单台购置、运输、安装和试验调试基础费用预计为30,?000(?:\.00)?元\/台。按项目预算分摊，本项投资预计为46,?400(?:\.00)?元。$/u.test(line)));
+assert.ok(proposalContents(docXml(quoteReviewWord.bytes)).some(line => /本项投资按核定的改造总额计列，为【待核】元/u.test(line)));
+const pricedTransformerValues = { ...quoteReviewValues, transformerInvestment: "47015.75" };
+const transformerQuoteCalculations = calculateOfficeFields(pricedTransformerValues);
+const [pricedTransformerWord, pricedTransformerFinanceWord] = await Promise.all([
+  exportEnergyProposal({ ...input, template: officeTemplate, state: { ...blankState, values: pricedTransformerValues },
+    calculations: transformerQuoteCalculations }, "docx"),
+  exportEnergyFinance(calculateEnergyFinance(pricedTransformerValues, transformerQuoteCalculations), {
+    format: "docx", signal: new AbortController().signal,
+  }),
+]);
+const pricedTransformerDocument = docXml(pricedTransformerWord.bytes);
+const pricedTransformerContents = proposalContents(pricedTransformerDocument);
+assert.ok(pricedTransformerContents.some(line => /本项投资按核定的改造总额计列，为47,?015\.75元/u.test(line)));
+assert.ok(pricedTransformerContents.every(line => !/单台购置、运输、安装和试验调试基础费用|按项目预算分摊，本项投资/u.test(line)));
+for (const [heading, column] of [["投资估算（元）", 2], ["回收期（年）", 6]] as const) {
+  const row = tableRows(pricedTransformerDocument).find(rows => rows[0]?.includes(heading))?.find(row => row[0] === "变压器能效提升");
+  assert.equal(Number(row?.[column]?.replaceAll(",", "")), 47015.75);
+}
+const pricedTransformerFinanceRows = tableRows(docXml(pricedTransformerFinanceWord.bytes));
+assert.ok(pricedTransformerFinanceRows.some(rows => rows.some(row => row[0] === "变压器改造投资" && row[1] === "元"
+  && Number(row[2]?.replaceAll(",", "")) === 47015.75)));
 assert.match(comparisonContents.find(line => line.includes(rainParagraphText)) ?? "", /11套合计(?:【待核】|待核)(?:元)?。$/u);
 assert.ok(comparisonContents.some(line => /雨水回收节水投资【待核】。设计节水率为3%/u.test(line)));
 const pendingPvYield = comparisonContents.find(line => line.includes("光伏测算采用年均用电量")) ?? "";

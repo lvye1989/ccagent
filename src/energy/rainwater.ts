@@ -1,3 +1,6 @@
+import { calculateRainwaterTierEconomics, reviewRainwaterTierAssumptions,
+  type RainwaterTierAssumptions, type RainwaterTierEconomics } from "./rainwater-tier-economics.js";
+
 export type RainwaterMode = "sample" | "known" | "simulated";
 
 export interface RainwaterInputs {
@@ -17,6 +20,7 @@ export interface RainwaterInputs {
   dailyDemandM3?: number;
   pumpM3PerDay?: number;
   dailyRainCsv?: string;
+  tierAssumptions?: RainwaterTierAssumptions;
 }
 
 export interface RainwaterRainfall {
@@ -43,6 +47,17 @@ interface RainwaterYear {
   unmetDemandM3: number;
 }
 
+export interface RainwaterTierResult extends RainwaterTierEconomics {
+  id: string;
+  units: number;
+  eligible: boolean;
+  meetsTarget: boolean;
+  selected: boolean;
+  investment: number;
+  annualWaterSavingM3: number;
+  sourceIds: string[];
+}
+
 export interface RainwaterResult {
   status: "feasible" | "unattainable";
   mode: RainwaterMode;
@@ -60,7 +75,16 @@ export interface RainwaterResult {
   items: RainwaterItem[];
   rainfall?: Omit<RainwaterRainfall, "days">;
   annualBreakdown?: RainwaterYear[];
+  tiers?: RainwaterTierResult[];
 }
+
+const huixianPresetSourceId = "RAINWATER-HUIXIAN-PRESET-V1";
+const huixianTiers = [
+  { units: 0, reuse: 0 },
+  { units: 11, reuse: 76.595475 },
+  { units: 16, reuse: 121.49185 },
+  { units: 22, reuse: 137.11555 },
+] as const;
 
 // The default unit price and preset yields use the Hui County screening estimate.
 // The hydraulic defaults are explicitly editable illustrative parameters.
@@ -121,7 +145,8 @@ export function reviewRainwaterInputs(raw: unknown): RainwaterInputs {
   if (baselineM3 <= 0) throw new RainwaterInputError("年基准用水量须大于 0。");
   if (targetRatePct > 100) throw new RainwaterInputError("目标节水率须在 0% 到 100% 之间。");
   if (!Number.isSafeInteger(maxUnits)) throw new RainwaterInputError("最大可安装数量须为非负整数。");
-  if (!Number.isFinite(unitCost * maxUnits)) throw new RainwaterInputError("请核对设备单价及数量。");
+  const largestReviewedCount = mode === "sample" ? Math.max(maxUnits, huixianTiers.at(-1)!.units) : maxUnits;
+  if (!Number.isFinite(unitCost * largestReviewedCount)) throw new RainwaterInputError("请核对设备单价及数量。");
 
   const inputs: RainwaterInputs = {
     mode, city: mode === "sample" ? defaultRainwaterInputs.city : city.trim(),
@@ -172,6 +197,12 @@ export function reviewRainwaterInputs(raw: unknown): RainwaterInputs {
     if (typeof entry.dailyRainCsv !== "string") throw new RainwaterInputError("请提交逐日降雨 CSV 文本。");
     inputs.dailyRainCsv = entry.dailyRainCsv;
   }
+  try {
+    const assumptions = reviewRainwaterTierAssumptions(entry.tierAssumptions);
+    if (assumptions) inputs.tierAssumptions = assumptions;
+  } catch (error) {
+    throw new RainwaterInputError(error instanceof Error ? error.message : "雨水分档测算参数无效。");
+  }
   return inputs;
 }
 
@@ -221,18 +252,28 @@ function knownResult(inputs: RainwaterInputs, target: number): RainwaterResult {
 }
 
 function sampleResult(inputs: RainwaterInputs, target: number): RainwaterResult {
-  const candidates = [
-    { units: 0, reuse: 0 },
-    { units: 11, reuse: 76.595475 },
-    { units: 16, reuse: 121.49185 },
-    { units: 22, reuse: 137.11555 },
-  ].filter(option => option.units <= inputs.maxUnits).map(option => ({
-    units: option.units, reuse: Math.min(inputs.baselineM3, option.reuse),
+  const candidates = huixianTiers.map(({ units, reuse }) => ({
+    units, reuse: Math.min(inputs.baselineM3, reuse), eligible: units <= inputs.maxUnits,
   }));
-  const maximum = Math.max(...candidates.map(option => option.reuse));
+  const selectable = candidates.filter(option => option.eligible);
+  const maximum = Math.max(...selectable.map(option => option.reuse));
   const achievable = Math.min(target, maximum);
-  const selected = candidates.find(option => meets(option.reuse, achievable))!;
-  return result(inputs, target, selected.units, selected.reuse, maximum);
+  const selected = selectable.find(option => meets(option.reuse, achievable))!;
+  const references = inputs.tierAssumptions?.sourceIds ?? [];
+  const hasAssumptionSource = references.some(id => id !== huixianPresetSourceId);
+  const tiers = candidates.map(option => {
+    const { units, reuse, eligible } = option;
+    const investment = money(units * inputs.unitCost);
+    const economics = calculateRainwaterTierEconomics(units, investment, reuse, inputs.tierAssumptions);
+    const sourceIds = units === 0 ? [huixianPresetSourceId] : [...new Set([huixianPresetSourceId, ...references])];
+    return {
+      ...economics, id: `rainwater-huixian-${units}`, units, eligible, selected: option === selected,
+      meetsTarget: meets(reuse, target), investment, annualWaterSavingM3: reuse, sourceIds,
+      missing: units > 0 && !hasAssumptionSource
+        ? [...economics.missing, "测算参数来源编号"] : economics.missing,
+    };
+  });
+  return { ...result(inputs, target, selected.units, selected.reuse, maximum), tiers };
 }
 
 const DAY_MS = 86_400_000;

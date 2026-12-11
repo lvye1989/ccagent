@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { EnergyModelOutputError, type EnergyAsk } from "../../energy/agent.js";
+import { auditReportFieldSchema, checkAuditFieldConsistency, extractAuditReportFields, type AuditEvidenceChunk } from "./audit-report-fields.js";
+
+function chunk(id: string, text: string, topic: AuditEvidenceChunk["topic"] = "power"): AuditEvidenceChunk {
+  return { id, topic, heading: topic === "water" ? "用水现状" : "供配电系统", text, startLine: 20, endLine: 20 + text.split("\n").length - 1, page: 12 };
+}
+
+function fact(fieldId: string, value: string, unit: string, quote: string, options: { confidence?: number; chunkId?: string } = {}) {
+  return { fieldId, value, unit, quote, chunkId: options.chunkId ?? "p1", confidence: options.confidence ?? 0.98 };
+}
+
+test("uses writable office fields by topic and returns verifiable physical page and line anchors", async () => {
+  assert.ok(auditReportFieldSchema.length > 400);
+  const text = "设备运行记录\n单台额定容量 500 千伏安\n变压器实际负载 200 kVA\n变压器实际负载率 40.0%\n";
+  const ask: EnergyAsk = async (_instructions, payload) => {
+    const request = payload as { fields: typeof auditReportFieldSchema; sections: { id: string; text: string }[] };
+    assert.deepEqual(request.sections.map(section => section.id), ["p1"]);
+    assert.deepEqual(request.fields.find(field => field.id === "transformerLoadPct")?.range, { min: 0, max: 100 });
+    assert.ok(!request.fields.some(field => ["solarSelfUseKwh", "transformerEfficiency", "transformerLoadCalculatedPct"].includes(field.id)));
+    return { facts: [
+      fact("transformerCapacity", "500", "千伏安", "单台额定容量 500 千伏安"),
+      fact("transformerActualKva", "200", "kVA", "变压器实际负载 200 kVA", { confidence: 0.7 }),
+      fact("transformerActualKva", "200", "kVA", "变压器实际负载 200 kVA"),
+      fact("transformerLoadPct", "40.0", "%", "变压器实际负载率 40.0%"),
+      fact("solarSelfUseKwh", "123", "kWh", "太阳能记录中的假值"),
+    ] };
+  };
+  const result = await extractAuditReportFields([chunk("p1", text)], ask);
+  assert.deepEqual(Object.fromEntries(result.accepted.map(field => [field.fieldId, field.value])), {
+    transformerCapacity: "500", transformerLoadPct: "40", transformerActualKva: "200",
+  });
+  assert.deepEqual(result.review, []);
+  assert.deepEqual(result.accepted.find(row => row.fieldId === "transformerActualKva")?.evidence, {
+    chunkId: "p1", page: 12, startLine: 22, endLine: 22, section: "供配电系统", quote: "变压器实际负载 200 kVA",
+  });
+  assert.match(result.notices.join(""), /跳过 1 个/u);
+});
+
+test("keeps actual table evidence and correct units when normalizing scaled quantities", async () => {
+  const table = "| 用水项目 | 数值（万m³） |\n| --- | --- |\n| 年用水量 | 1.5 |";
+  const result = await extractAuditReportFields([chunk("p1", table, "water")], async () => ({ facts: [
+    fact("waterM3", "1.5", "万m³", "| 用水项目 | 数值（万m³） | | --- | --- | | 年用水量 | 1.5 |"),
+    fact("waterM3", "1.5", "m³", "| 用水项目 | 数值（万m³） | | --- | --- | | 年用水量 | 1.5 |"),
+  ] }));
+  assert.equal(result.accepted[0]?.value, "15000");
+  assert.equal(result.accepted[0]?.unit, "m³");
+  assert.equal(result.accepted[0]?.evidence?.quote, table);
+  assert.equal(result.accepted[0]?.evidence?.endLine, 22);
+  assert.equal(result.review[0]?.reviewable, false);
+  assert.ok(result.review[0]?.reasons.some(reason => /原文片段未同时/u.test(reason)));
+});
+
+test("queues low confidence, distinct conflicts and unsupported candidates with reviewability", async () => {
+  const text = "单台额定容量 500 kVA\n单台额定容量 630 kVA\n变压器实际负载 500 kW\n负载率 103%\n院区在役变压器总台数 2 台";
+  const result = await extractAuditReportFields([chunk("p1", text)], async () => ({ facts: [
+    fact("transformerCapacity", "500", "kVA", "单台额定容量 500 kVA"),
+    fact("transformerCapacity", "630", "kVA", "单台额定容量 630 kVA"),
+    fact("transformerActualKva", "500", "kVA", "变压器实际负载 500 kW"),
+    fact("transformerLoadPct", "103", "%", "负载率 103%"),
+    fact("transformerCount", "2", "台", "院区在役变压器总台数 2 台", { confidence: 0.65 }),
+    fact("transformerCapacity", "800", "kVA", "单台额定容量 800 kVA"),
+  ] }));
+
+  assert.deepEqual(result.accepted, []);
+  assert.equal(new Set(result.review.map(row => row.id)).size, 6);
+  assert.deepEqual(result.review.filter(row => row.fieldId === "transformerCapacity" && row.reviewable).map(row => row.value).sort(), ["500", "630"]);
+  assert.ok(result.review.filter(row => row.fieldId === "transformerCapacity" && row.reviewable).every(row => row.reasons.some(reason => /多个不同/u.test(reason))));
+  assert.equal(result.review.find(row => row.fieldId === "transformerCount")?.reviewable, true);
+  assert.equal(result.review.find(row => row.fieldId === "transformerActualKva")?.reviewable, false);
+  assert.equal(result.review.find(row => row.fieldId === "transformerLoadPct")?.reviewable, false);
+  assert.equal(result.review.find(row => row.value === "800")?.evidence, null);
+});
+
+test("detects inconsistent capacity, load and load rate, with tolerance based on cited precision", async () => {
+  async function run(cited: string) {
+    const text = `| 单台额定容量 | 630 | kVA |\n| 变压器实际负载 | 267 | kVA |\n| 变压器负载率 | ${cited} | % |`;
+    const [capacity, load, pct] = text.split("\n");
+    return extractAuditReportFields([chunk("p1", text)], async () => ({ facts: [
+      fact("transformerCapacity", "630", "kVA", capacity!), fact("transformerActualKva", "267", "kVA", load!),
+      fact("transformerLoadPct", cited, "%", pct!),
+    ] }));
+  }
+  const matching = await run("42");
+  assert.equal(matching.accepted.length, 3);
+  const conflicting = await run("45.0");
+  assert.equal(conflicting.accepted.length, 0);
+  assert.ok(conflicting.review.every(row => row.reviewable && row.reasons.some(reason => /42\.38%/u.test(reason))));
+  assert.deepEqual(checkAuditFieldConsistency(conflicting.review)[0]?.fieldIds, ["transformerCapacity", "transformerActualKva", "transformerLoadPct"]);
+});
+
+test("keeps numbers from nearby unrelated rows and negated text out of automatic acceptance", async () => {
+  const source = "单台额定容量 630 kVA；变压器实际负载 267 kVA\n原变压器损耗是否计入基准购电量（是/否）：未计入";
+  const result = await extractAuditReportFields([chunk("p1", source)], async () => ({ facts: [
+    fact("transformerActualKva", "630", "kVA", "单台额定容量 630 kVA；变压器实际负载 267 kVA"),
+    fact("transformerInBaseline", "是", "", "原变压器损耗是否计入基准购电量（是/否）：未计入"),
+    fact("transformerInBaseline", "计入", "", "原变压器损耗是否计入基准购电量（是/否）：未计入"),
+    fact("transformerInBaseline", "未计入", "", "原变压器损耗是否计入基准购电量（是/否）：未计入"),
+  ] }));
+  assert.deepEqual(result.accepted.map(row => [row.fieldId, row.value]), [["transformerInBaseline", "否"]]);
+  assert.ok(result.review.find(row => row.value === "630")?.reasons.some(reason => /不同原文记录/u.test(reason)));
+  assert.equal(result.review.find(row => row.value === "是")?.reviewable, false);
+});
+
+test("retries a truncated model batch in smaller sections and keeps malformed results visible", async () => {
+  const sections = [chunk("p1", "本段没有目标字段"), chunk("p2", "本段也没有目标字段")];
+  let modelCalls = 0;
+  const partial = await extractAuditReportFields(sections, async (_instructions, payload) => {
+    modelCalls++;
+    const { sections } = payload as { sections: { id: string }[] };
+    if (sections.length === 2) throw new EnergyModelOutputError("max_tokens");
+    if (sections[0]?.id === "p1") return { invalid: true };
+    return { facts: [] };
+  });
+  assert.equal(modelCalls, 3);
+  assert.equal(partial.accepted.length, 0);
+  assert.match(partial.notices.join(""), /结构化结果/u);
+  await assert.rejects(extractAuditReportFields(sections, async () => ({ invalid: true })), /结构化结果/u);
+});

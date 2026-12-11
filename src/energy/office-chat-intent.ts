@@ -5,6 +5,26 @@ export const RAINWATER_TOOL_REQUEST = "请采用雨水回用测算工具";
 export const WATER_SAVING_TOOL_REQUEST = "请使用节水改造投资比选工具";
 export const LIGHTING_OPTIMIZATION_TOOL_REQUEST = "请使用照明系统优化工具";
 export const MONITORING_PLATFORM_TOOL_REQUEST = "请使用能源监测平台系统工具";
+export const SOLAR_PV_TOOL_REQUEST = "请使用分布式光伏测算工具";
+export const TRANSFORMER_EFFICIENCY_TOOL_REQUEST = "请使用变压器能效提升测算工具";
+
+export function isTransformerEfficiencyToolRequest(request: unknown): request is string {
+  if (typeof request !== "string") return false;
+  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
+  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
+  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
+  return /^(?:采用|使用|用|调用|启动|(?:重新)?打开|重开|运行|执行|启用|切换到)?变压器(?:能效提升|能效改造|能效|改造|节电)?(?:测算工具|测算|工具|计算器|测算参数卡|参数卡)(?:测算一下|算一下|吧)?$/u.test(clause)
+    || /^(?:测算|计算|估算|算一下)(?:(?:本|该|这个|当前)项目的?)?变压器(?:改造|能效提升)?(?:损耗|节电量|减碳量|折标煤量|投资|能效)(?:一下|吧)?$/u.test(clause);
+}
+
+export function isSolarPvToolRequest(request: unknown): request is string {
+  if (typeof request !== "string") return false;
+  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
+  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
+  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
+  return /^(?:采用|使用|用|调用|启动|(?:重新)?打开|重开|运行|执行|启用|切换到)?(?:分布式)?光伏(?:发电)?(?:测算工具|测算|工具|计算器|测算参数卡|参数卡)(?:测算一下|算一下|吧)?$/u.test(clause)
+    || /^(?:测算|计算|估算|算一下)(?:(?:本|该|这个|当前)项目的?)?(?:分布式|屋顶|屋面|地面|建筑墙面|墙面)?光伏(?:发电量|投资|装机容量|自用电量|方案)(?:一下|吧)?$/u.test(clause);
+}
 
 export function isMonitoringPlatformToolRequest(request: unknown): request is string {
   if (typeof request !== "string") return false;

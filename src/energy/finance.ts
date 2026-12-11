@@ -3,6 +3,7 @@ import { projectInvestment, projectOperations, type ProjectionInputs } from "./f
 import { financeSchedules } from "./finance-schedules.js";
 import { financeWorkbookDefaults, officeFinanceWorkbookInvestmentReference } from "./finance-workbook-defaults.js";
 import { calculateOfficeFields, hasPendingBudgetInvestment, usesBudgetInvestmentEstimate, usesSolarInvestmentEstimate } from "./office-formulas.js";
+import { officeFields } from "./office-fields.js";
 import type { EnergyCalculations } from "./types.js";
 
 type Values = Record<string, string>;
@@ -185,7 +186,8 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
   const workbook = useWorkbookDefaults ? financeWorkbookDefaults(rawPlan.projectName) : undefined;
   const engineeringSource = "proposalInvestmentSubtotal";
   const solarEstimateApplicable = usesSolarInvestmentEstimate(hasPlanInput);
-  const investmentPending = hasPendingBudgetInvestment(id => proposalAmount(proposal, id), hasPlanInput);
+  const investmentPending = hasPendingBudgetInvestment(id => proposalAmount(proposal, id), hasPlanInput,
+    id => parseFinanceNumber(valueFor(rawPlan, id), officeFields.get(id)?.unit));
   const sharedEngineering = solarEstimateApplicable || componentFields.some(field => usesBudgetInvestmentEstimate(field.id, hasPlanInput))
     || finite(proposalAmount(proposal, engineeringSource));
   const missing = (...ids: string[]) => [...new Set(ids.flatMap(id => {

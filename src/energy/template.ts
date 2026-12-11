@@ -28,7 +28,7 @@ function fallbackCaption(token: string, text: string, index: number, context: st
 
 function makeParagraph(id: string, style: string, text: string, context: string): EnergyParagraph {
   const paragraph: EnergyParagraph = { kind: "paragraph", id, style: styleOf(id, style, text), parts: [] };
-  if (/^t12-r(?:[1-5]-c[145]|6-c[15])-p0$/u.test(id) || id === "t14-r2-c2-p0" || id === "t15-r2-c6-p0") paragraph.fixedText = true;
+  if (/^t12-r(?:[1-5]-c[145]|6-c[15])-p0$/u.test(id) || /^t14-r[26]-c2-p0$|^t15-r[26]-c6-p0$/u.test(id)) paragraph.fixedText = true;
   let cursor = 0, count = 0;
   for (const match of text.matchAll(/【([^】]*)】/gu)) {
     const token = match[1].replace(/^（自动计算）/u, ""), position = match.index;
@@ -70,7 +70,7 @@ const zeroDisplayUnits = new Set([
 const zeroDisplayDurations = new Set(["statisticsPeriod", "contractYears", "transferLeadMonths", "warrantyMonths"]);
 const pendingInputs = new Set(["heatingSupplementCoal", "heatingElectricityKwh", "heatingGasM3", "benchmarkAnnualUseHours",
   "solarBudgetTotal", "solarOtherMeasuresBaseCost", "transformerInputKw", "transformerOutputKw", "transformerActiveKw", "transformerApparentKva",
-  "rainTotalUnits", "rainTankVolume", "waterInvestment"]);
+  "rainTotalUnits", "rainTankVolume", "waterInvestment", "transformerInvestment"]);
 const investmentPendingResults = new Set([
   "solarAnnualElectricityUsedKwh", "solarCapacityKw", "solarPanelCount", "solarComprehensiveUnitCost", "solarMountTypeUsed",
   "solarInvestmentEstimate", "solarInvestmentEstimateWan", "solarInvestmentUsed", "solarInvestmentUsedWan",

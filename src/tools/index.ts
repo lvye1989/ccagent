@@ -70,6 +70,9 @@ import { waterSavingRetrofitTool } from "./waterSavingRetrofitTool.js";
 import { rainwaterReuseTool } from "./rainwaterReuseTool.js";
 import { lightingOptimizationTool } from "./lightingOptimizationTool.js";
 import { monitoringPlatformTool } from "./monitoringPlatformTool.js";
+import { distributedPhotovoltaicTool } from "./distributedPhotovoltaicTool.js";
+import { transformerEfficiencyTool } from "./transformerEfficiencyTool.js";
+import { heatingClimateCompensationTool } from "./heatingClimateCompensationTool.js";
 import { energyProjectContextTool } from "./energyProjectContextTool.js";
 import { energyReportComposeTool } from "./energyReportComposeTool.js";
 import { energySurveyReviewTool } from "./energySurveyReviewTool.js";
@@ -104,6 +107,9 @@ const BUILTIN_TOOLS: Tool[] = [
   rainwaterReuseTool,
   lightingOptimizationTool,
   monitoringPlatformTool,
+  distributedPhotovoltaicTool,
+  transformerEfficiencyTool,
+  heatingClimateCompensationTool,
   energyProjectContextTool,
   energyReportComposeTool,
   energySurveyReviewTool,

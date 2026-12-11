@@ -70,8 +70,8 @@ const groups = [
   },
   {
     id: "transformer", name: "变压器改造与计量", section: /^3\.6/u,
-    match: /^(?:distributionIssue|transformer(?:Count|Model|(?:Old|New)(?:Model|IdleW|LoadW)|MeasureName|RetrofitCount|RetrofitScope|Survey|Hours|TotalCapacity|Capacity|LoadPct|InputKw|InBaseline|OutputKw|ActiveKw|ApparentKva|ActualKva|LossSource|BaseUnitCost|OtherMeasuresBaseCost|RefLoadPct|AuditSavingKwh|AuditElectricityPrice))$/u,
-    evidence: "核对设备台账、出厂试验、配电图及典型负荷记录，注明测点、运行工况和纳入购电基准的范围。",
+    match: /^(?:distributionIssue|transformer(?:Count|Model|(?:Old|New)(?:Model|IdleW|LoadW)|MeasureName|RetrofitCount|RetrofitScope|Survey|Hours|TotalCapacity|Capacity|LoadPct|InputKw|InBaseline|OutputKw|ActiveKw|ApparentKva|ActualKva|LossSource|Investment|RefLoadPct|AuditSavingKwh|AuditElectricityPrice))$/u,
+    evidence: "核对设备台账、出厂试验、配电图、典型负荷记录和核定报价，注明测点、运行工况及购电计量和报价范围。",
   },
   {
     id: "finance", name: "其他措施、分项投资与节能收益", section: /^3\.[78]/u,
@@ -312,8 +312,7 @@ const fieldHelp: Record<string, string> = {
   transformerModel: "按院区台账列出各型号及在役台数，供院区概况使用。拟更换的单台设备型号另填在改造参数中。",
   transformerOldModel: "填写本次改造对象的原设备完整型号。单台额定容量、实际负载和原设备损耗以该设备为准。",
   transformerNewModel: "填写与改造对象对应的拟选单台设备完整型号，用于核对容量、额定损耗和投资清单。",
-  transformerBaseUnitCost: "按拟更换规格的核定报价填写单台含税基础费用，合计购置、运输、安装和试验调试，填分摊前金额。",
-  transformerOtherMeasuresBaseCost: "填费用底稿中除变压器和单列能源监测平台外，其他参与预算分摊措施的基础成本合计。",
+  transformerInvestment: "按核定报价或投资清单填写本次变压器改造含税总额，核对设备购置、运输、安装及试验调试的费用范围。",
   transformerRefLoadPct: "填写原概算采用的假设负载率，供底稿复算；实测负载率录入变压器实际负载率栏。",
   transformerAuditSavingKwh: "填写能源审计报告的同一设备年节电量，供与初算结果比较。",
   transformerAuditElectricityPrice: "填写第 3.6.2 节采用的综合到户电价，用于按审计报告节电量初估费用。",

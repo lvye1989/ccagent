@@ -260,6 +260,10 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
       ? params.parentToolContext.runLightingOptimizationWorkbench : undefined,
     runMonitoringPlatformWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts
       ? params.parentToolContext.runMonitoringPlatformWorkbench : undefined,
+    runDistributedPhotovoltaicWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts
+      ? params.parentToolContext.runDistributedPhotovoltaicWorkbench : undefined,
+    runTransformerEfficiencyWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts
+      ? params.parentToolContext.runTransformerEfficiencyWorkbench : undefined,
     conversationMainModel: params.parentToolContext.conversationMainModel,
     abortSignal,
     defaultModel: params.model,

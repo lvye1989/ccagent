@@ -23,10 +23,38 @@ const toolName = "WaterSavingRetrofit";
 const rainwaterToolName = "RainwaterReuse";
 const lightingToolName = "LightingOptimization";
 const monitoringToolName = "MonitoringPlatform";
+const solarToolName = "DistributedPhotovoltaic";
+const transformerToolName = "TransformerEfficiency";
 const energyToolNames = [toolName, rainwaterToolName];
-const workbenchToolNames = [...energyToolNames, lightingToolName, monitoringToolName];
+const workbenchToolNames = [...energyToolNames, lightingToolName, monitoringToolName, solarToolName, transformerToolName];
 const lightingComplete = (phase: string) => `ENERGY_LIGHTING_${phase}_COMPLETE`;
 const monitoringComplete = (phase: string) => `ENERGY_MONITORING_${phase}_COMPLETE`;
+const solarTurns = {
+  standalone: "我想估一下分布式光伏的装机和投资，帮我打开测算。",
+  prepare: "请在这个合同能源项目里测算屋顶、地面和建筑墙面光伏的分项投资。",
+  pending: "请读取刚才光伏测算的确认状态。",
+  result: "请读取已确认的光伏投资和年发电量。",
+  foreign: "帮我读取另一项合同能源任务的光伏结果。",
+  restored: "继续读取上次确认的分布式光伏测算结果。",
+} as const;
+type SolarTurn = keyof typeof solarTurns;
+const solarComplete = (turn: SolarTurn) => `ENERGY_SOLAR_PV_${turn}_COMPLETE`;
+const transformerTurns = {
+  direct: "我已核对好这组变压器参数，请直接算改造前后损耗和节电量。",
+  prepare: "请帮我打开这个项目的变压器能效提升测算，分别看审计值和复算值。",
+  pending: "请读取这次变压器能效提升测算的确认状态。",
+  result: "请读取已确认的变压器节电、折标煤和减碳结果。",
+  foreign: "请读取另一项合同能源任务的变压器节电测算结果。",
+  restored: "请再读取此前确认的变压器能效提升测算结果。",
+} as const;
+type TransformerTurn = keyof typeof transformerTurns;
+const transformerComplete = (turn: TransformerTurn) => `ENERGY_TRANSFORMER_EFFICIENCY_${turn}_COMPLETE`;
+const transformerInputs = {
+  transformerRetrofitCount: "2", transformerCapacity: "100", transformerActualKva: "75", transformerHours: "4000",
+  transformerOldIdleW: "200", transformerNewIdleW: "100", transformerOldLoadW: "1200", transformerNewLoadW: "800",
+  transformerRefLoadPct: "50", transformerInBaseline: "是", transformerAuditSavingKwh: "850", transformerAuditElectricityPrice: "0.6",
+  electricityCoalFactor: "0.1", electricityCarbonFactor: "0.5", electricityPrice: "0.5", transformerInvestment: "54321.25",
+};
 const prepareComplete = "WATER_SAVING_REVIEW_PREPARED";
 const rainwaterPrepareComplete = "RAINWATER_REVIEW_PREPARED";
 const readComplete = "WATER_SAVING_RESULT_READ";
@@ -80,6 +108,9 @@ const surveyReviewTurns = {
 } as const;
 type ToolReceipt = { status: string; taskId: string; operationId?: string; pendingOperationId?: string;
   result?: { investment: number } | NonNullable<EnergySnapshot["monitoringPlatform"]>["result"] };
+type SolarReceipt = Omit<ToolReceipt, "result"> & { result?: NonNullable<EnergySnapshot["solarPv"]>["result"] };
+type TransformerResult = NonNullable<NonNullable<EnergySnapshot["transformerEfficiency"]>["result"]>;
+type TransformerReceipt = Omit<ToolReceipt, "result"> & { result?: TransformerResult };
 type ReportToolReceipt = {
   status: string;
   fields?: { id: string; value: string }[];
@@ -101,6 +132,9 @@ let energyTaskId: string;
 let foreignTaskId: string;
 let standaloneRainTaskId: string;
 const energyReceipts = new Map<string, ToolReceipt>();
+const solarReceipts = new Map<SolarTurn, SolarReceipt>();
+const transformerReceipts = new Map<TransformerTurn, TransformerReceipt>();
+let directTransformerResult: TransformerResult | undefined;
 const reportReceipts = new Map<string, ReportToolReceipt>();
 const surveyReviewReceipts = new Map<string, EnergySurveyReviewWorkflow | { status: "cancelled" }>();
 const precipitationTurns = new Set<string>();
@@ -275,6 +309,55 @@ const model = createServer(async (req, res) => {
       } else {
         assert.match(read.content, new RegExp(generalEvidence, "u"));
         sendModelDelta(res, { content: generalComplete });
+      }
+      return;
+    }
+    const solarTurn = (Object.keys(solarTurns) as SolarTurn[]).find(turn => latestUserText.includes(JSON.stringify(solarTurns[turn])));
+    if (solarTurn) {
+      const toolId = `energy-solar-pv-${solarTurn}`;
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (!receipt) {
+        assert(availableTools.has(solarToolName), "The standard model must receive the distributed PV tool");
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
+          name: solarToolName,
+          arguments: JSON.stringify({
+            operation: solarTurn === "standalone" || solarTurn === "prepare" ? "prepare" : "read_result",
+            ...(solarTurn === "foreign" && { taskId: foreignTaskId }),
+          }),
+        } }] }, true);
+      } else {
+        if (solarTurn === "foreign") {
+          assert.match(receipt.content, /请读取当前合同能源任务/u);
+          assert.doesNotMatch(receipt.content, /"status"\s*:\s*"completed"/u);
+        } else solarReceipts.set(solarTurn, JSON.parse(receipt.content) as SolarReceipt);
+        sendModelDelta(res, { content: solarComplete(solarTurn) });
+      }
+      return;
+    }
+    const transformerTurn = (Object.keys(transformerTurns) as TransformerTurn[])
+      .find(turn => latestUserText.includes(JSON.stringify(transformerTurns[turn])));
+    if (transformerTurn) {
+      const toolId = `energy-transformer-efficiency-${transformerTurn}`;
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (!receipt) {
+        assert(availableTools.has(transformerToolName), "The standard model must receive the transformer efficiency tool");
+        const args = transformerTurn === "direct" ? {
+          operation: "calculate",
+          inputs: { ...transformerInputs, transformerRetrofitCount: 2, transformerInvestment: 54321.25 },
+        } : {
+          operation: transformerTurn === "prepare" ? "prepare" : "read_result",
+          ...(transformerTurn === "foreign" && { taskId: foreignTaskId }),
+        };
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
+          name: transformerToolName, arguments: JSON.stringify(args),
+        } }] }, true);
+      } else {
+        if (transformerTurn === "direct") directTransformerResult = JSON.parse(receipt.content) as TransformerResult;
+        else if (transformerTurn === "foreign") {
+          assert.match(receipt.content, /请读取当前合同能源任务/u);
+          assert.doesNotMatch(receipt.content, /"status"\s*:\s*"completed"/u);
+        } else transformerReceipts.set(transformerTurn, JSON.parse(receipt.content) as TransformerReceipt);
+        sendModelDelta(res, { content: transformerComplete(transformerTurn) });
       }
       return;
     }
@@ -601,7 +684,7 @@ async function readToolEvents(sessionId: string, expectedTools: number, expected
         if (!line.startsWith("data: ")) continue;
         const event = JSON.parse(line.slice(6)) as WorkbenchCard & { type: string; name?: string; isError?: boolean };
         if (event.type === "tool_done" && event.name && workbenchToolNames.includes(event.name) && !event.isError) toolNames.push(event.name);
-        if (event.type === "energy_workbench_card" && ["water-saving", "rainwater", "lighting-optimization", "monitoring-platform"].includes(event.tool)) {
+        if (event.type === "energy_workbench_card" && ["water-saving", "rainwater", "lighting-optimization", "monitoring-platform", "solar-pv", "transformer-efficiency"].includes(event.tool)) {
           const { tool, taskId, taskTitle, operationId, message, sequence } = event;
           cards.push({ tool, taskId, taskTitle, operationId, message, ...(sequence === undefined ? {} : { sequence }) });
         }
@@ -1227,6 +1310,213 @@ try {
   assert.equal((await request<EnergySnapshot>(`/api/energy?task=${foreignTaskId}`)).monitoringPlatform, undefined);
   console.log("PASS the agent prepares a monitoring platform card and reads scope-bound metering gaps and investment after confirmation.");
 
+  const { sessionId: standaloneSolarSessionId } = await request<{ sessionId: string }>("/api/sessions", {
+    model: "fixture", mode: "full", team: "off",
+  }, 201);
+  await runTurn(standaloneSolarSessionId, solarTurns.standalone, solarComplete("standalone"));
+  const standaloneSolarReceipt = solarReceipts.get("standalone");
+  assert(standaloneSolarReceipt?.taskId && standaloneSolarReceipt.operationId);
+  assert.equal(standaloneSolarReceipt.status, "awaiting_confirmation");
+  assert.equal(standaloneSolarReceipt.result, undefined);
+  const standaloneSolarEvents = await readToolEvents(standaloneSolarSessionId, 1);
+  assert.deepEqual(standaloneSolarEvents.toolNames, [solarToolName]);
+  assertWorkbenchCard(standaloneSolarEvents.cards, "solar-pv", standaloneSolarReceipt.taskId, standaloneSolarReceipt.operationId);
+  assert.equal((await request<EnergySnapshot>(`/api/energy?task=${standaloneSolarReceipt.taskId}`)).solarPv?.status, "choose");
+
+  const { taskId: solarTaskId } = await request<{ taskId: string }>("/api/energy/tasks", {});
+  const solarQuery = `?task=${solarTaskId}`;
+  const solarSnapshotRoute = `/api/energy${solarQuery}`;
+  const solarBinding = `/api/energy/agent${solarQuery}`;
+  const savedSolarSurvey = await request<EnergySnapshot>(`/api/energy/survey-save${solarQuery}`, {
+    revision: 0, values: { projectName: "分布式光伏联动回归测试项目", solarRoofCapacityKw: "10", solarRoofUnitCost: "2" },
+  });
+  const { sessionId: solarSessionId } = await request<{ sessionId: string }>(solarBinding, { model: "fixture" });
+  const solarCatalog = await request("/api/energy/tasks");
+  await runTurn(solarSessionId, solarTurns.prepare, solarComplete("prepare"));
+  const solarReceipt = solarReceipts.get("prepare");
+  const solarStart = (await request<EnergySnapshot>(solarSnapshotRoute)).solarPv;
+  assert(solarStart);
+  assert.equal(solarStart.status, "choose");
+  assert.equal(solarStart.result, undefined);
+  assert.equal(solarStart.inputs.solarRoofCapacityKw, "10");
+  assert.equal(solarStart.inputs.solarRoofUnitCost, "2");
+  assert.equal(solarReceipt?.status, "awaiting_confirmation");
+  assert.equal(solarReceipt?.taskId, solarTaskId);
+  assert.equal(solarReceipt?.operationId, solarStart.id);
+  assert.deepEqual(await request("/api/energy/tasks"), solarCatalog, "A task-bound PV tool uses that project");
+  const solarEvents = await readToolEvents(solarSessionId, 1);
+  assert.deepEqual(solarEvents.toolNames, [solarToolName]);
+  assertWorkbenchCard(solarEvents.cards, "solar-pv", solarTaskId, solarStart.id);
+
+  await runTurn(solarSessionId, solarTurns.pending, solarComplete("pending"));
+  assert.equal(solarReceipts.get("pending")?.status, "pending_confirmation");
+  assert.equal(solarReceipts.get("pending")?.result, undefined);
+  const solarEndpoint = `/api/energy/solar-pv${solarQuery}`;
+  const solarInitial = { id: solarStart.id, solarPvRevision: solarStart.revision };
+  await request(solarEndpoint, { ...solarInitial, op: "confirm" }, 400);
+  await request(solarEndpoint, { ...solarInitial, op: "review", inputs: { solarInvestment: "1" } }, 400);
+  const solarInputs = {
+    solarRoofCapacityKw: "40", solarRoofUnitCost: "1.9",
+    solarGroundCapacityKw: "30", solarGroundUnitCost: "2.7",
+    solarWallCapacityKw: "20", solarWallUnitCost: "3.5",
+    solarEquivalentHours: "1200", solarSelfUsePct: "80",
+  };
+  const solarIncomplete = (await request<EnergySnapshot>(solarEndpoint, {
+    ...solarInitial, op: "review", inputs: { ...solarInputs, solarWallUnitCost: "" },
+  })).solarPv;
+  assert(solarIncomplete);
+  assert.equal(solarIncomplete.status, "review");
+  assert.equal(solarIncomplete.preview?.status, "partial");
+  assert.equal(solarIncomplete.preview.calculations.solarInvestmentUsed?.value, null);
+  assert(solarIncomplete.preview.calculations.solarInvestmentUsed?.missing.includes("solarWallUnitCost"));
+  const solarReview = (await request<EnergySnapshot>(solarEndpoint, {
+    id: solarIncomplete.id, solarPvRevision: solarIncomplete.revision, op: "review", inputs: solarInputs,
+  })).solarPv;
+  assert.equal(solarReview?.status, "review");
+  assert.equal(solarReview?.result, undefined);
+  assert.equal(solarReview.preview?.calculations.solarInvestmentUsed?.value, 227000);
+  await request(solarEndpoint, { ...solarInitial, op: "confirm" }, 409);
+  const solarAfterConfirm = await request<EnergySnapshot>(solarEndpoint, {
+    id: solarReview.id, solarPvRevision: solarReview.revision, op: "confirm",
+  });
+  const solarDone = solarAfterConfirm.solarPv;
+  assert.equal(solarDone?.status, "done");
+  const solarResult = solarDone.result;
+  assert(solarResult);
+  assert.equal(solarResult.calculations.solarCapacityKw?.value, 90);
+  assert.equal(solarResult.calculations.solarGenerationKwh?.value, 108000);
+  assert.equal(solarResult.calculations.solarSelfUseKwh?.value, 86400);
+  assert.deepEqual(["solarRoofInvestment", "solarGroundInvestment", "solarWallInvestment", "solarInvestmentUsed"]
+    .map(field => solarResult.calculations[field]?.value), [76000, 81000, 70000, 227000]);
+  assert.deepEqual(solarAfterConfirm.state.values, savedSolarSurvey.state.values, "Confirming the tool must not rewrite saved project survey data");
+  await runTurn(solarSessionId, solarTurns.result, solarComplete("result"));
+  assert.equal(solarReceipts.get("result")?.status, "completed");
+  assert.equal(solarReceipts.get("result")?.taskId, solarTaskId);
+  assert.equal(solarReceipts.get("result")?.operationId, solarStart.id);
+  assert.deepEqual(solarReceipts.get("result")?.result, solarResult);
+  await runTurn(solarSessionId, solarTurns.foreign, solarComplete("foreign"));
+  assert.equal((await request<EnergySnapshot>(`/api/energy?task=${foreignTaskId}`)).solarPv, undefined);
+  console.log("PASS the agent opens PV from natural-language chat, confirms a three-placement calculation, and preserves the project's survey.");
+
+  const assertTransformerResult = (result: TransformerResult) => {
+    assert.equal(result.status, "complete");
+    for (const [field, expected] of Object.entries({
+      transformerAuditTotalSavingKwh: 1700,
+      transformerAuditSavingCoal: 0.17,
+      transformerAuditSavingCarbon: 0.85,
+      transformerAuditSavingCost: 1020,
+      transformerRefLossBeforeKwh: 4000,
+      transformerRefLossAfterKwh: 2400,
+      transformerRefSavingKwh: 1600,
+      transformerRefIdleSavingKwh: 800,
+      transformerRefLoadSavingKwh: 800,
+      transformerAuditSavingDeltaKwh: 100,
+      transformerVerifiedLoadPct: 75,
+      transformerLossBefore: 7000,
+      transformerLossAfter: 4400,
+      transformerSavingKwh: 2600,
+      transformerBasisSavingKwh: 2600,
+      transformerBasisSavingCoal: 0.26,
+      transformerBasisSavingCarbon: 1.3,
+      transformerInvestmentUsed: 54321.25,
+    })) {
+      const value = result.calculations[field]?.value;
+      assert(typeof value === "number" && Math.abs(value - expected) < 1e-8, `${field}: expected ${expected}, received ${value}`);
+    }
+  };
+
+  const { sessionId: directTransformerSessionId } = await request<{ sessionId: string }>("/api/sessions", {
+    model: "fixture", mode: "full", team: "off",
+  }, 201);
+  const catalogBeforeDirectTransformer = await request("/api/energy/tasks");
+  await runTurn(directTransformerSessionId, transformerTurns.direct, transformerComplete("direct"));
+  assert(directTransformerResult);
+  assertTransformerResult(directTransformerResult);
+  const directTransformerEvents = await readToolEvents(directTransformerSessionId, 1);
+  assert.deepEqual(directTransformerEvents.toolNames, [transformerToolName]);
+  assert.deepEqual(directTransformerEvents.cards, []);
+  assert.deepEqual(await request("/api/energy/tasks"), catalogBeforeDirectTransformer);
+
+  const { taskId: transformerTaskId } = await request<{ taskId: string }>("/api/energy/tasks", {});
+  const transformerQuery = `?task=${transformerTaskId}`;
+  const transformerSnapshotRoute = `/api/energy${transformerQuery}`;
+  const transformerBinding = `/api/energy/agent${transformerQuery}`;
+  const savedTransformerSurvey = await request<EnergySnapshot>(`/api/energy/survey-save${transformerQuery}`, {
+    revision: 0,
+    values: { projectName: "变压器能效提升测算回归测试项目", transformerRetrofitCount: "1", transformerInvestment: "48000" },
+  });
+  const { sessionId: transformerSessionId } = await request<{ sessionId: string }>(transformerBinding, { model: "fixture" });
+  const transformerCatalog = await request("/api/energy/tasks");
+  await runTurn(transformerSessionId, transformerTurns.prepare, transformerComplete("prepare"));
+  const transformerReceipt = transformerReceipts.get("prepare");
+  const transformerStart = (await request<EnergySnapshot>(transformerSnapshotRoute)).transformerEfficiency;
+  assert(transformerStart);
+  assert.equal(transformerStart.status, "choose");
+  assert.equal(transformerStart.result, undefined);
+  assert.equal(transformerStart.inputs.transformerRetrofitCount, "1");
+  assert.equal(transformerStart.inputs.transformerInvestment, "48000");
+  assert.equal(transformerReceipt?.status, "awaiting_confirmation");
+  assert.equal(transformerReceipt.taskId, transformerTaskId);
+  assert.equal(transformerReceipt.operationId, transformerStart.id);
+  assert.deepEqual(await request("/api/energy/tasks"), transformerCatalog);
+  const transformerEvents = await readToolEvents(transformerSessionId, 1);
+  assert.deepEqual(transformerEvents.toolNames, [transformerToolName]);
+  assertWorkbenchCard(transformerEvents.cards, "transformer-efficiency", transformerTaskId, transformerStart.id);
+
+  await runTurn(transformerSessionId, transformerTurns.pending, transformerComplete("pending"));
+  assert.equal(transformerReceipts.get("pending")?.status, "pending_confirmation");
+  assert.equal(transformerReceipts.get("pending")?.result, undefined);
+  const transformerEndpoint = `/api/energy/transformer-efficiency${transformerQuery}`;
+  const transformerInitial = { id: transformerStart.id, transformerEfficiencyRevision: transformerStart.revision };
+  await request(transformerEndpoint, { ...transformerInitial, op: "confirm" }, 400);
+  await request(transformerEndpoint, { ...transformerInitial, op: "review", inputs: { transformerBaseUnitCost: "1" } }, 400);
+  const transformerIncomplete = (await request<EnergySnapshot>(transformerEndpoint, {
+    ...transformerInitial, op: "review", inputs: { ...transformerInputs, transformerInBaseline: "待核", transformerInvestment: "" },
+  })).transformerEfficiency;
+  assert(transformerIncomplete?.preview);
+  assert.equal(transformerIncomplete.status, "review");
+  assert.equal(transformerIncomplete.result, undefined);
+  assert.equal(transformerIncomplete.preview.status, "partial");
+  assert.equal(transformerIncomplete.preview.calculations.transformerAuditTotalSavingKwh?.value, 1700);
+  assert.equal(transformerIncomplete.preview.calculations.transformerRefSavingKwh?.value, 1600);
+  assert.equal(transformerIncomplete.preview.calculations.transformerBasisSavingKwh?.value, null);
+  assert.equal(transformerIncomplete.preview.calculations.transformerInvestmentUsed?.value, null);
+  assert(transformerIncomplete.preview.calculations.transformerInvestmentUsed?.missing.includes("transformerInvestment"));
+
+  const transformerExcluded = (await request<EnergySnapshot>(transformerEndpoint, {
+    id: transformerIncomplete.id, transformerEfficiencyRevision: transformerIncomplete.revision,
+    op: "review", inputs: { ...transformerInputs, transformerInBaseline: "否" },
+  })).transformerEfficiency;
+  assert(transformerExcluded?.preview);
+  assert.equal(transformerExcluded.preview.calculations.transformerSavingKwh?.value, 2600);
+  assert.deepEqual(["transformerBasisSavingKwh", "transformerBasisSavingCoal", "transformerBasisSavingCarbon"]
+    .map(field => transformerExcluded.preview?.calculations[field]?.value), [0, 0, 0]);
+
+  const transformerReview = (await request<EnergySnapshot>(transformerEndpoint, {
+    id: transformerExcluded.id, transformerEfficiencyRevision: transformerExcluded.revision, op: "review", inputs: transformerInputs,
+  })).transformerEfficiency;
+  assert(transformerReview?.preview);
+  assert.equal(transformerReview.result, undefined);
+  assertTransformerResult(transformerReview.preview);
+  await request(transformerEndpoint, { ...transformerInitial, op: "confirm" }, 409);
+  const transformerAfterConfirm = await request<EnergySnapshot>(transformerEndpoint, {
+    id: transformerReview.id, transformerEfficiencyRevision: transformerReview.revision, op: "confirm",
+  });
+  const transformerDone = transformerAfterConfirm.transformerEfficiency;
+  assert.equal(transformerDone?.status, "done");
+  const transformerResult = transformerDone.result;
+  assert(transformerResult);
+  assertTransformerResult(transformerResult);
+  assert.deepEqual(transformerAfterConfirm.state.values, savedTransformerSurvey.state.values);
+  await runTurn(transformerSessionId, transformerTurns.result, transformerComplete("result"));
+  assert.equal(transformerReceipts.get("result")?.status, "completed");
+  assert.equal(transformerReceipts.get("result")?.taskId, transformerTaskId);
+  assert.equal(transformerReceipts.get("result")?.operationId, transformerStart.id);
+  assert.deepEqual(transformerReceipts.get("result")?.result, transformerResult);
+  await runTurn(transformerSessionId, transformerTurns.foreign, transformerComplete("foreign"));
+  assert.equal((await request<EnergySnapshot>(`/api/energy?task=${foreignTaskId}`)).transformerEfficiency, undefined);
+  console.log("PASS the agent directly calculates transformer efficiency or opens a native card, separates audit and reviewed values, and preserves project data.");
+
   await closeGateway();
   await startGateway();
   assert.equal((await request<{ sessionId: string }>(bindingRoute)).sessionId, linked.sessionId);
@@ -1257,6 +1547,20 @@ try {
     "monitoring-platform", monitoringTaskId, monitoringStart.id);
   await runTurn(monitoringSessionId, "ENERGY_MONITORING_restored 重启后读取已确认的能源监测平台结果", monitoringComplete("restored"));
   assert.deepEqual(energyReceipts.get("energy-monitoring-restored")?.result, monitoringResult);
+  assertWorkbenchCard((await request<SessionState>(`/api/sessions/${standaloneSolarSessionId}`)).energyWorkbenchCards,
+    "solar-pv", standaloneSolarReceipt.taskId, standaloneSolarReceipt.operationId);
+  assert.equal((await request<{ sessionId: string }>(solarBinding)).sessionId, solarSessionId);
+  assertWorkbenchCard((await request<SessionState>(`/api/sessions/${solarSessionId}`)).energyWorkbenchCards,
+    "solar-pv", solarTaskId, solarStart.id);
+  await runTurn(solarSessionId, solarTurns.restored, solarComplete("restored"));
+  assert.deepEqual(solarReceipts.get("restored")?.result, solarResult);
+  assert.deepEqual((await request<EnergySnapshot>(solarSnapshotRoute)).state.values, savedSolarSurvey.state.values);
+  assert.equal((await request<{ sessionId: string }>(transformerBinding)).sessionId, transformerSessionId);
+  assertWorkbenchCard((await request<SessionState>(`/api/sessions/${transformerSessionId}`)).energyWorkbenchCards,
+    "transformer-efficiency", transformerTaskId, transformerStart.id);
+  await runTurn(transformerSessionId, transformerTurns.restored, transformerComplete("restored"));
+  assert.deepEqual(transformerReceipts.get("restored")?.result, transformerResult);
+  assert.deepEqual((await request<EnergySnapshot>(transformerSnapshotRoute)).state.values, savedTransformerSurvey.state.values);
   console.log("PASS energy restores the standard task session after restart, keeps the editor's text private, and rejects a different task's results.");
 } finally {
   await closeGateway();

@@ -122,6 +122,7 @@ const PLAN_ALLOWED_TOOLS = new Set([
   "ReadImage",
   "AnalyzeData",
   "EnergyProjectContext",
+  "HeatingClimateCompensation",
   "InspectPowerPoint",
   "Grep",
   "Glob",
@@ -917,10 +918,11 @@ export async function checkPermission(params: PermissionCheckParams): Promise<Pe
     return { behavior: "allow", reason: "reviewing a private copy without publishing workspace files", request };
   }
 
-  const energyInspection = (params.tool.name === "EnergyReportCompose" || params.tool.name === "EnergySurveyReview") &&
-    (params.input.operation === "inspect" || params.tool.name === "EnergySurveyReview" && params.input.operation === undefined);
+  const energyInspection = ((params.tool.name === "EnergyReportCompose" || params.tool.name === "EnergySurveyReview") &&
+    (params.input.operation === "inspect" || params.tool.name === "EnergySurveyReview" && params.input.operation === undefined)) ||
+    (params.tool.name === "TransformerEfficiency" && (params.input.operation === "calculate" || params.input.operation === "read_result"));
   const localEnergyTool = ["WaterSavingRetrofit", "RainwaterReuse", "LightingOptimization", "MonitoringPlatform",
-    "EnergyReportCompose", "EnergySurveyReview"].includes(params.tool.name);
+    "DistributedPhotovoltaic", "TransformerEfficiency", "EnergyReportCompose", "EnergySurveyReview"].includes(params.tool.name);
   if (localEnergyTool && (mode !== "plan" || energyInspection)) {
     if (matchesAnyRule(sessionRules.deny, params.tool.name, params.input) || matchesAnyRule(settings.deny, params.tool.name, params.input)) {
       return { behavior: "deny", reason: "matched deny rule", request };
