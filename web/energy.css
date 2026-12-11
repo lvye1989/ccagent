@@ -249,7 +249,7 @@
 .energy-database-status { padding: 8px 18px 0; color: var(--energy-muted); }
 .energy-database-scroll { min-height: 0; overflow: auto; padding: 15px 18px 22px; }
 .energy-database-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
-.energy-database-actions > :is(input, select) { width: min(100%, 310px); }
+.energy-database-actions > :is(input:not([type="checkbox"]), select) { width: min(100%, 310px); }
 .energy-database .energy-product-search { max-width: 360px; }
 .energy-database-muted { color: var(--energy-muted); }
 .energy-database-error, .energy-database-errors { color: #9b3d36; }
@@ -302,6 +302,7 @@
 .energy-field-result { background: #f2f2f2; color: #343434; font-variant-numeric: tabular-nums; }
 .energy-field-slot[data-empty] { display: inline-grid; max-inline-size: 100%; color: #9b3d36; --energy-field-underline: #b24840; }
 .energy-field-slot[data-empty][data-zero-display] { color: var(--energy-muted); --energy-field-underline: var(--energy-muted); }
+.energy-field-slot[data-empty][data-input-fallback] { color: inherit; --energy-field-underline: var(--energy-muted); }
 .energy-field-slot[data-empty]:has(> .energy-field-result) { color: #53677a; --energy-field-underline: #8295a3; }
 .energy-field-slot[data-empty]::before, .energy-field-slot[data-empty] > .energy-field { grid-area: 1 / 1; overflow-wrap: anywhere; }
 .energy-field-slot[data-empty]::before { content: attr(data-placeholder); padding: 0 2px 0 4px; text-decoration: underline 1.5px var(--energy-field-underline); text-underline-offset: 4px; pointer-events: none; user-select: none; }
@@ -394,6 +395,10 @@
 .energy-product-detail { flex: 1; min-width: 0; }
 .energy-product-detail h3 { font-size: 14px; }
 .energy-product-id, .energy-product-source { color: #626262; font-size: 11px; }
+.energy-product-price { display: grid; gap: 4px; margin-top: 8px; padding-block: 7px; border-block: 1px solid var(--energy-line); font-size: 12px; }
+.energy-product-price p { margin: 0; }
+.energy-product-price-sources { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.energy-product-price-sources a { color: #305b7a; text-decoration: underline; overflow-wrap: anywhere; }
 .energy-product-detail .energy-button { margin-top: 9px; }
 .energy-product-specs { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 9px; margin: 7px 0; font-size: 12px; }
 .energy-product-specs dd { margin: 0; }

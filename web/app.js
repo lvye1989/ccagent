@@ -972,6 +972,9 @@ const toolLabels = {
   EnergyProjectContext: "检索合同能源数据库", WaterSavingRetrofit: "节水改造投资比选", RainwaterReuse: "雨水回用测算",
   MonitoringPlatform: "能源监测平台系统", DistributedPhotovoltaic: "分布式光伏测算",
   HeatingClimateCompensation: "供热气候补偿",
+  EnergyPortfolioComparison: "组合比选与敏感性分析",
+  EnergyTierCoefficientTable: "分档测算与统一系数表",
+  EnergyPortfolioWorkflow: "组合候选方案",
   TransformerEfficiency: "变压器能效提升测算",
   EnergyReportCompose: "合同能源报告编排",
 };

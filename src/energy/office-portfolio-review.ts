@@ -1,0 +1,258 @@
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, readFile, readdir } from "node:fs/promises";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { z } from "zod";
+import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { EnergyError } from "./energy-error.js";
+import { parseFinanceNumber } from "./finance-math.js";
+import type { OfficeDatabaseBaselineVersion } from "./office-database-baseline.js";
+import { compareEnergyPortfolio } from "./portfolio.js";
+import { energyPortfolioInputSchema, type PortfolioInput } from "./portfolio-input.js";
+import type { EnergyTierCoefficientTable } from "./tier-coefficients.js";
+
+const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const shortText = z.string().trim().min(1).max(160).regex(/^[^\u0000-\u001f\u007f]+$/u);
+const description = z.string().trim().min(1).max(1200).regex(/^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+$/u);
+const weight = z.number().min(0).max(100);
+const orientation = z.enum(["npv", "carbon", "fast_payback", "economy"]);
+const risk = z.strictObject({ id: shortText, tierId: shortText, level: z.enum(["low", "medium", "high", "blocking"]), reason: description, sourceId: shortText.optional() });
+const preference = z.strictObject({ orientation: orientation.optional(), weights: z.strictObject({ npv: weight.optional(),
+  carbon: weight.optional(), payback: weight.optional(), investment: weight.optional(), risk: weight.optional() }).optional() });
+const contract = z.strictObject({ companySharePct: z.number().min(0).max(100), companyInvestment: z.number().min(0).max(1e14).optional(),
+  years: z.number().int().min(1).max(40).optional(), sourceId: shortText });
+const createRequest = z.strictObject({ portfolio: energyPortfolioInputSchema, projectName: shortText.optional(),
+  risks: z.array(risk).max(200).optional(), preference: preference.optional() });
+const approveRequest = z.strictObject({ id: z.string().regex(runId), revision: z.number().int().positive(), candidateId: shortText,
+  reason: description, acceptEconomyConstraints: z.boolean().optional(), contract: contract.optional(),
+  riskResolutions: z.array(z.strictObject({ riskId: shortText, reason: description, sourceId: shortText })).max(120).optional() });
+
+type PortfolioResult = Awaited<ReturnType<typeof compareEnergyPortfolio>>;
+type Candidate = PortfolioResult["candidates"][number];
+type Risk = z.infer<typeof risk>;
+type Contract = z.infer<typeof contract>;
+type Preference = z.infer<typeof preference>;
+type RankedCandidate = { id: string; score: number; rank: number; risk: Risk[]; metrics: Candidate };
+export type OfficePortfolioRun = {
+  id: string; schemaVersion: 1; revision: number; fingerprint: string;
+  projectName: string; createdAt: string; createdBy: string;
+  baseline: OfficeDatabaseBaselineVersion; coefficientTable: EnergyTierCoefficientTable; portfolio: PortfolioInput;
+  result: PortfolioResult; review: { mode: "rule"; gate: "human_review"; preference: Preference; ranking: RankedCandidate[]; risks: Risk[] };
+  approval?: { candidateId: string; reviewer: string; approvedAt: string; reason: string; acceptedEconomyConstraints: boolean;
+    riskResolutions: NonNullable<z.infer<typeof approveRequest>["riskResolutions"]>; contract?: Contract };
+};
+export type OfficePortfolioContext = { actor: string; signal?: AbortSignal; assertCurrent?: () => Promise<void> };
+
+function readRequest<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (result.success) return result.data;
+  throw new EnergyError(result.error.issues.slice(0, 8).map(issue => `${issue.path.join(".") || "输入"} ${issue.message}`).join("。"), 400, "ENERGY_PORTFOLIO_REVIEW_INPUT");
+}
+
+function digest(value: unknown) { return createHash("sha256").update(JSON.stringify(value) ?? "undefined").digest("hex"); }
+
+export function assertOfficePortfolioIntegrity(run: OfficePortfolioRun) {
+  const { fingerprint, ...record } = run;
+  if (digest(record) !== fingerprint) throw new EnergyError("方案审定版本校验失败。", 409, "ENERGY_PORTFOLIO_REVIEW_INTEGRITY");
+}
+
+function signed(record: Omit<OfficePortfolioRun, "fingerprint">): OfficePortfolioRun {
+  return { ...record, fingerprint: digest(record) };
+}
+
+function actorName(context: OfficePortfolioContext) {
+  const actor = shortText.safeParse(context.actor);
+  if (!actor.success) throw new EnergyError("请确认操作人身份。", 403, "ENERGY_PORTFOLIO_REVIEW_ACTOR");
+  return actor.data;
+}
+
+async function current(context: OfficePortfolioContext) {
+  context.signal?.throwIfAborted();
+  await context.assertCurrent?.();
+  context.signal?.throwIfAborted();
+}
+
+function evidenceContract(baseline: OfficeDatabaseBaselineVersion): Contract | undefined {
+  const share = baseline.projectData.fields.find(field => field.id === "companySharePct" && field.kind === "actual" && field.evidenceSource);
+  if (!share) return;
+  const years = baseline.projectData.fields.find(field => field.id === "contractYears" && field.kind === "actual" && field.evidenceSource);
+  const investment = baseline.projectData.fields.find(field => field.id === "companyInvestment" && field.kind === "actual" && field.evidenceSource);
+  const parsed = contract.safeParse({ companySharePct: parseFinanceNumber(share.value, "%"), sourceId: share.evidenceSource,
+    ...(years && { years: parseFinanceNumber(years.value, "年") }), ...(investment && { companyInvestment: parseFinanceNumber(investment.value, "元") }) });
+  return parsed.data;
+}
+
+function rank(result: PortfolioResult, requested: Preference | undefined, risks: readonly Risk[]) {
+  const preference = requested ?? { orientation: "npv" as const };
+  const weights = preference.weights ?? (preference.orientation === "carbon" ? { npv: 30, carbon: 70 }
+    : preference.orientation === "fast_payback" ? { npv: 30, payback: 70 }
+      : preference.orientation === "economy" ? { npv: 30, investment: 70 } : { npv: 100 });
+  const scoring = {
+    npv: (candidate: Candidate) => candidate.npv,
+    carbon: (candidate: Candidate) => candidate.annualCarbonReductionTons,
+    payback: (candidate: Candidate) => candidate.paybackYears === null ? null : -candidate.paybackYears,
+    investment: (candidate: Candidate) => -candidate.investment,
+    risk: (candidate: Candidate) => {
+      const scores = { low: 3, medium: 2, high: 1, blocking: 0 };
+      const selected = risks.filter(item => candidate.tierIds.includes(item.tierId));
+      return candidate.tierIds.some(id => !selected.some(item => item.tierId === id)) ? null : Math.min(...selected.map(item => scores[item.level]));
+    },
+  };
+  let totalWeight = 0;
+  const scores = result.candidates.map(() => 0);
+  for (const key of Object.keys(scoring) as (keyof typeof scoring)[]) {
+    const weight = weights[key] ?? 0;
+    if (!weight) continue;
+    const values = result.candidates.map(scoring[key]);
+    const present = values.filter((value): value is number => value !== null);
+    if (!present.length) continue;
+    const min = Math.min(...present), max = Math.max(...present);
+    totalWeight += weight;
+    values.forEach((value, index) => { scores[index]! += value === null ? 0 : weight * (min === max ? 1 : (value - min) / (max - min)); });
+  }
+  const ranked = result.candidates.map((metrics, index) => ({ id: `C${index + 1}`, score: totalWeight ? Math.round(scores[index]! * 1000 / totalWeight) / 100 : 0,
+    metrics, risk: risks.filter(item => metrics.tierIds.includes(item.tierId)) }));
+  ranked.sort((a, b) => Number(a.risk.some(item => item.level === "blocking")) - Number(b.risk.some(item => item.level === "blocking"))
+    || b.score - a.score || Number(b.metrics.orientations.includes(preference.orientation ?? "npv")) - Number(a.metrics.orientations.includes(preference.orientation ?? "npv"))
+    || b.metrics.npv - a.metrics.npv || a.id.localeCompare(b.id, "en", { numeric: true }));
+  return { mode: "rule" as const, gate: "human_review" as const, preference: { ...preference, weights }, risks: [...risks],
+    ranking: ranked.map((item, index) => ({ ...item, rank: index + 1 })) };
+}
+
+function checkBinding(portfolio: PortfolioInput, baseline: OfficeDatabaseBaselineVersion, table: EnergyTierCoefficientTable) {
+  const { fingerprint, ...payload } = table;
+  const baselineApproval = digest([baseline.fingerprint, baseline.projectData.fingerprint, baseline.boundary, baseline.periodStart,
+    baseline.periodEnd, baseline.reviewer, baseline.evidence, baseline.enabledDirections]);
+  if (!table.baseline || !baseline.reviewer || !baseline.reviewedAt || !baseline.enabledDirections?.length
+    || baseline.approvalFingerprint !== baselineApproval
+    || digest(payload) !== fingerprint || table.baseline.version !== baseline.version || table.baseline.fingerprint !== baseline.fingerprint
+    || table.baseline.approvalFingerprint !== baseline.approvalFingerprint
+    || table.baseline.boundary !== baseline.boundary || table.baseline.periodStart !== baseline.periodStart || table.baseline.periodEnd !== baseline.periodEnd
+    || table.baseline.reviewer !== baseline.reviewer || table.baseline.reviewedAt !== baseline.reviewedAt
+    || digest(table.baseline.enabledDirections) !== digest(baseline.enabledDirections)
+    || digest(table.finance) !== digest(portfolio.finance)) {
+    throw new EnergyError("分档系数表的基线版本或财务口径不一致。", 409, "ENERGY_PORTFOLIO_REVIEW_COEFFICIENTS");
+  }
+  const mapped = energyPortfolioInputSchema.safeParse({ ...portfolio, tiers: table.portfolioTiers });
+  if (!mapped.success || digest(mapped.data.tiers) !== digest(portfolio.tiers)) {
+    throw new EnergyError("组合求解输入须来自同一版分档系数表。", 409, "ENERGY_PORTFOLIO_REVIEW_COEFFICIENTS");
+  }
+  const enabled = new Set<string>(baseline.enabledDirections);
+  if (portfolio.tiers.some(tier => tier.status !== "pending" && !enabled.has(tier.measureId))) {
+    throw new EnergyError("候选含有签认基线尚未启用的措施。", 409, "ENERGY_PORTFOLIO_REVIEW_COEFFICIENTS");
+  }
+}
+
+export class OfficePortfolioReview {
+  constructor(private readonly directory: string) {}
+
+  private filename(id: string) {
+    if (!runId.test(id)) throw new EnergyError("方案比选记录编号无效。");
+    return path.join(this.directory, `${id}.json`);
+  }
+
+  async read(id: string): Promise<OfficePortfolioRun> {
+    const file = this.filename(id);
+    const info = await lstat(file).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new EnergyError("未找到方案比选记录。", 404, "ENERGY_PORTFOLIO_REVIEW_NOT_FOUND");
+      throw error;
+    });
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 16 * 1024 * 1024) throw new EnergyError("方案比选记录格式无效。", 409);
+    const value = JSON.parse(await readFile(file, "utf8")) as OfficePortfolioRun;
+    if (value.schemaVersion !== 1 || value.id !== id) throw new EnergyError("方案比选记录版本无效。", 409);
+    assertOfficePortfolioIntegrity(value);
+    return value;
+  }
+
+  async list() {
+    const entries = await readdir(this.directory, { withFileTypes: true }).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    const result = [];
+    for (const file of entries) {
+      const id = path.basename(file.name, ".json");
+      if (!file.isFile() || !file.name.endsWith(".json") || !runId.test(id)) continue;
+      const run = await this.read(id);
+      result.push({ id, revision: run.revision, fingerprint: run.fingerprint, projectName: run.projectName, createdBy: run.createdBy,
+        createdAt: run.createdAt, baselineVersion: run.baseline.version, status: run.approval ? "approved" as const : "candidate_review" as const,
+        candidateCount: run.review.ranking.length, approvedCandidateId: run.approval?.candidateId });
+    }
+    return result.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
+  }
+
+  async create(value: unknown, baseline: OfficeDatabaseBaselineVersion, context: OfficePortfolioContext, coefficientTable: EnergyTierCoefficientTable) {
+    const { portfolio, preference, risks = [], projectName } = readRequest(createRequest, value);
+    const actor = actorName(context), ids = new Set(portfolio.tiers.map(tier => tier.id));
+    if (new Set(risks.map(item => item.id)).size !== risks.length || risks.some(item => !ids.has(item.tierId))) {
+      throw new EnergyError("风险编号须唯一，档位须来自本次比选。", 400, "ENERGY_PORTFOLIO_REVIEW_RISK");
+    }
+    if (preference?.weights && !Object.values(preference.weights).some(amount => amount > 0)) {
+      throw new EnergyError("请给至少一个偏好指标填写正权重。", 400, "ENERGY_PORTFOLIO_REVIEW_PREFERENCE");
+    }
+    checkBinding(portfolio, baseline, coefficientTable);
+    await current(context);
+    const result = await compareEnergyPortfolio(portfolio, context.signal);
+    const run = signed({ id: randomUUID(), schemaVersion: 1, revision: 1,
+      projectName: projectName ?? baseline.projectData.fields.find(field => field.id === "projectName")?.value ?? "合同能源项目",
+      createdAt: new Date().toISOString(), createdBy: actor, baseline, coefficientTable, portfolio,
+      result, review: rank(result, preference, risks) });
+    const file = this.filename(run.id);
+    await withFileTransaction(file, async () => { await current(context); await this.save(file, run); });
+    return run;
+  }
+
+  async approve(value: unknown, baseline: OfficeDatabaseBaselineVersion, context: OfficePortfolioContext) {
+    const form = readRequest(approveRequest, value);
+    const reviewer = actorName(context), file = this.filename(form.id);
+    return withFileTransaction(file, async () => {
+      await current(context);
+      const existing = await this.read(form.id);
+      if (existing.revision !== form.revision || existing.approval) {
+        throw new EnergyError("方案已审定或版本已变更，请刷新比选记录。", 409, "ENERGY_PORTFOLIO_REVIEW_STALE");
+      }
+      if (existing.baseline.version !== baseline.version || existing.baseline.fingerprint !== baseline.fingerprint
+        || existing.baseline.projectData.fingerprint !== baseline.projectData.fingerprint
+        || existing.baseline.approvalFingerprint !== baseline.approvalFingerprint) {
+        throw new EnergyError("签认基线已变更，请用新版本重新分档和比选。", 409, "ENERGY_PORTFOLIO_REVIEW_BASELINE");
+      }
+      const selected = existing.review.ranking.find(item => item.id === form.candidateId);
+      if (!selected || selected.metrics.checks.some(check => !check.passed)) throw new EnergyError("选择的候选方案未通过约束校验。", 409);
+      const onlyEconomy = selected.metrics.orientations.every(item => item === "economy");
+      const originalTarget = existing.portfolio.constraints.minElectricitySavingKwh;
+      if (onlyEconomy && originalTarget !== undefined && selected.metrics.annualElectricitySavingKwh < originalTarget && !form.acceptEconomyConstraints) {
+        throw new EnergyError("该省钱候选未达到基准节电目标，请确认使用降低后的约束。", 409, "ENERGY_PORTFOLIO_REVIEW_ECONOMY");
+      }
+      const resolutions = form.riskResolutions ?? [];
+      if (new Set(resolutions.map(item => item.riskId)).size !== resolutions.length || resolutions.some(item => !selected.risk.some(risk => risk.id === item.riskId))) {
+        throw new EnergyError("风险处置应引用入选档位的风险编号。", 400, "ENERGY_PORTFOLIO_REVIEW_RISK");
+      }
+      if (selected.risk.some(item => item.level === "blocking" && !resolutions.some(resolution => resolution.riskId === item.id))) {
+        throw new EnergyError("请登记入选方案红线风险的处置及证据后再审定。", 409, "ENERGY_PORTFOLIO_REVIEW_RISK");
+      }
+      const terms = form.contract ?? evidenceContract(baseline);
+      if (terms?.companyInvestment !== undefined && terms.companyInvestment > selected.metrics.investment + 0.000001) {
+        throw new EnergyError("服务方投资不能超过入选方案总投资。", 400, "ENERGY_PORTFOLIO_REVIEW_CONTRACT");
+      }
+      const { fingerprint: _, ...body } = existing;
+      const next = signed({ ...body, revision: existing.revision + 1, approval: {
+        candidateId: form.candidateId, reviewer, reason: form.reason, approvedAt: new Date().toISOString(),
+        acceptedEconomyConstraints: form.acceptEconomyConstraints === true, riskResolutions: resolutions, ...(terms && { contract: terms }),
+      } });
+      await current(context);
+      await this.save(file, next);
+      return next;
+    });
+  }
+
+  private async save(file: string, record: OfficePortfolioRun) {
+    if (Buffer.byteLength(JSON.stringify(record, null, 2)) + 1 > 16 * 1024 * 1024) throw new EnergyError("方案比选记录超过保存大小限制。", 413);
+    for (let retry = 0; ; retry++) {
+      try { return await writeJsonAtomically(file, record); }
+      catch (error) {
+        if (process.platform !== "win32" || retry >= 4 || !["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+        await delay(20 * 2 ** retry);
+      }
+    }
+  }
+}

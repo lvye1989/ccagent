@@ -20,18 +20,18 @@ const groups = [
   },
   {
     id: "water", name: "用水现状与需求", section: /^1\.2\.4/u,
-    match: /^(?:greenWater(?:M3|Source)|domesticWaterM3|nonDomesticWaterM3|previousYearWaterM3|highWaterM3|waterEquipmentState|waterIssue)$/u,
+    match: /^(?:greenWater(?:M3|Source)|domesticWaterM3|nonDomesticWaterM3|previousYearWaterM3|highWaterM3|waterEquipmentState|waterIssue|waterSaving[A-Z]\w+)$/u,
     evidence: "按总表、分表或现场调查记录填报，采用与基准年相同的统计边界，并注明水源、用途和计量周期。",
   },
   {
     id: "heatBase", name: "基准供热、燃气与车辆燃料", section: /^1\.2\.5/u,
-    match: /^(?:heatGj|measuredBaselineHeatGj|heatCost|heatPrice|heatingDailyPrice|heatingBillingArea|heatingSeasonPrice|gasM3|gasolineL|gasolineCost)$/u,
+    match: /^(?:heatGj|measuredBaselineHeatGj|heatCost|heatPrice|heatingEquivalentHeatPrice|heatingDailyPrice|heatingBillingArea|heatingSeasonPrice|gasM3|gasolineL|gasolineCost)$/u,
     evidence: "以供热结算、热量表、燃气账单或车辆油耗台账为依据，注明供暖季、计费方式及统计边界。",
   },
   {
     id: "benchmark", name: "折标准煤、碳排放因子与能耗定额", section: /^1\.5/u,
     match: /^(?:(?:electricity|heat|gas|gasoline)(?:Coal|Carbon)Factor|(?:coal|carbon|otherCarbon)FactorSource|heating(?:SupplementCoal|ElectricityKwh|GasM3)|sizeStandardClause|correctionClause|areaCorrectionFactor|benchmarkAnnualUseHours|benchmark\d)/u,
-    evidence: "根据项目实际适用的标准或因子发布文件填写，记录版本、地区、年度及对应条款。",
+    evidence: "带默认值的常用系数一般无需修改。当地标准、供能单位或项目核定另有取值时，填写适用值并记录版本、地区、年度及对应条款。",
   },
   {
     id: "policy", name: "公共机构政策目标与改造后对标", section: /^1\.4/u,
@@ -55,7 +55,7 @@ const groups = [
   },
   {
     id: "rain", name: "雨水回收与实际回用", section: /^3\.3/u,
-    match: /^(?:rain(?:EffectiveReuseM3|ReplaceableDemandM3|TotalUnits|TankVolume|SavingsSource)|water(?:MeasureName|TargetPct|Investment))$/u,
+    match: /^(?:rain[A-Z]\w+|water(?:MeasureName|TargetPct|Investment))$/u,
     evidence: "按项目设计、核定的设备清单和报价填写方案数据，实测记录注明计量点与年份。",
   },
   {
@@ -65,7 +65,7 @@ const groups = [
   },
   {
     id: "heating", name: "供暖气候补偿", section: /^3\.5/u,
-    match: /^(?:heating(?:Issue|MeasureName|InvestmentBasis|Location|\w+UnitCost|IntegrationCost|OtherMeasuresBaseCost)|heatRealizableSavingWan)$/u,
+    match: /^(?:heating(?:Issue|MeasureName|InvestmentBasis|Location|\w+UnitCost|IntegrationCost|OtherMeasuresBaseCost|TargetPct|TargetSource|(?:Cold|Warm)?(?:Outdoor|Supply)TempC|VerificationConditionsConfirmed|AdjustedBaselineHeatGj|ReportingMeasuredHeatGj|VerificationSource)|heatRealizableSavingWan)$/u,
     evidence: "根据供热水力图、室温及供回水记录、调试方案或合同核定资料填报。",
   },
   {
@@ -90,7 +90,20 @@ type SurveyField = Pick<EnergyField, "id" | "label" | "unit"> & {
   group: string;
   subgroup?: string;
   description: string;
+  archiveOnly?: true;
 };
+
+// Keep legacy labels and IDs available to imports and saved projects.
+const archiveOnlyOfficeSurveyFields = new Set([
+  "acType",
+  "salaryStartSuffix",
+  "targetDescription",
+  "lightingType",
+  "lightingInstallationCost",
+  "rainEffectiveReuseM3",
+  "rainReplaceableDemandM3",
+  "rainSavingsSource",
+]);
 
 const fieldHelp: Record<string, string> = {
   projectName: "填立项、招采或业主确认的项目全称。名称用于方案标题和公开资料检索。",
@@ -142,6 +155,7 @@ const fieldHelp: Record<string, string> = {
   heatGj: "按同一基准年供热计量填实际供热量。无热量表时，可填写可核验的账单或核定热量单价供公式折算。",
   heatCost: "填实际供热结算费用，记录采暖期和面积、热量等计费方式。",
   heatPrice: "仅填以单位供热量计收的热价。面积计费按对应面积单价字段填报。",
+  heatingEquivalentHeatPrice: "填适用于该基准期和计费边界、可追溯的单位热量折算价格。用基准年热费除以该值初算热量，供热核验和实际热费结算采用单独确认的数据。",
   heatBillingMode: "按供热合同填热量计费、面积计费或其他。同一项目有不同方式时注明各自计费边界。",
   heatingDailyPrice: "填面积计费时每平方米、每天的供热单价，与供热计费面积及采暖期天数一起计算热费。",
   heatingSeasonPrice: "填整个采暖季每平方米的供热单价，配合同期计费面积核算费用。",
@@ -155,7 +169,9 @@ const fieldHelp: Record<string, string> = {
   heatQuantityBasis: "注明供热量采用热量表、账单直接值或费用折算。折算时写明计费方式和核定单价。",
   heatCostBasis: "注明热费来自结算账单还是按核定费率测算，并记录含税、调价和采暖期口径。",
   gasolineCostBasis: "填写能够核对燃油费用的账单、油卡或报销凭证名称和覆盖时段。",
-  electricityCarbonFactor: "填与基准年度和项目所在地相适用的电网二氧化碳排放因子，注明发布机构、年份和适用口径。",
+  electricityCarbonFactor: "按项目所在地及基准年采用适用的省级电力平均二氧化碳排放因子。全国平均值和跨年因子可供初算，正式核算依据适用公告复核。",
+  heatCarbonFactor: "根据项目适用的外购热力排放因子填报。外购热力暂无适用因子时可参考 110 kgCO₂/GJ，自备供热按对应能源核算。",
+  gasCarbonFactor: "根据实际燃气品种和适用依据填报。天然气可参考 2.184 kgCO₂/m³，其他气种核对对应排放因子。",
   carbonFactorSource: "填电力碳排放因子取值的文件名、发布日期、数据表和适用年份或地区。",
   highWaterMonths: "填连续月份的范围，例如 6—8。确保月度用水全部来自同一年度。",
   highWaterM3: "填已核定的旺季用水合计，保持旺季起止月份和统计边界一致。",
@@ -166,6 +182,17 @@ const fieldHelp: Record<string, string> = {
   greenWaterSource: "记录绿化目前使用的市政水、回用雨水、中水或其他来源，说明能否分开计量。",
   waterIssue: "记录用水器具、运行用水量与替代需求，给出观察时间、位置和对应台账。",
   waterEquipmentState: "记录主要用水器具的数量、节水等级、运行异常、漏损或改造条件。",
+  waterSavingMeterScope: "明确器具及检漏改造采用的基准年自来水总表或分表、所覆盖楼栋，与基准年用水账单一致。",
+  waterSavingTargetRatePct: "填写本次器具或检漏改造针对同一计量范围的目标节水率。雨水回收目标应填入雨水回收组。",
+  waterSavingFixedCost: "填写整项器具或检漏改造共用的含税施工费用。已计入设备安装单价或分区检测费的部分不重复填写。无共用费时填 0。",
+  waterSavingContingencyRatePct: "填写报价或项目预算核定的预备费率。确认不计取时填 0。",
+  waterSavingFaucetSpecification: "填写拟采用的水嘴类别、水效等级和有无压力补偿。同一组的水嘴规格须一致。",
+  waterSavingFaucetCount: "填写同一计量范围内同类水嘴可实施改造的数量。按现场点位清单核对。",
+  waterSavingFaucetBeforeLpm: "填写现场实测的改造前单只流量，注明水压、阀位和测量位置。",
+  waterSavingFaucetAfterLpm: "填写拟选产品检测报告或样板实测的单只流量。明确选用无压力补偿的二级水效洗面器水嘴且缺少产品数据时，可按 6 L/min 等级上限初算，选型后按项目水压复核。",
+  waterSavingFaucetMinutesPerDay: "填写单只每日实际出水分钟数，按用水记录或有代表性的现场抽样测定。",
+  waterSavingFaucetDaysPerYear: "填写该组水嘴有实际用水的年天数，可据运行台账汇总。",
+  waterSavingFaucetUnitCost: "填写同组水嘴含税的单只设备及安装价格，按同一报价范围核对。",
   distributionKwh: "填配电系统中变压器及线路的年度损耗电量，说明由进出线电表差值还是基于负载估算，并标注是否已含在总表。",
   dominantElectricityUse: "填用电占比较高的主要系统，依据基准年同边界的分项计量或估算。",
   highElectricityMonths: "依据月度账单或抄表找出用电集中的月份，说明其占全年用量的统计口径。",
@@ -283,6 +310,17 @@ const fieldHelp: Record<string, string> = {
   solarInvestmentBasis: "填写光伏报价、工程量清单、铺设位置、估算版本及费用范围。",
   rainTotalUnits: "按核定的设备清单填写项目雨水回收设备总套数，注明设备清单版本。",
   rainTankVolume: "填单套设备的公称容积，用于测算调蓄设施规模。",
+  rainCatchmentRoofType: "填写实际接入雨水系统的屋面材质，例如硬质无砾屋面、铺砾石的平屋面，或覆土厚度明确的绿化屋面。混合屋面另填按各材质汇水面积加权的综合径流系数。",
+  rainRoofProjectedM2: "取汇水范围屋面的水平投影面积。按竣工图或现场勘测记录填写，与实际接入面积使用同一边界。",
+  rainConnectedRoofM2: "填实际接到水箱的落水管汇水面积，采用水平投影。按屋面分区和落水管覆盖范围核定。",
+  rainRunoffCoefficient: "填 0 到 1 的雨量径流系数。实际汇水屋面材质明确且缺少项目值时，可采用有来源的初算值。",
+  rainFirstFlushM3: "填逐日水量平衡模型每个有雨日扣除的初期弃流量。项目无数据且有核定接入面积时，可按屋面弃流厚度折算。逐日近似需结合逐场降雨和现场设施核验。",
+  rainTankEffectiveM3: "按水箱最高和最低运行水位之间的可用储水容积填写。与方案设备表的公称容积分开填报。",
+  rainDailyDemandM3: "填同一套共用回用系统可替代自来水的日需求量，依据绿化、冲洗等用水记录核定。",
+  rainPumpM3PerDay: "填本组设备按运行时间和输送能力核定的日供水上限。无泵供水时可按重力管路的实际限制核定。",
+  rainUnitAnnualM3: "只有各套设备的屋面与用水端互相独立时才填入经核定的单套年回用量。共用屋面或用水端采用逐日模拟。",
+  rainUnitCost: "填同时包含设备与安装的单套项目含税报价。总投资另填核定总额。",
+  rainMaxUnits: "按布置、承重、排水和维护条件核定现场可安装套数上限。实际拟配置套数另填设备总套数。",
   waterTargetPct: "填写雨水回收的设计节水率。基准年用水量乘以该比例得到设计年节水量，再乘以测算水价得到预计年节约水费。",
   rainEffectiveReuseM3: "归档回用端水表或计量记录中的年有效回用量，并标注统计周期。拟建项目可归档有依据的预测值。",
   rainReplaceableDemandM3: "归档可由雨水替代的自来水需求记录，注明经确认的用途、季节和统计周期。",
@@ -316,7 +354,16 @@ const fieldHelp: Record<string, string> = {
   transformerRefLoadPct: "填写原概算采用的假设负载率，供底稿复算；实测负载率录入变压器实际负载率栏。",
   transformerAuditSavingKwh: "填写能源审计报告的同一设备年节电量，供与初算结果比较。",
   transformerAuditElectricityPrice: "填写第 3.6.2 节采用的综合到户电价，用于按审计报告节电量初估费用。",
-  measuredBaselineHeatGj: "填写经热量表或同口径计量台账核定的基准年供热量，复核计量边界及归属期间后更新费用折算基线。",
+  measuredBaselineHeatGj: "填写经热量表或同口径计量台账核定的基准年原始实测供热量。实施后如需在报告期工况下核验，请另填同口径修正后实测基线热量；未作修正但确认工况一致时，可在该栏填入原值。",
+  heatingColdOutdoorTempC: "从本项目调试曲线取冷端室外温度，可填负值。",
+  heatingColdSupplyTempC: "填同一条调试曲线在冷端室外温度对应的目标供水温度。",
+  heatingWarmOutdoorTempC: "填调试曲线暖端室外温度，须高于冷端室外温度。",
+  heatingWarmSupplyTempC: "填同一条调试曲线暖端的目标供水温度，须低于或等于冷端供水温度。",
+  heatingOutdoorTempC: "填本次要计算供水设定值的室外温度，适用于供暖运行时段。",
+  heatingVerificationConditionsConfirmed: "核对改造前后热表边界、供暖范围、报告期时段和室内温度，差异已按约定修正或确认无需修正时填“是”，否则填“否”或留空。",
+  heatingAdjustedBaselineHeatGj: "填以同边界的热表实测基线为依据，修正到报告期工况并核定后的热量。无须修正时填经确认的原值。",
+  heatingReportingMeasuredHeatGj: "填同计量边界的报告期热表实际累计用热量，覆盖完整采暖周期。",
+  heatingVerificationSource: "填写核验引用的热表台账、工况修正计算或签认记录的来源编号，多个编号可分行填写。",
   monitorInvestmentBasis: "记录六项工程量的清单依据、含税单价的取价来源和报价范围。",
   heatingOtherMeasuresBaseCost: "填费用底稿中除供暖气候补偿和单列能源监测平台外，其他参与预算分摊措施的基础成本合计。",
   heatingTemperaturePointUnitCost: "按核定报价填写供回水温度控制测点的基础单价。热量表随表配置的计量探头已含在热量表报价时，其费用无需列入本项。",
@@ -390,7 +437,7 @@ function getDescription(field: EnergyField, group: Group) {
     help = `取对应${id.includes("Old") ? "原" : "新"}设备铭牌、型式试验或现场检测报告中的${kind}。比较新旧设备时核对容量和检测工况。`;
   }
   if (!help && /(?:Coal|Carbon)Factor$/u.test(id)) {
-    help = `按项目适用的换算标准或排放因子文件核对${label}，与项目用量的计量单位保持一致，并记录版本及适用区域。`;
+    help = `常用系数一般无需修改。项目另有适用取值时，按适用标准或因子文件填写${label}，并核对计量单位、版本及地区。`;
   }
   if (!help && /(?:IncrementalOpexWan|NetSavingWan)$/u.test(id)) {
     help = id.endsWith("NetSavingWan")
@@ -450,7 +497,13 @@ function getSubgroup(id: string, group: Group["id"]) {
   if (year && group === "contract") return `第 ${year} 个运维费用统计年度`;
   if (group === "electric" && /^electricityMonth\d/u.test(id)) return "同一年度 1—12 月用电量";
   if (group === "water" && /^waterMonth\d/u.test(id)) return "同一年度 1—12 月用水量";
+  if (group === "water" && /^waterSaving/u.test(id)) return /^waterSavingFaucet/u.test(id) ? "同类拟改造水嘴" : "节水改造项目条件";
   if (group === "lighting" && /^lamp[1-5]/u.test(id)) return `拟改造灯具第 ${id[4]} 类`;
+  if (group === "heating" && id.endsWith("TempC")) return "供水温度补偿曲线";
+  if (group === "heating" && /^heating(?:Verification|AdjustedBaseline|ReportingMeasured)/u.test(id)) return "节热量实测核验";
+  if (group === "rain" && /^rain(?:CatchmentRoofType|RoofProjectedM2|ConnectedRoofM2|RunoffCoefficient|FirstFlushM3|TankEffectiveM3|DailyDemandM3|PumpM3PerDay|UnitAnnualM3|UnitCost|MaxUnits)$/u.test(id)) {
+    return "雨水回用工具测算参数";
+  }
   if (group === "pv") {
     if (/^solarRoof(?:Area|CapacityKw|UnitCost)$/u.test(id)) return "屋顶铺设";
     if (/^solarGround(?:Area|CapacityKw|UnitCost)$/u.test(id)) return "地面铺设";
@@ -484,6 +537,7 @@ function makeSurveyFields(): SurveyField[] {
     category.push({
       id: field.id, label: field.label, ...(field.unit && { unit: field.unit }),
       group: group.name, subgroup: getSubgroup(field.id, group.id), description: getDescription(field, group),
+      ...(archiveOnlyOfficeSurveyFields.has(field.id) && { archiveOnly: true }),
     });
     byGroup.set(group, category);
   }

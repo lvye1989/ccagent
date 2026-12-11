@@ -127,6 +127,9 @@ import { enableLightingOptimizationTool } from "../tools/lightingOptimizationToo
 import { enableMonitoringPlatformTool } from "../tools/monitoringPlatformTool.js";
 import { enableDistributedPhotovoltaicTool } from "../tools/distributedPhotovoltaicTool.js";
 import { enableEnergyProjectContextTool, type EnergyProjectContextRequest } from "../tools/energyProjectContextTool.js";
+import type { EnergyPortfolioWorkflowRequest } from "../tools/energyPortfolioWorkflowTool.js";
+import { exportOfficePortfolioBundle } from "../energy/office-portfolio-export.js";
+import { MAX_MV_UPLOAD_REQUEST } from "../energy/office-project-execution.js";
 import { enableEnergyReportComposeTool, type EnergyReportComposeRequest } from "../tools/energyReportComposeTool.js";
 import { enableEnergySurveyReviewTool, type EnergySurveyReviewRequest } from "../tools/energySurveyReviewTool.js";
 import { energyAsk } from "../energy/agent.js";
@@ -135,6 +138,10 @@ import { searchOfficeDatabase } from "../energy/office-database-search.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_BODY_BYTES = 64 * 1024;
+const WINDOWS_WEB_TOOL_GUIDANCE = [
+  "For PDF text extraction, use PdfToMarkdown. For editable Word output from a PDF, use PdfToWord. Word COM can block on a conversion dialog and its process can outlive cancellation of the shell.",
+  "For Node scripts run from PowerShell, use .mjs with import or .cjs with require, and declare every module you use, including node:fs. When showing only part of native command output, collect the result and check its exit code before limiting the displayed lines.",
+].join("\n");
 
 function isWebPermissionMode(value: unknown): value is PermissionMode {
   return value === "default" || value === "plan" || value === "auto" || value === "full";
@@ -703,6 +710,34 @@ export async function runWebWorker(args: string[]): Promise<void> {
     return searchOfficeDatabase(energyTasks, taskId, request, context, !scope);
   }
 
+  async function runEnergyPortfolioWorkflow(session: WebSession, request: EnergyPortfolioWorkflowRequest, signal = new AbortController().signal) {
+    const scope = session.energyScope;
+    if (!scope) throw new EnergyError("请打开对应合同能源项目的任务对话。", 409);
+    if (scope.projectMode) throw retiredEnergyProject();
+    const context = energyToolTurn(session, signal);
+    await context.assertCurrent();
+    const { user } = await requirePlatformScope(0);
+    return await energyTasks.use(scope.taskId, request.operation === "prepare", async workbench => {
+      const execution = workbench.execution;
+      if (request.operation === "list") {
+        const items = await execution.review.list();
+        await context.assertCurrent();
+        return { taskId: scope.taskId, items };
+      }
+      const run = request.operation === "read" ? await execution.review.read(request.id)
+        : await execution.prepare(request.input, { ...context, actor: user.email || user.id });
+      await context.assertCurrent();
+      return {
+        taskId: scope.taskId, id: run.id, revision: run.revision, fingerprint: run.fingerprint, baselineVersion: run.baseline.version,
+        coefficientFingerprint: run.coefficientTable.fingerprint, status: run.approval ? "approved" : run.result.status,
+        candidates: run.review.ranking.map(({ id, rank, score, risk, metrics }) => ({ id, rank, score, risk, metrics })),
+        scenarios: run.result.scenarios.map(({ orientation, label, status, conflicts }) => ({ orientation, label, status, conflicts })),
+        sensitivity: run.result.sensitivity?.robustness, excludedTiers: run.result.excludedTiers,
+        ...(run.approval && { approval: run.approval }),
+      };
+    });
+  }
+
   async function composeEnergyReport(session: WebSession, request: EnergyReportComposeRequest, signal = new AbortController().signal) {
     const scope = session.energyScope;
     if (!scope) throw new EnergyError("请打开办公楼合同能源管理的任务对话，再编排合同能源报告。");
@@ -890,6 +925,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runDistributedPhotovoltaicWorkbench: (request, signal) => runEnergyWorkbench(session, "solar-pv", request, snapshot => snapshot.solarPv, signal),
         runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
+        runEnergyPortfolioWorkflow: (request, signal) => runEnergyPortfolioWorkflow(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
         recordExecutionEvent: observeExecution(() => session, createExecutionRecorder(sessionWorkspace, id)),
@@ -958,6 +994,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runDistributedPhotovoltaicWorkbench: (request, signal) => runEnergyWorkbench(session, "solar-pv", request, snapshot => snapshot.solarPv, signal),
         runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
+        runEnergyPortfolioWorkflow: (request, signal) => runEnergyPortfolioWorkflow(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
         findUnresolvedExecutions: journal.findUnresolvedExecutions,
@@ -1177,7 +1214,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
     try {
       if (canvas) activeCadcraftToken = cadcraft.start(canvas.token, { accountId: canvas.accountId, sessionId: session.id, turnId: session.execution!.id });
       await syncWebSecrets();
-      session.engine.selectSessionTeam(session.team !== "off", await sessionTeamInstructions(session.team));
+      const teamInstructions = await sessionTeamInstructions(session.team);
+      const turnInstructions = process.platform === "win32"
+        ? [WINDOWS_WEB_TOOL_GUIDANCE, teamInstructions].filter(Boolean).join("\n\n") : teamInstructions;
+      session.engine.selectSessionTeam(session.team !== "off", turnInstructions);
       await configureFileHistory(workspace, session.id, session.temporary);
       if (session.restoredSnapshots.length) restoreFileHistorySnapshots(session.restoredSnapshots);
       session.restoredSnapshots = [];
@@ -1524,6 +1564,35 @@ export async function runWebWorker(args: string[]): Promise<void> {
             res.setHeader("cache-control", "no-store");
             return json(res, 200, req.method === "GET" ? await energy.databaseBaseline()
               : await energy.confirmDatabaseBaseline(await readJson(req, ENERGY_DRAFT_LIMIT), { signal, assertCurrent }));
+          }
+          if (action === "database/portfolio" || action.startsWith("database/portfolio/") || action === "database/mv" || action.startsWith("database/mv/")) {
+            const execution = energy.execution;
+            const id = url.searchParams.get("id");
+            const context = { signal, assertCurrent, actor: account.user.email || account.user.id };
+            await assertCurrent();
+            if (req.method === "GET" && action === "database/portfolio/export" && id) {
+              const run = await execution.review.read(id);
+              const { versions } = await execution.settlementFeedback();
+              const file = await exportOfficePortfolioBundle(run, versions.filter(item => item.schemeId === run.id && item.schemeFingerprint === run.fingerprint));
+              await assertCurrent();
+              signal.throwIfAborted();
+              res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length,
+                "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name).replaceAll("'", "%27")}`,
+                "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'", "cache-control": "no-store" });
+              return res.end(file.bytes);
+            }
+            if (req.method === "GET" && action === "database/portfolio") return json(res, 200, id ? await execution.review.read(id) : { items: await execution.review.list() });
+            if (req.method === "POST" && action === "database/portfolio/prepare") {
+              return json(res, 201, await execution.prepare(await readJson(req, ENERGY_DRAFT_LIMIT), context));
+            }
+            if (req.method === "POST" && action === "database/portfolio/approve") {
+              return json(res, 200, await execution.approve(await readJson(req, ENERGY_DRAFT_LIMIT), context));
+            }
+            if (req.method === "GET" && action === "database/mv") return json(res, 200, id ? await execution.readSettlement(id) : { items: await execution.listSettlements() });
+            if (req.method === "GET" && action === "database/mv/feedback") return json(res, 200, await execution.settlementFeedback());
+            if (req.method === "POST" && action === "database/mv") return json(res, 201, await execution.prepareSettlement(await readJson(req, MAX_MV_UPLOAD_REQUEST), context));
+            if (req.method === "POST" && action === "database/mv/approve") return json(res, 200, await execution.approveSettlement(await readJson(req, ENERGY_DRAFT_LIMIT), context));
+            return json(res, 405, { error: "不支持此项目运行操作。" });
           }
           if (action === "database/products" && (req.method === "GET" || req.method === "POST")) {
             res.setHeader("cache-control", "no-store");

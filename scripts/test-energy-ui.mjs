@@ -107,6 +107,18 @@ function calculations(values) {
 }
 
 function projectCalculation(values, projectDefaults = {}) {
+  projectDefaults = { ...projectDefaults };
+  const runoff = { "混凝土屋面": "0.85", "铺石子的平屋面": "0.65" }[values.rainCatchmentRoofType];
+  const firstFlush = Number(values.rainConnectedRoofM2) > 0 ? String(Number(values.rainConnectedRoofM2) * 0.0025) : undefined;
+  const faucetFlow = values.waterSavingFaucetSpecification === "洗面器水嘴二级无压力补偿" ? "6" : undefined;
+  for (const [id, value, description, source] of [
+    ["rainRunoffCoefficient", runoff, `${values.rainCatchmentRoofType}的径流系数初算值`, "MOHURD-SPONGE-CITY-2014-TABLE-4-3"],
+    ["rainFirstFlushM3", firstFlush, `按实际接入 ${values.rainConnectedRoofM2} ㎡初算`, "GB-50400-2016-5.3.4-5.3.5"],
+    ["waterSavingFaucetAfterLpm", faucetFlow, "二级水效的标准试验条件初算值", "GB-25501-2019-TABLE-1"],
+  ]) {
+    if (value && !values[id]?.trim()) projectDefaults[id] = { value, description, requiresVerification: true,
+      sources: [{ label: source, url: "https://example.gov.cn/" + source }] };
+  }
   if (projectDefaults.transformerOldModel) {
     const capacity = Number(values.transformerCapacity || projectDefaults.transformerCapacity.value);
     projectDefaults = { ...projectDefaults,
@@ -856,6 +868,8 @@ root.querySelector('.energy-editor-actions [aria-label="方案编辑操作"]').c
 byText(".energy-context button", "插入产品").click();
 await wait(1);
 assert.equal(root.querySelector(".energy-product img").getAttribute("src"), products[0].image);
+assert.equal(root.querySelector(".energy-product img").alt, `${products[0].type}（类型示意）`);
+assert.match(root.querySelector(".energy-product-source").textContent, /图片为类型示意/u);
 assert.match(root.querySelector(".energy-product").textContent, /EX-L01.*功率.*10 W.*办公走廊/);
 button("插入方案").click();
 await wait(1);
@@ -975,7 +989,7 @@ openDatabasePage("调研报告");
 const survey = root.querySelector("#energy-survey");
 assert(survey && root.querySelector(".energy-work").classList.contains("hidden"));
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "数据处理", "降水数据"]);
+  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据"]);
 openDatabasePage("数据处理");
 await wait(1);
 const processingHost = root.querySelector("#energy-database-processing");
@@ -1549,6 +1563,94 @@ await wait(1);
 assert.equal(capacityBadge().textContent, "默认值");
 
 energy.close();
+workspace = "C:\\调研与方案条件默认值";
+const conditionalFields = [
+  ["rainCatchmentRoofType", "实际汇水屋面材质"],
+  ["rainRunoffCoefficient", "汇水屋面雨量径流系数"],
+  ["rainConnectedRoofM2", "实际接入水箱的汇水屋面面积", "㎡"],
+  ["rainFirstFlushM3", "每个降雨日初期弃流量", "m³"],
+  ["waterSavingFaucetSpecification", "拟用水嘴类型和水效等级"],
+  ["waterSavingFaucetAfterLpm", "拟用水嘴流量", "L/min"],
+];
+snapshot().template = { ...template, fields: [...template.fields,
+  ...conditionalFields.map(([id, label, unit]) => ({ id, label, unit, classification: "input" })),
+  { id: "lightingInstallationCost", label: "照明安装及配套费用", unit: "元", classification: "input" }] };
+snapshot().surveyFields.push(...conditionalFields.map(([id, label, unit]) => ({ id, label, unit, group: "项目改造" })));
+snapshot().surveyFields.push({ id: "lightingInstallationCost", label: "照明安装及配套费用", unit: "元", group: "项目改造", archiveOnly: true });
+snapshot().state.values.lightingInstallationCost = "600";
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+button("编辑方案").click();
+await wait(1);
+context("p155");
+byText(".energy-context button", "项目参数").click();
+const conditionalInput = id => taskModal().querySelector("#energy-parameter-" + id);
+const conditionalRow = id => conditionalInput(id).closest(".energy-parameter");
+const conditionalBadge = id => conditionalRow(id).querySelector(".energy-default-label");
+const runoffId = "rainRunoffCoefficient", flushId = "rainFirstFlushM3", faucetId = "waterSavingFaucetAfterLpm";
+assert.equal(conditionalInput("lightingInstallationCost"), null);
+assert([runoffId, flushId, faucetId].every(id => conditionalBadge(id).hidden));
+setInput(conditionalInput("rainCatchmentRoofType"), "混凝土屋面");
+setInput(conditionalInput("rainConnectedRoofM2"), "1000");
+setInput(conditionalInput("waterSavingFaucetSpecification"), "洗面器水嘴二级无压力补偿");
+await wait(260);
+assert.deepEqual([runoffId, flushId, faucetId].map(id => conditionalInput(id).value), ["0.85", "2.5", "6"]);
+for (const [id, source] of [[runoffId, "MOHURD-SPONGE-CITY-2014-TABLE-4-3"], [flushId, "GB-50400-2016-5.3.4-5.3.5"],
+  [faucetId, "GB-25501-2019-TABLE-1"]]) {
+  assert.equal(conditionalBadge(id).hidden, false);
+  conditionalBadge(id).click();
+  assert.equal(conditionalRow(id).querySelector("a").textContent, source);
+}
+setInput(conditionalInput("rainCatchmentRoofType"), "铺石子的平屋面");
+setInput(conditionalInput("rainConnectedRoofM2"), "1600");
+setInput(conditionalInput("waterSavingFaucetSpecification"), "感应水嘴");
+await wait(260);
+assert.equal(conditionalInput(runoffId).value, "0.65");
+assert.match(conditionalRow(runoffId).querySelector(".energy-default-detail").textContent, /铺石子的平屋面/u);
+assert.equal(conditionalInput(flushId).value, "4");
+assert.match(conditionalRow(flushId).querySelector(".energy-default-detail").textContent, /1600 ㎡/u);
+assert.equal(conditionalInput(faucetId).value, "");
+assert.equal(conditionalBadge(faucetId).hidden, true);
+assert.equal(conditionalRow(faucetId).querySelector("a"), null);
+setInput(conditionalInput(runoffId), "0.9");
+setInput(conditionalInput("rainCatchmentRoofType"), "混凝土屋面");
+setInput(conditionalInput(faucetId), "4.5");
+await wait(260);
+assert.equal(conditionalInput(runoffId).value, "0.9");
+assert.equal(conditionalInput(faucetId).value, "4.5");
+assert.equal(conditionalBadge(runoffId).hidden, true);
+modalAction("应用参数").click();
+await wait(1);
+assert.equal(calculateCalls().at(-1).body.values[flushId], undefined, "A displayed default never becomes a confirmed project value.");
+button("确认保存").click();
+await wait(1);
+assert.equal(snapshot().state.values[runoffId], "0.9");
+assert.equal(snapshot().state.values[faucetId], "4.5");
+assert.equal(snapshot().state.values[flushId], undefined);
+
+openDatabasePage("调研报告");
+const conditionalSurvey = id => root.querySelector("#energy-survey-field-" + id);
+const conditionalSurveyBadge = id => conditionalSurvey(id).closest(".energy-survey-field").querySelector(".energy-default-label");
+assert.equal(conditionalSurvey("lightingInstallationCost"), null);
+byText("#energy-survey button", "编辑").click();
+setInput(conditionalSurvey("rainConnectedRoofM2"), "2000");
+setInput(conditionalSurvey("waterSavingFaucetSpecification"), "洗面器水嘴二级无压力补偿");
+setInput(conditionalSurvey(faucetId), "");
+byText("#energy-survey button", "保存").click();
+await wait(1);
+assert.equal(conditionalSurvey(runoffId).value, "0.9");
+assert.equal(conditionalSurvey(flushId).placeholder, "5");
+assert.equal(conditionalSurvey(faucetId).placeholder, "6");
+assert.equal(snapshot().state.values.lightingInstallationCost, "600");
+assert.equal(conditionalSurveyBadge(runoffId).hidden, true);
+assert.equal(conditionalSurveyBadge(flushId).hidden, false);
+assert.equal(conditionalSurveyBadge(faucetId).hidden, false);
+conditionalSurveyBadge(faucetId).click();
+assert.equal(root.querySelector("#energy-survey dialog[open] a").textContent, "GB-25501-2019-TABLE-1");
+root.querySelector("#energy-survey dialog[open]").close();
+
+energy.close();
 workspace = "C:\\调研清除验证";
 const clearFixture = snapshot();
 Object.assign(clearFixture.state, {
@@ -2060,17 +2162,38 @@ const databaseField = (scope, label) => [...scope.querySelectorAll(".energy-data
 button("新增产品").click();
 setInput(databaseField(taskModal(), "产品编号"), "added-light");
 setInput(databaseField(taskModal(), "产品名称或类型"), "调光面板");
+databaseField(taskModal(), "改造类别").value = "lighting";
+taskModal().querySelector('input[type="checkbox"]').checked = true;
 setInput(databaseField(taskModal(), "参数（每行填写 参数名称=参数值）"), "光效=110 lm/W");
+setInput(databaseField(taskModal(), "推荐参考单价"), "135—150");
+setInput(databaseField(taskModal(), "计价单位"), "元/套");
+setInput(databaseField(taskModal(), "报价口径"), "同尺寸供货价，税及安装另核");
+setInput(databaseField(taskModal(), "报价来源（每行填写 名称 | 链接）"), "竞价明细 | https://example.test/offer#part");
 taskModal().querySelector("form").requestSubmit();
 await wait(1);
 setInput(productPanel().querySelector('[aria-label="搜索产品"]'), "110 lm/w");
 assert.equal(productPanel().querySelectorAll(".energy-product").length, 1);
 assert.match(productPanel().textContent, /调光面板.*110 lm\/W/u);
+assert.match(productPanel().textContent, /选型或估价参考/u);
+assert.match(productPanel().textContent, /135—150 元\/套/u);
+assert.equal(productPanel().querySelector(".energy-product-price-sources a").href, "https://example.test/offer#part");
+const productCategoryFilter = productPanel().querySelector('[aria-label="按改造类别筛选"]');
+productCategoryFilter.value = "solar-pv";
+productCategoryFilter.dispatchEvent(new window.Event("change"));
+assert.match(productPanel().textContent, /没有匹配的产品/u);
+productCategoryFilter.value = "lighting";
+productCategoryFilter.dispatchEvent(new window.Event("change"));
 byText("#energy-database-products button", "编辑").click();
 setInput(databaseField(taskModal(), "产品名称或类型"), "升级调光面板");
+assert.equal(databaseField(taskModal(), "推荐参考单价").value, "135—150");
+setInput(databaseField(taskModal(), "推荐参考单价"), "142");
+setInput(databaseField(taskModal(), "参数（每行填写 参数名称=参数值）"), "光效=115 lm/W");
 taskModal().querySelector("form").requestSubmit();
 await wait(1);
+setInput(productPanel().querySelector('[aria-label="搜索产品"]'), "115 lm/w");
 assert.match(productPanel().textContent, /升级调光面板/u);
+assert.match(productPanel().textContent, /选型或估价参考/u);
+assert.match(productPanel().textContent, /142 元\/套/u);
 byText("#energy-database-products button", "删除").click();
 modalAction("确认删除").click();
 await wait(1);

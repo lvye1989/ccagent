@@ -1,0 +1,293 @@
+import { createHash } from "node:crypto";
+import { strToU8, zipSync } from "fflate";
+import { utils, write } from "xlsx";
+import { EnergyError } from "./energy-error.js";
+import { exportEnergySectionsWord } from "./finance-export.js";
+import { cashPayback, netPresentValue } from "./finance-math.js";
+import { mvUnits as settlementUnits } from "./mv-meter-import.js";
+import { assertOfficePortfolioIntegrity, type OfficePortfolioRun } from "./office-portfolio-review.js";
+import type { PortfolioBenefit } from "./portfolio-input.js";
+
+type Cell = string | number | null;
+type Grid = { name: string; columns: string[]; rows: Cell[][]; money: number[] };
+export type OfficePortfolioSettlementFeedback = {
+  id: string; version: number; fingerprint: string; schemeId: string; schemeFingerprint: string; baselineVersion: number;
+  approval?: { reviewer: string; approvedAt: string; reason: string };
+  periodStart: string; periodEnd: string; sourceIds: string[];
+  plannedInvestment: number; actualInvestment: { amount: number; sourceId: string } | null;
+  investmentVariance?: number | null; plannedAnnualNetBenefit: number; settledNetBenefit: number | null;
+  measuredPeriodSavings: { commodity: string; unit: string; quantity: number | null; sourceIds: string[] }[];
+  settlement?: { netBenefit: number | null; grossBenefit: number | null; serviceProviderBenefit: number | null;
+    customerBenefit: number | null; retainedDeficit: number | null };
+};
+const settlementLabels: Record<string, string> = { electricity: "节电", water: "节水", heat: "节热", gas: "节气", gasoline: "节汽油" };
+const orientationLabels: Record<string, string> = { npv: "NPV 优先", carbon: "减碳优先", fast_payback: "快速回本", economy: "省钱优先" };
+const shockLabels: Record<string, string> = { electricity_price: "电价", discount_rate: "折现率", pv_unit_price: "光伏单价", peak_sunshine: "峰值日照" };
+const transitionLabels: Record<string, string> = { unchanged: "未翻转", measure_switch: "措施翻转", tier_switch: "档位翻转", infeasible: "无可行组合", unresolved: "待证明" };
+const changeLabels: Record<string, string> = { budget_forced_downshift: "预算迫使降档", constraint_forced_downshift: "约束迫使降档", return_driven_upgrade: "收益排序升档", return_driven_downshift: "收益排序降档", other_tier_change: "档位变更" };
+const riskLabels: Record<string, string> = { low: "低", medium: "中", high: "高", blocking: "红线处置前阻断" };
+
+function cents(amount: number): number {
+  const scaled = Math.abs(amount) * 100;
+  const magnitude = Math.round(scaled + Math.min(scaled * Number.EPSILON, 0.00001));
+  if (!Number.isSafeInteger(magnitude)) throw new EnergyError("测算金额超出正式出件的分位精度。", 409, "ENERGY_PORTFOLIO_EXPORT_AMOUNT");
+  return amount < 0 ? -magnitude : magnitude;
+}
+const money = (amount: number | null | undefined) => amount == null ? null : cents(amount) / 100;
+
+function near(actual: number, expected: number) {
+  return Math.abs(actual - expected) <= Math.max(1e-7, Math.max(Math.abs(actual), Math.abs(expected)) * Number.EPSILON * 32);
+}
+
+function checkEqual(label: string, values: [number, number][]) {
+  if (values.some(([actual, expected]) => !near(actual, expected))) throw new EnergyError(`${label}与审定版本的系数、收益或投资不一致。`, 409, "ENERGY_PORTFOLIO_EXPORT_RECONCILIATION");
+}
+
+function reconciled(run: OfficePortfolioRun) {
+  assertOfficePortfolioIntegrity(run);
+  const approval = run.approval;
+  if (!approval) throw new EnergyError("请先由工程师审定方案。", 409, "ENERGY_PORTFOLIO_EXPORT_REVIEW");
+  if (!approval.contract?.years) throw new EnergyError("正式效益分享表需要已核定的合同年数、服务方分享比例和合同来源。", 409, "ENERGY_PORTFOLIO_EXPORT_CONTRACT");
+  const decision = run.review.ranking.find(candidate => candidate.id === approval.candidateId);
+  if (!decision) throw new EnergyError("审定方案不在已保存的候选集中。", 409);
+  const source = new Map(run.coefficientTable.rows.map(row => [row.id, row]));
+  const tiers = new Map(run.portfolio.tiers.map(row => [row.id, row]));
+  for (const candidate of run.review.ranking) {
+    const { metrics } = candidate;
+    const selected = metrics.tierIds.map(id => {
+      const tier = tiers.get(id), coefficient = source.get(id);
+      if (!tier || !coefficient || tier.investment == null || tier.annualOperatingCost == null || coefficient.investment == null || coefficient.annualOperatingCost == null
+        || !tier.sourceIds?.length || JSON.stringify([...new Set(tier.sourceIds)].sort()) !== JSON.stringify([...new Set(coefficient.sourceIds)].sort())) {
+        throw new EnergyError(`入选档位「${id}」缺少同版系数或来源。`, 409, "ENERGY_PORTFOLIO_EXPORT_SOURCE");
+      }
+      checkEqual(id, [[tier.investment, coefficient.investment], [tier.annualOperatingCost, coefficient.annualOperatingCost]]);
+      return { tier, coefficient };
+    });
+    const capital = selected.reduce((sum, { coefficient }) => sum + coefficient.investment!, 0);
+    const operating = selected.reduce((sum, { coefficient }) => sum + coefficient.annualOperatingCost!, 0);
+    const claims: PortfolioBenefit[] = [], shared = new Map<string, PortfolioBenefit>();
+    for (const { tier } of selected) for (const benefit of tier.benefits ?? []) {
+      if (!benefit.overlapKey) claims.push(benefit);
+      else {
+        const previous = shared.get(benefit.overlapKey);
+        if (!previous || benefit.annualRevenue > previous.annualRevenue) shared.set(benefit.overlapKey, benefit);
+      }
+    }
+    claims.push(...shared.values());
+    const gross = claims.reduce((sum, claim) => sum + claim.annualRevenue, 0);
+    const keys = ["annualElectricitySavingKwh", "annualWaterSavingM3", "annualGasSavingM3", "annualHeatSavingGj", "annualCarbonReductionTons"] as const;
+    const metricChecks = keys.map(key => [metrics[key], claims.reduce((sum, benefit) => sum + (benefit[key] ?? 0), 0)] satisfies [number, number]);
+    const value = netPresentValue(capital, Array.from({ length: run.portfolio.finance.analysisYears }, () => gross - operating), run.portfolio.finance.discountRatePct / 100);
+    checkEqual(candidate.id, [[metrics.investment, capital], [metrics.annualOperatingCost, operating], [metrics.annualGrossBenefit, gross],
+      [metrics.annualNetBenefit, gross - operating], [metrics.npv, value], ...metricChecks]);
+    const ids = new Set(selected.flatMap(({ coefficient }) => coefficient.sourceIds));
+    if (metrics.sourceIds.some(id => !ids.has(id)) || metrics.sourceIds.length !== ids.size) throw new EnergyError("比选矩阵来源编号与系数表不一致。", 409);
+  }
+  return { approval: { ...approval, contract: { ...approval.contract, years: approval.contract.years } }, decision, source };
+}
+
+function settledVersions(run: OfficePortfolioRun, audit: ReturnType<typeof reconciled>, versions: readonly OfficePortfolioSettlementFeedback[]) {
+  if (versions.length > 1000) throw new EnergyError("运行核验记录过多，请按结算阶段出件。", 413, "ENERGY_PORTFOLIO_EXPORT_MV");
+  const ordered = [...versions].sort((a, b) => a.periodStart.localeCompare(b.periodStart) || a.id.localeCompare(b.id));
+  const ids = new Set<string>();
+  let previous = run.baseline.periodEnd;
+  const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/u.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+  for (const item of ordered) {
+    if (!item.approval?.reviewer || !item.approval.approvedAt || !item.approval.reason || !Number.isSafeInteger(item.version) || item.version < 2
+      || !/^[a-f0-9]{64}$/u.test(item.fingerprint) || item.schemeId !== run.id || item.schemeFingerprint !== run.fingerprint || item.baselineVersion !== run.baseline.version
+      || ids.has(item.id) || !validDate(item.periodStart) || !validDate(item.periodEnd) || item.periodStart <= previous || item.periodStart > item.periodEnd
+      || item.settledNetBenefit === null || !Number.isFinite(item.settledNetBenefit) || !item.sourceIds.length) {
+      throw new EnergyError("运行核验记录须已签认、关联同一审定方案和基线，且结算期不能重叠。", 409, "ENERGY_PORTFOLIO_EXPORT_MV");
+    }
+    const sourceIds = new Set(item.sourceIds);
+    if (!item.measuredPeriodSavings.length || new Set(item.measuredPeriodSavings.map(row => row.commodity)).size !== item.measuredPeriodSavings.length
+      || item.measuredPeriodSavings.some(row => !Object.hasOwn(settlementUnits, row.commodity) || settlementUnits[row.commodity as keyof typeof settlementUnits] !== row.unit
+        || row.quantity === null || !Number.isFinite(row.quantity) || !row.sourceIds.length || row.sourceIds.some(id => !sourceIds.has(id)))) {
+      throw new EnergyError("运行核验记录的计量单位、节约量或来源登记不完整。", 409, "ENERGY_PORTFOLIO_EXPORT_MV");
+    }
+    checkEqual("实施回流预估值", [[item.plannedInvestment, audit.decision.metrics.investment], [item.plannedAnnualNetBenefit, audit.decision.metrics.annualNetBenefit]]);
+    if (item.actualInvestment) {
+      if (!sourceIds.has(item.actualInvestment.sourceId) || !Number.isFinite(item.actualInvestment.amount) || item.actualInvestment.amount < 0) {
+        throw new EnergyError("实际投资缺少对应来源或金额无效。", 409, "ENERGY_PORTFOLIO_EXPORT_MV");
+      }
+      if (item.investmentVariance != null && cents(item.investmentVariance) !== cents(item.actualInvestment.amount - item.plannedInvestment)) {
+        throw new EnergyError("实施回流的实际投资偏差未勾稽。", 409, "ENERGY_PORTFOLIO_EXPORT_MV");
+      }
+    }
+    if (item.settlement) {
+      const { netBenefit, grossBenefit, serviceProviderBenefit, customerBenefit, retainedDeficit } = item.settlement;
+      if (netBenefit === null || grossBenefit === null || serviceProviderBenefit === null || customerBenefit === null || retainedDeficit === null
+        || cents(netBenefit) !== cents(item.settledNetBenefit) || cents(serviceProviderBenefit) + cents(customerBenefit) - cents(retainedDeficit) !== cents(netBenefit)) {
+        throw new EnergyError("运行核验实际结算金额与双方收益未勾稽。", 409, "ENERGY_PORTFOLIO_EXPORT_MV");
+      }
+    }
+    ids.add(item.id);
+    previous = item.periodEnd;
+  }
+  return ordered;
+}
+
+function workbookTables(run: OfficePortfolioRun, audit: ReturnType<typeof reconciled>, feedback: OfficePortfolioSettlementFeedback[]): Grid[] {
+  const { approval, decision, source } = audit;
+  const { metrics } = decision;
+  const rate = run.portfolio.finance.discountRatePct / 100;
+  const years = run.portfolio.finance.analysisYears;
+  const discounted = (investment: number | null | undefined, net: number | null | undefined) => {
+    if (investment == null || net == null) return null;
+    const value = cashPayback(investment, Array.from({ length: years }, () => net), rate);
+    return Number.isFinite(value) ? value : null;
+  };
+  const coefficients: Grid = { name: "系数表", money: [2, 3, 4, 5, 11], columns: ["档位编号", "措施方向与档位", "投资额（元）", "年运维费（元）", "年毛收益（元）", "年净收益（元）",
+    "年节电量（kWh）", "年节水量（m³）", "年节气量（m³）", "年节热量（GJ）", "年减碳量（tCO₂e）", "NPV（元）", "静态回收期（年）", "动态回收期（年）", "风险", "来源编号", "状态"],
+  rows: run.coefficientTable.rows.map(row => [row.id, `${row.measureId} / ${row.name}`, money(row.investment), money(row.annualOperatingCost), money(row.annualGrossBenefit),
+    money(row.annualNetBenefit), row.annualElectricitySavingKwh, row.annualWaterSavingM3, row.annualGasSavingM3, row.annualHeatSavingGj,
+    row.annualCarbonReductionTons, money(row.npv), row.paybackYears, discounted(row.investment, row.annualNetBenefit),
+    [...new Set(run.review.risks.filter(risk => risk.tierId === row.id).map(risk => riskLabels[risk.level]))].join("、") || "待核",
+    row.sourceIds.join("、"), row.status === "confirmed" ? "已满足测算输入" : `待核 ${row.missing.join("、")}`]) };
+
+  const candidates: Grid = { name: "比选矩阵表", money: [3, 4, 5, 11], columns: ["候选编号", "场景取向", "组合构成", "总投资（元）", "年毛收益（元）", "年净收益（元）",
+    "年节电量（kWh）", "年节水量（m³）", "年节气量（m³）", "年节热量（GJ）", "年减碳量（tCO₂e）", "NPV（元）", "静态回收期（年）", "动态回收期（年）", "实施风险", "硬约束校验", "规则评分", "排名", "审定", "来源编号"],
+  rows: run.review.ranking.map(({ id, score, rank, risk, metrics: row }) => [id, row.orientations.map(item => orientationLabels[item]).join("、"), row.measures.map(item => item.name ?? item.id).join(" + "),
+    money(row.investment), money(row.annualGrossBenefit), money(row.annualNetBenefit), row.annualElectricitySavingKwh, row.annualWaterSavingM3, row.annualGasSavingM3, row.annualHeatSavingGj,
+    row.annualCarbonReductionTons, money(row.npv), row.paybackYears, discounted(row.investment, row.annualNetBenefit),
+    risk.map(item => `${riskLabels[item.level]} · ${item.reason}`).join(" / ") || "待核", row.checks.map(check => `${check.label} ${check.passed ? "PASS" : "FAIL"}`).join("、"),
+    score, rank, id === decision.id ? "工程师审定" : "备选", row.sourceIds.join("、")]) };
+
+  const investments: Grid = { name: "投资估算表", money: [4], columns: ["序号", "措施名称", "规模", "综合折算单价（元/单位）", "投资额（元）", "投资占比（%）", "来源编号"], rows: [] };
+  let sumLineCents = 0;
+  for (const [index, item] of metrics.measures.entries()) {
+    const row = source.get(item.id)!;
+    const investment = row.investment!, count = item.capacity;
+    sumLineCents += cents(investment);
+    if (!Number.isSafeInteger(sumLineCents)) throw new EnergyError("投资估算合计超出分位精度。", 409);
+    investments.rows.push([index + 1, item.name ?? item.id, count === undefined ? null : `${count} ${item.capacityUnit ?? "单位"}`,
+      count && count > 0 ? investment / count : null, money(investment), metrics.investment ? investment / metrics.investment * 100 : 0, row.sourceIds.join("、")]);
+  }
+  const revisionCents = cents(metrics.investment) - sumLineCents;
+  if (revisionCents) investments.rows.push([null, "逐档金额分位列示差额", null, null, revisionCents / 100, null, decision.id]);
+  investments.rows.push([null, "合计", null, null, money(metrics.investment), metrics.investment ? 100 : 0, metrics.sourceIds.join("、")]);
+
+  const sensitivity: Grid = { name: "敏感性分析表", money: [4, 7], columns: ["扰动场景", "该场景最优组合", "是否翻转", "翻转性质", "基准组合 NPV（元）", "基准组合回收期（年）", "基准组合是否超预算", "场景最优 NPV（元）"], rows: [] };
+  if (run.result.sensitivity) {
+    const { cases, waterPriceBreakEven, skipped } = run.result.sensitivity;
+    for (const result of cases) sensitivity.rows.push([`${shockLabels[result.parameter]} ${result.basis === "relative_change" && result.value > 0 ? "+" : ""}${result.value}%`,
+      result.best?.tierIds.join(" + ") ?? null, transitionLabels[result.transition], result.tierChanges.map(change => `${change.measureId} ${changeLabels[change.reason]}`).join("、") || null,
+      money(result.baseline.npv), result.baseline.paybackYears, result.baseline.failedChecks.some(check => check.id === "budget") ? "是" : "否", money(result.best?.npv)]);
+    for (const scenario of skipped) sensitivity.rows.push([`${shockLabels[scenario.parameter]} · 待核`, scenario.reason]);
+    for (const [name, result] of [["NPV 转正临界水价", waterPriceBreakEven.npv], ["回收期达标临界水价", waterPriceBreakEven.payback]] as const) {
+      const best = "bestAtThreshold" in result ? result.bestAtThreshold : null;
+      const baseline = "baseline" in result ? result.baseline : null;
+      sensitivity.rows.push([result.pricePerM3 === null ? name : `${name} ${result.pricePerM3.toFixed(4)} 元/m³`, result.reason ?? best?.tierIds.join(" + ") ?? null,
+        null, null, money(baseline?.npv), baseline?.paybackYears ?? null, null, money(best?.npv)]);
+    }
+  } else sensitivity.rows.push(["审定版未生成敏感性结果"]);
+
+  const terms = approval.contract;
+  const shareYears = terms.years;
+  const annualCents = cents(metrics.annualGrossBenefit), serviceCents = cents(annualCents / 100 * terms.companySharePct / 100);
+  const sharing: Grid = { name: "效益分享测算表", money: [5, 8, 9, 10, 21, 22, 23, 24, 25, 26], columns: ["合同年份", "测算节电量（kWh）", "测算节水量（m³）", "测算节气量（m³）", "测算节热量（GJ）",
+    "测算效益（元）", "节能服务方比例（%）", "用能方比例（%）", "节能服务方收益（元）", "用能方收益（元）", "节能服务方累计收益（元）", "累计回收进度（%）",
+    "实际节能量（M&V）", "合同来源编号", "核验时段", "核验记录版本", "实际节电量（kWh）", "实际节水量（m³）", "实际节气量（m³）", "实际节热量（GJ）",
+    "实际来源编号", "实际造价（元）", "实际毛收益（元）", "实际净收益（元）", "实际节能服务方收益（元）", "实际用能方收益（元）", "实际留存亏损（元）", "实际节汽油量（L）"], rows: [] };
+  for (let year = 1; year <= shareYears; year++) {
+    const cumulative = serviceCents * year;
+    if (!Number.isSafeInteger(cumulative)) throw new EnergyError("效益分享累计值超出分位精度。", 409);
+    sharing.rows.push([year, metrics.annualElectricitySavingKwh, metrics.annualWaterSavingM3, metrics.annualGasSavingM3, metrics.annualHeatSavingGj,
+      annualCents / 100, terms.companySharePct, 100 - terms.companySharePct, serviceCents / 100, (annualCents - serviceCents) / 100,
+      cumulative / 100, terms.companyInvestment && terms.companyInvestment > 0 ? cumulative / terms.companyInvestment : null, null, terms.sourceId]);
+  }
+  for (const item of feedback) {
+    const quantities = new Map(item.measuredPeriodSavings.map(line => [line.commodity, line.quantity]));
+    sharing.rows.push(["签认运行记录", ...Array<Cell>(11).fill(null), item.measuredPeriodSavings.map(line => `${settlementLabels[line.commodity]} ${line.quantity} ${line.unit}`).join("、"), terms.sourceId,
+      `${item.periodStart} 至 ${item.periodEnd}`, `${item.id} / r${item.version}`, quantities.get("electricity") ?? null, quantities.get("water") ?? null, quantities.get("gas") ?? null,
+      quantities.get("heat") ?? null, item.sourceIds.join("、"), money(item.actualInvestment?.amount), money(item.settlement?.grossBenefit), money(item.settledNetBenefit),
+      money(item.settlement?.serviceProviderBenefit), money(item.settlement?.customerBenefit), money(item.settlement?.retainedDeficit), quantities.get("gasoline") ?? null]);
+  }
+  return [coefficients, candidates, investments, sensitivity, sharing];
+}
+
+function evidenceGrid(run: OfficePortfolioRun, selected: ReturnType<typeof reconciled>["decision"]): Pick<Grid, "columns" | "rows"> {
+  const rows: Cell[][] = run.baseline.projectData.fields.filter(field => field.evidenceSource || field.source).map(field => [
+    field.label, field.value, field.unit ?? null, field.evidenceSource ?? field.source ?? null, field.sourceDate ?? null, field.kind,
+  ]);
+  for (const id of selected.metrics.sourceIds) rows.push(["入选档位资料编号", id, null, `系数表 ${run.coefficientTable.fingerprint}`, null, "登记编号"]);
+  for (const [id, source] of Object.entries(run.coefficientTable.sourceCatalog)) rows.push(["系数表资料编号", id, null, source, null, "目录映射"]);
+  if (run.approval?.contract) rows.push(["效益分享合同", run.approval.contract.companySharePct, "%", run.approval.contract.sourceId, null, "合同核定"]);
+  return { columns: ["参数", "数值", "单位", "来源", "日期", "类型"], rows };
+}
+
+function projectGrid(grid: Grid, columns: readonly number[], rows = grid.rows) {
+  return { columns: columns.map(index => grid.columns[index]!), rows: rows.map(row => columns.map(index => row[index] ?? null)) };
+}
+
+export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: readonly OfficePortfolioSettlementFeedback[] = []) {
+  const audit = reconciled(run);
+  const { approval, decision } = audit;
+  const revisions = settledVersions(run, audit, feedback);
+  const tables = workbookTables(run, audit, revisions);
+  const [coefficients, candidates, investments, sensitivity, sharing] = tables as [Grid, Grid, Grid, Grid, Grid];
+  const selectedTierIds = new Set(decision.metrics.tierIds);
+  const selectedCoefficients = coefficients.rows.filter(row => typeof row[0] === "string" && selectedTierIds.has(row[0]));
+  const coefficientFinance = [0, 1, 2, 3, 4, 5, 11, 12, 13], coefficientEvidence = [0, 6, 7, 8, 9, 10, 14, 15, 16];
+  const candidateFinance = [0, 1, 2, 3, 5, 11, 12, 13], candidateEvidence = [0, 6, 7, 8, 9, 10, 14, 15, 18, 19];
+  const version = `审定版本 ${run.id} / ${run.revision} · 基线 ${run.baseline.version}${revisions.length ? ` · 运行期签认 ${revisions.length} 个版本` : ""}`;
+  const identified = run.baseline.projectData.fields.filter(field => field.kind !== "actual" && field.kind !== "unverified");
+  const warning = identified.some(field => field.kind === "demo") ? "演示量级，参数为演示值" : identified.length ? "本版含估算字段，核定类型见参数来源表" : undefined;
+  const unissued = run.baseline.metrics.filter(metric => metric.value === undefined);
+  const evidence = evidenceGrid(run, decision);
+  const title = `${run.projectName}合同能源方案审定报告`;
+  const report = exportEnergySectionsWord({ title, subtitle: `${version}${warning ? ` · ${warning}` : ""}`, footer: warning, sections: [
+    { title: "1 项目概况", paragraphs: [`项目 ${run.projectName}`, `计量边界 ${run.baseline.boundary}`, `预算（元）${money(run.portfolio.constraints.budget)}`, `基线期间 ${run.baseline.periodStart} 至 ${run.baseline.periodEnd}`] },
+    { title: "2 现状分析", tables: [{ columns: ["核定指标", "数值", "单位", "依据"], rows: run.baseline.metrics.map(metric => [metric.label, metric.value ?? null, metric.unit ?? null, run.baseline.evidence[metric.id]?.source ?? metric.source ?? null]) }] },
+    { title: "3 问题诊断", paragraphs: [
+      ...(run.baseline.findings ?? []).map(finding => `${finding.label} · ${finding.observation} · 依据 ${finding.evidence.source}${finding.evidence.sourceDate ? ` · ${finding.evidence.sourceDate}` : ""}`),
+      ...unissued.flatMap(item => run.baseline.evidence[item.id]?.source ? [`${item.label}待取得核定值，依据 ${run.baseline.evidence[item.id]!.source}`] : []),
+    ],
+      tables: run.review.risks.some(item => item.sourceId) ? [{ columns: ["档位", "问题", "影响等级", "依据"], rows: run.review.risks.filter(item => item.sourceId).map(item => [item.tierId, item.reason, riskLabels[item.level] ?? item.level, item.sourceId!]) }] : [] },
+    { title: "4 节能技术方案", tables: [projectGrid(coefficients, coefficientFinance, selectedCoefficients), projectGrid(coefficients, coefficientEvidence, selectedCoefficients)] },
+    { title: "5 方案比选", tables: [projectGrid(candidates, candidateFinance), projectGrid(candidates, candidateEvidence)],
+      paragraphs: run.result.scenarios.filter(scenario => scenario.status !== "optimal").map(scenario => `${scenario.label} ${scenario.status === "infeasible" ? "无可行方案" : "待核"}`) },
+    { title: "6 推荐方案与审定理由", paragraphs: [`入选 ${decision.id} · ${decision.metrics.measures.map(item => item.name ?? item.id).join(" + ")}`, `审定人 ${approval.reviewer}`, `审定时间 ${approval.approvedAt}`, `工程师理由 ${approval.reason}`,
+      `规则排名 ${decision.rank} / 规则评分 ${decision.score}`, "审定闸门为人工复核。", ...approval.riskResolutions.map(item => `风险 ${item.riskId} · 处置 ${item.reason} · 依据 ${item.sourceId}`)] },
+    { title: "7 投资与效益测算", paragraphs: [`总投资（元）${money(decision.metrics.investment)}`, `年净收益（元）${money(decision.metrics.annualNetBenefit)}`, `NPV（元）${money(decision.metrics.npv)}`,
+      `财务测算期 ${run.portfolio.finance.analysisYears} 年，折现率 ${run.portfolio.finance.discountRatePct}%`, `效益分享按 ${approval.contract.years} 年合同期与去重后的毛收益计列，合同依据 ${approval.contract.sourceId}。`],
+      tables: [investments, projectGrid(sharing, [0, 1, 2, 3, 4, 5, 12, 13]), projectGrid(sharing, [0, 5, 6, 7, 8, 9, 10, 11])] },
+    { title: "8 敏感性与风险", tables: [sensitivity], paragraphs: [...(run.result.sensitivity ? [`构成变化次数 ${run.result.sensitivity.robustness.compositionSwitches || 0}`] : []), ...decision.risk.map(item => `${riskLabels[item.level]} · ${item.reason}${item.sourceId ? ` · 依据 ${item.sourceId}` : ""}`)] },
+    { title: "9 实施与 M&V 计划", paragraphs: [`核验以基线版本 ${run.baseline.version} 及其计量边界为准。`, `合同依据 ${approval.contract.sourceId}。`,
+      ...run.baseline.projectData.fields.filter(field => field.kind === "actual" && ["measurementMethod", "settlementInterim", "settlementFinal"].includes(field.id)).map(field => `${field.label} ${field.value} · 依据 ${field.evidenceSource ?? field.source ?? "待核"}`),
+      "实施后在核验结算台账补录实测节能量。"] },
+    { title: "附录 A 参数来源登记表", tables: [evidence] },
+    { title: "附录 B 系数表全档位", tables: [projectGrid(coefficients, coefficientFinance), projectGrid(coefficients, coefficientEvidence)] },
+    { title: "附录 C 决策记录", paragraphs: [`规则后端 · 人工定案 · ${approval.reviewer} · ${approval.approvedAt}`, approval.reason, `审定指纹 ${run.fingerprint}`, `系数表指纹 ${run.coefficientTable.fingerprint}`],
+      tables: [projectGrid(candidates, [0, 1, 2, 14, 16, 17, 18])] },
+    ...(revisions.length ? [{ title: "附录 D 签认实施核验与结算", paragraphs: revisions.map(item => `${item.periodStart} 至 ${item.periodEnd} · ${item.id} / r${item.version} · ${item.approval!.reviewer} · ${item.approval!.reason} · 指纹 ${item.fingerprint}`),
+      tables: [projectGrid(sharing, [14, 16, 17, 18, 19, 27, 20], sharing.rows.slice(approval.contract.years)),
+        projectGrid(sharing, [14, 21, 22, 23, 24, 25, 26], sharing.rows.slice(approval.contract.years))] }] : []),
+  ] });
+
+  const book = utils.book_new();
+  book.Props = { Title: title, Subject: version, Comments: `审定指纹 ${run.fingerprint} · 系数表 ${run.coefficientTable.fingerprint}` };
+  for (const grid of tables) {
+    const sheet = utils.aoa_to_sheet([grid.columns, ...grid.rows, [], ["出件版本", version], ["审定指纹", run.fingerprint], ["系数表指纹", run.coefficientTable.fingerprint], ...(warning ? [["资料口径", warning]] : [])]);
+    sheet["!cols"] = grid.columns.map((label, index) => ({ wch: index === 0 ? 22 : Math.min(36, Math.max(13, label.length * 2 + 4)) }));
+    if (grid.rows.length) sheet["!autofilter"] = { ref: utils.encode_range({ s: { r: 0, c: 0 }, e: { r: grid.rows.length, c: grid.columns.length - 1 } }) };
+    for (let index = 0; index < grid.rows.length; index++) for (const column of grid.money) {
+      const cell = sheet[utils.encode_cell({ r: index + 1, c: column })];
+      if (cell?.t === "n") cell.z = "#,##0.00;[Red]-#,##0.00";
+    }
+    utils.book_append_sheet(book, sheet, grid.name);
+  }
+  const workbook: Buffer = write(book, { bookType: "xlsx", type: "buffer", compression: true });
+  const settlementFingerprint = revisions.length ? createHash("sha256").update(JSON.stringify(revisions.map(item => item.fingerprint))).digest("hex") : null;
+  const tag = `审定-${run.id}-r${run.revision}${settlementFingerprint ? `-实施-${settlementFingerprint.slice(0, 12)}` : ""}`;
+  const reportName = `${tag}-方案报告.docx`, workbookName = `${tag}-测算五表.xlsx`;
+  const checksum = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+  const bytes = zipSync({ [reportName]: report, [workbookName]: workbook,
+    [`${tag}-出件记录.json`]: strToU8(JSON.stringify({ reviewId: run.id, revision: run.revision,
+      reviewFingerprint: run.fingerprint, baselineVersion: run.baseline.version, baselineFingerprint: run.baseline.fingerprint,
+      coefficientFingerprint: run.coefficientTable.fingerprint, candidateId: decision.id, investment: money(decision.metrics.investment),
+      annualNetBenefit: money(decision.metrics.annualNetBenefit), npv: money(decision.metrics.npv), sourceIds: decision.metrics.sourceIds,
+      approval, settlementFingerprint, settlementVersions: revisions, files: [reportName, workbookName],
+      fileFingerprints: { [reportName]: checksum(report), [workbookName]: checksum(workbook) } }, null, 2)) }, { level: 5 });
+  return { name: `${tag}-联合出件.zip`, mimeType: "application/zip", bytes };
+}

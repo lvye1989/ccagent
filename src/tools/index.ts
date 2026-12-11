@@ -73,6 +73,9 @@ import { monitoringPlatformTool } from "./monitoringPlatformTool.js";
 import { distributedPhotovoltaicTool } from "./distributedPhotovoltaicTool.js";
 import { transformerEfficiencyTool } from "./transformerEfficiencyTool.js";
 import { heatingClimateCompensationTool } from "./heatingClimateCompensationTool.js";
+import { energyPortfolioComparisonTool } from "./energyPortfolioComparisonTool.js";
+import { energyTierCoefficientTableTool } from "./energyTierCoefficientTableTool.js";
+import { energyPortfolioWorkflowTool } from "./energyPortfolioWorkflowTool.js";
 import { energyProjectContextTool } from "./energyProjectContextTool.js";
 import { energyReportComposeTool } from "./energyReportComposeTool.js";
 import { energySurveyReviewTool } from "./energySurveyReviewTool.js";
@@ -110,6 +113,9 @@ const BUILTIN_TOOLS: Tool[] = [
   distributedPhotovoltaicTool,
   transformerEfficiencyTool,
   heatingClimateCompensationTool,
+  energyPortfolioComparisonTool,
+  energyTierCoefficientTableTool,
+  energyPortfolioWorkflowTool,
   energyProjectContextTool,
   energyReportComposeTool,
   energySurveyReviewTool,

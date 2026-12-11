@@ -262,19 +262,23 @@ const model = createServer(async (req, res) => {
       }
       return;
     }
-    const database = /ENERGY_DATABASE_TEST_(rainfall|survey|projects|products|baseline)/u.exec(latestUserText)?.[1];
+    const database = /ENERGY_DATABASE_TEST_(rainfall|survey|projects|products_by_category|products|baseline)/u.exec(latestUserText)?.[1];
     if (database) {
       const toolId = `energy-database-test-${database}`;
       const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
       if (!receipt) {
         assert(availableTools.has("EnergyProjectContext"));
         const query = ({ survey: "建筑栋数", rainfall: "广州", projects: reportProjectAddress,
-          products: "EMC-L01", baseline: "项目名称" })[database];
+          products: "EMC-L01", products_by_category: "", baseline: "项目名称" })[database];
         const placeholders = database === "rainfall" || database === "projects"
           ? { taskId: "", id: "", year: database === "rainfall" ? 0 : 2026, offset: 0, limit: 20 }
           : {};
+        const request = database === "products_by_category"
+          ? { collection: "products", productCategory: "solar-pv", limit: 40 }
+          : { collection: database, query, ...placeholders,
+            ...((database === "survey" || database === "baseline") && { taskId: energyTaskId, limit: 20 }) };
         sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
-          name: "EnergyProjectContext", arguments: JSON.stringify({ collection: database, query, ...placeholders }),
+          name: "EnergyProjectContext", arguments: JSON.stringify(request),
         } }] }, true);
       } else if (database === "survey") {
         const result = JSON.parse(receipt.content) as { imports: { name: string; facts: { field: string; value: string }[] }[] };
@@ -293,6 +297,12 @@ const model = createServer(async (req, res) => {
         const result = JSON.parse(receipt.content) as { items: { id: string }[] };
         assert(result.items.some(item => item.id === "EMC-L01"));
         sendModelDelta(res, { content: "ENERGY_DATABASE_PRODUCTS_READ" });
+      } else if (database === "products_by_category") {
+        const result = JSON.parse(receipt.content) as { items: Pick<EnergySnapshot["products"][number], "category" | "type" | "referenceOnly" | "source" | "marketReference">[] };
+        assert(result.items.every(item => item.category === "solar-pv" && item.referenceOnly && item.source &&
+          item.marketReference?.price && item.marketReference.quotes.length));
+        for (const placement of ["屋顶", "地面", "墙面"]) assert(result.items.some(item => item.type.includes(placement)));
+        sendModelDelta(res, { content: "ENERGY_DATABASE_PRODUCTS_BY_CATEGORY_READ" });
       } else {
         const result = JSON.parse(receipt.content) as { fields: { id: string; value: string }[] };
         assert(result.fields.some(item => item.id === "projectName" && item.value === boundProjectName));
@@ -770,6 +780,9 @@ try {
     throw new Error(`The gateway did not start.\n${logs}`);
   }
   await startGateway();
+  const catalogSession = await request<{ sessionId: string }>("/api/sessions", { model: "fixture", mode: "full", team: "off" }, 201);
+  await runTurn(catalogSession.sessionId, "ENERGY_DATABASE_TEST_products_by_category 查询光伏产品价格及来源。", "ENERGY_DATABASE_PRODUCTS_BY_CATEGORY_READ");
+  console.log("PASS the agent retrieves catalog product specs, prices and source links through the category search.");
   const { sessionId } = await request<{ sessionId: string }>("/api/sessions", { model: "fixture", mode: "full", team: "off" }, 201);
   await runTurn(sessionId, "调用节水改造投资比选工具，采用辉县默认值。", prepareComplete);
   assert.equal(handoff?.status, "awaiting_confirmation");
@@ -930,7 +943,8 @@ try {
   const waterParameters = {
     id: switchedWaterId, waterSavingRevision: switchedWater!.revision,
   };
-  const waterReview = await request<EnergySnapshot>(taskWater, { ...waterParameters, op: "review" });
+  assert.equal(switchedWater?.inputs.baselineM3, undefined, "A named project must not inherit the example baseline");
+  const waterReview = await request<EnergySnapshot>(taskWater, { ...waterParameters, op: "review", useDefaults: true });
   const waterDone = await request<EnergySnapshot>(taskWater, { ...waterParameters, op: "confirm", waterSavingRevision: waterReview.waterSaving!.revision });
   assert.equal(waterDone.waterSaving?.result?.investment, 3202.5);
 

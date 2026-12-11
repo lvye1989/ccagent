@@ -64,6 +64,11 @@ export interface WaterSavingInputs {
   detectionAreas: DetectionArea[];
 }
 
+type DraftFaucet = Pick<FaucetMeasure, "id" | "name"> & Omit<Partial<FaucetMeasure>, "id" | "name">;
+type WaterSavingDraftScalars = "baselineM3" | "baselineYear" | "meterScope" | "targetRatePct" | "fixedCost" | "contingencyRatePct";
+export type WaterSavingDraftInputs = Omit<WaterSavingInputs, WaterSavingDraftScalars | "faucets">
+  & Partial<Pick<WaterSavingInputs, WaterSavingDraftScalars>> & { faucets: DraftFaucet[] };
+
 interface WaterSavingPreviewRow {
   id: string;
   name: string;

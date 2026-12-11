@@ -1,6 +1,7 @@
 const title = "照明系统优化工具";
 const primaryFields = [
-  { key: "baselineKwh", label: "原照明年用电量（kWh）" },
+  { key: "baselineKwh", label: "改造范围原照明年用电量（kWh）", optional: true },
+  { key: "fallbackHours", label: "改造范围确认的年等效运行时间（h）", optional: true, max: 8784 },
   { key: "electricityPrice", label: "测算电价（元/kWh）" },
   { key: "installationUnitCost", label: "单盏安装及配套费（元）" },
   { key: "targetKwh", label: "目标年节电量（kWh）", optional: true },
@@ -10,6 +11,7 @@ const groupFields = [
   { key: "count", label: "原灯具数量（盏）", integer: true, min: 1 },
   { key: "beforeW", label: "原单灯输入功率（W）" },
   { key: "baselineKwh", label: "本组原年用电量（kWh）", optional: true },
+  { key: "annualHours", label: "本组年运行时间（h）", optional: true, max: 8784 },
 ];
 const candidateFields = [
   { key: "name", label: "候选产品名称", text: true },
@@ -49,6 +51,7 @@ function field(spec, value, source) {
     control.maxLength = 100;
   } else {
     control.min = spec.min ?? 0;
+    if (spec.max !== undefined) control.max = spec.max;
     control.step = spec.integer ? 1 : "any";
   }
   control.value = value ?? "";
@@ -203,9 +206,9 @@ function inputForm(inputs, sources, send) {
     void send("review", { inputs: { ...values(parameters), groups: grouped } });
   });
   body.append(grid(parameters), node("p", "energy-water-saving-note",
-    "填写与原年用电量同范围的灯具清单。录入节电目标后按最低投资比选，目标留空时按指定数量测算。"),
+    "基准电量与灯具清单须为同一改造范围。基准电量留空时，每组须有年用电量或运行时间，也可填写改造范围确认的年等效运行时间。录入节电目标后按最低投资比选，留空时按指定数量测算。"),
   groupList, addGroup, node("p", "energy-water-saving-note",
-    "有分组计量时可填写本组年用电量，剩余年用电量按未填组的原功率分配。候选灯具应先核对照度和安装条件，跨组供货按分配给各组的数量填写。"),
+    "本组年运行时间优先。有分组计量且未填改造范围确认时长时，剩余年用电量按未填组的原功率分配。候选灯具应先核对照度和安装条件，跨组供货按分配给各组的数量填写。"),
   feedback, actions);
   form.append(body);
   return { form, body };
@@ -215,7 +218,7 @@ function review(card, { preview, inputs }) {
   const estimate = preview.targetKwh === undefined;
   card.append(metrics([
     ["原总输入功率", power(preview.beforeKw)], ["年等效运行时间", hours(preview.equivalentHours)],
-    ["原照明年用电量", saving(inputs.baselineKwh)], ["测算电价", `${number.format(inputs.electricityPrice)} 元/kWh`],
+    ["原照明年用电量（录入或按时长折算）", saving(inputs.baselineKwh)], ["测算电价", `${number.format(inputs.electricityPrice)} 元/kWh`],
     ["单盏安装及配套费", price(inputs.installationUnitCost)],
     ...(estimate ? [] : [["目标年节电量", saving(preview.targetKwh)]]),
   ]));

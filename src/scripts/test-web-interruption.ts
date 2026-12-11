@@ -82,6 +82,10 @@ try {
   assert.equal(firstUser.turnId, firstStart.turnId); assert.ok(iso(firstUser.timestamp) >= iso(firstStart.timestamp));
   await until(feed, event => event.type === "text" && event.text === "PARTIAL_WEB_RESPONSE");
   assert.equal(fixture.requests.length, 1); assert.equal(fixture.held(), 1);
+  if (process.platform === "win32") {
+    assert.match(fixture.requests[0]!.system, /For PDF text extraction, use PdfToMarkdown/);
+    assert.match(fixture.requests[0]!.system, /use \.mjs with import or \.cjs with require/);
+  }
   assert.equal((await stop(other)).status, 404); assert.equal(fixture.held(), 1);
   const firstRunning = await snapshot(); assert.equal(firstRunning.busy, true); assert.equal(firstRunning.execution!.id, firstStart.turnId);
   assert.equal(firstRunning.execution!.startedAt, firstStart.timestamp); assert.equal(firstRunning.execution!.completedAt, null);

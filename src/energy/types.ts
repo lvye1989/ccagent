@@ -1,6 +1,6 @@
 import type { EnergyFinance } from "./finance.js";
 import type { RainwaterInputs, RainwaterResult } from "./rainwater.js";
-import type { WaterSavingInputs, WaterSavingPreview, WaterSavingResult } from "./water-saving.js";
+import type { WaterSavingDraftInputs, WaterSavingInputs, WaterSavingPreview, WaterSavingResult } from "./water-saving.js";
 import type { LightingOptimizationInputs, LightingOptimizationResult, previewLightingOptimization } from "./lighting-optimization.js";
 import type { MonitoringPlatformInputs, MonitoringPlatformResult } from "./monitoring-platform.js";
 import type { SolarPvInputs, SolarPvResult } from "./solar-pv.js";
@@ -27,6 +27,7 @@ export type EnergyParagraph = {
   style: "title" | "h1" | "h2" | "h3" | "p" | "caption" | "note";
   parts: EnergyParagraphPart[];
   fixedText?: true;
+  inputFallbacks?: Readonly<Record<string, string>>;
   optionalLinkedFields?: readonly string[];
   formulas?: string[];
 };
@@ -58,11 +59,23 @@ type ExhibitPlacement = { id: string; after: string; title: string };
 export type EnergyImage = ExhibitPlacement & { kind: "image"; assetId: string; mimeType: "image/png" | "image/jpeg" };
 export type EnergyGraphic = ExhibitPlacement & { kind: "table" | "chart"; columns: string[]; rows: string[][] };
 export type EnergyExhibit = EnergyImage | EnergyGraphic;
+export const energyProductCategories = ["lighting", "water-saving", "rainwater", "solar-pv", "monitoring", "heating", "transformer"] as const;
+export type EnergyProductCategory = typeof energyProductCategories[number];
+export type EnergyProductPriceReference = {
+  price: string;
+  unit: string;
+  pricingBasis: string;
+  quotes: { label: string; url: string }[];
+  userAdjusted?: boolean;
+};
 export type EnergyProduct = {
   id: string;
   type: string;
+  category?: EnergyProductCategory;
+  referenceOnly?: boolean;
   image: string;
   parameters: { label: string; value: string }[];
+  marketReference?: EnergyProductPriceReference;
   usage: string;
   source: string;
 };
@@ -91,7 +104,8 @@ export type EnergyRainwaterOperation = {
   id: string;
   revision: number;
   status: "choose" | "review" | "done" | "cancelled";
-  inputs: RainwaterInputs;
+  inputs: Partial<RainwaterInputs> & Pick<RainwaterInputs, "mode">;
+  projectInputsRequired?: boolean;
   sources: Record<string, string>;
   result?: RainwaterResult;
   previousResult?: CompletedEnergyMeasurement<RainwaterResult>;
@@ -100,7 +114,7 @@ export type EnergyWaterSavingOperation = {
   id: string;
   revision: number;
   status: "choose" | "review" | "done" | "cancelled";
-  inputs: WaterSavingInputs;
+  inputs: WaterSavingDraftInputs;
   defaults: WaterSavingInputs;
   sources: Record<string, string>;
   preview?: WaterSavingPreview;
@@ -179,7 +193,7 @@ export type EnergySnapshot = {
   finance: EnergyFinance;
   linkedValues: Record<string, string>;
   projectDefaults: Record<string, EnergyProjectInputDefault>;
-  surveyFields: readonly { id: string; label: string; unit?: string; group: string; subgroup?: string; description: string }[];
+  surveyFields: readonly { id: string; label: string; unit?: string; group: string; subgroup?: string; description: string; archiveOnly?: true }[];
   surveySources: Record<string, string>;
   chatMode?: OfficeChatMode;
   rainwater?: EnergyRainwaterOperation;

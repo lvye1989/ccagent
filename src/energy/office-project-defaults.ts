@@ -4,6 +4,9 @@ import { isHuixianOfficeProject } from "./finance-workbook-defaults.js";
 import { defaultLightingInstallationUnitCost } from "./office-fields.js";
 import { usesBudgetInvestmentEstimate } from "./office-formulas.js";
 import { officePvDefaults } from "./office-pv.js";
+import { officeSurveyCoefficientDefaults } from "./office-survey-coefficients.js";
+import { rainwaterSurveyFirstFlushDefault, rainwaterSurveyRunoffDefault } from "./rainwater-survey-defaults.js";
+import { waterSavingSurveyFaucetFlowDefault } from "./water-saving-survey-defaults.js";
 
 const solarDefaults: Record<string, EnergyProjectInputDefault> = {
   solarDaytimeLoadPct: { value: String(officePvDefaults.daytimeLoadPct), description: "按调研测算表中的白天用电占比 70% 初算，有分时计量记录时可填核定比例。" },
@@ -179,8 +182,15 @@ const huixianMonitoringDefaults: Record<string, EnergyProjectInputDefault> =
   ]));
 
 export function officeProjectInputDefaults(values: Record<string, string>): Record<string, EnergyProjectInputDefault> {
+  const runoff = rainwaterSurveyRunoffDefault(values.rainCatchmentRoofType, values.rainRunoffCoefficient);
+  const firstFlush = rainwaterSurveyFirstFlushDefault(parseFinanceNumber(values.rainConnectedRoofM2, "㎡"), values.rainFirstFlushM3);
+  const faucetFlow = waterSavingSurveyFaucetFlowDefault(values.waterSavingFaucetSpecification, values.waterSavingFaucetAfterLpm);
   const defaults = {
+    ...officeSurveyCoefficientDefaults(values),
     ...solarDefaults,
+    ...(runoff && { rainRunoffCoefficient: runoff }),
+    ...(firstFlush && { rainFirstFlushM3: firstFlush }),
+    ...(faucetFlow && { waterSavingFaucetAfterLpm: faucetFlow }),
     ...(usesBudgetInvestmentEstimate("lightingInvestment", id => Boolean(values[id]?.trim()))
       ? { lightingInstallationUnitCost: lightingInstallationDefault } : {}),
   };
@@ -202,6 +212,7 @@ export function officeProjectInputDefaults(values: Record<string, string>): Reco
     ...(areaHeatBilling ? { heatRealizableSavingWan: huixianContractHeatingSaving } : {}),
     ...huixianTransformerDefaults,
     ...huixianTransformerLoadDefaults(values),
-    ...(areaHeatBilling ? { heatPrice: huixianHeatDefault } : {}),
+    ...(areaHeatBilling && (!values.heatPrice?.trim() || values.heatingEquivalentHeatPrice?.trim())
+      ? { heatingEquivalentHeatPrice: huixianHeatDefault } : {}),
   };
 }

@@ -7,10 +7,11 @@ import { createServer, type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { strToU8, unzipSync, zipSync } from "fflate";
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { parseEnergyXml, WORD_NS, wordChildren, wordParagraphText } from "../energy/sourceDocuments.js";
 import { OFFICE_DRAFT_TEMPLATE_VERSION, type StoredEnergy } from "../energy/office-draft-migration.js";
 import { EnergyWorkbench } from "../energy/workbench.js";
+import { energyProductCategories } from "../energy/types.js";
 import type { EnergyChatProgress, EnergyImportProgress, EnergySnapshot } from "../energy/types.js";
 import { accountHome } from "../platform/account.js";
 import { startAccountFixture } from "./helpers/accountFixture.js";
@@ -384,7 +385,7 @@ try {
   assert.equal(readyBaseline.status, "ready");
   assert.equal(readyBaseline.projectData.fields.find(field => field.id === "waterM3")?.source, importedName);
   const approval = { revision: readyBaseline.revision, reviewer: "核定员", boundary: "主楼电水总表，排除出租附楼",
-    periodStart: "2025-01-01", periodEnd: "2025-12-31", evidence: Object.fromEntries(readyBaseline.metrics.map(metric =>
+    periodStart: "2025-01-01", periodEnd: "2025-12-31", enabledDirections: ["lighting"], evidence: Object.fromEntries(readyBaseline.metrics.map(metric =>
       [metric.id, { source: metric.source ?? "总表与建筑台账", date: "2026-01-05", kind: "actual" }])) };
   const approved = await baseline(approval);
   assert.equal(approved.status, "approved");
@@ -402,8 +403,60 @@ try {
   assert.equal(stale.status, "stale");
   assert.equal(stale.metrics.find(metric => metric.id === "waterM3")?.value, 3100);
   assert.equal(stale.approved?.metrics.find(metric => metric.id === "waterM3")?.value, 3000);
-  assert.equal((await baseline({ ...approval, revision: stale.revision,
-    evidence: { ...approval.evidence, waterM3: { source: "修订账单", date: "2026-01-07", kind: "actual" } } })).approved?.version, 2);
+  const signedV2 = (await baseline({ ...approval, revision: stale.revision,
+    evidence: { ...approval.evidence, waterM3: { source: "修订账单", date: "2026-01-07", kind: "actual" } } })).approved!;
+  assert.equal(signedV2.version, 2);
+  assert.deepEqual(signedV2.enabledDirections, ["lighting"]);
+  const runResponse = await request(databaseRoute("database/portfolio/prepare"), {
+    baselineVersion: signedV2.version, baselineFingerprint: signedV2.fingerprint,
+    finance: { analysisYears: 10, discountRatePct: 6 }, constraints: { budget: 2600, requiredMeasures: ["lighting"] },
+    assumptions: { electricityPrice: 0.8, electricityCarbonFactor: 0.6, sourceIds: ["POWER-PRICE", "GRID-FACTOR"] },
+    tiers: [{ id: "LED-20", measureId: "lighting", basis: "approved_design", annualOperatingCost: 12, sourceIds: ["LED-QUOTE"],
+      inputs: { baselineKwh: 800, installationUnitCost: 20, groups: [{ id: "room", name: "办公室", count: 20, beforeW: 40,
+        candidates: [{ id: "led", name: "20W LED", afterW: 20, unitCost: 40, quantity: 20 }] }] } }],
+  });
+  const runBody = await runResponse.text();
+  assert.equal(runResponse.status, 201, runBody);
+  const run = JSON.parse(runBody) as Awaited<ReturnType<EnergyWorkbench["execution"]["prepare"]>>;
+  assert.equal(run.baseline.approvalFingerprint, signedV2.approvalFingerprint);
+  assert.equal(run.coefficientTable.rows[0]?.annualNetBenefit, 308);
+  await assertError(await request(databaseRoute("database/portfolio/export", { id: run.id })), 409, "ENERGY_PORTFOLIO_EXPORT_REVIEW");
+  const approvedScheme = await databaseJson<typeof run>("database/portfolio/approve", { id: run.id, revision: run.revision,
+    candidateId: run.review.ranking[0]!.id, reason: "样板区审核通过", contract: { companySharePct: 60, companyInvestment: 1200, years: 10, sourceId: "AGREEMENT" } });
+  assert.equal(approvedScheme.approval?.reviewer, account.users[0]?.email);
+  const exportResponse = await request(databaseRoute("database/portfolio/export", { id: run.id }));
+  assert.equal(exportResponse.status, 200);
+  const bundle = unzipSync(new Uint8Array(await exportResponse.arrayBuffer()));
+  assert.ok(Object.keys(bundle).some(file => file.endsWith(".docx")) && Object.keys(bundle).some(file => file.endsWith(".xlsx")));
+
+  const recordEvidence = (sourceId: string) => ({ sourceId, sourceDate: "2027-01-10" });
+  const meterResponse = await request(databaseRoute("database/mv"), {
+    schemeId: approvedScheme.id, schemeFingerprint: approvedScheme.fingerprint,
+    meterFile: { name: "运行抄表.csv", data: Buffer.from("介质,表计编号,开始日期,结束日期,计量单位,区间用量,凭证编号\n电力,E1,2026-01-01,2026-12-31,kWh,159600,READ-1\n").toString("base64") },
+    settlement: { periodStart: "2026-01-01", periodEnd: "2026-12-31", commodities: [{ commodity: "electricity", meters: ["E1"],
+      meterScopeSourceId: "METER-LED", adjustment: { direct: { amount: 0, ...recordEvidence("SAME-SCOPE") } },
+      billing: { mode: "metered", unitRate: 0.8, ...recordEvidence("POWER-PRICE") } }],
+    operatingCost: { amount: 12, ...recordEvidence("COST") }, actualInvestment: { amount: 1300, ...recordEvidence("INVOICE") },
+    sharing: { mode: "proportional", serviceProviderPct: 60, ...recordEvidence("AGREEMENT") } },
+  });
+  const meterBody = await meterResponse.text();
+  assert.equal(meterResponse.status, 201, meterBody);
+  const meter = JSON.parse(meterBody) as Awaited<ReturnType<EnergyWorkbench["execution"]["prepareSettlement"]>>;
+  assert.equal(meter.result.status, "ready", JSON.stringify(meter.result.issues));
+  assert.equal(meter.result.settlement.serviceProviderBenefit, 184.8);
+  await databaseJson("database/mv/approve", { id: meter.id, revision: meter.revision, fingerprint: meter.recordFingerprint, reason: "同口径年度表计与结算复查" });
+  const feedback = await databaseJson<Awaited<ReturnType<EnergyWorkbench["execution"]["settlementFeedback"]>>>("database/mv/feedback");
+  assert.equal(feedback.versions[0]?.measuredPeriodSavings[0]?.quantity, 400);
+  assert.equal(feedback.versions[0]?.investmentVariance, 100);
+  const afterSettlementExport = await request(databaseRoute("database/portfolio/export", { id: run.id }));
+  assert.equal(afterSettlementExport.status, 200);
+  const signedBundle = unzipSync(new Uint8Array(await afterSettlementExport.arrayBuffer()));
+  const manifest = Object.entries(signedBundle).find(([name]) => name.endsWith(".json"));
+  assert.ok(manifest);
+  const issued = JSON.parse(strFromU8(manifest[1]));
+  assert.equal(issued.reviewFingerprint, approvedScheme.fingerprint);
+  assert.equal(issued.settlementVersions[0]?.fingerprint, feedback.versions[0]?.fingerprint);
+  console.log("PASS project baseline → tiers → signed portfolio → Word/XLSX → measured settlement and feedback over authenticated HTTP.");
 
   const archiveBytes = Buffer.from("办公楼冷冻水泵维护台账\n每周检查泵组振动。");
   const projectFiles = await databaseJson<{ items: { id: string; name: string }[]; errors: unknown[] }>("database/projects/add",
@@ -425,6 +478,7 @@ try {
   const products = (body?: unknown) => databaseJson<{ revision: number; items: EnergySnapshot["products"] }>(productsAction, body);
   const seededProducts = await products();
   assert(seededProducts.items.length > 0);
+  assert(seededProducts.items.every(item => item.marketReference?.quotes.length));
   const addedProduct = { id: "fixture-led-42", type: "联调面板灯", usage: "走廊改造", source: "测试产品台账",
     parameters: [{ label: "功率", value: "42 W" }] };
   const createdProducts = await products({ operation: "create", revision: seededProducts.revision, product: addedProduct });
@@ -441,6 +495,25 @@ try {
   }));
   assert(insertedProduct.state.exhibits.some(exhibit => exhibit.kind === "table" &&
     exhibit.title.includes(addedProduct.type) && exhibit.rows.some(row => row.includes("楼梯间改造"))));
+  const wallProduct = seededProducts.items.find(product => product.id === "EMC-P03");
+  assert(wallProduct?.image && wallProduct.marketReference);
+  const illustratedProposal = await snapshot(await request(databaseRoute("product"), {
+    revision: insertedProduct.state.revision, productId: wallProduct.id, after: "p96",
+  }));
+  const illustration = illustratedProposal.state.exhibits.find(exhibit => exhibit.kind === "image" && exhibit.title.includes(wallProduct.id));
+  assert(illustration?.kind === "image" && illustration.title.includes("类型示意"));
+  const wallQuote = wallProduct.marketReference;
+  assert(illustratedProposal.state.exhibits.some(exhibit => exhibit.kind === "table" && exhibit.title.includes(wallProduct.id) &&
+    exhibit.rows.some(([label, value]) => label === "推荐参考单价" && value === `${wallQuote.price} ${wallQuote.unit}`)));
+  const illustrationResponse = await request(databaseRoute("image", { id: illustration.assetId }));
+  assert.equal(illustrationResponse.headers.get("content-type"), "image/jpeg");
+  const wallProductBytes = await readFile(path.join(root, "web", wallProduct.image.slice(1)));
+  assert.deepEqual(Buffer.from(await illustrationResponse.arrayBuffer()), wallProductBytes);
+  await snapshot(await request(databaseRoute("save"), { revision: illustratedProposal.state.revision, confirm: true }));
+  const illustratedDocx = await request(databaseRoute("export", { format: "docx" }));
+  assert.equal(illustratedDocx.status, 200);
+  assert(Object.entries(unzipSync(new Uint8Array(await illustratedDocx.arrayBuffer())))
+    .some(([name, bytes]) => name.startsWith("word/media/") && Buffer.from(bytes).equals(wallProductBytes)));
   const deletedProducts = await products({ operation: "delete", revision: updatedProducts.revision, id: addedProduct.id });
   assert.deepEqual(deletedProducts.items, seededProducts.items);
 
@@ -473,8 +546,11 @@ try {
   assert(state.template.blocks.length > 100 && state.template.fields.length > 50);
   assert.equal(state.template.fields.find(field => field.id === "buildingArea")?.classification, "input");
   assert.equal(state.template.fields.find(field => field.id === "baselineElectricity")?.classification, "calculated");
-  assert.equal(state.products.length, 5);
-  for (const product of state.products) assert.equal((await request(product.image)).headers.get("content-type"), "image/jpeg");
+  assert(energyProductCategories.every(category => state.products.some(product => product.category === category)));
+  for (const product of state.products.filter(item => item.referenceOnly)) {
+    assert.match(product.image, /^\/energy\/product-emc-[a-z]\d{2}\.jpg$/u);
+    assert.equal((await request(product.image)).headers.get("content-type"), "image/jpeg");
+  }
   const after = state.template.blocks.find(block => block.kind === "paragraph" && block.style === "p" && block.parts.every(part => typeof part === "string"))!.id;
   const mutate = async (action: string, body: object) => {
     const result = await snapshot(await request(`/api/energy/${action}`, { revision: state.state.revision, ...body }));
@@ -525,7 +601,8 @@ try {
   assert.equal(pv.calculations.solarPanelCount?.value, 113);
   assert.equal(pv.calculations.solarMountTypeUsed?.displayValue, "屋顶");
   assert.equal(pv.calculations.solarComprehensiveUnitCost?.value, 1.9);
-  assert(Math.abs(pv.calculations.solarInvestmentEstimateWan!.value! - 11.78863636363636) < 1e-8);
+  assert.equal(pv.calculations.solarInvestmentEstimate?.value, 117886.36);
+  assert(Math.abs(pv.calculations.solarInvestmentEstimateWan!.value! - 11.788636) < 1e-8);
   assert.equal(pv.linkedValues.solarPanelWp, "550");
   for (const id of ["solarCapacityKw", "solarPanelCount", "solarInvestmentEstimateWan"]) {
     const field = state.template.fields.find(field => field.id === id);

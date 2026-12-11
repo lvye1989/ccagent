@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { isRainwaterToolRequest, isWaterSavingToolRequest } from "./office-chat-intent.js";
 import { EnergyWorkbench } from "./workbench.js";
+import { waterSavingSurveyFaucetFlowDefault, waterSavingSurveyFaucetFlowSourceId } from "./water-saving-survey-defaults.js";
 
 const request = "请使用节水改造投资比选工具";
 const context = { signal: new AbortController().signal, assertCurrent: async () => {} };
@@ -93,7 +94,7 @@ test("water-saving labels unchanged preset fields when a restored default is edi
   await fixture(async (home, workspace) => {
     const workbench = new EnergyWorkbench(home, workspace, "");
     const saved = await workbench.mutate("save", {
-      revision: 0, values: { baselineYear: "2024", waterM3: "4000", waterTargetPct: "3.2" },
+      revision: 0, values: { baselineYear: "2024", waterM3: "4000", waterSavingTargetRatePct: "3.2" },
     }, context);
     const started = await workbench.mutate("chat", { message: request, revision: saved.state.revision }, context);
     const choose = started.waterSaving!;
@@ -154,7 +155,8 @@ test("water-saving reads project values and selects a confirmed leak at the mini
   await fixture(async (home, workspace) => {
     const workbench = new EnergyWorkbench(home, workspace, "");
     const saved = await workbench.mutate("save", {
-      revision: 0, values: { baselineYear: "2024", waterM3: "4000", waterTargetPct: "3.2" },
+      revision: 0, values: { baselineYear: "2024", waterM3: "4000", waterSavingTargetRatePct: "3.2", waterSavingMeterScope: "办公楼自来水总表",
+        waterSavingFixedCost: "600", waterSavingContingencyRatePct: "5" },
     }, context);
     const started = await workbench.mutate("chat", { message: request, revision: saved.state.revision }, context);
     const choose = started.waterSaving!;
@@ -182,5 +184,81 @@ test("water-saving reads project values and selects a confirmed leak at the mini
     assert.equal(solved.result?.investment, 3045);
     assert.deepEqual(solved.result?.detectionCosts, [{ id: "east", name: "东管网", cost: 1500 }]);
     assert.deepEqual(solved.result?.rows.map(row => [row.category, row.quantity, row.subtotal, row.pipeLengthM]), [["leak", 1, 800, 2]]);
+  });
+});
+
+test("only an explicitly specified second-grade basin faucet receives the sourced flow limit", () => {
+  const spec = "洗面器水嘴，二级水效，无压力补偿";
+  const suggestion = waterSavingSurveyFaucetFlowDefault(spec);
+  assert.equal(suggestion?.value, "6");
+  assert.equal(suggestion?.requiresVerification, true);
+  assert.ok(suggestion?.sources?.[0]?.label.includes(waterSavingSurveyFaucetFlowSourceId));
+  assert.match(suggestion?.description ?? "", /6\.0 L\/min.*等级上限初算.*实测/u);
+  assert.equal(waterSavingSurveyFaucetFlowDefault("水效２级 洗手盆龙头（不带水压补偿）")?.value, "6");
+  for (const unspecified of [undefined, "二级洗面器水嘴", "二级普通洗涤水嘴，无压力补偿", "洗面器水嘴，三级水效，无压力补偿",
+    "洗面器水嘴，二级水效，压力补偿待确认", "洗面器水嘴，二级或三级水效，无压力补偿", "洗面器水嘴，二级水效，有压力补偿"]) {
+    assert.equal(waterSavingSurveyFaucetFlowDefault(unspecified), undefined, unspecified);
+  }
+  for (const explicit of [0, "0", "4.5", 6]) {
+    assert.equal(waterSavingSurveyFaucetFlowDefault(spec, explicit), undefined);
+  }
+});
+
+test("survey faucet inputs replace demonstration rows and retain field provenance through review", async () => {
+  await fixture(async (home, workspace) => {
+    const workbench = new EnergyWorkbench(home, workspace, "");
+    const saved = await workbench.mutate("save", { revision: 0, values: {
+      projectName: "机关北楼节水改造", baselineYear: "2025", waterM3: "2000", waterTargetPct: "10",
+      waterSavingMeterScope: "北楼自来水总表 WS-001", waterSavingTargetRatePct: "5", waterSavingFixedCost: "0", waterSavingContingencyRatePct: "0",
+      waterSavingFaucetSpecification: "洗面器水嘴，二级水效，无压力补偿", waterSavingFaucetCount: "20",
+      waterSavingFaucetBeforeLpm: "8", waterSavingFaucetMinutesPerDay: "10", waterSavingFaucetDaysPerYear: "250", waterSavingFaucetUnitCost: "30",
+    } }, context);
+    const started = await workbench.mutate("water-saving", { op: "start", revision: saved.state.revision }, context);
+    const choose = started.waterSaving!;
+    assert.equal(choose.inputs.meterScope, "北楼自来水总表 WS-001");
+    assert.equal(choose.inputs.targetRatePct, 5);
+    assert.equal(choose.inputs.faucetEnabled, true);
+    assert.equal(choose.inputs.toiletEnabled, false);
+    assert.deepEqual(choose.inputs.toilets, []);
+    assert.deepEqual(choose.inputs.detectionAreas, []);
+    assert.deepEqual(choose.inputs.faucets, [{ id: "survey-faucet", name: "洗面器水嘴，二级水效，无压力补偿", maxUnits: 20,
+      beforeLpm: 8, afterLpm: 6, minutesPerDay: 10, daysPerYear: 250, unitCost: 30 }]);
+    assert.match(choose.sources["faucets.survey-faucet.afterLpm"] ?? "", /GB-25501-2019-TABLE-1.*待核/u);
+    assert.equal(started.state.values.waterSavingFaucetAfterLpm, undefined);
+
+    const reviewed = (await workbench.mutate("water-saving", action("review", choose), context)).waterSaving!;
+    assert.equal(reviewed.preview?.targetM3, 100);
+    assert.equal(reviewed.preview?.rows[0]?.unitAnnualM3, 5);
+    assert.match(reviewed.sources["faucets.survey-faucet.afterLpm"] ?? "", /待核/u);
+
+    const result = (await workbench.mutate("water-saving", action("confirm", reviewed), context)).waterSaving?.result;
+    assert.equal(result?.status, "optimal");
+    assert.equal(result?.annualSavingM3, 100);
+    assert.equal(result?.investment, 600);
+  });
+});
+
+test("incomplete survey remains editable and cannot borrow demonstration data", async () => {
+  await fixture(async (home, workspace) => {
+    const workbench = new EnergyWorkbench(home, workspace, "");
+    const saved = await workbench.mutate("save", { revision: 0, values: {
+      historyYear3: "2025", historyWaterM33: "2000", waterTargetPct: "10", waterSavingFaucetCount: "20",
+      waterSavingFaucetSpecification: "洗面器水嘴，二级水效，无压力补偿", waterSavingFaucetBeforeLpm: "5.5",
+    } }, context);
+    const started = await workbench.mutate("water-saving", { op: "start", revision: saved.state.revision }, context);
+    const choose = started.waterSaving!;
+    assert.equal(choose.inputs.baselineYear, 2025);
+    assert.equal(choose.inputs.baselineM3, 2000);
+    assert.equal(choose.inputs.targetRatePct, undefined);
+    assert.equal(choose.inputs.fixedCost, undefined);
+    assert.equal(choose.inputs.meterScope, undefined);
+    assert.equal(choose.inputs.faucets[0]?.maxUnits, 20);
+    assert.equal(choose.inputs.faucets[0]?.unitCost, undefined);
+    assert.equal(choose.inputs.faucets[0]?.afterLpm, undefined);
+    assert.match(choose.sources["faucets.survey-faucet.afterLpm"] ?? "", /高于已填改造前流量/u);
+    await assert.rejects(workbench.mutate("water-saving", action("review", choose), context), { code: "ENERGY_WATER_SAVING_INPUT" });
+    const example = (await workbench.mutate("water-saving", { ...action("review", choose), useDefaults: true }, context)).waterSaving!;
+    assert.equal(example.preview?.targetM3, 120.75);
+    assert.match(example.sources.baselineM3 ?? "", /辉县/u);
   });
 });

@@ -1,5 +1,6 @@
 import type { EnergyProjectContextRequest } from "../tools/energyProjectContextTool.js";
 import type { OfficeEnergyTasks } from "./workbench.js";
+import { energyProductCategories } from "./types.js";
 
 export async function searchOfficeDatabase(
   tasks: OfficeEnergyTasks, taskId: string, request: EnergyProjectContextRequest,
@@ -9,15 +10,20 @@ export async function searchOfficeDatabase(
     const query = request.query ?? "";
     if (request.collection === "rainfall") return workbench.rainfall.query({ query, id: request.id,
       year: request.year, offset: request.offset, limit: request.limit ?? (request.id ? 30 : undefined) }, context.signal);
-    if (request.collection === "products") return { items: await workbench.products.search(query) };
+    if (request.collection === "products") return {
+      categories: energyProductCategories,
+      items: await workbench.products.search(query, typeof request.limit === "number" ? request.limit : undefined, request.productCategory),
+    };
+    if (request.collection === "feedback") return workbench.execution.settlementFeedback();
     if (request.collection === "baseline") {
       const { projectData, approved, ...summary } = await workbench.databaseBaseline();
       const term = query.normalize("NFKC").toLowerCase();
       const fields = projectData.fields.filter(field => !term || `${field.id} ${field.label} ${field.group}`
         .normalize("NFKC").toLowerCase().includes(term));
       return { ...summary, fields: fields.slice(0, 45), totalFields: fields.length,
-        approved: approved && { version: approved.version, boundary: approved.boundary, periodStart: approved.periodStart,
-          periodEnd: approved.periodEnd, metrics: approved.metrics } };
+        approved: approved && { version: approved.version, fingerprint: approved.fingerprint,
+          approvalFingerprint: approved.approvalFingerprint, current: summary.status === "approved", boundary: approved.boundary,
+          periodStart: approved.periodStart, periodEnd: approved.periodEnd, enabledDirections: approved.enabledDirections, metrics: approved.metrics } };
     }
     if (request.collection === "projects") {
       const projects = await workbench.libraryList();

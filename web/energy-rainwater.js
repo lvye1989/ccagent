@@ -281,8 +281,7 @@ export function createEnergyRainwaterCard(state, onAction) {
     const roofNote = node("small", "energy-rainwater-note");
     connected.parentElement.append(roofNote);
     const roofSource = sources.connectedRoofM2 || "";
-    let roofOverridden = inputs.connectedRoofM2 !== undefined && !roofSource.includes("三分之一") &&
-      (roofSource === "本次输入" || inputs.roofProjectedM2 === undefined || Math.abs(inputs.connectedRoofM2 - inputs.roofProjectedM2 / 3) > 1e-8);
+    let roofOverridden = inputs.connectedRoofM2 !== undefined && !roofSource.includes("三分之一");
 
     function updateRoof() {
       const projected = inputValue(projection);

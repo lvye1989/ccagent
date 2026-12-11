@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import { Window } from "happy-dom";
+import { createPortfolioPanel } from "../web/energy-portfolio-review.js";
+
+const window = new Window({ url: "http://ccagent.test/" });
+const previous = { document: globalThis.document, HTMLElement: globalThis.HTMLElement };
+globalThis.document = window.document;
+globalThis.HTMLElement = window.HTMLElement;
+
+const id = "c6a8ce60-4389-438a-a10e-6ea37d270f88";
+const candidate = { id: "C1", rank: 1, score: 10, risk: [{ id: "R1", tierId: "PV1", level: "blocking", reason: "承载力待确认", sourceId: "SITE-1" }], metrics: {
+  orientations: ["economy"], measures: [{ id: "PV1", name: "光伏 30 kW" }], sourceIds: ["PV-QUOTE"], investment: 50000, annualOperatingCost: 500,
+  annualNetBenefit: 9500, annualElectricitySavingKwh: 30_000, annualWaterSavingM3: 0, annualGasSavingM3: 0, annualHeatSavingGj: 0, annualCarbonReductionTons: 3,
+  npv: 38000, paybackYears: 5.3, checks: [{ id: "budget", label: "预算", value: 50000, relation: "<=", limit: 65000, passed: true }], overlaps: [],
+} };
+const saved = { id, revision: 1, projectName: "验收项目", baseline: { version: 7, projectData: { fields: [{ label: "基准用电", value: "180000", unit: "kWh",
+  evidenceSource: "计量账单-2", sourceDate: "2026-01-01", kind: "actual" }] } }, portfolio: { constraints: { minElectricitySavingKwh: 40_000 } },
+  coefficientTable: { sourceCatalog: { "PV-QUOTE": "含税报价单" } }, review: { ranking: [candidate] }, result: { scenarios: [{ orientation: "npv", status: "infeasible",
+    conflicts: { conflicts: [{ id: "budget", label: "预算", limit: 45000, relaxation: { status: "feasible", suggestedLimit: 50000 } }], notes: [] } }],
+  sensitivity: null, excludedTiers: [] } };
+const record = {};
+let run = saved, launched = false, downloaded, posted, modal;
+const options = { canInteract: value => value === record, launchPortfolio: value => { assert.equal(value, record); launched = true; },
+  downloadPortfolio: (value, key) => { assert.equal(value, record); downloaded = key; },
+  openModal: (title, form) => { assert.equal(title, "工程师审定"); modal = form; document.body.append(form); },
+  closeModal: () => modal.remove(), async request(value, route, params, body) {
+    assert.equal(value, record);
+    if (route.endsWith("approve")) {
+      posted = body;
+      run = { ...run, revision: 2, approval: { candidateId: body.candidateId, reviewer: "工程师", reason: body.reason, contract: body.contract } };
+      return run;
+    }
+    if (params?.id) { assert.equal(params.id, id); return { run }; }
+    return { items: [{ id, projectName: run.projectName, status: run.approval ? "approved" : "candidate_review", baselineVersion: 7 }] };
+  } };
+
+try {
+  const view = createPortfolioPanel(options, record);
+  document.body.append(view.panel);
+  await view.refresh();
+  const click = (root, title) => [...root.querySelectorAll("button")].find(button => button.textContent === title).click();
+  assert.match(view.panel.textContent, /规则排序供工程师审定/u);
+  assert.match(view.panel.textContent, /计量账单-2/u);
+  assert.match(view.panel.textContent, /保持其他约束时/u);
+  click(view.panel, "让 Agent 准备组合比选");
+  assert.equal(launched, true);
+  click(view.panel, "选择并审定");
+  function input(label) { return [...modal.querySelectorAll("label")].find(item => item.textContent === label).querySelector("input,textarea"); }
+  input("审定理由").value = "同意省钱约束及审定方案";
+  input("处置说明").value = "工程师核验承载力";
+  input("处置来源编号").value = "SITE-RESOLVED";
+  input("确认采用降低后的节电目标").checked = true;
+  input("确认的服务方分享比例（%）").value = "40";
+  input("合同来源编号").value = "CONTRACT-1";
+  input("合同年数").value = "12";
+  modal.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+  await delay(0);
+  assert.deepEqual(posted, { id, candidateId: "C1", revision: 1, reason: "同意省钱约束及审定方案", acceptEconomyConstraints: true,
+    riskResolutions: [{ riskId: "R1", reason: "工程师核验承载力", sourceId: "SITE-RESOLVED" }], contract: { companySharePct: 40, sourceId: "CONTRACT-1", years: 12 } });
+  assert.match(view.panel.textContent, /已审定 C1/u);
+  click(view.panel, "下载报告与 Excel 五表");
+  assert.equal(downloaded, id);
+  console.log("Portfolio review UI passed: candidates, sources, conflicts, engineer approval, and bundle download.");
+} finally {
+  globalThis.document = previous.document;
+  globalThis.HTMLElement = previous.HTMLElement;
+  await window.happyDOM.abort();
+}

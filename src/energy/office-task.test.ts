@@ -166,7 +166,9 @@ test("Hui County estimates flow from proposal inputs to finance and update with 
       assert.equal(reset.calculations.monitorInvestmentUsed?.value, 165380);
       const otherProject = await workbench.calculate({ values: { ...values, projectName: "其他办公项目" } });
       assert.deepEqual(Object.keys(otherProject.projectDefaults).sort(),
-        ["solarDaytimeLoadPct", "solarEquivalentHours", "solarPanelWp", "solarSelfUsePct", "solarTargetDaytimeCoveragePct"]);
+        ["carbonFactorSource", "coalFactorSource", "electricityCarbonFactor", "electricityCoalFactor", "gasCarbonFactor",
+          "gasolineCarbonFactor", "gasolineCoalFactor", "heatCarbonFactor", "heatCoalFactor", "otherCarbonFactorSource",
+          "solarDaytimeLoadPct", "solarEquivalentHours", "solarPanelWp", "solarSelfUsePct", "solarTargetDaytimeCoveragePct"]);
       assert.equal(otherProject.calculations.monitorInvestmentUsed?.value, 200000);
     });
   } finally {
@@ -186,10 +188,11 @@ test("the Hui County default heat rate reproduces the area-billed estimate witho
         monitorGatewayCount: "4", monitorNewElectricMeters: "6", monitorNewWaterMeters: "6", monitorCable: "1500",
       };
       const { calculations, linkedValues, projectDefaults, finance } = await workbench.calculate({ values });
-      assert.equal(linkedValues.heatPrice, projectDefaults.heatPrice?.value);
+      assert.equal(linkedValues.heatingEquivalentHeatPrice, projectDefaults.heatingEquivalentHeatPrice?.value);
+      assert.equal(linkedValues.heatPrice, undefined);
       assert.equal(calculations.basisHeatCost?.value, 436800);
       assert.ok(Math.abs((calculations.heatFromInvoice?.value ?? NaN) - 6115.2) < 0.000001);
-      assert.equal(calculations.heatFromInvoice?.directInput?.field, "heatPrice");
+      assert.equal(calculations.heatFromInvoice?.directInput?.field, "heatingEquivalentHeatPrice");
       assert.equal(projectDefaults.heatRealizableSavingWan?.requiresVerification, true);
       assert.equal(linkedValues.heatRealizableSavingWan, "0");
       assert.equal(calculations.heatingSavingCost?.value, null);
@@ -231,7 +234,7 @@ test("the Hui County default heat rate reproduces the area-billed estimate witho
 
       const meteredValues = { ...values, heatBillingMode: "热量计费", measuredBaselineHeatGj: "6000", heatCost: "436800" };
       const metered = await workbench.calculate({ values: meteredValues });
-      assert.equal(metered.projectDefaults.heatPrice, undefined);
+      assert.equal(metered.projectDefaults.heatingEquivalentHeatPrice, undefined);
       assert.equal(metered.projectDefaults.heatRealizableSavingWan, undefined);
       assert.equal(metered.calculations.heatingSavingCost?.value, null);
       assert.equal(metered.calculations.heatingMeasuredBaselineReview?.value, 6000);
@@ -278,7 +281,9 @@ test("Hui County transformer defaults keep audit estimates separate from recalcu
         - calculations.transformerRouteSavingKwh!.value!) < .000001);
       assert.equal(calculations.transformerBasisSavingKwh?.value, null);
       assert.match(calculations.transformerBasisSavingKwh?.issues?.[0]?.message ?? "", /计费表位置和基准年电费清单/u);
-      assert.deepEqual(calculations.transformerAuditSavingCarbon?.missing, ["electricityCarbonFactor"]);
+      assert.equal(linkedValues.electricityCarbonFactor, "0.5897");
+      assert.equal(projectDefaults.electricityCarbonFactor?.requiresVerification, true);
+      assert.ok(Math.abs(calculations.transformerAuditSavingCarbon!.value! - 2397 * 0.5897 / 1000) < 1e-8);
 
       const metered = { ...values, transformerCapacity: "100", transformerInBaseline: "是", electricityCarbonFactor: "0.5884" };
       const provisional = (await workbench.calculate({ values: metered })).calculations;

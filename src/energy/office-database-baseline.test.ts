@@ -121,3 +121,41 @@ test("formal review validates optimistic revision, evidence kind and calendar pe
   const uncertain = { ...submission, evidence: { ...submission.evidence, waterM3: evidence("初算", "estimate") } };
   assert.throws(() => approveOfficeDatabaseBaseline(fixture, uncertain), { code: "ENERGY_BASELINE_ESTIMATE" });
 });
+
+test("project approval signs enabled directions, dates and rates, and reacts to any project input change", () => {
+  const input = { ...fixture, values: { ...fixture.values, electricityPrice: "0.8" },
+    provenance: { ...fixture.provenance, electricityPrice: "电价通知 A" } };
+  const request = { ...submission, enabledDirections: ["solar-pv", "lighting"],
+    evidence: { ...submission.evidence, electricityPrice: evidence("电价通知 A") } };
+  const approved = approveOfficeDatabaseBaseline(input, request, reviewedAt);
+  assert.deepEqual(approved.enabledDirections, ["lighting", "solar-pv"]);
+  assert.match(approved.approvalFingerprint!, /^[\da-f]{64}$/);
+  const saved = { ...input, revision: 6, versions: [approved] };
+  assert.equal(buildOfficeDatabaseBaseline(saved).status, "approved");
+  assert.equal(buildOfficeDatabaseBaseline({ ...saved, values: { ...saved.values, electricityPrice: "0.9" } }).status, "stale");
+  const next = approveOfficeDatabaseBaseline(saved, { ...request, revision: 6, enabledDirections: ["lighting"] }, reviewedAt);
+  assert.equal(next.version, 2);
+  assert.notEqual(next.approvalFingerprint, approved.approvalFingerprint);
+  assert.throws(() => approveOfficeDatabaseBaseline(input, { ...request, enabledDirections: ["unknown"] }), { code: "ENERGY_BASELINE_DIRECTIONS" });
+});
+
+test("diagnostics retain conflict alternatives and sources for the engineer", () => {
+  const data = buildOfficeDatabaseBaseline({ ...fixture, conflicts: [{ id: "bill", field: "waterM3", label: "用水量",
+    options: [{ source: "2025 年账单", value: "2400" }, { source: "计量台账", value: "2700" }],
+  }] });
+  assert.deepEqual(data.diagnostics[0]?.evidence.map(row => [row.fieldId, row.value, row.source]), [
+    ["waterM3", "2400", "2025 年账单"], ["waterM3", "2700", "计量台账"],
+  ]);
+  assert.equal(data.diagnostics[0]?.conflictId, "bill");
+});
+
+test("keeps only evidenced observations and snapshots formally sourced findings", () => {
+  const input = { ...fixture, values: { ...fixture.values, lightingIssue: "走廊照明功率复测记录", waterIssue: "尚无现场凭据" },
+    provenance: { ...fixture.provenance, lightingIssue: "照明检查表第 6 行" } };
+  assert.deepEqual(buildOfficeDatabaseBaseline(input).findings.map(({ id, direction }) => [id, direction]), [["observation:lightingIssue", "lighting"]]);
+  const signed = approveOfficeDatabaseBaseline(input, { ...submission, enabledDirections: ["lighting"], evidence: {
+    ...submission.evidence, lightingIssue: evidence("照明检查表第 6 行"),
+  } });
+  assert.equal(signed.findings?.[0]?.evidence.source, "照明检查表第 6 行");
+  assert.equal(signed.findings?.[0]?.evidence.kind, "actual");
+});

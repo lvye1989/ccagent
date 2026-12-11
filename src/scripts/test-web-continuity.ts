@@ -15,6 +15,14 @@ const workspace = path.join(temporary, "workspace"), base = path.join(temporary,
 await fs.mkdir(workspace);
 await fs.writeFile(path.join(workspace, "limit-input.txt"), "READ_ONLY_LIMIT_FIXTURE\n");
 const account = await startAccountFixture(base), profileId = "continuity-fixture";
+const responsesProfileId = "continuity-responses-fixture";
+const fixtureMcpName = "mcp__continuity-local__validate_label";
+const reservedNamePattern = "^(?!constructor$|prototype$|__proto__$)[A-Za-z0-9][A-Za-z0-9_-]*$";
+const labelSchema = {
+  type: "object", properties: { label: { type: "string", pattern: reservedNamePattern } },
+  required: ["label"], additionalProperties: false,
+};
+const responsesCaptures: Array<{ user: string; offered: boolean }> = [];
 const requests: Array<{ user: string; history: string }> = [], supplierErrors: string[] = [];
 const held = new Set<ServerResponse>();
 const approvalRestartFile = path.join(workspace, "approval-restart.txt");
@@ -26,11 +34,49 @@ function reply(response: ServerResponse, text: string, tool?: { name: string; in
   emit(tool ? { tool_calls: [{ index: 0, id: `continuity-${++sequence}`, type: "function", function: { name: tool.name, arguments: JSON.stringify(tool.input) } }] } : { content: text });
   response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: tool ? "tool_calls" : "stop" }], usage: { prompt_tokens: inputTokens, completion_tokens: 20 } })}\n\ndata: [DONE]\n\n`);
 }
+function replyResponses(response: ServerResponse, body: {
+  model: string;
+  input: Array<{ role?: string; content?: string; type?: string; output?: string }>;
+  tools: Array<{ name: string; strict?: boolean; parameters: unknown }>;
+}) {
+  assert.equal(body.model, responsesProfileId);
+  const user = body.input.filter(item => item.role === "user").at(-1)?.content;
+  assert.ok(user === "MCP_LOOKAROUND_DISCOVERY" || user === "MCP_LOOKAROUND_RETAINED");
+  const discovered = body.input.some(item => item.type === "function_call_output" && item.output?.includes(fixtureMcpName));
+  const offered = body.tools.find(tool => tool.name === fixtureMcpName);
+  responsesCaptures.push({ user, offered: !!offered });
+  assert.equal(!!offered, discovered, "The fixture schema is offered only after discovery");
+  if (offered) {
+    assert.deepEqual(offered.parameters, labelSchema);
+    if (offered.strict !== false) {
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { code: "invalid_json_schema", message: "Synthetic provider rejects look-around in strict schemas." } }));
+      return;
+    }
+  }
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  const emit = (type: string, data: object) => response.write("data: " + JSON.stringify({ type, ...data }) + "\n\n");
+  if (discovered) {
+    emit("response.output_text.delta", { delta: "MCP_SCHEMA_ACCEPTED" });
+  } else {
+    assert.ok(body.tools.some(tool => tool.name === "SearchMcpTools"));
+    const item = { type: "function_call", call_id: "continuity-mcp-find", name: "SearchMcpTools",
+      arguments: JSON.stringify({ query: fixtureMcpName }) };
+    emit("response.output_item.added", { output_index: 0, item });
+    emit("response.function_call_arguments.delta", { output_index: 0, delta: item.arguments });
+    emit("response.output_item.done", { output_index: 0, item });
+  }
+  emit("response.completed", { response: { status: "completed", usage: { input_tokens: 100, output_tokens: 20 } } });
+  response.end();
+}
 const supplier = createServer(async (request, response) => {
   try {
-    assert.equal(new URL(request.url ?? "/", "http://127.0.0.1").pathname, "/v1/chat/completions");
+    const route = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
     let raw = ""; for await (const bytes of request) { raw += bytes; assert.ok(raw.length < 4 * 1024 * 1024); }
-    const body = JSON.parse(raw), messages = body.messages as Array<Record<string, any>>;
+    const body = JSON.parse(raw);
+    if (route === "/v1/responses") { replyResponses(response, body); return; }
+    assert.equal(route, "/v1/chat/completions");
+    const messages = body.messages as Array<Record<string, any>>;
     assert.equal(body.model, profileId);
     let last = messages.length - 1; while (last >= 0 && messages[last]!.role !== "user") last--;
     const user = String(messages[last]?.content ?? ""), history = JSON.stringify(messages.filter(message => message.role !== "system"));
@@ -69,7 +115,9 @@ const supplier = createServer(async (request, response) => {
       assert.ok(messages.some(message => message.role === "tool" && String(message.content).includes("RESUME_EVIDENCE")));
       reply(response, "CONTINUED_WITH_PRIOR_TOOL_RESULT");
     } else if (user.includes("SCHEDULE_FAILURE") || user === "FAIL_AFTER_READ") {
-      response.writeHead(400, { "content-type": "application/json" }); response.end(JSON.stringify({ error: { message: "Synthetic nonretryable model failure", type: "invalid_request_error" } }));
+      const code = user === "FAIL_AFTER_READ" ? "invalid_json_schema" : "UNKNOWN_FIXTURE_CODE";
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { code, message: "Synthetic nonretryable model failure", type: "invalid_request_error" } }));
     } else if (user.includes("SCHEDULE_STOP")) {
       response.writeHead(200, { "content-type": "text/event-stream" }); response.flushHeaders(); held.add(response);
       response.on("close", () => held.delete(response));
@@ -84,9 +132,28 @@ const supplier = createServer(async (request, response) => {
 await new Promise<void>(resolve => supplier.listen(0, "127.0.0.1", resolve));
 const supplierAddress = supplier.address(); assert.ok(supplierAddress && typeof supplierAddress !== "string");
 const home = accountHome(base, account.users[0]!.id); await fs.mkdir(home, { recursive: true });
+const mcpScript = path.join(temporary, "readonly-mcp-fixture.mjs");
+await fs.writeFile(mcpScript, [
+  'import readline from "node:readline";',
+  'readline.createInterface({ input: process.stdin }).on("line", line => {',
+  '  const request = JSON.parse(line); if (request.id === undefined) return;',
+  '  const response = { jsonrpc: "2.0", id: request.id };',
+  '  if (request.method === "initialize") response.result = { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "continuity-local", version: "1" } };',
+  '  else if (request.method === "tools/list") response.result = ' + JSON.stringify({ tools: [{
+    name: "validate_label", description: "Synthetic label. The test only inspects its schema.",
+    inputSchema: labelSchema, annotations: { readOnlyHint: true },
+  }] }) + ';',
+  '  else response.error = { code: -32601, message: "Fixture tools cannot execute" };',
+  '  process.stdout.write(JSON.stringify(response) + "\\n");',
+  '});',
+].join("\n"));
+const baseURL = "http://127.0.0.1:" + supplierAddress.port + "/v1";
 await fs.writeFile(path.join(home, "settings.json"), JSON.stringify({ model: profileId, defaultModel: profileId,
-  models: { [profileId]: { protocol: "openai-chat", model: profileId, baseURL: `http://127.0.0.1:${supplierAddress.port}/v1`, apiKey: "fixture-only" } },
-  mcpServers: {}, disableAllHooks: true, agentTeams: true,
+  models: {
+    [profileId]: { protocol: "openai-chat", model: profileId, baseURL, apiKey: "fixture-only" },
+    [responsesProfileId]: { protocol: "openai-responses", model: responsesProfileId, baseURL, apiKey: "fixture-only" },
+  },
+  mcpServers: { "continuity-local": { command: process.execPath, args: [mcpScript] } }, disableAllHooks: true, agentTeams: true,
 }));
 const emptyEnv = path.join(temporary, "empty.env"); await fs.writeFile(emptyEnv, "");
 const reservation = createServer(); await new Promise<void>(resolve => reservation.listen(0, "127.0.0.1", resolve));
@@ -141,7 +208,7 @@ async function fixtureTranscript(id: string) {
   }
   throw new Error("Web worker did not persist its fixture journal");
 }
-async function create() { return (await json("/api/sessions", { model: profileId, mode: "default" }, 201)).sessionId as string; }
+async function create(model = profileId) { return (await json("/api/sessions", { model, mode: "default" }, 201)).sessionId as string; }
 async function run(id: string, text: string) {
   await json(`/api/sessions/${id}/messages`, { text }, 202);
   let result: any;
@@ -161,6 +228,26 @@ async function firstEvent(id: string, cursor: number, headerCursor?: number): Pr
 const test = async (name: string, action: () => Promise<void>) => { await action(); checks++; console.log("PASS " + name); };
 try {
   await startWeb();
+  await test("Responses accepts the original lookaround schema on both discovered and retained Web requests", async () => {
+    await waitFor(async () => {
+      const current = await json("/api/mcp");
+      return current.servers.some((server: any) => server.name === "continuity-local" && server.state === "connected" && server.tools.length === 1);
+    }, "The isolated MCP tool list must be available");
+    const id = await create(responsesProfileId);
+    const first = await run(id, "MCP_LOOKAROUND_DISCOVERY");
+    assert.equal(first.lastTurnReason, "completed");
+    assert.match(JSON.stringify(first.messages), /MCP_SCHEMA_ACCEPTED/);
+    assert.deepEqual(first.execution.tools.map((tool: any) => tool.name), ["SearchMcpTools"]);
+    const second = await run(id, "MCP_LOOKAROUND_RETAINED");
+    assert.equal(second.lastTurnReason, "completed");
+    assert.match(JSON.stringify(second.messages), /MCP_SCHEMA_ACCEPTED/);
+    assert.deepEqual(second.execution.tools, []);
+    assert.deepEqual(responsesCaptures, [
+      { user: "MCP_LOOKAROUND_DISCOVERY", offered: false },
+      { user: "MCP_LOOKAROUND_DISCOVERY", offered: true },
+      { user: "MCP_LOOKAROUND_RETAINED", offered: true },
+    ]);
+  });
   await test("SSE ring overflow restores the authoritative transcript and pending question without rerunning a task", async () => {
     const id = await create(); await json(`/api/sessions/${id}/messages`, { text: "SSE_GAP_QUESTION" }, 202);
     let pending: any; await waitFor(async () => { pending = await state(id); return Boolean(pending.pending); }, "Question must wait for its owner");
@@ -302,6 +389,7 @@ try {
     assert.equal(stopped.lastTurnFailure.httpStatus, 400);
     assert.match(stopped.lastTurnFailure.requestId, /^[a-f0-9-]{36}$/);
     assert.equal(stopped.lastTurnFailure.source, "provider");
+    assert.equal(stopped.lastTurnFailure.code, "INVALID_JSON_SCHEMA");
     assert.equal(stopped.execution.tools.filter((tool: any) => tool.name === "Read").length, 1);
     await stopWeb(); await startWeb(); const restored = await state(id);
     assert.equal(restored.lastTurnReason, stopped.lastTurnReason);
@@ -318,6 +406,7 @@ try {
     const filename = await fixtureTranscript(id);
     const entries = (await fs.readFile(filename, "utf8")).trim().split(/\r?\n/).map(line => JSON.parse(line));
     const rejected = entries.find(entry => entry.type === "execution" && entry.event.phase === "request_end" && entry.event.status === "error").event;
+    assert.deepEqual(rejected.requestError, { source: "provider", code: "INVALID_JSON_SCHEMA", httpStatus: 400 });
     delete rejected.requestError;
     rejected.platformReceipt = { logicalRequestId: rejected.requestId, actualRequestId: rejected.requestId, status: "unverified", authoritative: false };
     await fs.writeFile(filename, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
@@ -346,7 +435,10 @@ try {
   await test("a nonretryable scheduled model failure is paused with an error and never reported completed or rerun", async () => {
     const id = await schedule("SCHEDULE_FAILURE"); let task: any;
     await waitFor(async () => { task = await scheduled(id); return task.status === "paused"; }, "Failed schedule must pause");
-    assert.ok(task.lastError); assert.equal((await state(task.lastSessionId)).lastTurnReason, "model_error");
+    assert.ok(task.lastError);
+    const failed = await state(task.lastSessionId);
+    assert.equal(failed.lastTurnReason, "model_error");
+    assert.equal(failed.lastTurnFailure.code, undefined);
     const count = requests.length; await pause(1100); assert.equal(requests.length, count);
   });
   await test("an explicitly stopped scheduled request is paused and requires a user action before retry", async () => {

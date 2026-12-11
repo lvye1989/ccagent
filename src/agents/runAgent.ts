@@ -254,6 +254,8 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
     officialVisionOnly: params.parentToolContext.officialVisionOnly,
     applicationProtection: params.parentToolContext.applicationProtection,
     readEnergyProject: params.cwdOverride ? undefined : params.parentToolContext.readEnergyProject,
+    runEnergyPortfolioWorkflow: !params.cwdOverride && !params.shouldAvoidPermissionPrompts
+      ? params.parentToolContext.runEnergyPortfolioWorkflow : undefined,
     runWaterSavingWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts ? params.parentToolContext.runWaterSavingWorkbench : undefined,
     runRainwaterWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts ? params.parentToolContext.runRainwaterWorkbench : undefined,
     runLightingOptimizationWorkbench: !params.cwdOverride && !params.shouldAvoidPermissionPrompts

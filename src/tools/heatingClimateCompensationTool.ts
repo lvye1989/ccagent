@@ -6,7 +6,7 @@ const { $schema, ...inputSchema } = z.toJSONSchema(heatingClimateCompensationSch
 
 export const heatingClimateCompensationTool: Tool = {
   name: "HeatingClimateCompensation",
-  description: "独立调用供热气候补偿分档工具。适合对比一个或多个供热改造档位、计算两点气候补偿供水设定、初算节热、实测核验或评估合同收益。直接传入已有资料，每档可单独提供报价、年运维、设计节热率、热表数据、计费方式和来源编号。缺失数据可省略，返回待核项。热费折算的基准只用于初算。仅凭预测热量不得填写实测或核定结算；仅在账单或合同确认后才将 billing.confirmed 设为 true。",
+  description: "独立调用供热气候补偿分档工具，计算两点供水温度补偿、节热初算、实测核验和合同收益。读取当前项目已填的供热改造参数时，调用 EnergyProjectContext 的 baseline 分类并搜索“供暖气候补偿”。用已确认的核验边界状态、同口径修正后实测基线热量和报告期热表实测用热量填 verification，将核验资料编号传入 sourceIds。原始实测基线只有在确认工况相同且核定无需修正后才可用于核验。热费和等效热价只传入 estimate，实际计量热价用于 billing；仅在账单或合同确认后将 billing.confirmed 设为 true。缺失数据可省略，返回待核项。",
   inputSchema: inputSchema as Tool["inputSchema"],
   decisionPolicy: "local",
   isReadOnly: () => true,

@@ -127,6 +127,17 @@ test("rejects inconsistent grouped baselines and verifies hours for every meteri
   assert.throws(() => reviewLightingOptimizationInputs(plan), /未填写分组电量的灯具折算年运行时间超过/u);
 });
 
+test("derives missing baseline from complete operating schedules and accepts zero annual hours", () => {
+  const input = candidates();
+  const planned = { ...input, baselineKwh: undefined, fallbackHours: 500 };
+  planned.groups[0]!.annualHours = 0;
+  const reviewed = reviewLightingOptimizationInputs(planned);
+  assert.equal(reviewed.baselineKwh, 100);
+  assert.deepEqual(previewLightingOptimization(reviewed).rows.map(row => row.equivalentHours), [0, 0, 500]);
+  assert.throws(() => reviewLightingOptimizationInputs({ ...planned, fallbackHours: undefined }), /同范围原照明年用电量/u);
+  assert.throws(() => reviewLightingOptimizationInputs({ ...planned, fallbackHours: 9000 }), /改造范围确认的年等效运行时间/u);
+});
+
 test("reports the best attainable savings and the shortfall if the target exceeds stock", async () => {
   const result = await calculateLightingOptimization(candidates(130));
   assert.equal(result.status, "infeasible");

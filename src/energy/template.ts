@@ -1,7 +1,7 @@
 import { officeFields, officeField } from "./office-fields.js";
 import { isOfficeCalculatedField } from "./office-formulas.js";
 import { paragraphFields, paragraphFormulas } from "./office-mapping.js";
-import { officeBaselineNoteFields, officeCooperationFeeRows, officeCooperationInputs, officeHeatingForecastInputs, officePvYieldInputs,
+import { officeBaselineNoteFields, officeCooperationFeeRows, officeCooperationInputFallbacks, officeCooperationInputs, officeHeatingForecastInputs, officePvYieldInputs,
   officeTransformerRouteInputs } from "./office-proposal-revision.js";
 import { officeSource, officeTableSpans } from "./office-source.js";
 import type { EnergyField, EnergyParagraph, EnergyTemplate } from "./types.js";
@@ -49,6 +49,8 @@ function makeParagraph(id: string, style: string, text: string, context: string)
     cursor = position + match[0].length;
   }
   if (cursor < text.length) paragraph.parts.push(text.slice(cursor));
+  const inputFallbacks = officeCooperationInputFallbacks[id];
+  if (inputFallbacks) paragraph.inputFallbacks = inputFallbacks;
   if (id === "p157") paragraph.optionalLinkedFields = officeBaselineNoteFields;
   if (id === "p206") paragraph.optionalLinkedFields = ["historyYear1", "historyYear3", "historyElectricityKwhAverage"];
   if (paragraphFormulas[id]) paragraph.formulas = paragraphFormulas[id];

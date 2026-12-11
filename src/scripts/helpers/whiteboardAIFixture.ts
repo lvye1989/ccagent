@@ -17,7 +17,7 @@ export async function startWhiteboardAIFixture(options: {
   const workspace = path.join(temp, "workspace"), secondWorkspace = path.join(temp, "other-workspace"), base = path.join(temp, "profile");
   await fs.mkdir(workspace); await fs.mkdir(secondWorkspace);
   const account = await startAccountFixture(base);
-  const requests: Array<{ tools: string[]; lastUser: string; toolNames: string[]; userMessages: string[]; model: string }> = [];
+  const requests: Array<{ tools: string[]; lastUser: string; toolNames: string[]; userMessages: string[]; system: string; model: string }> = [];
   let held = 0, calls = 0;
   let finishModeWrite: (() => void) | undefined;
   const modelServer = createServer(async (req, res) => {
@@ -30,6 +30,7 @@ export async function startWhiteboardAIFixture(options: {
       const lastUser = String(messages[lastIndex]?.content ?? ""), recent = messages.slice(lastIndex + 1);
       const toolNames = recent.flatMap(m => m.tool_calls ?? []).map(t => t.function.name);
       requests.push({ tools: (body.tools ?? []).map(t => t.function.name), lastUser, toolNames,
+        system: messages.filter(message => message.role === "system").map(message => String(message.content ?? "")).join("\n"),
         model: body.model, userMessages: messages.filter(message => message.role === "user").map(message => String(message.content ?? "")) }); calls++;
       const scripted = options.scriptedTool?.(lastUser, workspace);
       if (scripted) {

@@ -4,6 +4,7 @@ import { isOfficeBenchmarkStandard, officeBenchmark } from "./office-benchmark.j
 import { officePvDefaults, officePvPlacements, pvAcCapacityKw, pvDcAcRatio, pvDcAcRatioConclusion, pvDcCapacityKw, pvMinimumAcKw, pvMinimumInverters, pvMountType, pvPanelCount, pvRecommendedMaxRatio } from "./office-pv.js";
 import { cashPayback, internalRate, netPresentValue, parseCashFlowSeries, parseFinanceNumber as parseOfficeNumber } from "./finance-math.js";
 import { meterCoveragePct, meterShortfall, monitorCostItems, workItemSubtotal } from "./monitoring-platform-formulas.js";
+import { calculateHeatingClimateCompensation, heatingClimateCompensationSchema } from "./heating-climate-compensation.js";
 
 export { monitorCostItems } from "./monitoring-platform-formulas.js";
 
@@ -292,7 +293,8 @@ rule("basisHeatCost", "基准年热费", "元", "账单热费优先；按适用�
   }
   return !billing || billing.includes("面积") ? r("heatingCostCalculated") : r("heatCost");
 });
-ratio("heatFromInvoice", "按账单折算年供热量", "GJ", "basisHeatCost", "heatPrice", "年供热费用 ÷ 单位热量热价");
+rule("heatFromInvoice", "按账单折算年供热量", "GJ", "年供热费用 ÷ 折算用等效热价；兼容旧资料中的单位热量热价",
+  (r, _, __, hasInput) => fraction(r("basisHeatCost"), r(hasInput("heatingEquivalentHeatPrice") ? "heatingEquivalentHeatPrice" : "heatPrice")));
 function statedHeatBaseline(read: NumberReader, supplied: NumberReader, hasInput: InputPresence): number | undefined {
   if (hasInput("measuredBaselineHeatGj")) return read("measuredBaselineHeatGj");
   if (hasInput("heatGj")) return read("heatGj");
@@ -682,23 +684,76 @@ rule("heatingOnlyRetrofitGj", "气候补偿改造后预计供热量", "GJ", "基
   r => r("baselineHeat") - r("heatingSavedGj"));
 rule("heatingMeasuredBaselineReview", "同计量边界实测供热基线", "GJ", "按基准年热量表或同口径计量台账核定",
   { field: "measuredBaselineHeatGj", label: "经核定的同口径基准年实测供热量" });
+const heatingSupplyInputs = {
+  outdoorTempC: "heatingOutdoorTempC",
+  coldOutdoorTempC: "heatingColdOutdoorTempC",
+  coldSupplyTempC: "heatingColdSupplyTempC",
+  warmOutdoorTempC: "heatingWarmOutdoorTempC",
+  warmSupplyTempC: "heatingWarmSupplyTempC",
+} as const;
+rule("heatingTargetSupplyTempC", "气候补偿目标供水温度", "℃", "在冷、暖端室外温度之间线性插值；超出区间时取对应端点供水设定值", r => {
+  const temperatureCompensation = {
+    outdoorTempC: r(heatingSupplyInputs.outdoorTempC),
+    coldOutdoorTempC: r(heatingSupplyInputs.coldOutdoorTempC),
+    coldSupplyTempC: r(heatingSupplyInputs.coldSupplyTempC),
+    warmOutdoorTempC: r(heatingSupplyInputs.warmOutdoorTempC),
+    warmSupplyTempC: r(heatingSupplyInputs.warmSupplyTempC),
+  };
+  if (Object.values(temperatureCompensation).some(value => !Number.isFinite(value))) return NaN;
+  const parsed = heatingClimateCompensationSchema.safeParse({ tiers: [{ id: "proposal", temperatureCompensation }] });
+  if (!parsed.success) return { issue: {
+    message: parsed.error.issues.map(issue => issue.message).join(""), fields: Object.values(heatingSupplyInputs),
+  } };
+  return calculateHeatingClimateCompensation(parsed.data).tiers[0]?.targetSupplyTempC ?? NaN;
+});
+const heatingVerificationStatus = "heatingVerificationConditionsConfirmed";
+const heatingVerificationReadings = ["heatingAdjustedBaselineHeatGj", "heatingReportingMeasuredHeatGj"] as const;
+function heatingConditionsConfirmed(text: (field: string) => string, hasConfirmedInput: InputPresence) {
+  return hasConfirmedInput(heatingVerificationStatus) && /^(?:是|已确认|true|yes)$/iu.test(text(heatingVerificationStatus).normalize("NFKC"));
+}
+rule("heatingVerifiedSavingGj", "气候补偿核定年节热量", "GJ", "同边界、同报告期工况修正后的实测基线热量 − 报告期热表实测用热量",
+  (r, _, text, __, hasConfirmedInput) => {
+    if (!heatingConditionsConfirmed(text, hasConfirmedInput)) return { issue: {
+      message: "供热核验待核，请确认改造前后的计量边界和报告期工况。", fields: [heatingVerificationStatus],
+    } };
+    const adjustedBaselineHeatGj = r(heatingVerificationReadings[0]);
+    const reportingMeasuredHeatGj = r(heatingVerificationReadings[1]);
+    if (!(adjustedBaselineHeatGj >= 0) || !(reportingMeasuredHeatGj >= 0)) return NaN;
+    const calculation = calculateHeatingClimateCompensation({ tiers: [{ id: "proposal",
+      verification: { conditionsConfirmed: true, adjustedBaselineHeatGj, reportingMeasuredHeatGj },
+    }] });
+    return calculation.tiers[0]?.verification.annualHeatSavingGj ?? NaN;
+  });
+function heatingVerifiedSavingsIfProvided(read: NumberReader, text: (field: string) => string, hasConfirmedInput: InputPresence) {
+  return heatingConditionsConfirmed(text, hasConfirmedInput) && heatingVerificationReadings.every(hasConfirmedInput)
+    ? read("heatingVerifiedSavingGj") : NaN;
+}
 function heatSavingCost(read: NumberReader, text: (field: string) => string, hasInput: InputPresence, hasConfirmedInput: InputPresence,
-  savedHeat: () => number, contractValue: string) {
+  savedHeat: () => number, contractValue: string, verifiedHeat = false) {
   if (hasInput(contractValue)) {
     if (hasConfirmedInput(contractValue)) return read(contractValue);
     return { issue: { message: "默认值用于初步预算，请按合同填写已核定的可结算金额。", fields: [contractValue] } };
   }
   const heat = savedHeat();
-  if (heat === 0) return 0;
+  if (heat === 0 && !verifiedHeat) return 0;
   const billing = text("heatBillingMode");
   if (!hasConfirmedInput("heatBillingMode") || /待核|未知|未确认|未定/u.test(billing)) {
     return { issue: { message: "供热计费方式待核，请按供热合同确认计费方式。", fields: ["heatBillingMode"] } };
   }
-  return /^(?:按)?(?:热量(?:计量)?|热计量|表计量|计量)(?:计费|收费|计价|结算)?$/u.test(billing) ? heat * read("heatPrice") : read(contractValue);
+  if (!/^(?:按)?(?:热量(?:计量)?|热计量|表计量|计量)(?:计费|收费|计价|结算)?$/u.test(billing)) return read(contractValue);
+  if (hasInput("heatPrice") && !hasConfirmedInput("heatPrice")) return { issue: {
+    message: "实际计量热价待核，请填供热合同或账单确认的热量单价。", fields: ["heatPrice"],
+  } };
+  return heat * read("heatPrice");
 }
-rule("heatingSavingCost", "气候补偿年节约热费", "元", "取合同核定的可结算收益。确认按热量计价且供热基线非费用折算时，以节热量 × 热量单价测算。",
-  (r, _, t, hasInput, hasConfirmedInput) => heatSavingCost(r, t, hasInput, hasConfirmedInput,
-    () => r("heatingTargetPct") === 0 ? 0 : r("proposalHeatingSavedGj"), "heatRealizableSavingWan"));
+rule("heatingSavingCost", "气候补偿年节约热费", "元", "取合同核定的可结算收益。确认按热量计价时以核定节热量 × 实际计量热价计算；未完成核验且基线有实测依据时，可按预测节热量估算。",
+  (r, _, t, hasInput, hasConfirmedInput) => {
+    const verified = heatingVerifiedSavingsIfProvided(r, t, hasConfirmedInput);
+    const hasVerifiedHeat = Number.isFinite(verified);
+    return heatSavingCost(r, t, hasInput, hasConfirmedInput,
+      () => hasVerifiedHeat ? verified : r("heatingTargetPct") === 0 ? 0 : r("proposalHeatingSavedGj"),
+      "heatRealizableSavingWan", hasVerifiedHeat);
+  });
 
 rule("heatingBaseInvestment", "供暖气候补偿基础投资", "元",
   "主控柜、阀门、热量表、测点、控制线缆及分栋平衡调试的工程量分别乘含税基础单价，再加安装、局部保温及培训等未含配套费用。",
@@ -968,7 +1023,7 @@ for (const [id, source] of proposalHeatBaselineRules) {
     const value = r(source);
     if (estimating || hasInput("measuredBaselineHeatGj")) return value;
     const markedAsEstimate = hasInput("heatQuantityBasis") && /(?:费用|热费|账单).*折算/u.test(text("heatQuantityBasis"));
-    const fromInvoice = supplied("heatPrice") > 0 && statedHeatBaseline(supplied, supplied, hasInput) === undefined && Number.isFinite(r("baselineHeat"));
+    const fromInvoice = statedHeatBaseline(supplied, supplied, hasInput) === undefined && Number.isFinite(r("baselineHeat"));
     if (markedAsEstimate || fromInvoice) return r("measuredBaselineHeatGj");
     return value;
   });
@@ -1038,11 +1093,14 @@ rule("otherHeatingSavingCost", "其他措施年节约热费", "元", "按合同�
   if (!hasInput("otherSavingsHeatGj") && !hasInput("otherHeatRealizableSavingWan")) return 0;
   return heatSavingCost(r, t, hasInput, hasConfirmedInput, () => r("otherSavingsHeatGj"), "otherHeatRealizableSavingWan");
 });
-rule("annualHeatSavingCost", "年节约热费", "元", "汇总各项措施按合同可兑现的热费节约；按量计价时以同口径节热量为依据", (r, _, __, hasInput) => {
+rule("annualHeatSavingCost", "年节约热费", "元", "汇总各项措施按合同可兑现的热费节约；按量计价时以同口径节热量为依据", (r, _, t, hasInput, hasConfirmedInput) => {
   const heating = r("heatingSavingCost"), other = r("otherHeatingSavingCost");
   const total = heating + other;
   if (!Number.isFinite(total)) return NaN;
-  const usesVolume = (heating !== 0 && !hasInput("heatRealizableSavingWan")) || (other !== 0 && !hasInput("otherHeatRealizableSavingWan"));
+  const otherUsesVolume = other !== 0 && !hasInput("otherHeatRealizableSavingWan");
+  const heatingUsesForecast = heating !== 0 && !hasInput("heatRealizableSavingWan") &&
+    !Number.isFinite(heatingVerifiedSavingsIfProvided(r, t, hasConfirmedInput));
+  const usesVolume = heatingUsesForecast || otherUsesVolume;
   return !usesVolume || Number.isFinite(r("proposalAnnualHeatSaving")) ? total : NaN;
 });
 rule("annualIncrementalOpexUsed", "改造新增年运维费用", "元/年", "取核定的新增年运维费用总额。确认无新增费用时填 0。",
@@ -1124,7 +1182,7 @@ for (const table of [9, 10]) {
 const wholeCount = /^(?:(?:building|electricMeter|waterMeter|heatMeter|ac|acSmall|acLarge|exchanger|lightingGroup|lighting|lightingLegacy|solarPanel|solarInverter|monitorGateway|monitorSoftware|monitorServer|transformer|transformerRetrofit|lamp[1-5])Count|monitorNew(?:Electric|Water)Meters|meter\d+(?:Target|Installed)|rainTotalUnits|heat(?:(?:Control|Valve|Ultrasonic)Count|OutdoorSensors|IndoorSensors|IoTemperature|PressurePoints|AdjustedBuildings)|serviceStaff)$/u;
 const annualHours = /^(?:lightingHours|lamp[1-5]Hours|solarEquivalentHours|transformerHours|benchmarkAnnualUseHours)$/u;
 const calendarYear = /^(?:baselineYear|targetYear|historyYear[1-3])$/u;
-const signedAmount = /^(?:discountPct|serviceAdjustmentPct|annualNetSaving|otherSavings(?:ElectricityKwh|HeatGj|WaterM3)|(?:lighting|solar|water|heating|transformer|other)NetSavingWan|(?:heat|otherHeat)RealizableSavingWan)$/u;
+const signedAmount = /^(?:discountPct|serviceAdjustmentPct|annualNetSaving|otherSavings(?:ElectricityKwh|HeatGj|WaterM3)|(?:lighting|solar|water|heating|transformer|other)NetSavingWan|(?:heat|otherHeat)RealizableSavingWan|heating(?:(?:Cold|Warm)?Outdoor|(?:Cold|Warm)Supply)TempC)$/u;
 const boundedPercent = /^(?:serviceRiskPct|companySharePct|solar(?:SelfUse|DaytimeLoad|TargetDaytimeCoverage)Pct|waterTargetPct|heatingTargetPct|transformer(?:Ref)?LoadPct|contingencyPct)$/u;
 
 const proposalEstimateFields = ["annualElectricitySavingWan", "annualElectricitySavingsPct", "retrofitElectricityWan",

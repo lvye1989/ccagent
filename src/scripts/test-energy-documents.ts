@@ -6,7 +6,9 @@ import { utils, write } from "xlsx";
 import { exportEnergyProposal, extractEnergySource, rasterizeEnergyPdf, wordReferenceTableId } from "../energy/documents.js";
 import { calculateEnergyFinance } from "../energy/finance.js";
 import { exportEnergyFinance } from "../energy/finance-export.js";
-import { officeCooperationFeeRows, officePhotovoltaicInvestmentParagraph, retiredOfficeProposalParagraphs, reviseOfficeProposalText } from "../energy/office-proposal-revision.js";
+import { paragraphFields } from "../energy/office-mapping.js";
+import { officeCooperationFeeRows, officeCooperationInputFallbacks, officePhotovoltaicInvestmentParagraph, retiredOfficeProposalParagraphs,
+  reviseOfficeProposalText } from "../energy/office-proposal-revision.js";
 import { validateEnergyOutline } from "../energy/outline.js";
 import { WORD_NS, parseEnergyXml, wordChildren, wordParagraphText } from "../energy/sourceDocuments.js";
 import { calculateOfficeFields, officeDraftNoteIds, officeTemplate } from "../energy/template.js";
@@ -167,7 +169,12 @@ function proposalContents(document: Document, reference = false) {
       const style = node.getElementsByTagNameNS(WORD_NS, "pStyle")[0]?.getAttributeNS(WORD_NS, "val") ?? "";
       if (style.startsWith("TOC") || reference && (officeDraftNoteIds.has(id) || retiredOfficeProposalParagraphs.has(id))) return [];
       const original = wordText(node);
-      const text = reference ? reviseOfficeProposalText(id, original).replace(/\n/gu, "") : original;
+      let text = reference ? reviseOfficeProposalText(id, original).replace(/\n/gu, "") : original;
+      const inputFallbacks = officeCooperationInputFallbacks[id];
+      if (reference && inputFallbacks) {
+        let slot = 0;
+        text = text.replace(/【[^【】]*】/gu, token => inputFallbacks[paragraphFields[id]?.[slot++] ?? ""] ?? token);
+      }
       if (!text) return [];
       const paragraphs = [`p:${style}:${text}`];
       if (reference && id === "p206") {

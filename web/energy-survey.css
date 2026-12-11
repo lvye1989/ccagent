@@ -133,7 +133,8 @@ textarea.energy-survey-value {
   line-height: 1.25;
   overflow-wrap: anywhere;
 }
-.energy-survey .energy-survey-source {
+.energy-survey .energy-survey-source,
+.energy-survey .energy-survey-default-hint {
   margin-top: 5px;
   color: var(--energy-muted);
   font-size: 11px;

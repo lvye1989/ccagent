@@ -17,6 +17,7 @@ export interface LightingGroup {
   count: number;
   beforeW: number;
   baselineKwh?: number;
+  annualHours?: number;
   candidates: LightingCandidate[];
 }
 
@@ -24,6 +25,7 @@ export interface LightingOptimizationInputs {
   baselineKwh: number;
   electricityPrice: number;
   installationUnitCost: number;
+  fallbackHours?: number;
   targetKwh?: number;
   groups: LightingGroup[];
 }
@@ -115,6 +117,13 @@ function blank(value: unknown): boolean {
   return value === undefined || value === null || value === "";
 }
 
+function optionalHours(value: unknown, label: string): number | undefined {
+  if (blank(value)) return undefined;
+  const hours = nonnegative(value, label);
+  if (hours > maximumAnnualHours) throw new Error(`${label}须在 0 至 ${maximumAnnualHours} 小时之间。`);
+  return hours;
+}
+
 function annualHours(kwh: number, kw: number, scope: string): number {
   if (kwh === 0) return 0;
   const hours = kwh / kw;
@@ -128,7 +137,8 @@ function basis(inputs: LightingOptimizationInputs) {
   const groups = inputs.groups.map(group => ({ ...group, beforeKw: group.count * group.beforeW / 1000 }));
   const beforeKw = groups.reduce((total, group) => total + group.beforeKw, 0);
   if (!(beforeKw > 0) || !Number.isFinite(beforeKw)) throw new Error("改造范围的原总输入功率须为有限正数。");
-  const equivalentHours = annualHours(inputs.baselineKwh, beforeKw, "改造范围");
+  const meteredHours = annualHours(inputs.baselineKwh, beforeKw, "改造范围");
+  const equivalentHours = inputs.fallbackHours ?? meteredHours;
   const meteredKwh = groups.reduce((total, group) => total + (group.baselineKwh ?? 0), 0);
   if (!Number.isFinite(meteredKwh) || !meetsTarget(inputs.baselineKwh, meteredKwh)) {
     throw new Error("已填写的分组原照明年用电量合计超过改造范围原照明年用电量。");
@@ -138,20 +148,21 @@ function basis(inputs: LightingOptimizationInputs) {
     throw new Error("分组原照明年用电量合计与改造范围原照明年用电量不一致，请核对缺失分组及其原输入功率。");
   }
   const residualKwh = meetsTarget(meteredKwh, inputs.baselineKwh) ? 0 : inputs.baselineKwh - meteredKwh;
-  const unmeteredHours = annualHours(residualKwh, missingKw, "未填写分组电量的灯具");
-  const groupHours = new Map(groups.map(group => [
-    group.id, group.baselineKwh === undefined ? unmeteredHours
-      : annualHours(group.baselineKwh, group.beforeKw, `「${group.name}」`),
-  ]));
+  const unmeteredHours = inputs.fallbackHours ?? annualHours(residualKwh, missingKw, "未填写分组电量的灯具");
+  const groupHours = new Map(groups.map(group => {
+    const estimatedHours = group.baselineKwh === undefined ? unmeteredHours
+      : annualHours(group.baselineKwh, group.beforeKw, `「${group.name}」`);
+    return [group.id, group.annualHours ?? estimatedHours];
+  }));
   return { beforeKw, equivalentHours, groupHours };
 }
 
 export function reviewLightingOptimizationInputs(value: unknown): LightingOptimizationInputs {
   const input = record(value, "照明系统优化参数");
-  const baselineKwh = nonnegative(input.baselineKwh, "同范围原照明年用电量");
   const electricityPrice = nonnegative(input.electricityPrice, "测算电价");
   const installationUnitCost = blank(input.installationUnitCost) ? defaultLightingInstallationUnitCost
     : nonnegative(input.installationUnitCost, "单盏安装及配套费");
+  const fallbackHours = optionalHours(input.fallbackHours, "改造范围确认的年等效运行时间");
   const targetKwh = blank(input.targetKwh) ? undefined : nonnegative(input.targetKwh, "目标年节电量");
   if (!Array.isArray(input.groups) || !input.groups.length || input.groups.length > 100) {
     throw new Error("请填写 1 至 100 个灯具分组。");
@@ -169,6 +180,7 @@ export function reviewLightingOptimizationInputs(value: unknown): LightingOptimi
     const units = count(raw.count, `「${name}」的原灯具数量`);
     const beforeW = watts(raw.beforeW, `「${name}」的原单灯输入功率`);
     const groupBaselineKwh = blank(raw.baselineKwh) ? undefined : nonnegative(raw.baselineKwh, `「${name}」的原照明年用电量`);
+    const hours = optionalHours(raw.annualHours, `「${name}」的年运行时间`);
     if (!Array.isArray(raw.candidates)) throw new Error(`请填写「${name}」的候选灯具。`);
     totalCandidates += raw.candidates.length;
     if (totalCandidates > 500) throw new Error("候选灯具总数不能超过 500 项。");
@@ -194,13 +206,22 @@ export function reviewLightingOptimizationInputs(value: unknown): LightingOptimi
     });
     if (selectedUnits > units) throw new Error(`「${name}」的拟更换数量合计超过原灯具数量。`);
     if (candidates.length) maximumInvestment += (highestUnitPrice + installationUnitCost) * units;
-    return { id, name, count: units, beforeW, candidates, ...(groupBaselineKwh !== undefined && { baselineKwh: groupBaselineKwh }) };
+    return { id, name, count: units, beforeW, candidates, ...(groupBaselineKwh !== undefined && { baselineKwh: groupBaselineKwh }),
+      ...(hours !== undefined && { annualHours: hours }) };
   });
   if (!totalCandidates) throw new Error("请至少填写一项适用于对应灯具分组的候选产品。");
   if (!Number.isFinite(maximumInvestment) || maximumInvestment > Number.MAX_SAFE_INTEGER / 100) {
     throw new Error("照明投资超出计算范围，请核对灯具数量和报价。");
   }
+  const baseline = blank(input.baselineKwh)
+    ? groups.reduce((total, group) => {
+      const hours = group.annualHours ?? fallbackHours ?? NaN;
+      return total + (group.baselineKwh ?? group.count * group.beforeW * hours / 1000);
+    }, 0)
+    : input.baselineKwh;
+  const baselineKwh = nonnegative(baseline, "同范围原照明年用电量");
   const reviewed: LightingOptimizationInputs = { baselineKwh, electricityPrice, installationUnitCost, groups,
+    ...(fallbackHours !== undefined && { fallbackHours }),
     ...(targetKwh !== undefined && { targetKwh }) };
   basis(reviewed);
   return reviewed;

@@ -127,7 +127,7 @@ function fieldValues(controls) {
   for (const { control, spec } of controls) {
     if (control.disabled || spec.id === "flowMode") continue;
     const value = control.value.trim();
-    if (!value && spec.optional) continue;
+    if (!value && (spec.optional || control.type === "number")) continue;
     pairs.push([spec.id, control.type === "number" ? Number(value) : value]);
   }
   return Object.fromEntries(pairs);

@@ -52,14 +52,29 @@ test("survey import prepares a location-scoped offer and loads the approved dail
     assert.deepEqual(loaded.years, [2024]);
     assert.equal(await workbench.projectRainfallOffer(context.signal), null);
     assert.deepEqual((await workbench.rainfall.read({ city: offer!.locality, exactLocation: true })).years, [2024]);
-    const started = await workbench.mutate("rainwater", { op: "start", revision: (await workbench.view()).state.revision }, context);
+    const surveyed = await workbench.mutate("survey-save", { revision: (await workbench.view()).state.revision, values: {
+      projectAddress: address, waterM3: "1000", waterTargetPct: "3", rainCatchmentRoofType: "硬质屋面", rainRoofProjectedM2: "300",
+      rainConnectedRoofM2: "100", rainTankEffectiveM3: "1", rainDailyDemandM3: "0.5",
+      rainUnitCost: "4000", rainMaxUnits: "5",
+    } }, context);
+    const started = await workbench.mutate("rainwater", { op: "start", revision: surveyed.state.revision }, context);
     assert.equal(started.rainwater?.inputs.city, offer!.locality);
     assert.equal(started.rainwater?.inputs.mode, "simulated");
+    assert.equal(started.rainwater?.inputs.runoffCoefficient, 0.85);
+    assert.equal(started.rainwater?.inputs.firstFlushM3, 0.25);
+    assert.equal(started.rainwater?.inputs.connectedRoofM2, 100);
+    assert.equal(started.rainwater?.inputs.unitCost, 4000);
+    assert.equal(started.projectDefaults.rainRunoffCoefficient?.requiresVerification, true);
+    assert.equal(started.projectDefaults.rainFirstFlushM3?.requiresVerification, true);
+    const contextFields = (await workbench.agentContext(false, { query: "雨量径流系数" })).fields;
+    assert.equal(contextFields.find(({ id }) => id === "rainRunoffCoefficient")?.requiresVerification, true);
+    assert.match(contextFields.find(({ id }) => id === "rainRunoffCoefficient")?.sources?.[0]?.url ?? "", /mohurd\.gov\.cn/u);
     const reviewed = await workbench.mutate("rainwater", { op: "review", id: started.rainwater!.id,
       rainwaterRevision: started.rainwater!.revision }, context);
     const calculated = await workbench.mutate("rainwater", { op: "confirm", id: reviewed.rainwater!.id,
       rainwaterRevision: reviewed.rainwater!.revision }, context);
     assert.equal(calculated.rainwater?.result?.rainfall?.datasetId, loaded.datasetId);
+    assert.ok(Math.abs((calculated.rainwater?.result?.annualReuseM3 ?? NaN) - 32.94) < 1e-8);
     const reopened = new EnergyWorkbench(home, home, home);
     assert.equal((await reopened.acquireProjectRainfall(offer!.token, context, download)).datasetId, loaded.datasetId);
     assert.equal(downloads, 1, "An available series is not downloaded again");
@@ -69,6 +84,26 @@ test("survey import prepares a location-scoped offer and loads the approved dail
     assert.equal(await reopened.projectRainfallOffer(context.signal), null, "the bundled city is already available");
     await assert.rejects(reopened.acquireProjectRainfall(offer!.token, context, download), { code: "ENERGY_RAINFALL_LOCATION_CHANGED" });
     assert.equal(downloads, 1);
+  });
+});
+
+test("rainwater survey starts project-specific reviews with incomplete inputs and preserves explicitly entered zeros", async () => {
+  await fixture(async home => {
+    const workbench = new EnergyWorkbench(home, home, home);
+    const surveyed = await workbench.mutate("survey-save", { revision: 0, values: {
+      projectAddress: "陕西省西安市", waterM3: "1500", waterTargetPct: "3", rainCatchmentRoofType: "硬屋面",
+      rainConnectedRoofM2: "100㎡", rainRunoffCoefficient: "0", rainFirstFlushM3: "0",
+      rainTankVolume: "2",
+    } }, context);
+    const { rainwater } = await workbench.mutate("rainwater", { op: "start", revision: surveyed.state.revision }, context);
+    const start = rainwater!;
+    assert.equal(start.inputs.runoffCoefficient, 0);
+    assert.equal(start.inputs.firstFlushM3, 0);
+    assert.equal(start.inputs.unitCost, undefined);
+    assert.equal(start.inputs.tankM3, undefined, "nominal volume is not usable storage");
+    assert.equal(start.inputs.maxUnits, undefined);
+    await assert.rejects(workbench.mutate("rainwater", { op: "review", id: start.id,
+      rainwaterRevision: start.revision }, context), { code: "ENERGY_RAINWATER_INPUT" });
   });
 });
 

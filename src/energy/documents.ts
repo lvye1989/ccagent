@@ -146,7 +146,7 @@ const alternateUnits: Record<string, readonly string[]> = {
   "盏/支": ["盏（支）", "盏(支)"],
 };
 
-type WordFieldValue = { text: string; omitUnit?: string };
+type WordFieldValue = { text: string; omitUnit?: string; missingInput?: true };
 type WordFieldValues = ReadonlyMap<string, WordFieldValue>;
 
 function numericSuffixLength(text: string, unit: string | undefined) {
@@ -232,6 +232,14 @@ function editLinkedParagraph(node: Element, original: string, slots: WordSlot[],
 }
 
 function editParagraph(node: Element, paragraph: EnergyParagraph, values: WordFieldValues, edit?: EnergyParagraphEdit) {
+  if (paragraph.inputFallbacks) {
+    const resolved = new Map(values);
+    for (const [id, text] of Object.entries(paragraph.inputFallbacks)) {
+      const current = values.get(id);
+      if (current?.missingInput || !current?.text.trim()) resolved.set(id, { text });
+    }
+    values = resolved;
+  }
   const summary = /^(?:p(?:259|26[4-9]|27[01])|t1[45]-r\d+-c\d+-p\d+)$/u.test(paragraph.id);
   const retainInvestmentUnit = /^(?:p226|p241|p250|p268|p269|p270)$/u.test(paragraph.id);
   if (summary || retainInvestmentUnit) {
@@ -469,7 +477,8 @@ async function renderWordTemplate(input: ExportEnergyProposalInput) {
     if (calculated || !value) {
       if (isProjectExport) {
         values.set(field.id, !calculated && field.emptyDisplay
-          ? { text: field.emptyDisplay } : { text: !calculated && field.missingInputDisplay || "待核", omitUnit: field.unit ?? "" });
+          ? { text: field.emptyDisplay } : { text: !calculated && field.missingInputDisplay || "待核", omitUnit: field.unit ?? "",
+            ...(!calculated && { missingInput: true }) });
       }
       else values.delete(field.id);
     } else if (moneyUnit.test(field.unit ?? "")) {

@@ -1802,7 +1802,11 @@ export async function* query(
     const platformError = failure instanceof PlatformServiceError ? failure : undefined;
     const apiError = failure?.cause instanceof APIError ? failure.cause : failure instanceof APIError ? failure : undefined;
     const streamProtocolError = failure?.cause instanceof DeepSeekStreamError ? failure.cause : undefined;
-    const failureCode = platformError?.code ?? streamProtocolError?.code;
+    const providerErrorBody = apiError?.error as { code?: unknown; error?: { code?: unknown } } | undefined;
+    const providerCode = providerErrorBody?.error?.code ?? providerErrorBody?.code;
+    // Provider responses can contain prompt data. Keep only this known diagnostic code.
+    const failureCode = platformError?.code ?? streamProtocolError?.code ??
+      (providerCode === "invalid_json_schema" ? "INVALID_JSON_SCHEMA" : undefined);
     const httpStatus = platformError?.status ?? apiError?.status;
     await recordExecution(executionContext, { phase: "request_end", model,
       status: params.abortSignal?.aborted ? "aborted" : updateSignal?.aborted ? "superseded" : streamError ? "error" : stopReason === "max_tokens" ? "output_limit" : "response_complete",

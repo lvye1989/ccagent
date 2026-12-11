@@ -86,16 +86,33 @@ function wordPackage(finance: EnergyFinance, options: ExportOptions): Uint8Array
   const blocks = [paragraph("投资运营测算", { style: "Title" })];
   if (options.projectName?.trim()) blocks.push(paragraph(options.projectName.trim(), { style: "Subtitle" }));
   blocks.push(...renderFinanceWordBlocks(finance));
+  return wordPackageFromBlocks(blocks);
+}
+
+export function exportEnergySectionsWord(input: { title: string; subtitle: string; footer?: string; sections: {
+  title: string; paragraphs?: readonly string[]; tables?: readonly { columns: string[]; rows: WordValue[][] }[];
+}[] }): Uint8Array {
+  const blocks = [paragraph(input.title, { style: "Title" }), paragraph(input.subtitle, { style: "Subtitle" })];
+  for (const section of input.sections) {
+    blocks.push(paragraph(section.title, { style: "Heading1" }));
+    for (const line of section.paragraphs ?? []) blocks.push(paragraph(line));
+    for (const grid of section.tables ?? []) blocks.push(table(grid.columns, grid.rows));
+  }
+  return wordPackageFromBlocks(blocks, input.footer);
+}
+
+function wordPackageFromBlocks(blocks: readonly string[], footer?: string): Uint8Array {
   const ns = "http://schemas.openxmlformats.org/package/2006/content-types";
   const front = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
   const style = (id: string, label: string, size: number, extra: string) => `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${label}"/><w:basedOn w:val="Normal"/><w:pPr><w:keepNext/>${extra}</w:pPr><w:rPr><w:b/><w:sz w:val="${size}"/></w:rPr></w:style>`;
   const parts: Record<string, string> = {
-    "[Content_Types].xml": `<Types xmlns="${ns}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`,
+    "[Content_Types].xml": `<Types xmlns="${ns}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>${footer ? '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>' : ""}</Types>`,
     "_rels/.rels": `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${officeRelationships}/officeDocument" Target="word/document.xml"/></Relationships>`,
-    "word/_rels/document.xml.rels": `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${officeRelationships}/styles" Target="styles.xml"/></Relationships>`,
+    "word/_rels/document.xml.rels": `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${officeRelationships}/styles" Target="styles.xml"/>${footer ? `<Relationship Id="rId2" Type="${officeRelationships}/footer" Target="footer1.xml"/>` : ""}</Relationships>`,
     "word/styles.xml": `<w:styles xmlns:w="${WORD}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Microsoft YaHei"/><w:sz w:val="21"/><w:color w:val="202733"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:before="0" w:after="0" w:line="300" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>${style("Title", "Title", 46, '<w:spacing w:after="200"/>')}${style("Subtitle", "Subtitle", 25, '<w:spacing w:after="140"/>')}${style("Heading1", "heading 1", 28, '<w:spacing w:before="300" w:after="110"/><w:outlineLvl w:val="0"/>')}</w:styles>`,
-    "word/document.xml": `<w:document xmlns:w="${WORD}"><w:body>${blocks.join("")}<w:sectPr>${financePageProperties}</w:sectPr></w:body></w:document>`,
+    "word/document.xml": `<w:document xmlns:w="${WORD}"${footer ? ` xmlns:r="${officeRelationships}"` : ""}><w:body>${blocks.join("")}<w:sectPr>${footer ? '<w:footerReference w:type="default" r:id="rId2"/>' : ""}${financePageProperties}</w:sectPr></w:body></w:document>`,
   };
+  if (footer) parts["word/footer1.xml"] = `<w:ftr xmlns:w="${WORD}">${paragraph(footer, { alignment: "center" })}</w:ftr>`;
   return zipSync(Object.fromEntries(Object.entries(parts).map(([name, content]) => [name, strToU8(front + content)])), { level: 5 });
 }
 

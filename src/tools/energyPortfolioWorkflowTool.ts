@@ -1,0 +1,30 @@
+import { z } from "zod";
+import { officePortfolioPreparationSchema } from "../energy/office-project-execution.js";
+import type { Tool } from "./Tool.js";
+
+const request = z.discriminatedUnion("operation", [
+  z.strictObject({ operation: z.literal("list") }),
+  z.strictObject({ operation: z.literal("read"), id: z.uuid() }),
+  z.strictObject({ operation: z.literal("prepare"), input: officePortfolioPreparationSchema }),
+]);
+export type EnergyPortfolioWorkflowRequest = z.infer<typeof request>;
+const { $schema, ...inputSchema } = z.toJSONSchema(request, { io: "input", target: "draft-7" });
+
+export const energyPortfolioWorkflowTool: Tool = {
+  name: "EnergyPortfolioWorkflow",
+  description: "在当前合同能源项目中正式生成可供工程师审定的组合候选。先用 EnergyProjectContext collection=baseline 读取当前核定版本、指纹和启用方向。从项目资料核对每档工程参数、运维、来源编号、预算、回收目标和财务年限；待核档位标为 estimate。prepare 由服务从已签认基线重算系数和组合，保存候选版本。list 或 read 查询已有版本。工程师在数据库的组合与方案审定中选择候选、处置风险和签认，然后从该版本联合导出。",
+  inputSchema: { type: "object", ...inputSchema } as Tool["inputSchema"],
+  decisionPolicy: "local",
+  isEnabled: () => true,
+  isReadOnly: () => false,
+  async call(input, context) {
+    if (!context.runEnergyPortfolioWorkflow) return { content: "请在对应合同能源项目的对话中生成或读取正式候选版本。", isError: true };
+    const parsed = request.safeParse(input);
+    if (!parsed.success) return { content: parsed.error.issues.slice(0, 6).map(issue => `${issue.path.join(".")} ${issue.message}`).join("\n"), isError: true };
+    try { return { content: JSON.stringify(await context.runEnergyPortfolioWorkflow(parsed.data, context.abortSignal)) }; }
+    catch (error) {
+      context.abortSignal?.throwIfAborted();
+      return { content: error instanceof Error ? error.message : "暂时无法生成组合候选。", isError: true };
+    }
+  },
+};

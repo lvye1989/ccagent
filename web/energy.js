@@ -68,6 +68,12 @@ const FORMATTED_RATE = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2
 const transformerDeviceFields = ["transformerOldModel", "transformerNewModel", "transformerCapacity"];
 const transformerLoadFields = ["transformerLoadPct", "transformerActualKva"];
 const transformerProjectFields = new Set(["transformerModel", "transformerCount", "transformerTotalCapacity", "transformerInvestment"]);
+const conditionalDefaultInputs = new Map([
+  ["rainRunoffCoefficient", "rainCatchmentRoofType"],
+  ["rainFirstFlushM3", "rainConnectedRoofM2"],
+  ["waterSavingFaucetAfterLpm", "waterSavingFaucetSpecification"],
+]);
+const conditionalDefaultFields = new Set([...conditionalDefaultInputs.keys(), ...conditionalDefaultInputs.values()]);
 const paragraphLimit = 6000;
 
 function formulaValue(formula) {
@@ -493,6 +499,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     ["library", "项目库", "energy-library-host"],
     ["products", "产品库", ""],
     ["baseline", "项目数据包与基线核定", ""],
+    ["portfolio", "组合与方案审定", ""],
+    ["mv", "实施核验与结算", ""],
     ["processing", "数据处理", ""],
     ["rainfall", "降水数据", ""],
   ];
@@ -559,6 +567,18 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     closeModal: form => { if (modalBody.contains(form)) modal.close(); },
     canInteract: record => currentOffice(record) && !record.pending && !record.loading,
     afterBaseline: async record => { if (currentOffice(record)) await load(record, true); },
+    launchPortfolio(record) {
+      if (!agent || !currentOffice(record)) return;
+      setDatabase(null);
+      void agent.send("请核对本任务的已签认基线、启用方向和工程参数。使用正式组合候选工作流生成可审定的候选版本。预算、回收期、分析年限、项目报价或工程依据缺失时，请逐项列明待确认信息。");
+    },
+    downloadPortfolio(record, id) {
+      if (!currentOffice(record)) return;
+      const link = element("a");
+      link.href = taskURL(record, "database/portfolio/export", { id }, true);
+      link.download = "";
+      link.click();
+    },
     onInsert: async (record, after, productId) => {
       if (!currentOffice(record)) return;
       setDatabase(null);
@@ -1153,7 +1173,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (page && (!databaseItems.has(page) || !draft?.snapshot || !currentOffice(draft))) return;
     if (page && financeOpen) setFinance(false);
     const wasOpen = Boolean(databasePage);
-    if (databasePage !== page) databasePanels.close(databasePage);
+    if (databasePage !== page) databasePanels.close(databasePage, draft);
     databasePage = page;
     productPlacement = page === "products" ? after : undefined;
     for (const [key, { host, tab }] of databaseItems) {
@@ -1920,15 +1940,18 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return { required, inputs };
   }
 
-  function fieldEditor(field) {
+  function fieldEditor(field, inputFallback) {
     const calculated = isCalculated(field);
     const slot = element("span", "energy-field-slot");
     slot.dataset.energySlot = field.id;
-    slot.dataset.placeholder = calculated ? field.pendingDisplay ?? "「待核」" : field.emptyDisplay ?? `「${field.placeholder || field.label} 待输入」`;
+    slot.dataset.placeholder = calculated ? field.pendingDisplay ?? "「待核」"
+      : inputFallback ?? field.emptyDisplay ?? `「${field.placeholder || field.label} 待输入」`;
     slot.toggleAttribute("data-zero-display", !calculated && Boolean(field.emptyDisplay));
+    slot.toggleAttribute("data-input-fallback", Boolean(inputFallback));
     slot.setAttribute("contenteditable", "false");
     const control = element("span", "energy-field");
     control.setAttribute("role", "textbox");
+    if (inputFallback) control.setAttribute("aria-description", `方案原文：${inputFallback}`);
     control.dataset.fieldLabel = `${field.label}${field.unit ? `（${field.unit}）` : ""}`;
     if (calculated) control.setAttribute("aria-label", `${control.dataset.fieldLabel}${field.id === "transformerInvestmentUsed" ? "（核定总额）" : "（自动计算）"}`);
     control.dataset.energyField = field.id;
@@ -1991,12 +2014,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return slot;
   }
 
-  function renderParts(host, parts, fields) {
+  function renderParts(host, parts, fields, inputFallbacks) {
     host.replaceChildren();
     for (const part of parts) {
       if (typeof part === "string") {
         if (part) host.append(document.createTextNode(part));
-      } else if (fields.has(part.field)) host.append(fieldEditor(fields.get(part.field)));
+      } else if (fields.has(part.field)) host.append(fieldEditor(fields.get(part.field), inputFallbacks?.[part.field]));
     }
   }
 
@@ -2013,7 +2036,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       const max = heading ? 200 : paragraphLimit;
       if (partLength(parts) > max) {
         const old = previous ?? original;
-        renderParts(host, typeof old === "string" ? [old] : old, fields);
+        renderParts(host, typeof old === "string" ? [old] : old, fields, block.inputFallbacks);
         window.getSelection()?.collapse(host, host.childNodes.length);
         return;
       }
@@ -2087,7 +2110,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       paragraphEdit(block, title, fields, heading);
     } else {
       const parts = block.fixedText ? block.parts : draft.edits[block.id] ?? block.parts;
-      renderParts(content, typeof parts === "string" ? [parts] : parts, fields);
+      renderParts(content, typeof parts === "string" ? [parts] : parts, fields, block.inputFallbacks);
       if (block.fixedText) content.setAttribute("contenteditable", "false");
       else paragraphEdit(block, content, fields);
     }
@@ -2551,9 +2574,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (singleTransformer) {
       const load = ids.some(id => transformerLoadFields.includes(id) || id === "transformerCapacity");
       ids = [...new Set([...transformerDeviceFields, ...(load ? transformerLoadFields : []), ...ids])];
+    } else if (ids?.some(id => conditionalDefaultInputs.has(id))) {
+      ids = [...new Set(ids.flatMap(id => conditionalDefaultInputs.has(id) ? [conditionalDefaultInputs.get(id), id] : [id]))];
     }
-    const fields = draft.snapshot.template.fields.filter(field => !isCalculated(field) &&
-      (ids ? ids.includes(field.id) : !fieldNodes.has(field.id) || defaultParameter(field.id)));
+    const archivalFields = new Set((record.snapshot.surveyFields || []).filter(field => field.archiveOnly).map(field => field.id));
+    const fields = record.snapshot.template.fields.filter(field => !isCalculated(field) && !archivalFields.has(field.id) &&
+      (ids ? ids.includes(field.id) : !fieldNodes.has(field.id) || defaultParameter(field.id) || conditionalDefaultFields.has(field.id)));
     if (singleTransformer) fields.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
     const conflicts = new Map((draft.snapshot.finance?.conflicts || []).map(conflict => [conflict.proposalField || conflict.id, conflict]));
     const form = element("form", "energy-modal-form");
@@ -2595,8 +2621,9 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         input.title = `测算值 ${conflict.finance}`;
       }
       let reference = defaultParameter(field.id);
-      const linkedLoadDefault = transformerLoadFields.includes(field.id) && Boolean(defaultParameter("transformerCapacity"));
-      const hasDefaultControl = Boolean(reference) || linkedLoadDefault;
+      const previewsDefault = conditionalDefaultInputs.has(field.id) ||
+        transformerLoadFields.includes(field.id) && Boolean(defaultParameter("transformerCapacity"));
+      const hasDefaultControl = Boolean(reference) || previewsDefault;
       const original = hasDefaultControl ? record.values[field.id]?.trim() ?? "" : input.value.trim();
       let touched = false;
       let resetToDefault = false;
@@ -2638,16 +2665,16 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
           resetToDefault = !input.value.trim();
           updateBadge();
         });
-        input.addEventListener("blur", () => { if (!input.value.trim()) input.value = reference?.value ?? ""; });
-        updateBadge();
+        input.addEventListener("blur", () => { if (!enteredValue()) input.value = reference?.value ?? ""; });
         const defaultValue = element("p");
         const description = element("p");
-        details.append(defaultValue, description);
+        const sources = element("div");
+        details.append(defaultValue, description, sources, useDefault);
         function showReference(next) {
           const active = !enteredValue();
           reference = next;
           input.placeholder = next?.value ?? field.placeholder ?? "待输入";
-          if (active && document.activeElement !== input) input.value = next?.value ?? "";
+          if (active && (document.activeElement !== input || !touched)) input.value = next?.value ?? "";
           defaultValue.textContent = next ? `${next.value}${field.unit ? ` ${field.unit}` : ""}` : "";
           description.textContent = next?.description ?? "";
           badge.hidden = !next;
@@ -2655,19 +2682,20 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
             details.hidden = true;
             badge.setAttribute("aria-expanded", "false");
           }
+          sources.replaceChildren();
+          for (const source of next?.sources ?? []) {
+            if (/^https?:\/\//iu.test(source.url)) {
+              const link = element("a", "energy-default-source", source.label);
+              link.href = source.url;
+              link.target = "_blank";
+              link.rel = "noopener noreferrer";
+              sources.append(link);
+            } else sources.append(element("p", "", source.label));
+          }
+          updateBadge();
         }
         showReference(reference);
-        if (linkedLoadDefault) entry.showReference = showReference;
-        for (const source of reference?.sources ?? []) {
-          if (/^https?:\/\//iu.test(source.url)) {
-            const link = element("a", "energy-default-source", source.label);
-            link.href = source.url;
-            link.target = "_blank";
-            link.rel = "noopener noreferrer";
-            details.append(link);
-          } else details.append(element("p", "", source.label));
-        }
-        details.append(useDefault);
+        if (previewsDefault) entry.showReference = showReference;
         const valueRow = element("div", "energy-parameter-value");
         valueRow.append(input, badge);
         row.append(valueRow, details);
@@ -2695,8 +2723,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       form.append(basis);
     }
     form.append(items);
-    const showLinkedLoads = [...inputs.values()].some(input => input.showReference);
-    if (formulaId || showLinkedLoads) {
+    const previewsDefaults = [...inputs.values()].some(input => input.showReference);
+    if (formulaId || previewsDefaults) {
       const initial = record.snapshot.calculations?.[formulaId];
       const preview = element("p", "energy-parameter-preview", initial?.estimateBasis
         ? `${initial.label} ${formulaValue(initial)} ${initial.unit}。${initial.estimateBasis}`

@@ -1,4 +1,6 @@
 import { createDataProcessingUI } from "./data-processing.js";
+import { createPortfolioPanel } from "./energy-portfolio-review.js";
+import { createMvPanel } from "./energy-mv-records.js";
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -80,6 +82,23 @@ function loadText(file) {
   });
 }
 
+const productCategories = {
+  lighting: "照明", "water-saving": "节水", rainwater: "雨水回用", "solar-pv": "分布式光伏",
+  monitoring: "计量与监测", heating: "供热", transformer: "变压器",
+};
+
+function productCategorySelect(name, emptyLabel, value = "") {
+  const select = element("select", "energy-product-search");
+  select.setAttribute("aria-label", name);
+  for (const [id, label] of [["", emptyLabel], ...Object.entries(productCategories)]) {
+    const option = element("option", "", label);
+    option.value = id;
+    select.append(option);
+  }
+  select.value = value;
+  return select;
+}
+
 function createProductPanel(options, record) {
   const { panel, tools, content, notify } = pane("产品库");
   const resource = "database/products";
@@ -87,40 +106,71 @@ function createProductPanel(options, record) {
   search.type = "search";
   search.setAttribute("aria-label", "搜索产品");
   search.placeholder = "搜索产品编号、类型、用途或参数";
+  const category = productCategorySelect("按改造类别筛选", "全部改造类别");
+  const filters = element("div", "energy-database-actions");
+  filters.append(search, category);
   const list = element("div", "energy-products");
   const add = button("新增产品", () => editProduct(), "energy-button energy-primary");
   const reload = button("刷新", () => void refresh());
   tools.append(reload, add);
-  content.append(search, list);
+  content.append(filters, list);
   let catalog, loading = false, after;
 
   function render() {
     add.disabled = !catalog || loading;
     reload.disabled = loading;
-    const term = search.value.normalize("NFKC").trim().toLowerCase();
-    const matches = (catalog?.items ?? []).filter(product => [product.id, product.type, product.usage, product.source,
-      ...product.parameters.flatMap(({ label, value }) => [label, value])]
-      .some(value => String(value ?? "").normalize("NFKC").toLowerCase().includes(term)));
+    const terms = search.value.normalize("NFKC").toLowerCase().split(/[\s,，、]+/u).filter(Boolean);
+    const matches = (catalog?.items ?? []).filter(product => {
+      if (category.value && product.category !== category.value) return false;
+      const text = [product.id, product.type, productCategories[product.category], product.usage, product.source,
+        product.marketReference?.price, product.marketReference?.unit, product.marketReference?.pricingBasis,
+        ...(product.marketReference?.quotes.map(({ label }) => label) ?? []),
+        ...product.parameters.flatMap(({ label, value }) => [label, value])].join("\n").normalize("NFKC").toLowerCase();
+      return terms.every(term => text.includes(term));
+    });
     list.replaceChildren();
-    if (catalog && !matches.length) list.append(element("p", "energy-products-empty", term ? "没有匹配的产品。" : "产品库暂无记录。"));
+    if (catalog && !matches.length) list.append(element("p", "energy-products-empty", terms.length || category.value ? "没有匹配的产品。" : "产品库暂无记录。"));
     for (const product of matches) {
       const card = element("article", "energy-product");
-      if (/^\/energy\/[a-z0-9._-]+\.(png|jpe?g|webp)$/i.test(product.image)) {
+      const hasIllustration = /^\/energy\/[a-z0-9._-]+\.(png|jpe?g|webp)$/i.test(product.image);
+      if (hasIllustration) {
         const photo = element("img");
         photo.src = product.image;
-        photo.alt = product.type;
+        photo.alt = `${product.type}（类型示意）`;
         photo.loading = "lazy";
         card.append(photo);
       }
       const detail = element("div", "energy-product-detail");
-      detail.append(element("h3", "", product.type), element("span", "energy-product-id", product.id));
+      const productInfo = [product.id, productCategories[product.category], product.referenceOnly && "选型或估价参考"].filter(Boolean);
+      detail.append(element("h3", "", product.type), element("span", "energy-product-id", productInfo.join(" · ")));
+      if (product.marketReference) {
+        const { price, unit, pricingBasis, quotes, userAdjusted } = product.marketReference;
+        const reference = element("section", "energy-product-price");
+        const amount = element("p", "", userAdjusted ? "用户调整单价 " : "推荐参考单价 ");
+        amount.append(element("strong", "", `${price} ${unit}`));
+        reference.append(amount, element("p", "energy-database-muted", pricingBasis));
+        const links = element("div", "energy-product-price-sources");
+        for (const quote of quotes) {
+          const url = URL.parse(quote.url);
+          if (!url || !["http:", "https:"].includes(url.protocol)) continue;
+          const anchor = element("a", "", quote.label);
+          anchor.href = url.href;
+          anchor.target = "_blank";
+          anchor.rel = "noopener noreferrer";
+          links.append(anchor);
+        }
+        if (links.childElementCount) reference.append(links);
+        detail.append(reference);
+      }
       if (product.parameters.length) {
         const specs = element("dl", "energy-product-specs");
         for (const item of product.parameters) specs.append(element("dt", "", item.label), element("dd", "", item.value));
         detail.append(specs);
       }
       if (product.usage) detail.append(element("p", "energy-product-usage", product.usage));
-      if (product.source) detail.append(element("p", "energy-product-source", product.source));
+      const source = product.source ?? "";
+      const illustrationNote = hasIllustration && !source.includes("图片为类型示意") ? "图片为类型示意" : "";
+      if (source || illustrationNote) detail.append(element("p", "energy-product-source", [source, illustrationNote].filter(Boolean).join(" · ")));
       const actions = element("div", "energy-database-actions");
       const edit = button("编辑", () => editProduct(product));
       const remove = button("删除", () => removeProduct(product));
@@ -174,8 +224,25 @@ function createProductPanel(options, record) {
     id.input.pattern = String.raw`[A-Za-z0-9][A-Za-z0-9._\-]{0,63}`;
     id.input.readOnly = Boolean(product);
     const type = textField("产品名称或类型", { value: product?.type, required: true, maxLength: 120 });
+    const group = element("label", "energy-database-field", "改造类别");
+    const groupInput = productCategorySelect("改造类别", "未分类", product?.category);
+    group.append(groupInput);
+    const referenceOnly = element("input");
+    referenceOnly.type = "checkbox";
+    referenceOnly.checked = product?.referenceOnly === true;
+    const referenceLabel = element("label", "energy-database-actions");
+    referenceLabel.append(referenceOnly, document.createTextNode("仅供选型或估价参考"));
     const usage = textField("用途", { value: product?.usage, type: "textarea", maxLength: 1000 });
     const source = textField("来源", { value: product?.source, maxLength: 500 });
+    const reference = product?.marketReference;
+    const price = textField("推荐参考单价", { value: reference?.price, maxLength: 45, placeholder: "例如 120 或 100—150" });
+    const priceUnit = textField("计价单位", { value: reference?.unit, maxLength: 40, placeholder: "例如 元/套" });
+    const pricingBasis = textField("报价口径", { value: reference?.pricingBasis, type: "textarea", maxLength: 1200,
+      placeholder: "注明规格、时间、税费，以及是否含安装等" });
+    const priceSources = textField("报价来源（每行填写 名称 | 链接）", { type: "textarea", maxLength: 11_200,
+      value: reference?.quotes.map(({ label, url }) => `${label} | ${url}`).join("\n") });
+    const priceFields = element("div", "energy-database-form-row");
+    priceFields.append(price.container, priceUnit.container);
     const specs = textField("参数（每行填写 参数名称=参数值）", { type: "textarea",
       value: product?.parameters.map(item => `${item.label}=${item.value}`).join("\n"), maxLength: 5000 });
     const issue = element("p", "energy-database-error");
@@ -183,7 +250,8 @@ function createProductPanel(options, record) {
     const submit = submitButton("保存产品");
     const actions = element("div", "energy-modal-actions");
     actions.append(button("取消", () => options.closeModal(form)), submit);
-    form.append(id.container, type.container, usage.container, source.container, specs.container, issue, actions);
+    form.append(id.container, type.container, group, referenceLabel, priceFields, pricingBasis.container, priceSources.container,
+      usage.container, source.container, specs.container, issue, actions);
     mutation(form, submit, issue, () => {
       const parameters = specs.input.value.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).map(line => {
         const equals = line.indexOf("=");
@@ -194,8 +262,23 @@ function createProductPanel(options, record) {
       });
       const name = type.input.value.trim();
       if (!name) throw new Error("请填写产品名称或类型。");
+      const amount = price.input.value.normalize("NFKC").trim().replaceAll(",", "");
+      const unit = priceUnit.input.value.trim();
+      const basis = pricingBasis.input.value.trim();
+      const quotes = priceSources.input.value.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).map(line => {
+        const divider = line.indexOf("|");
+        const label = line.slice(0, divider).trim();
+        const url = divider < 0 ? null : URL.parse(line.slice(divider + 1).trim());
+        if (!label || !url || !["http:", "https:"].includes(url.protocol)) throw new Error("请按「名称 | 网页链接」逐行填写报价来源。");
+        return { label, url: url.href };
+      });
+      if (amount && (!/^\d+(?:\.\d+)?(?:\s*(?:—|–|~|至|-)\s*\d+(?:\.\d+)?)?$/u.test(amount) || !unit || !basis)) {
+        throw new Error("请输入单个价格或价格区间，并填写计价单位和报价口径。");
+      }
       return { operation: product ? "update" : "create", revision, ...(product && { id: product.id }),
         product: { ...(id.input.value.trim() && { id: id.input.value.trim() }), type: name,
+          ...(groupInput.value && { category: groupInput.value }), ...(referenceOnly.checked && { referenceOnly: true }),
+          ...(amount ? { marketReference: { price: amount, unit, pricingBasis: basis, quotes } } : reference && { marketReference: null }),
           parameters, usage: usage.input.value.trim(), source: source.input.value.trim(), image: product?.image ?? "" } };
     });
     options.openModal(product ? "编辑产品" : "新增产品", form);
@@ -218,6 +301,7 @@ function createProductPanel(options, record) {
   }
 
   search.addEventListener("input", render);
+  category.addEventListener("change", render);
   return { panel, refresh, update(placement) { if (after !== placement) { after = placement; render(); } } };
 }
 
@@ -242,7 +326,9 @@ function downloadProjectData(data) {
 function createBaselinePanel(options, record) {
   const { panel, tools, content, notify } = pane("项目数据包与基线核定");
   const resource = "database/baseline";
-  const saveFile = button("下载项目数据包", () => downloadProjectData(result.projectData));
+  const saveFile = button("下载项目数据包", () => downloadProjectData({ ...result.projectData,
+    baseline: result.status === "approved" ? result.approved : null,
+  }));
   saveFile.disabled = true;
   const reload = button("刷新", () => void refresh());
   tools.append(saveFile, reload);
@@ -266,7 +352,18 @@ function createBaselinePanel(options, record) {
     intro.append(element("h3", "", baselineLabels[result.status] ?? result.status));
     if (result.issues?.length) {
       const issues = element("ul", "energy-database-errors");
-      for (const issue of result.issues) issues.append(element("li", "", typeof issue === "string" ? issue : issue.message));
+      for (const issue of result.diagnostics?.length ? result.diagnostics : result.issues) {
+        const item = element("li", "", typeof issue === "string" ? issue : issue.message);
+        if (issue.evidence?.length) {
+          const evidence = element("ul");
+          for (const row of issue.evidence) {
+            const reading = [row.value, row.unit].filter(value => value !== undefined).join(" ");
+            evidence.append(element("li", "", [row.fieldId, reading, row.source, row.sourceDate].filter(Boolean).join(" · ")));
+          }
+          item.append(evidence);
+        }
+        issues.append(item);
+      }
       intro.append(issues);
     }
     const metrics = result.metrics ?? [];
@@ -274,7 +371,22 @@ function createBaselinePanel(options, record) {
       metrics.map(metric => [metric.label, metric.value === undefined || metric.value === null ? metric.required ? "待补齐" : "未提供" : [metric.value, metric.unit].filter(value => value !== undefined).join(" "),
         [metric.method, metric.source].filter(Boolean).join(" / ")])));
     content.replaceChildren(intro);
+    if (result.findings?.length) {
+      const observations = element("details", "energy-database-block");
+      observations.append(element("summary", "", "有来源的现状诊断"), table(["现场记录", "相关措施", "证据"], result.findings.map(finding => [
+        finding.observation, result.directionOptions?.find(direction => direction.id === finding.direction)?.label ?? "工程师判断",
+        [finding.evidence.source, finding.evidence.sourceDate, kindLabels[finding.evidence.kind]].filter(Boolean).join(" · "),
+      ])));
+      content.append(observations);
+    }
     if (result.status !== "approved") renderReview(metrics);
+    else {
+      const selected = result.approved?.enabledDirections;
+      const labels = (result.directionOptions ?? []).filter(direction => selected?.includes(direction.id)).map(direction => direction.label);
+      intro.append(element("p", "energy-database-muted", labels.length ? `已启用 ${labels.join("、")}` : "待核定启用的措施方向"));
+      const editReview = button("更新基线与启用方向", () => { editReview.disabled = true; renderReview(metrics); });
+      intro.append(editReview);
+    }
     if (result.history?.length) {
       const history = element("details", "energy-database-block");
       history.open = result.status === "approved";
@@ -299,7 +411,7 @@ function createBaselinePanel(options, record) {
       const matches = fields.filter(field => [field.id, field.label, field.group, field.value, field.source]
         .some(value => String(value ?? "").normalize("NFKC").toLowerCase().includes(term)));
       rows.replaceChildren(matches.length ? table(["调研字段", "值", "单位", "来源", "来源日期", "数据性质"],
-        matches.map(field => [field.label, field.value, field.unit, field.source, field.sourceDate, kindLabels[field.kind] ?? field.kind]))
+         matches.map(field => [field.label, field.value, field.unit, field.evidenceSource ?? field.source, field.sourceDate, kindLabels[field.kind] ?? field.kind]))
         : element("p", "energy-database-muted", "没有匹配的调研数据。"));
     }
     filter.addEventListener("input", displayFields);
@@ -315,18 +427,30 @@ function createBaselinePanel(options, record) {
     if (result.status === "incomplete") return;
     const available = metrics.filter(metric => metric.value !== undefined && metric.value !== null);
     const form = element("form", "energy-database-form energy-database-block");
-    const reviewer = textField("核定人", { required: true, maxLength: 80 });
-    const boundary = textField("计量边界", { required: true, value: result.boundary, maxLength: 1500, type: "textarea",
+    const reviewer = textField("核定人", { required: true, maxLength: 80, value: result.approved?.reviewer });
+    const boundary = textField("计量边界", { required: true, value: result.boundary, maxLength: 500, type: "textarea",
       placeholder: "填写纳入基线的建筑、用能范围及表计" });
     const dates = element("div", "energy-database-form-row");
     const start = textField("统计期起日", { type: "date", value: result.periodStart, required: true });
     const end = textField("统计期止日", { type: "date", value: result.periodEnd, required: true });
     dates.append(start.container, end.container);
     form.append(element("h3", "", "核定基线"), reviewer.container, boundary.container, dates);
-    const evidenceFields = available.map(metric => {
+    const directions = element("fieldset", "energy-database-evidence");
+    directions.append(element("legend", "", "启用措施方向"));
+    const directionInputs = (result.directionOptions ?? []).map(({ id, label }) => {
+      const checkbox = element("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = (result.approved?.enabledDirections ?? []).includes(id);
+      const field = element("label");
+      field.append(checkbox, document.createTextNode(` ${label}`));
+      directions.append(field);
+      return [id, checkbox];
+    });
+    if (directionInputs.length) form.append(directions);
+    function evidenceRow(title, sourceValue, previous) {
       const row = element("fieldset", "energy-database-evidence");
-      const source = textField("依据", { value: metric.source, required: true, maxLength: 1000 });
-      const date = textField("来源日期", { type: "date", required: true });
+      const source = textField("依据", { value: previous?.source ?? sourceValue, required: true, maxLength: 500 });
+      const date = textField("来源日期", { type: "date", value: previous?.date, required: true });
       const kind = element("select", "energy-modal-input");
       kind.required = true;
       const label = element("label", "energy-database-field", "数据性质");
@@ -335,11 +459,43 @@ function createBaselinePanel(options, record) {
         option.value = value;
         kind.append(option);
       }
+      kind.value = previous?.kind ?? "";
       label.append(kind);
-      row.append(element("legend", "", metric.label), source.container, date.container, label);
+      row.append(element("legend", "", title), source.container, date.container, label);
+      return { row, controls: { source: source.input, date: date.input, kind } };
+    }
+    const evidenceFields = new Map(available.map(metric => {
+      const previous = result.status === "approved" ? result.approved?.evidence?.[metric.id] : undefined;
+      const { row, controls } = evidenceRow(metric.label, metric.source, previous);
       form.append(row);
-      return [metric.id, { source: source.input, date: date.input, kind }];
-    });
+      return [metric.id, controls];
+    }));
+    const optional = element("details", "energy-database-block");
+    optional.append(element("summary", "", "设备、单价和排放因子等字段的来源登记"));
+    const select = element("select", "energy-modal-input");
+    select.setAttribute("aria-label", "选择登记来源的字段");
+    const empty = element("option", "", "请选择字段");
+    empty.value = "";
+    select.append(empty);
+    const optionalRows = element("div", "energy-database-form");
+    const availableFields = new Map((result.projectData?.fields ?? []).filter(field => !evidenceFields.has(field.id)).map(field => [field.id, field]));
+    function addOptional(field, previous) {
+      if (!field || evidenceFields.has(field.id)) return;
+      const { row, controls } = evidenceRow(field.label, field.evidenceSource ?? field.source, previous);
+      row.append(button("移除此来源", () => { evidenceFields.delete(field.id); row.remove(); }));
+      evidenceFields.set(field.id, controls);
+      optionalRows.append(row);
+    }
+    for (const field of availableFields.values()) {
+      const option = element("option", "", `${field.group} · ${field.label}`);
+      option.value = field.id;
+      select.append(option);
+      if (field.kind !== "unverified" && result.approved?.evidence?.[field.id]) addOptional(field, result.approved.evidence[field.id]);
+    }
+    if (availableFields.size) {
+      optional.append(select, button("添加来源登记", () => addOptional(availableFields.get(select.value))), optionalRows);
+      form.append(optional);
+    }
     const submit = submitButton("确认并锁定基线");
     const actions = element("div", "energy-modal-actions");
     actions.append(submit);
@@ -347,7 +503,7 @@ function createBaselinePanel(options, record) {
     form.addEventListener("submit", async event => {
       event.preventDefault();
       if (loading || signing || !options.canInteract(record)) return;
-      const evidence = Object.fromEntries(evidenceFields.map(([id, fields]) => [id, {
+      const evidence = Object.fromEntries([...evidenceFields].map(([id, fields]) => [id, {
         source: fields.source.value.trim(), date: fields.date.value, kind: fields.kind.value,
       }]));
       submit.disabled = reload.disabled = signing = true;
@@ -356,6 +512,7 @@ function createBaselinePanel(options, record) {
         result = await options.request(record, resource, {}, {
           revision: result.revision, reviewer: reviewer.input.value.trim(), boundary: boundary.input.value.trim(),
           periodStart: start.input.value, periodEnd: end.input.value, evidence,
+          ...(directionInputs.length && { enabledDirections: directionInputs.filter(([, checkbox]) => checkbox.checked).map(([id]) => id) }),
         });
         notify("基线已核定。");
         render();
@@ -524,7 +681,8 @@ function createProcessingPanel({ api, getWorkspace }) {
 }
 
 export function createEnergyDatabasePanels(options) {
-  const builders = { products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel };
+  const builders = { products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel,
+    portfolio: createPortfolioPanel, mv: createMvPanel };
   const pages = new WeakMap();
   let processing;
   function pageFor(page, record) {
@@ -541,7 +699,10 @@ export function createEnergyDatabasePanels(options) {
       if (host.firstChild !== view.panel) host.replaceChildren(view.panel);
     },
     refresh: (page, record) => pageFor(page, record).refresh(),
-    close(page) { if (page === "processing") processing?.close(); },
+    close(page, record) {
+      if (page === "processing") processing?.close();
+      else if (record) pages.get(record)?.get(page)?.close?.();
+    },
     workspaceChanged: (workspace) => processing?.workspaceChanged(workspace),
     inspectRainfall: (record, result) => pageFor("rainfall", record).inspect(result),
   };

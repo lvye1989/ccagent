@@ -61,6 +61,55 @@ export type OfficeDatabaseBaselineVersion = {
   metrics: BaselineMetric[];
   evidence: Record<string, BaselineEvidence>;
   projectData: OfficeProjectData;
+  enabledDirections?: OfficeEnergyDirection[];
+  approvalFingerprint?: string;
+  findings?: OfficeSiteFinding[];
+};
+
+export const officeEnergyDirections = [
+  { id: "water-saving", label: "节水改造" },
+  { id: "rainwater", label: "雨水回用" },
+  { id: "lighting", label: "照明系统优化" },
+  { id: "solar-pv", label: "分布式光伏" },
+  { id: "monitoring-platform", label: "能源监测平台" },
+  { id: "heating-climate-compensation", label: "供热气候补偿" },
+  { id: "transformer-efficiency", label: "变压器能效提升" },
+] as const;
+export type OfficeEnergyDirection = typeof officeEnergyDirections[number]["id"];
+
+type OfficeSiteFinding = {
+  id: string;
+  label: string;
+  observation: string;
+  direction?: OfficeEnergyDirection;
+  evidence: { fieldId: string; source: string; sourceDate?: string; kind: ProjectDataField["kind"] };
+};
+
+const observationDirections: Record<string, OfficeEnergyDirection | null> = {
+  electricityIssue: null,
+  lightingIssue: "lighting",
+  waterIssue: "water-saving",
+  heatingIssue: "heating-climate-compensation",
+};
+
+function siteFindings(fields: ProjectDataField[], signed: boolean): OfficeSiteFinding[] {
+  return fields.flatMap(field => {
+    if (!Object.hasOwn(observationDirections, field.id)) return [];
+    const source = field.evidenceSource ?? field.source;
+    if (!source || signed && (field.kind !== "actual" || !field.sourceDate)) return [];
+    return [{ id: `observation:${field.id}`, label: field.label, observation: field.value,
+      direction: observationDirections[field.id] ?? undefined,
+      evidence: { fieldId: field.id, source, sourceDate: field.sourceDate, kind: field.kind } }];
+  });
+}
+
+type EvidenceAnchor = { fieldId: string; value?: string | number; unit?: string; source?: string; sourceDate?: string; kind?: BaselineEvidence["kind"] };
+type BaselineDiagnostic = {
+  code: "conflict" | "missing" | "invalid" | "mismatch";
+  fieldId: string;
+  conflictId?: string;
+  message: string;
+  evidence: EvidenceAnchor[];
 };
 
 type OfficeDatabaseBaselineInput = {
@@ -130,9 +179,22 @@ export function buildOfficeDatabaseBaseline(input: OfficeDatabaseBaselineInput) 
   const matchingYears = historyYears.filter(id => validYear(year) && number(id) === year);
   const conflicts = input.conflicts.filter(conflict => conflict.resolved === undefined
     && (surveyFieldById.has(conflict.field) || annualBillUsageAliases.has(conflict.field)));
-  const issues: string[] = conflicts.map(conflict => `调研字段「${conflict.label}」存在未解决的资料冲突。`);
+  const approved = versions.at(-1);
+  const previousFields = new Map(approved?.projectData.fields.map(field => [field.id, field]));
+  function anchor(fieldId: string): EvidenceAnchor {
+    const previous = previousFields.get(fieldId);
+    const same = previous && previous.value === values[fieldId] && previous.source === provenance[fieldId];
+    return { fieldId, value: values[fieldId], unit: surveyFieldById.get(fieldId)?.unit,
+      source: same ? previous.evidenceSource ?? provenance[fieldId] : provenance[fieldId],
+      ...(same && { sourceDate: previous.sourceDate, ...(previous.kind !== "unverified" && { kind: previous.kind }) }) };
+  }
+  const diagnostics: BaselineDiagnostic[] = conflicts.map(conflict => ({
+    code: "conflict", fieldId: conflict.field, conflictId: conflict.id,
+    message: `调研字段「${conflict.label}」存在未解决的资料冲突。`,
+    evidence: conflict.options.map(option => ({ ...anchor(conflict.field), value: option.value, source: option.source, sourceDate: undefined, kind: undefined })),
+  }));
   for (const id of ["projectName", "facilityUse"]) {
-    if (!has(id)) issues.push(`请在调研报告中填写${surveyFieldById.get(id)!.label}。`);
+    if (!has(id)) diagnostics.push({ code: "missing", fieldId: id, message: `请在调研报告中填写${surveyFieldById.get(id)!.label}。`, evidence: [anchor(id)] });
   }
   const calculated = calculateOfficeFields(values);
   const rawReading = (id: string, method: BaselineReading["method"] = "declared"): BaselineReading[] =>
@@ -155,11 +217,13 @@ export function buildOfficeDatabaseBaseline(input: OfficeDatabaseBaselineInput) 
     const sources = [...new Set(inputIds.map(inputId => provenance[inputId]).filter(Boolean))];
     const source = sources.join("；") || undefined;
     const value = preferred?.value ?? NaN;
-    if (required && !preferred) issues.push(`请在调研报告中补录${label}。`);
-    else if (preferred && !validate(value)) issues.push(`请在调研报告中核对${label}的数值或单位。`);
-    else if (candidates.slice(1).some(candidate => validate(candidate.value)
-      && Math.abs(candidate.value - value) > Math.max(1e-7, Math.abs(value) * 1e-9))) {
-      issues.push(`${label}的同年度申报值、账单或月度合计不一致，请核对原始记录。`);
+    const evidence = candidates.flatMap(candidate => candidate.inputIds.map(anchor));
+    if (required && !preferred) diagnostics.push({ code: "missing", fieldId: id, message: `请在调研报告中补录${label}。`,
+      evidence: id === "heatGj" ? ["heatGj", "measuredBaselineHeatGj", "heatCost", "heatPrice", ...annual("historyHeatCost").flatMap(reading => reading.inputIds)].map(anchor) : [anchor(id)] });
+    else if (preferred && candidates.some(candidate => !validate(candidate.value))) {
+      diagnostics.push({ code: "invalid", fieldId: id, message: `请在调研报告中核对${label}的数值或单位。`, evidence });
+    } else if (candidates.slice(1).some(candidate => Math.abs(candidate.value - value) > Math.max(1e-7, Math.abs(value) * 1e-9))) {
+      diagnostics.push({ code: "mismatch", fieldId: id, message: `${label}的同年度申报值、账单或月度合计不一致，请核对原始记录。`, evidence });
     }
     return { id, label, unit, inputIds, required, value: validate(value) ? value : undefined, source, method: preferred?.method };
   }
@@ -177,8 +241,6 @@ export function buildOfficeDatabaseBaseline(input: OfficeDatabaseBaselineInput) 
     metric("gasM3", rawReading("gasM3"), has("gasM3"), nonnegative),
     metric("gasolineL", gasoline, gasoline.length > 0, nonnegative),
   ].filter(metric => metric.required);
-  const approved = versions.at(-1);
-  const previousFields = new Map(approved?.projectData.fields.map(field => [field.id, field]));
   const fields = officeSurveyFields.flatMap(({ id, label, group, unit }): ProjectDataField[] => {
     if (!has(id)) return [];
     const value = values[id]!;
@@ -199,16 +261,20 @@ export function buildOfficeDatabaseBaseline(input: OfficeDatabaseBaselineInput) 
     metrics.map(({ id, value, inputIds }) => [id, value, inputIds]),
     [...reviewedInputs].sort().map(id => [id, values[id], provenance[id]]),
   ]);
-  const status = issues.length ? "incomplete" : approved ? (approved.fingerprint === dataFingerprint ? "approved" : "stale") : "ready";
+  const projectFingerprint = fingerprint(fields.map(({ id, value, unit, source }) => [id, value, unit, source]));
+  const currentFingerprint = approved?.enabledDirections === undefined ? dataFingerprint : projectFingerprint;
+  const issues = diagnostics.map(issue => issue.message);
+  const status = issues.length ? "incomplete" : approved ? (approved.fingerprint === currentFingerprint ? "approved" : "stale") : "ready";
   const yearLabel = validYear(year) ? String(year).padStart(4, "0") : undefined;
   const samePeriod = Boolean(yearLabel && approved?.periodEnd.startsWith(yearLabel));
   return {
-    revision, status, issues, metrics, projectData, fingerprint: dataFingerprint, approved,
+    revision, status, issues, diagnostics, findings: siteFindings(fields, false), metrics, projectData, fingerprint: currentFingerprint, projectFingerprint, approved,
+    directionOptions: officeEnergyDirections,
     boundary: approved?.boundary ?? values.serviceBoundary,
     periodStart: samePeriod ? approved?.periodStart : yearLabel && `${yearLabel}-01-01`,
     periodEnd: samePeriod ? approved?.periodEnd : yearLabel && `${yearLabel}-12-31`,
-    history: versions.map(({ version, reviewer, reviewedAt, boundary, periodStart, periodEnd }) =>
-      ({ version, reviewer, reviewedAt, boundary, periodStart, periodEnd })).reverse(),
+    history: versions.map(({ version, reviewer, reviewedAt, boundary, periodStart, periodEnd, enabledDirections }) =>
+      ({ version, reviewer, reviewedAt, boundary, periodStart, periodEnd, enabledDirections })).reverse(),
   };
 }
 
@@ -241,7 +307,7 @@ export function approveOfficeDatabaseBaseline(
   body: Record<string, unknown>,
   reviewedAt = new Date().toISOString(),
 ): OfficeDatabaseBaselineVersion {
-  if (Object.keys(body).some(key => !["revision", "reviewer", "boundary", "periodStart", "periodEnd", "evidence"].includes(key))) {
+  if (Object.keys(body).some(key => !["revision", "reviewer", "boundary", "periodStart", "periodEnd", "evidence", "enabledDirections"].includes(key))) {
     throw new EnergyError("基线核定包含无效字段。", 400, "ENERGY_BASELINE_INPUT");
   }
   if (body.revision !== input.revision) throw new EnergyError("项目数据已更新，请刷新后重新核定。", 409, "ENERGY_REVISION");
@@ -283,11 +349,22 @@ export function approveOfficeDatabaseBaseline(
   const fields = applyEvidence(current.projectData.fields, current.metrics, evidence);
   const projectData = { ...current.projectData, fields, fingerprint: projectDataFingerprint(fields, current.projectData.conflicts) };
   const latest = current.approved;
-  if (latest?.fingerprint === current.fingerprint && latest.projectData.fingerprint === projectData.fingerprint
+  const rawDirections = body.enabledDirections;
+  if (rawDirections !== undefined && (!Array.isArray(rawDirections) || new Set(rawDirections).size !== rawDirections.length
+    || rawDirections.some(id => !officeEnergyDirections.some(direction => direction.id === id)))) {
+    throw new EnergyError("请选择目录中的措施方向，每个方向只能启用一次。", 400, "ENERGY_BASELINE_DIRECTIONS");
+  }
+  const enabledDirections = rawDirections === undefined ? latest?.enabledDirections
+    : officeEnergyDirections.filter(direction => (rawDirections as unknown[]).includes(direction.id)).map(direction => direction.id);
+  const sourceFingerprint = enabledDirections === undefined ? current.fingerprint : current.projectFingerprint;
+  if (latest?.fingerprint === sourceFingerprint && latest.projectData.fingerprint === projectData.fingerprint
     && latest.reviewer === reviewer && latest.boundary === boundary && latest.periodStart === periodStart
-    && latest.periodEnd === periodEnd && JSON.stringify(latest.evidence) === JSON.stringify(evidence)) return latest;
+    && latest.periodEnd === periodEnd && JSON.stringify(latest.evidence) === JSON.stringify(evidence)
+    && JSON.stringify(latest.enabledDirections) === JSON.stringify(enabledDirections)) return latest;
+  const approvalFingerprint = fingerprint([sourceFingerprint, projectData.fingerprint, boundary, periodStart, periodEnd, reviewer, evidence, enabledDirections]);
   return {
-    version: (latest?.version ?? 0) + 1, inputRevision: input.revision, fingerprint: current.fingerprint,
-    reviewer, reviewedAt, boundary, periodStart, periodEnd, metrics: current.metrics, evidence, projectData,
+    version: (latest?.version ?? 0) + 1, inputRevision: input.revision, fingerprint: sourceFingerprint,
+    reviewer, reviewedAt, boundary, periodStart, periodEnd, metrics: current.metrics, evidence, projectData, enabledDirections, approvalFingerprint,
+    findings: siteFindings(fields, true),
   };
 }

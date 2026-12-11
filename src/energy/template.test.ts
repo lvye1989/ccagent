@@ -1071,6 +1071,42 @@ test("heat inferred from bills stays provisional and a tariff calculation requir
   near(confirmed.heatingPayback, 2);
 });
 
+test("heating proposal keeps equivalent tariffs, temperature compensation and verified heat savings separate", () => {
+  const values = { heatCost: "420000", heatingEquivalentHeatPrice: "70", heatingTargetPct: "10",
+    heatBillingMode: "热量计费", heatingColdOutdoorTempC: "-10℃", heatingColdSupplyTempC: "60℃",
+    heatingWarmOutdoorTempC: "10℃", heatingWarmSupplyTempC: "40℃", heatingOutdoorTempC: "0℃" };
+  const proposal = calculateOfficeFields(values);
+  near(proposal.heatingTargetSupplyTempC, 50);
+  near(proposal.heatingSavedGj, 600);
+  assert.equal(proposal.heatingSavingCost.value, null);
+  assert.equal(proposal.heatingVerifiedSavingGj.value, null);
+  assert.deepEqual(proposal.heatingVerifiedSavingGj.issues?.[0]?.fields, ["heatingVerificationConditionsConfirmed"]);
+  near(calculateOfficeFields({ ...values, heatingOutdoorTempC: "-20" }).heatingTargetSupplyTempC, 60);
+  assert.match(calculateOfficeFields({ ...values, heatingWarmOutdoorTempC: "-20" }).heatingTargetSupplyTempC.issues?.[0]?.message ?? "", /暖端室外温度/u);
+
+  const measured = { ...values, measuredBaselineHeatGj: "5500", heatingReportingMeasuredHeatGj: "5850" };
+  const unconfirmed = calculateOfficeFields({ ...measured, heatingVerificationConditionsConfirmed: "否", heatingAdjustedBaselineHeatGj: "5550" });
+  assert.equal(unconfirmed.heatingVerifiedSavingGj.value, null);
+  const missingAdjusted = calculateOfficeFields({ ...measured, heatingVerificationConditionsConfirmed: "是" });
+  assert.deepEqual(missingAdjusted.heatingVerifiedSavingGj.missing, ["heatingAdjustedBaselineHeatGj"]);
+  const invalidAdjusted = calculateOfficeFields({ ...measured, heatingVerificationConditionsConfirmed: "是",
+    heatingAdjustedBaselineHeatGj: "-10", heatingReportingMeasuredHeatGj: "-5" });
+  assert.equal(invalidAdjusted.heatingVerifiedSavingGj.value, null);
+  assert.deepEqual(invalidAdjusted.heatingVerifiedSavingGj.missing, ["heatingAdjustedBaselineHeatGj", "heatingReportingMeasuredHeatGj"]);
+  const confirmed = calculateOfficeFields({ ...measured, heatingVerificationConditionsConfirmed: "是", heatingAdjustedBaselineHeatGj: "5550" });
+  near(confirmed.heatingSavedGj, 550);
+  near(confirmed.heatingVerifiedSavingGj, -300);
+  assert.deepEqual(confirmed.heatingSavingCost.missing, ["heatPrice"]);
+  const verification = { heatingVerificationConditionsConfirmed: "是", heatingAdjustedBaselineHeatGj: "5550", heatingReportingMeasuredHeatGj: "5850" };
+  const verifiedSettlement = calculateOfficeFields({ ...values, ...verification, heatPrice: "75" });
+  near(verifiedSettlement.heatingSavedGj, 600);
+  near(verifiedSettlement.heatingSavingCost, -22500);
+  near(verifiedSettlement.annualHeatSavingCost, -22500);
+  const pendingBilling = calculateOfficeFields({ ...values, ...verification, heatingReportingMeasuredHeatGj: "5550", heatPrice: "75", heatBillingMode: "待核" });
+  near(pendingBilling.heatingVerifiedSavingGj, 0);
+  assert.deepEqual(pendingBilling.heatingSavingCost.issues?.[0]?.fields, ["heatBillingMode"]);
+});
+
 test("separate purchasing, billing and policy intensity boundaries drive Word-facing results", () => {
   const values = {
     baselineYear: "2025", electricityKwh: "100000", waterM3: "10000", buildingArea: "1000", occupants: "100",

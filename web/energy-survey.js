@@ -108,8 +108,27 @@ function createPanel(callbacks) {
   helpClose.setAttribute("aria-label", "关闭参数说明");
   dialogHeader.append(helpTitle, helpClose);
   const helpDescription = element("p", "energy-survey-help-text");
+  const helpSources = element("ul", "energy-survey-help-text");
+  function showHelp(field, description, sources = []) {
+    helpTitle.textContent = field.label;
+    helpDescription.textContent = description;
+    helpSources.replaceChildren();
+    for (const source of sources) {
+      const url = URL.parse(source.url);
+      if (!url || !["https:", "http:"].includes(url.protocol)) continue;
+      const link = element("a", "", source.label);
+      link.href = url.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      const item = element("li");
+      item.append(link);
+      helpSources.append(item);
+    }
+    helpSources.hidden = !helpSources.childElementCount;
+    dialog.showModal();
+  }
   dialog.setAttribute("aria-labelledby", helpTitle.id);
-  dialog.append(dialogHeader, helpDescription);
+  dialog.append(dialogHeader, helpDescription, helpSources);
 
   const clearDialog = element("dialog", "energy-survey-help");
   const clearHeader = element("header", "energy-survey-header");
@@ -136,6 +155,18 @@ function createPanel(callbacks) {
   function fieldSource(id) {
     const savedValues = record.snapshot?.state?.values;
     return savedValues && savedValues[id] !== record.values?.[id] ? "" : record.surveySources?.[id] ?? "";
+  }
+
+  function updateDefault(id, input, defaultButton, defaultHint) {
+    const reference = record.snapshot?.projectDefaults?.[id];
+    const overridden = Boolean(input.value.trim());
+    defaultButton.hidden = !reference;
+    defaultButton.textContent = overridden ? "查看默认值" : "默认值";
+    input.placeholder = reference?.value ?? "待填写";
+    defaultHint.hidden = !reference || overridden || !/(?:Coal|Carbon)Factor$/u.test(id);
+    defaultHint.textContent = reference?.requiresVerification ? "参考默认值，正式核算前请复核。" : "一般无需修改。";
+    if (defaultHint.hidden) input.removeAttribute("aria-describedby");
+    else input.setAttribute("aria-describedby", defaultHint.id);
   }
 
   function refreshCount() {
@@ -168,7 +199,7 @@ function createPanel(callbacks) {
     }
     if (!query) restoreSections = undefined;
     matches = query;
-    empty.hidden = !!found || !fields.length;
+    empty.hidden = !!found || !rows.size;
   }
 
   filter.addEventListener("input", applyFilter);
@@ -178,6 +209,7 @@ function createPanel(callbacks) {
     sections = new Map();
     groups.replaceChildren();
     for (const field of fields) {
+      if (field.archiveOnly) continue;
       const name = sectionOf(field);
       let section = sections.get(name);
       if (!section) {
@@ -204,11 +236,7 @@ function createPanel(callbacks) {
       const caption = element("div", "energy-survey-field-caption");
       const label = element("label", "", field.label);
       label.htmlFor = `energy-survey-field-${field.id}`;
-      const help = button("?", () => {
-        helpTitle.textContent = field.label;
-        helpDescription.textContent = descriptionOf(field);
-        dialog.showModal();
-      }, "energy-survey-info");
+      const help = button("?", () => showHelp(field, descriptionOf(field)), "energy-survey-info");
       help.setAttribute("aria-label", `查看${field.label}的说明`);
       help.setAttribute("aria-haspopup", "dialog");
       caption.append(label, help);
@@ -228,32 +256,28 @@ function createPanel(callbacks) {
       }
       entry.append(input);
       if (units) entry.append(element("span", "energy-survey-unit", units));
-      let defaultButton;
-      if (field.id.startsWith("transformer")) {
-        defaultButton = button("默认值", () => {
-          const reference = record.snapshot?.projectDefaults?.[field.id];
-          if (!reference) return;
-          helpTitle.textContent = field.label;
-          helpDescription.textContent = [`默认值为 ${reference.value}${units ? " " + units : ""}。`, reference.description].join("");
-          dialog.showModal();
-        }, "energy-default-label");
-        defaultButton.setAttribute("aria-haspopup", "dialog");
-        defaultButton.setAttribute("aria-label", `查看${field.label}的默认值依据`);
-        defaultButton.hidden = true;
-        entry.append(defaultButton);
-      }
+      const defaultButton = button("默认值", () => {
+        const reference = record.snapshot?.projectDefaults?.[field.id];
+        if (!reference) return;
+        showHelp(field, `默认值为 ${reference.value}${units ? " " + units : ""}。${reference.description}`, reference.sources);
+      }, "energy-default-label");
+      defaultButton.setAttribute("aria-haspopup", "dialog");
+      defaultButton.setAttribute("aria-label", `查看${field.label}的默认值依据`);
+      entry.append(defaultButton);
+      const defaultHint = element("p", "energy-survey-default-hint");
+      defaultHint.id = `energy-survey-default-hint-${field.id}`;
       const source = element("p", "energy-survey-source");
       source.hidden = true;
       input.addEventListener("input", () => {
         callbacks.onValue(field.id, input.value);
-        if (defaultButton) defaultButton.textContent = input.value.trim() ? "查看默认值" : "默认值";
+        updateDefault(field.id, input, defaultButton, defaultHint);
         updateSource(source, fieldSource(field.id));
         refreshCount();
       });
-      controls.append(entry, source);
+      controls.append(entry, defaultHint, source);
       rowElement.append(caption, controls);
       (subgroup?.list ?? section.list).append(rowElement);
-      const row = { element: rowElement, input, defaultButton, source,
+      const row = { element: rowElement, input, defaultButton, defaultHint, source,
         searchText: `${field.label} ${field.id} ${field.unit ?? ""} ${field.subgroup ?? ""}`.normalize("NFKC").toLocaleLowerCase("zh-CN") };
       rows.set(field.id, row);
       section.rows.push(row);
@@ -319,15 +343,10 @@ function createPanel(callbacks) {
     status.textContent = record.error || callbacks.progress || record.pending || (editing ? "正在编辑" : record.snapshot?.state?.surveySavedAt ? "已保存" :
       record.snapshot && record.surveyClearedRevision === record.snapshot.state.revision ? "调研数据已清除" : "");
     updateSources(callbacks.sourceItems, callbacks.sourceError);
-    for (const [id, { input, defaultButton, source }] of rows) {
+    for (const [id, { input, defaultButton, defaultHint, source }] of rows) {
       const value = record.values?.[id] ?? "";
       if (input.value !== value) input.value = value;
-      if (defaultButton) {
-        const reference = record.snapshot?.projectDefaults?.[id];
-        defaultButton.hidden = !reference;
-        defaultButton.textContent = value.trim() ? "查看默认值" : "默认值";
-        input.placeholder = reference?.value ?? "待填写";
-      }
+      updateDefault(id, input, defaultButton, defaultHint);
       input.readOnly = busy || !editing;
       input.tabIndex = input.readOnly ? -1 : 0;
       updateSource(source, fieldSource(id));

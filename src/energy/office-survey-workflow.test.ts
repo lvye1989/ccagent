@@ -5,14 +5,21 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { extractOfficeSurveyFacts, type EnergyAsk } from "./agent.js";
+import { extractLabeledFacts, extractOfficeSurveyFacts, type EnergyAsk } from "./agent.js";
 import { migrateOfficeDraft, officeEditHash, type StoredEnergy } from "./office-draft-migration.js";
 import type { OfficeSurveyWebSource } from "./office-survey-search.js";
 import { extractEnergySourceContent, parseEnergyXml, wordChildren, WORD_NS } from "./sourceDocuments.js";
 import { officeTemplate } from "./template.js";
-import { EnergyWorkbench } from "./workbench.js";
+import { EnergyWorkbench, publicEnergySnapshot } from "./workbench.js";
 
 const webRoot = path.resolve(import.meta.dirname, "../../web");
+
+test("survey import keeps heated floor area separate from the billed area", () => {
+  const facts = extractLabeledFacts("供暖面积：15000㎡\n计费面积：13000㎡", officeTemplate.fields);
+  assert.deepEqual(facts.map(({ field, value }) => [field, value]), [
+    ["heatingArea", "15000"], ["heatingBillingArea", "13000"],
+  ]);
+});
 
 test("upgrading the automatic lighting table restores field links and preserves recorded values", () => {
   const edits = { "t12-r1-c1-p0": "61", "t12-r1-c4-p0": "185", "t12-r1-c5-p0": "11285", p190: "保留原方案说明。" };
@@ -56,6 +63,39 @@ test("imports legacy transformer labels in compact surveys and keeps site capaci
   assert.deepEqual(Object.fromEntries(facts.map(fact => [fact.field, fact.value])), {
     transformerActualKva: "60", transformerLoadPct: "60", transformerCapacity: "100", transformerTotalCapacity: "1045",
   });
+});
+
+test("exports surveyed contract terms and preserves blank-template wording and existing edits", async hooks => {
+  const workbench = await testWorkbench(hooks);
+  const values = { projectName: project, contractYears: "8" };
+  const baseline = await workbench.mutate("save", { revision: 0, values, confirm: true }, context);
+  async function proposalText() {
+    const exported = await workbench.export("docx", context.signal);
+    const xml = parseEnergyXml(strFromU8(unzipSync(exported.bytes)["word/document.xml"]!));
+    return Array.from(xml.getElementsByTagNameNS(WORD_NS, "t"), text => text.textContent).join("");
+  }
+
+  const legacy = await proposalText();
+  assert.match(legacy, /本项目采用能源费用及运维托管模式/u);
+  assert.match(legacy, /甲方按约定向我方支付托管费用，由我方承担托管范围内的水电费用、人员及维修支出/u);
+  assert.match(legacy, /托管期限为8年，期满后改造设备及系统无偿移交甲方，后续节能收益归甲方所有/u);
+  assert.match(legacy, /不含汽油费用及供热费用/u);
+  assert.match(legacy, /不含汽油费用和供热费用/u);
+  assert.equal(baseline.state.values.contractMode, undefined);
+
+  const contract = { ...values, contractMode: "定额能源费用托管模式", paymentMode: "甲方按季度核对后付款",
+    assetTransferMode: "期满后按双方签署的清单办理资产交接", serviceExclusions: "公务车辆用能及专线通信费" };
+  const draft = await workbench.mutate("save", { revision: baseline.state.revision, values: contract, confirm: true }, context);
+  const current = await proposalText();
+  assert.match(current, /本项目采用定额能源费用托管模式/u);
+  assert.match(current, /甲方按季度核对后付款。托管期限为8年，期满后按双方签署的清单办理资产交接/u);
+  assert.equal([...current.matchAll(/不含公务车辆用能及专线通信费/gu)].length, 2);
+
+  await workbench.mutate("save", { revision: draft.state.revision, values: contract,
+    edits: { p169: "既有项目经甲方审阅的合作条款。" }, confirm: true }, context);
+  const edited = await proposalText();
+  assert.match(edited, /既有项目经甲方审阅的合作条款。/u);
+  assert.doesNotMatch(edited, /本项目采用定额能源费用托管模式/u);
 });
 
 test("migrates saved supply descriptions to the aggregate capacity without reusing the single-unit input", () => {
@@ -456,10 +496,62 @@ const context = {
   assertCurrent: async () => {},
 };
 
+test("shows and exports reviewable carbon references without storing unknown sources as project observations", async hooks => {
+  const workbench = await testWorkbench(hooks);
+  const values = { electricityKwh: "1000", heatGj: "100", gasM3: "20", gasolineL: "0" };
+  const updated = await workbench.mutate("survey-save", { revision: 0, values }, context);
+  const summary = publicEnergySnapshot(updated);
+  assert.deepEqual(summary.state.values, values);
+  for (const [field, value] of Object.entries({ electricityCarbonFactor: "0.5306", heatCarbonFactor: "110", gasCarbonFactor: "2.184" })) {
+    assert.equal(summary.projectDefaults[field]!.requiresVerification, true);
+    assert.equal(summary.projectDefaults[field]!.value, value);
+    assert.equal(summary.linkedValues[field], value);
+    assert.equal(summary.surveySources[field], undefined);
+  }
+  await workbench.mutate("save", { revision: updated.state.revision, confirm: true }, context);
+  const exported = await workbench.export("docx", context.signal);
+  const xml = parseEnergyXml(strFromU8(unzipSync(exported.bytes)["word/document.xml"]!));
+  const body = Array.from(xml.getElementsByTagNameNS(WORD_NS, "t"), text => text.textContent).join("");
+  assert.match(body, /初算采用2023年全国电力平均二氧化碳排放因子/u);
+  assert.match(body, /供热方式未确认。仅在确认为外购热力时适用/u);
+  assert.match(body, /燃气品种未确认。初算暂按天然气直接燃烧情形/u);
+});
+
+test("applies coefficient defaults in project formulas without recording them as survey observations", async hooks => {
+  const workbench = await testWorkbench(hooks);
+  const values = { projectAddress: "河南省辉县市", baselineYear: "2023", electricityKwh: "1000", heatGj: "100", gasM3: "20",
+    gasolineL: "1", heatSource: "市政集中供热", fuelTypes: "天然气", applicableBenchmark: "DB41/T 1960.1—2020" };
+  const defaulted = await workbench.mutate("survey-save", { revision: 0, values }, context);
+  const summary = publicEnergySnapshot(defaulted);
+  assert.deepEqual(summary.state.values, values);
+  assert.equal(summary.surveySources.electricityCarbonFactor, undefined);
+  assert.equal(summary.linkedValues.electricityCarbonFactor, "0.5897");
+  assert.equal(summary.linkedValues.heatCarbonFactor, "110");
+  const expected = (1000 * 0.5897 + 100 * 110 + 20 * 2.184 + 2.179) / 1000;
+  assert(Math.abs(defaulted.calculations.baselineCarbon!.value! - expected) < 1e-10);
+
+  const revised = await workbench.mutate("survey-save", { revision: defaulted.state.revision,
+    values: { ...values, electricityCarbonFactor: "0.55", carbonFactorSource: "核定采购口径" } }, context);
+  assert.equal(revised.linkedValues.electricityCarbonFactor, undefined);
+  assert.equal(revised.state.values.electricityCarbonFactor, "0.55");
+  assert.equal(revised.surveySources.electricityCarbonFactor, "手动填写");
+  assert(Math.abs(revised.calculations.baselineCarbon!.value! - (expected - 0.0397)) < 1e-10);
+
+  const preliminary = await workbench.mutate("survey-save", { revision: revised.state.revision,
+    values: { ...values, baselineYear: "2025" } }, context);
+  assert.equal(preliminary.projectDefaults.electricityCarbonFactor!.requiresVerification, true);
+  assert.match(preliminary.linkedValues.carbonFactorSource!, /2025年为项目基准年.*初算.*2023年.*正式核算/u);
+  await workbench.mutate("save", { revision: preliminary.state.revision, confirm: true }, context);
+  const exported = await workbench.export("docx", context.signal);
+  const xml = parseEnergyXml(strFromU8(unzipSync(exported.bytes)["word/document.xml"]!));
+  const body = Array.from(xml.getElementsByTagNameNS(WORD_NS, "t"), text => text.textContent).join("");
+  assert.match(body, /2025年为项目基准年.*初算.*2023年.*正式核算/u);
+});
+
 test("saves manually entered survey values independently, generates a report without upload and exports the formula result", async hooks => {
   const workbench = await testWorkbench(hooks);
   const first = await workbench.view();
-  assert(first.surveyFields.some(field => field.id === "rainEffectiveReuseM3" && field.description && field.unit === "m³"));
+  assert(first.surveyFields.some(field => field.id === "rainEffectiveReuseM3" && field.description && field.unit === "m³" && field.archiveOnly));
   const values = {
     projectName: project,
     baselineYear: "2025",

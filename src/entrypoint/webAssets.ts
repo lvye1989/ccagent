@@ -1,3 +1,7 @@
+import { energyProducts } from "../energy/products.js";
+
+const catalogImages = Object.fromEntries(energyProducts.map(({ image }) => [image, "image/jpeg"]));
+
 // Fixed application assets shared by the authenticated gateway and worker.
 export const WEB_ASSET_MIME: Record<string, string> = {
   "/": "text/html; charset=utf-8",
@@ -19,6 +23,8 @@ export const WEB_ASSET_MIME: Record<string, string> = {
   "/caiyunjian-logo.jpg": "image/jpeg",
   "/energy.js": "text/javascript; charset=utf-8",
   "/energy-database.js": "text/javascript; charset=utf-8",
+  "/energy-portfolio-review.js": "text/javascript; charset=utf-8",
+  "/energy-mv-records.js": "text/javascript; charset=utf-8",
   "/energy.css": "text/css; charset=utf-8",
   "/energy-survey.js": "text/javascript; charset=utf-8",
   "/energy-survey.css": "text/css; charset=utf-8",
@@ -35,11 +41,7 @@ export const WEB_ASSET_MIME: Record<string, string> = {
   "/energy-transformer-efficiency.js": "text/javascript; charset=utf-8",
   "/energy-outline.js": "text/javascript; charset=utf-8",
   "/split-pane.js": "text/javascript; charset=utf-8",
-  "/energy/product-emc-l01.jpg": "image/jpeg",
-  "/energy/product-emc-l02.jpg": "image/jpeg",
-  "/energy/product-emc-l03.jpg": "image/jpeg",
-  "/energy/product-emc-l04.jpg": "image/jpeg",
-  "/energy/product-emc-l05.jpg": "image/jpeg",
+  ...catalogImages,
   "/library.js": "text/javascript; charset=utf-8",
   "/memory.js": "text/javascript; charset=utf-8",
   "/schedules.js": "text/javascript; charset=utf-8",
