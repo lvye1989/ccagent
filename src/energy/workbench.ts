@@ -658,8 +658,9 @@ function waterSavingStart(snapshot: EnergySnapshot): EnergyWaterSavingOperation 
     inputs.targetRatePct = target;
     sources.targetRatePct = "当前项目 · 已录入的节水率，请核对本次目标";
   }
+  const previousResult = previousEnergyMeasurement(snapshot.waterSaving);
   return { id: randomUUID(), revision: 0, status: "choose", inputs, defaults, sources,
-    previousResult: previousEnergyMeasurement(snapshot.waterSaving) };
+    ...(previousResult && { previousResult }) };
 }
 
 function reviewWaterSavingOperation(operation: EnergyWaterSavingOperation, body: Body): EnergyWaterSavingOperation {
@@ -1564,8 +1565,9 @@ export class EnergyWorkbench {
         }
         const { result: _result, preview: _preview, ...parameters } = previous;
         if (body.op === "restart" && (previous.status === "done" || previous.status === "cancelled")) {
+          const previousResult = previousEnergyMeasurement(previous);
           state.waterSaving = { ...parameters, status: "choose", revision: previous.revision + 1,
-            previousResult: previousEnergyMeasurement(previous) };
+            ...(previousResult && { previousResult }) };
         } else if (previous.status !== "choose" && previous.status !== "review") {
           throw new EnergyError("该次节水改造比选已结束，请重新发起。", 409, "ENERGY_WATER_SAVING_CLOSED");
         } else if (body.op === "review") {

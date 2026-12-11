@@ -165,7 +165,7 @@ command[info]:
   | - Output style: default
   | - Messages in context: 2
   | - Session tokens: in 100 / out 50
-  | - Tools enabled (50): Read, ReadImage, GenerateImage, AnalyzeData, Write, Edit, MultiEdit, Glob, Grep, Bash, PowerShell, ReviewPowerPoint, InspectPowerPoint, ComposePowerPoint, ComputerObserve, ComputerActionGroup, ComputerAction, ComputerNavigate, RhinoObserve, RhinoInspect, RhinoAction, RhinoSequence, Mail, KnowledgeSearch, MarkdownToPdf, WordToPdf, PdfToWord, PdfToMarkdown, WebFetch, WebSearch, classic_words, ListMcpResources, ReadMcpResource, MemoryWrite, TaskCreate, TaskUpdate, TaskGet, TaskList, EnterPlanMode, ExitPlanMode, Skill, AskUserQuestion, WorkfriendAssess, WorkfriendSchedule, WorkfriendDeliver, AgentTeamMode, Agent, TeamCreate, TeamDelete, SendMessage
+  | - Tools enabled (63): Read, ReadImage, GenerateImage, AnalyzeData, Write, Edit, MultiEdit, Glob, Grep, Bash, PowerShell, ReviewPowerPoint, InspectPowerPoint, ComposePowerPoint, ComputerObserve, ComputerActionGroup, ComputerAction, ComputerNavigate, RhinoObserve, RhinoInspect, RhinoAction, RhinoSequence, CadCraftParkingRules, CadCraftParkingScan, CadCraftParkingQuestions, CadCraftParkingPreview, CadCraftParkingApply, CadCraftOpen, CadCraftInspect, CadCraftEdit, SpaceSyntaxAnalyze, CadCraftExport, TransformerEfficiency, HeatingClimateCompensation, EnergyProjectContext, Mail, KnowledgeSearch, MarkdownToPdf, WordToPdf, PdfToWord, PdfToMarkdown, WebFetch, WebSearch, classic_words, ListMcpResources, ReadMcpResource, MemoryWrite, TaskCreate, TaskUpdate, TaskGet, TaskList, EnterPlanMode, ExitPlanMode, Skill, AskUserQuestion, WorkfriendAssess, WorkfriendSchedule, WorkfriendDeliver, AgentTeamMode, Agent, TeamCreate, TeamDelete, SendMessage
   | - MCP servers: none configured
 <<< handled=true
 
@@ -178,7 +178,7 @@ command[info]:
   |
   |   System prompt <PATH-DEPENDENT TOKEN ESTIMATE>
   |   AGENT.md + memory      ░░░░░░░░░░░░░░░░░░░░   0.0%  4 tok
-  |   Tool definitions       ███░░░░░░░░░░░░░░░░░  14.7%  29,411 tok
+  |   Tool definitions       ████░░░░░░░░░░░░░░░░  18.3%  36,650 tok
   |   Conversation history   ░░░░░░░░░░░░░░░░░░░░   0.0%  42 tok
   |   Free space <PATH-DEPENDENT TOKEN ESTIMATE>
   |

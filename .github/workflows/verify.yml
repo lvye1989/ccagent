@@ -56,7 +56,13 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: cloud/package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            cloud/package-lock.json
+      # Cloud diagnostic scripts import provider modules from the root project.
+      - name: Install root dependencies
+        working-directory: .
+        run: npm ci --ignore-scripts
       - name: Enable verified TLS on the disposable database
         env:
           DATABASE_CONTAINER: ${{ job.services.postgres.id }}
