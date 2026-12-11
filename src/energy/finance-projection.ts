@@ -56,8 +56,12 @@ export type ProjectionInputs = {
   vatMaintenance: number;
   vatOther: number;
   initialVatCredit: number;
+  comparisonVatCredit?: number;
+  deferredConstructionPayment?: number;
+  deferredConstructionVat?: number;
   surtax: number;
   incomeTaxRate: number;
+  incomeTaxRelief?: readonly number[];
   recoverWorkingCapital: boolean;
   residual: number;
   depreciableBase?: number;
@@ -74,27 +78,31 @@ export type ProjectionInputs = {
 };
 
 function taxableAfterLosses(profit: number, year: number, lossYears: number, losses: { year: number; amount: number }[]) {
-  if (!Number.isFinite(profit)) return NaN;
+  const offsets: Record<number, number> = {};
+  if (!Number.isFinite(profit)) return { income: NaN, offsets };
   let income = Math.max(0, profit);
   if (lossYears > 0) {
     while (losses.length && year - losses[0]!.year > lossYears) losses.shift();
     if (profit < 0) losses.push({ year, amount: -profit });
     while (income > 0 && losses.length) {
-      const applied = Math.min(income, losses[0]!.amount);
+      const loss = losses[0]!;
+      const applied = Math.min(income, loss.amount);
       income -= applied;
-      losses[0]!.amount -= applied;
-      if (losses[0]!.amount <= 1e-9) losses.shift();
+      loss.amount -= applied;
+      offsets[year - loss.year] = applied;
+      if (loss.amount <= 1e-9) losses.shift();
     }
   }
-  return income;
+  return { income, offsets };
 }
 
 export function projectOperations(input: ProjectionInputs, incomeScale = 1, costScale = 1) {
   const { investment } = input;
   const losses: { year: number; amount: number }[] = [];
-  const unleveredLosses: { year: number; amount: number }[] = [];
+  const retainedConstruction = input.deferredConstructionPayment ?? 0;
   let openingBank = investment.bank, openingShareholder = investment.shareholderDebt, carriedVat = input.initialVatCredit;
-  let projectCumulative = -investment.unleveredInvestment, cashBalance = 0, equityCumulative = -investment.equity;
+  let projectCumulative = -(investment.unleveredInvestment - retainedConstruction);
+  let cashBalance = retainedConstruction, equityCumulative = -investment.equity;
   let retainedProfit = 0, accumulatedReserve = 0;
   // The workbook accounts for asset basis separately from opening VAT credit.
   const depreciableCost = input.depreciableBase ?? Math.max(0, investment.capital - input.initialVatCredit);
@@ -107,49 +115,61 @@ export function projectOperations(input: ProjectionInputs, incomeScale = 1, cost
     const maintenance = input.maintenance * costMultiplier, other = input.otherOperating * costMultiplier, management = input.management * costMultiplier;
     const grossOperating = payroll + power + utilities + maintenance + other;
     const outputVat = separateVat(grossIncome, input.vatOutput);
-    const inputVat = separateVat(power, input.vatPower) + separateVat(utilities, input.vatUtilities)
+    const operatingInputVat = separateVat(power, input.vatPower) + separateVat(utilities, input.vatUtilities)
       + separateVat(maintenance, input.vatMaintenance) + separateVat(other, input.vatOther);
+    const deferredConstruction = index === 0 ? retainedConstruction : 0;
+    const deferredConstructionVat = index === 0 ? input.deferredConstructionVat ?? 0 : 0;
+    const inputVat = operatingInputVat + deferredConstructionVat;
     const openingVatCredit = carriedVat;
     const vatPayable = Math.max(0, outputVat - inputVat - openingVatCredit);
     carriedVat = Math.max(0, openingVatCredit + inputVat - outputVat);
     const surtax = vatPayable * input.surtax;
-    const netIncome = grossIncome - outputVat, netOperating = grossOperating - inputVat;
+    const netIncome = grossIncome - outputVat, netOperating = grossOperating - operatingInputVat;
     const depreciation = year <= input.depreciationYears ? annualDepreciation : 0;
     const recovery = finalYear && input.recoverWorkingCapital ? investment.workingCapital : 0;
     const residualIncome = finalYear ? input.residual : 0;
     const taxableDisposal = finalYear ? residualIncome - (depreciableCost - Math.min(input.depreciationYears, year) * annualDepreciation) : 0;
-    const taxableUnlevered = netIncome - netOperating - management - depreciation - surtax + taxableDisposal;
-    const unleveredTax = taxableAfterLosses(taxableUnlevered, year, input.lossYears, unleveredLosses) * input.incomeTaxRate;
-    const beforeTaxProjectFlow = grossIncome + recovery + residualIncome - grossOperating - management - vatPayable - surtax;
-    const projectFlow = beforeTaxProjectFlow - unleveredTax;
+    const beforeTaxOperatingCash = grossIncome + recovery + residualIncome - grossOperating - management - vatPayable - surtax;
+    const beforeTaxProjectFlow = beforeTaxOperatingCash - deferredConstruction;
     const shareholder = debtPayment(openingShareholder, input.shareholderRate, input.shareholderTerm, year, "principal", investment.shareholderDebt, 0);
     // Capacity uses cash after the current tax shield. Interest is a function of opening debt, independent of principal repayment.
     const estimatedBankInterest = openingBank === 0 ? 0 : openingBank * input.bankRate;
     const interest = estimatedBankInterest + shareholder.interest;
-    const companyPretax = taxableUnlevered - interest;
-    const companyTaxable = taxableAfterLosses(companyPretax, year, input.lossYears, losses);
-    const companyTax = companyTaxable * input.incomeTaxRate;
+    const companyPretax = netIncome - netOperating - management - depreciation - surtax + taxableDisposal - interest;
+    const { income: companyTaxable, offsets: lossOffsetByAge } = taxableAfterLosses(companyPretax, year, input.lossYears, losses);
+    const taxBeforeRelief = companyTaxable * input.incomeTaxRate;
+    const incomeTaxRelief = input.incomeTaxRelief ? Math.min(taxBeforeRelief, input.incomeTaxRelief[index] ?? NaN) : 0;
+    const companyTax = taxBeforeRelief - incomeTaxRelief;
+    // 表11调整所得税引用项目公司的当期所得税，建设与运营的贷款现金流仍由资本金表反映。
+    const projectFlow = beforeTaxProjectFlow - companyTax;
     const bank = debtPayment(openingBank, input.bankRate, input.bankTerm, year, input.bankMethod, investment.bank,
       beforeTaxProjectFlow - companyTax - shareholder.principal - shareholder.interest);
     openingBank = bank.closing;
     openingShareholder = shareholder.closing;
     const principal = bank.principal + shareholder.principal;
     const netProfit = companyPretax - companyTax;
-    const beforeIncomeTaxEquityFlow = beforeTaxProjectFlow - principal - interest;
+    // 股本在建设期已筹足合同尾款，年度股本流量不重复扣除这笔已预筹的支出。
+    const beforeIncomeTaxEquityFlow = beforeTaxOperatingCash - principal - interest;
     const equityFlow = beforeIncomeTaxEquityFlow - companyTax;
     projectCumulative += projectFlow;
     equityCumulative += equityFlow;
     const openingRetainedProfit = retainedProfit;
     const availableProfit = openingRetainedProfit + netProfit;
-    const positiveProfit = Math.max(0, Math.min(availableProfit, netProfit));
+    const positiveProfit = Math.max(0, availableProfit);
     const reserve = Math.min(positiveProfit * input.reserveRate, Math.max(0, investment.equity * input.reserveCapRate - accumulatedReserve));
     accumulatedReserve += reserve;
     const availableDistribution = Math.max(0, availableProfit - reserve);
-    const dividends = Math.min(availableDistribution * input.dividendRate, Math.max(0, cashBalance + equityFlow));
+    const dividends = Math.min(availableDistribution * input.dividendRate, Math.max(0, cashBalance + equityFlow - deferredConstruction));
     retainedProfit = availableProfit - reserve - dividends;
-    cashBalance += equityFlow - dividends;
+    cashBalance += equityFlow - deferredConstruction - dividends;
+    // 表08的现金流对照在首年一次计入可用进项，不改变利润表所得税。
+    const comparisonVatPayable = outputVat - inputVat - (index === 0 ? input.comparisonVatCredit ?? input.initialVatCredit : 0);
+    const comparisonSurtax = comparisonVatPayable * input.surtax;
+    const comparisonDelta = vatPayable + surtax - comparisonVatPayable - comparisonSurtax;
     return { grossIncome, netIncome, payroll, power, utilities, maintenance, other, management, grossOperating, netOperating,
-      openingVatCredit, inputVat, outputVat, vatPayable, carriedVat, surtax, unleveredTax, companyTax, companyTaxable, netProfit, companyPretax,
+      openingVatCredit, inputVat, outputVat, vatPayable, carriedVat, surtax, companyTax, companyTaxable, netProfit, companyPretax,
+      lossOffsetByAge, taxBeforeRelief, incomeTaxRelief, operatingInputVat, deferredConstruction, deferredConstructionVat, comparisonVatPayable, comparisonSurtax,
+      comparisonProjectFlow: projectFlow + comparisonDelta, comparisonEquityFlow: equityFlow + comparisonDelta,
       depreciation, residualIncome, recovery, bank, shareholder, principal, interest, projectFlow, projectCumulative, beforeTaxProjectFlow,
       equityFlow, equityCumulative, cashBalance, beforeIncomeTaxEquityFlow, openingRetainedProfit, availableProfit, availableDistribution, reserve, dividends, retainedProfit };
   });

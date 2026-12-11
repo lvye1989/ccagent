@@ -1,6 +1,7 @@
 import { cashPayback, internalRate, netPresentValue, parseCashFlowSeries, parseFinanceNumber, separateVat, type DebtMethod } from "./finance-math.js";
 import { projectInvestment, projectOperations, type ProjectionInputs } from "./finance-projection.js";
 import { financeSchedules } from "./finance-schedules.js";
+import { buildConstructionPlan, constructionQuarterCount, readConstructionQuarterShares, validConstructionPaymentTerms } from "./finance-construction.js";
 import { financeWorkbookDefaults, officeFinanceWorkbookInvestmentReference } from "./finance-workbook-defaults.js";
 import { calculateOfficeFields, hasPendingBudgetInvestment, usesBudgetInvestmentEstimate, usesSolarInvestmentEstimate } from "./office-formulas.js";
 import { officeFields } from "./office-fields.js";
@@ -9,7 +10,8 @@ import type { EnergyCalculations } from "./types.js";
 type Values = Record<string, string>;
 type FinanceValue = string | number | null;
 type Choice = { value: string; label: string };
-export type FinanceSection = { id: string; label: string; columns: string[]; rows: { label: string; unit: string; values: FinanceValue[]; pending?: boolean }[] };
+export type FinanceSection = { id: string; label: string; columns: string[]; note?: string;
+  rows: { label: string; unit: string; values: FinanceValue[]; pending?: boolean }[] };
 export type EnergyFinance = {
   groups: { id: string; label: string; help?: string; fields: FinanceField[] }[];
   metrics: { id: string; label: string; unit: string; value: number | null }[];
@@ -96,6 +98,13 @@ const groupDefinitions: Group[] = [
     numeric("financeShareholderRatePct", "股东借款年利率", "%", { initial: "3.5", maximum: 100 }),
     numeric("financeShareholderTerm", "股东借款偿还期", "年", { minimum: 1, maximum: 40, integer: true }),
     numeric("financeInvestmentSchedule", "各月投资比例（逗号分隔）", "%", { type: "text" }),
+    numeric("financeConstructionQuarterShares", "建安工程各季度完成比例（逗号分隔）", "%", { type: "text" }),
+    numeric("financeEquipmentQuarterShares", "设备购置各季度完成比例（逗号分隔）", "%", { type: "text" }),
+    numeric("financeOtherConstructionQuarterShares", "工程建设其他费各季度比例（逗号分隔）", "%", { type: "text" }),
+    numeric("financeContingencyQuarterShares", "预备费各季度比例（逗号分隔）", "%", { type: "text" }),
+    numeric("financeConstructionProgressPaymentPct", "建安进度款支付比例", "%", { maximum: 100 }),
+    numeric("financeConstructionAcceptancePaymentPct", "建安验收累计支付比例", "%", { maximum: 100 }),
+    numeric("financeConstructionRetentionPct", "建安质保金比例（运营首年支付）", "%", { maximum: 100 }),
     numeric("financeReservePct", "盈余公积提取比例", "%", { initial: "10", maximum: 100 }),
     numeric("financeReserveCapPct", "盈余公积占资本金上限", "%", { initial: "50", maximum: 100 }),
     numeric("financeDividendPct", "可分配利润的分红比例", "%", { initial: "100", maximum: 100 }),
@@ -105,32 +114,69 @@ const groupDefinitions: Group[] = [
     numeric("financeVatConstructionPct", "建安工程进项增值税率", "%", { initial: "13", maximum: 100 }),
     numeric("financeVatEquipmentPct", "设备购置进项增值税率", "%", { initial: "13", maximum: 100 }),
     numeric("financeVatOtherConstructionPct", "建设其他费进项增值税率", "%", { initial: "13", maximum: 100 }),
-    numeric("financeVatContingencyPct", "预备费进项增值税率", "%", { initial: "13", maximum: 100 }),
+    numeric("financeVatContingencyPct", "投资估算预备费进项税率", "%", { initial: "13", maximum: 100 }),
+    numeric("financeVatContingencyPaymentPct", "施工付款预备费进项税率", "%", { maximum: 100 }),
+    numeric("financeVatAdjustmentPct", "施工付款进项税调整率", "%", { maximum: 100 }),
     numeric("financeVatPowerPct", "电费进项增值税率", "%", { initial: "13", maximum: 100 }),
     numeric("financeVatUtilitiesPct", "水气暖费进项增值税率", "%", { initial: "9", maximum: 100 }),
     numeric("financeVatMaintenancePct", "维保进项增值税率", "%", { initial: "9", maximum: 100 }),
     numeric("financeVatOtherPct", "其他运营费进项增值税率", "%", { initial: "0", maximum: 100 }),
     numeric("financeVatSurtaxPct", "增值税附加率", "%", { initial: "12", maximum: 100 }),
     numeric("financeIncomeTaxPct", "企业所得税率", "%", { initial: "25", maximum: 100 }),
+    numeric("financeIncomeTaxReliefSchedule", "各运营年所得税减免额（逗号分隔，数字无千分位）", "元", { type: "text" }),
     numeric("financeLossYears", "亏损结转年限", "年", { initial: "5", maximum: 40, integer: true }),
     numeric("financeVatCreditMode", "建设期进项税抵扣", "", { initial: "carry", choices: [{ value: "carry", label: "结转抵扣" }, { value: "off", label: "不结转" }] }),
     numeric("financeInitialVatCredit", "核定建设期可抵扣进项税"),
+  ] },
+  { id: "sensitivity", label: "敏感性分析", fields: [
+    numeric("financeIncomeSensitivityPct", "收入情景变动率", "%", { initial: "-10", minimum: -100, maximum: 100 }),
+    numeric("financeOperatingCostSensitivityPct", "运营成本情景变动率", "%", { initial: "5", minimum: -100, maximum: 100 }),
   ] },
 ];
 
 export const energyFinanceInputIds = new Set(groupDefinitions.flatMap(group => group.fields.map(field => field.id)));
 const definitions = new Map(groupDefinitions.flatMap(group => group.fields).map(field => [field.id, field]));
 export const financeMonetaryInputUnits = new Map(groupDefinitions.flatMap(group => group.fields)
-  .filter(field => /^元(?:\/|$)/u.test(field.unit)).map(field => [field.id, field.unit]));
+  .filter(field => field.type !== "text" && /^元(?:\/|$)/u.test(field.unit)).map(field => [field.id, field.unit]));
+
+const baseDataFields = [
+  "financeConstructionMonths", "contractYears", "discountPct", "financeEngineering", "financeConstruction", "financeEquipment",
+  "financeOtherConstructionPct", "contingencyPct", "financeWorkingCapital", "financeResidual", "financeDepreciationYears",
+  "financeEquityPct", "financeShareholderDebt", "financeShareholderRatePct", "financeBankConstructionRatePct",
+  "financeBankRatePct", "financeBankTerm", "financeBankMethod",
+  "financeVatConstructionPct", "financeVatEquipmentPct", "financeVatOtherConstructionPct", "financeVatContingencyPct",
+  "financeVatContingencyPaymentPct", "financeVatAdjustmentPct", "financeInitialVatCredit", "financeDepreciableBase",
+  "financeVatOutputPct", "financeVatPowerPct", "financeVatUtilitiesPct", "financeVatMaintenancePct", "financeVatSurtaxPct",
+  "financeIncomeTaxPct", "financeLossYears", "financeVatCreditMode",
+] as const;
+
+function financeInputSummary(fields: ReadonlyMap<string, FinanceField>, entered: Values): FinanceSection {
+  return {
+    id: "base-data", label: "表01 基础数据表", columns: ["测算取值", "取值依据"],
+    rows: baseDataFields.flatMap(id => {
+      const field = fields.get(id);
+      const definition = definitions.get(id);
+      if (!field || !definition) return [];
+      const value = !field.value || field.error ? null : field.choices
+        ? field.choices.find(choice => choice.value === field.value)?.label ?? null : financeNumber(readNumber(definition, field.value));
+      const source = field.error ?? (value === null ? field.required ? "待补" : "未填写"
+        : field.usingDefault ? field.defaultSource ?? "默认值"
+          : field.proposalValue && field.value === field.proposalValue ? "编辑方案联动"
+            : entered[id]?.trim() === field.value ? "投资运营测算填报"
+              : definition.initial === field.value ? "通用初始值" : "按项目参数计算");
+      return [{ label: field.label, unit: field.unit, values: [value, source],
+        pending: Boolean(field.error || field.required && value === null) }];
+    }),
+  };
+}
 
 const workbookProposalInputs = new Set(["contractYears", "discountPct", "contingencyPct"]);
 const calculatedWorkbookDefaults = new Set([
   "financeConstruction", "financeEquipment", "financeOtherConstruction", "financeConstructionInterest",
-  "financeDepreciableBase", "financeDepreciationYears", "financeInitialVatCredit",
+  "financeDepreciationYears",
 ]);
 const optionalWorkbookFields = new Set([
   "serviceStaff", "serviceStaffCost", "financeMaintenancePct", "financeOtherOperating", "financeVatOtherPct",
-  "financeInvestmentSchedule",
 ]);
 
 function valueFor(values: Values, key: string): string { return Object.hasOwn(values, key) ? values[key]!.trim() : ""; }
@@ -369,24 +415,24 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
   const entrustedScope = hasPlanInput("serviceEnergyScope");
   const electricityBasis = entrustedScope ? "historyElectricityCostAverage" : "baselineElectricityCost";
   const waterBasis = entrustedScope ? "historyWaterCostAverage" : "baselineWaterCost";
-  const heatBasis = entrustedScope ? "serviceHeatCostUsed" : "basisHeatCost";
+  const heatBasis = "serviceHeatCostUsed";
   const electricitySaving = "annualElectricitySavingCost";
   const waterSaving = "annualWaterSavingCost";
   const heatSaving = "annualHeatSavingCost";
-  const heatExcluded = valueFor(rawPlan, "serviceHeatIncluded") === "否"
-    || (entrustedScope && proposalAmount(proposal, heatBasis) === 0);
+  const heatIncluded = valueFor(rawPlan, "serviceHeatIncluded");
+  const scope = valueFor(rawPlan, "serviceEnergyScope");
+  const heatExcluded = heatIncluded === "否" || !hasPlanInput("serviceHeatCost") && heatIncluded !== "是" &&
+    (!/[热暖]/u.test(scope) || /(?:不含|不包括|不计入|不纳入|排除)[^，。；、]{0,8}(?:热|暖)/u.test(scope));
   const heatAfter = heatExcluded ? 0 : proposalAmount(proposal, heatBasis) - proposalAmount(proposal, heatSaving);
   for (const [id, amount, sources] of [
     ["financeIncome", proposalAmount(proposal, "serviceFee"), ["serviceFee"]],
     ["financePayroll", first(proposalAmount(proposal, "serviceAnnualStaffCost"), n("serviceStaff") === 0 ? 0 : n("serviceStaff") * n("serviceStaffCost")), ["serviceAnnualStaffCost"]],
-    ["financeMaintenance", proposalAmount(proposal, "repairAverage"), ["repairAverage"]],
     ["financePower", proposalAmount(proposal, electricityBasis) - proposalAmount(proposal, electricitySaving),
       [electricityBasis, electricitySaving]],
     ["financeUtilities", proposalAmount(proposal, waterBasis) - proposalAmount(proposal, waterSaving) + heatAfter,
       [waterBasis, waterSaving, ...(heatExcluded ? [] : [heatBasis, heatSaving])]],
   ] as const) {
-    // The workbook separates first-year maintenance expenses from the historical fees in the entrustment price.
-    if (workbook?.[id] && (id === "financeMaintenance" || !finite(amount))) continue;
+    if (workbook?.[id] && !finite(amount)) continue;
     if (finite(amount) || entrustedScope) {
       useCalculation(id, amount, missing(...sources));
     }
@@ -404,21 +450,66 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
     error("financeInvestmentSchedule", "月数须与建设期一致，各月比例合计须为100%");
     schedule = [];
   }
-  const fundingMonths = schedule.length ? schedule.reduce((sum, value, index) => sum + value / 100 * Math.max(0, constructionMonths - index), 0) : NaN;
+  const quarterlyFields = {
+    construction: "financeConstructionQuarterShares",
+    equipment: "financeEquipmentQuarterShares",
+    otherConstruction: "financeOtherConstructionQuarterShares",
+    contingency: "financeContingencyQuarterShares",
+  } as const;
+  const quarterlyShares: NonNullable<Parameters<typeof buildConstructionPlan>[0]["shares"]> = {};
+  for (const category of Object.keys(quarterlyFields) as (keyof typeof quarterlyFields)[]) {
+    const id = quarterlyFields[category];
+    const entered = fields.get(id)!.value;
+    if (!entered) continue;
+    const shares = readConstructionQuarterShares(entered, Math.max(1, constructionQuarterCount(constructionMonths)));
+    if (shares) quarterlyShares[category] = shares;
+    else error(id, "季度数须覆盖建设期，各季比例合计须为100%");
+  }
+  const paymentFields = ["financeConstructionProgressPaymentPct", "financeConstructionAcceptancePaymentPct", "financeConstructionRetentionPct"] as const;
+  const hasPaymentTerms = paymentFields.some(id => Boolean(fields.get(id)!.value));
+  const payment = hasPaymentTerms ? {
+    progressRate: rate(paymentFields[0]), acceptanceRate: rate(paymentFields[1]), retentionRate: rate(paymentFields[2]),
+  } : undefined;
+  if (payment && !validConstructionPaymentTerms(payment)) {
+    for (const id of paymentFields) error(id, "请填齐三项比例。进度款不得超过验收累计比例，验收累计比例与质保金合计须为100%");
+  }
+  const otherConstruction = n("financeOtherConstruction"), contingencyRate = rate("contingencyPct");
+  const workingCapital = n("financeWorkingCapital");
+  const constructionInput = {
+    engineering, construction: constructionCosts[0]!, equipment: constructionCosts[1]!, otherConstruction,
+    contingency: (engineering + otherConstruction) * contingencyRate, workingCapital, interest: 0,
+    constructionMonths, monthlySchedule: [...Object.values(quarterlyFields), ...paymentFields].some(id => fields.get(id)!.error) ? [] : schedule,
+    minimumQuarters: workbook ? 2 : undefined, shares: quarterlyShares, payment,
+  };
+  const scheduled = buildConstructionPlan(constructionInput);
+  const hasQuarterlyTerms = hasPaymentTerms || Object.keys(quarterlyShares).length > 0;
+  const fundingMonths = scheduleField.value && schedule.length && !hasQuarterlyTerms
+    ? schedule.reduce((sum, value, index) => sum + value / 100 * Math.max(0, constructionMonths - index), 0)
+    : scheduled.fundingMonths;
   const equityRate = rate("financeEquityPct");
   const shareholderDebt = n("financeShareholderDebt");
   const noDebt = equityRate === 1 && shareholderDebt === 0;
   const interestField = fields.get("financeConstructionInterest")!;
   const investment = projectInvestment({
-    engineering, otherConstruction: n("financeOtherConstruction"), contingencyRate: rate("contingencyPct"),
-    workingCapital: n("financeWorkingCapital"), equityRate, shareholderDebt, bankRate: rate("financeBankConstructionRatePct"),
+    engineering, otherConstruction, contingencyRate,
+    workingCapital, equityRate, shareholderDebt, bankRate: rate("financeBankConstructionRatePct"),
     shareholderRate: rate("financeShareholderRatePct"), constructionMonths: fundingMonths,
     explicitInterest: interestField.value ? n(interestField.id) : undefined,
   });
+  const constructionPlan = buildConstructionPlan({ ...constructionInput, interest: investment.interest });
   if (!interestField.value) interestField.value = numberString(investment.interest);
   if (investment.interest === 0 && investment.bank === 0 && investment.shareholderDebt === 0) useWorkbookDefault(interestField.id, "0");
   if (finite(investment.total) && !finite(investment.bank)) error("financeShareholderDebt", "股东借款超过资本金以外的资金需求");
   const years = n("contractYears");
+  const taxRelief = fields.get("financeIncomeTaxReliefSchedule")!;
+  let incomeTaxRelief: number[] | undefined;
+  if (taxRelief.value) {
+    incomeTaxRelief = taxRelief.value.split(/[,，;；]|\r?\n/u).map(value => parseFinanceNumber(value, "元"));
+    if (incomeTaxRelief.length !== years || incomeTaxRelief.some(amount => !finite(amount) || amount < 0)) {
+      error(taxRelief.id, "请按运营年数逐年填写非负减免额，无减免的年度填0");
+      incomeTaxRelief = [NaN];
+    }
+  }
   const depreciation = fields.get("financeDepreciationYears")!;
   if (!depreciation.value) depreciation.value = numberString(years);
   if (!valueFor(financeValues, depreciation.id)) useWorkbookDefault(depreciation.id, depreciation.value);
@@ -434,25 +525,35 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
   const baseCredit = splitIds.some(id => fields.get(id)!.error) ? NaN : finite(equipmentForVat)
     ? recoverable("Equipment", equipmentForVat) + recoverable("Construction", engineering - equipmentForVat)
     : rate("financeVatEquipmentPct") === rate("financeVatConstructionPct") ? recoverable("Equipment", engineering) : NaN;
+  const investmentTax = {
+    engineering: baseCredit,
+    construction: recoverable("Construction", constructionCosts[0]!),
+    equipment: recoverable("Equipment", constructionCosts[1]!),
+    otherConstruction: recoverable("OtherConstruction", investment.otherConstruction),
+    contingency: recoverable("Contingency", investment.contingency),
+  };
+  const invoiceVat = investmentTax.engineering + investmentTax.otherConstruction + investmentTax.contingency;
+  const contingencyPaymentRate = fields.get("financeVatContingencyPaymentPct")!.value
+    ? rate("financeVatContingencyPaymentPct") : rate("financeVatContingencyPct");
+  const constructionPaymentTax = { ...investmentTax, contingency: separateVat(investment.contingency, contingencyPaymentRate) };
+  const deferredConstructionPayment = hasPaymentTerms ? constructionPlan.retainedConstruction : 0;
+  const deferredConstructionVat = deferredConstructionPayment === 0 ? 0 : recoverable("Construction", deferredConstructionPayment);
+  const hasVatAdjustment = Boolean(fields.get("financeVatAdjustmentPct")!.value);
+  const constructionVatAdjustmentRate = hasVatAdjustment ? rate("financeVatAdjustmentPct") : undefined;
+  const grossConstructionPayments = investment.capital - deferredConstructionPayment;
+  const builtInCredit = constructionVatAdjustmentRate === undefined
+    ? investmentTax.engineering + investmentTax.otherConstruction + constructionPaymentTax.contingency - deferredConstructionVat
+    : separateVat(grossConstructionPayments, constructionVatAdjustmentRate);
   const credit = fields.get("financeInitialVatCredit")!;
-  const originalTaxBasis = workbook && near(investment.capital, officeFinanceWorkbookInvestmentReference.capital)
-    && near(n("financeConstruction"), officeFinanceWorkbookInvestmentReference.construction)
-    && near(n("financeEquipment"), officeFinanceWorkbookInvestmentReference.equipment)
-    && ["financeVatConstructionPct", "financeVatEquipmentPct", "financeVatOtherConstructionPct", "financeVatContingencyPct"]
-      .every(id => n(id) === Number(workbook[id]?.value));
-  if (!credit.value && originalTaxBasis) useWorkbookDefault(credit.id);
-  if (!credit.value) credit.value = numberString(baseCredit + recoverable("OtherConstruction", investment.otherConstruction) + recoverable("Contingency", investment.contingency));
+  if (!credit.value) credit.value = numberString(builtInCredit);
   if (n(credit.id) > investment.capital) error(credit.id, "进项税额须小于或等于资本性支出");
   const creditMode = fields.get("financeVatCreditMode")!;
   credit.required = creditMode.value === "carry";
   const initialVatCredit = creditMode.error ? NaN : creditMode.value === "off" ? 0 : n(credit.id);
   const basis = fields.get("financeDepreciableBase")!;
-  if (!basis.value && originalTaxBasis && n(credit.id) === Number(workbook?.financeInitialVatCredit?.value) && creditMode.value === "carry") {
-    useWorkbookDefault(basis.id);
-  }
-  const statedBasis = Boolean(basis.value);
-  if (!statedBasis) basis.value = numberString(investment.capital - initialVatCredit);
-  if (n(basis.id) > investment.capital) error(basis.id, "资产摊销计税基础须小于或等于资本性支出");
+  const grossDepreciableCost = investment.capital + investment.interest;
+  if (!basis.value) basis.value = numberString(grossDepreciableCost - invoiceVat);
+  if (n(basis.id) > grossDepreciableCost) error(basis.id, "资产摊销计税基础须小于或等于资本性支出及资本化利息");
   if (n("financeResidual") > n(basis.id)) error("financeResidual", "期末资产回收残值须小于或等于资产摊销计税基础");
   const bankMethod = fields.get("financeBankMethod")!;
   const projection: ProjectionInputs = {
@@ -461,9 +562,9 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
     incomeGrowth: rate("financeIncomeGrowthPct"), operatingGrowth: rate("financeOperatingGrowthPct"),
     vatOutput: rate("financeVatOutputPct"), vatPower: rate("financeVatPowerPct"), vatUtilities: rate("financeVatUtilitiesPct"),
     vatMaintenance: rate("financeVatMaintenancePct"), vatOther: rate("financeVatOtherPct"),
-    initialVatCredit,
-    surtax: rate("financeVatSurtaxPct"), incomeTaxRate: rate("financeIncomeTaxPct"),
-    recoverWorkingCapital: true, residual: n("financeResidual"), depreciableBase: statedBasis ? n(basis.id) : undefined,
+    initialVatCredit, comparisonVatCredit: n(credit.id), deferredConstructionPayment, deferredConstructionVat,
+    surtax: rate("financeVatSurtaxPct"), incomeTaxRate: rate("financeIncomeTaxPct"), incomeTaxRelief,
+    recoverWorkingCapital: true, residual: n("financeResidual"), depreciableBase: n(basis.id),
     depreciationYears: n(depreciation.id), lossYears: n("financeLossYears"),
     bankRate: rate("financeBankRatePct"), bankTerm: investment.bank === 0 || noDebt ? 1 : bankMethod.error ? NaN : n(bankTerm.id),
     bankMethod: bankMethod.value as DebtMethod,
@@ -472,18 +573,19 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
   };
   const operations = projectOperations(projection);
   const discount = rate("discountPct");
+  const initialProjectInvestment = investment.unleveredInvestment - deferredConstructionPayment;
   const projectFlows = operations.map(row => row.projectFlow);
   const equityFlows = operations.map(row => row.equityFlow);
   const beforeTaxFlows = operations.map(row => row.beforeTaxProjectFlow);
   const beforeEquityTaxFlows = operations.map(row => row.beforeIncomeTaxEquityFlow);
   const metrics = [
     ["totalInvestment", "项目总投资", "元", investment.total],
-    ["projectNpv", "全投资净现值（税后）", "元", netPresentValue(investment.unleveredInvestment, projectFlows, discount)],
-    ["projectIrr", "全投资内部收益率（税后）", "%", internalRate(investment.unleveredInvestment, projectFlows)],
+    ["projectNpv", "全投资净现值（税后）", "元", netPresentValue(initialProjectInvestment, projectFlows, discount)],
+    ["projectIrr", "全投资内部收益率（税后）", "%", internalRate(initialProjectInvestment, projectFlows)],
     ["equityIrr", "资本金内部收益率（税后）", "%", internalRate(investment.equity, equityFlows)],
-    ["staticPayback", "全投资静态回收期（税后）", "年", cashPayback(investment.unleveredInvestment, projectFlows)],
-    ["discountedPayback", "全投资动态回收期（税后）", "年", cashPayback(investment.unleveredInvestment, projectFlows, discount)],
-    ["projectIrrBeforeTax", "全投资内部收益率（税前）", "%", internalRate(investment.unleveredInvestment, beforeTaxFlows)],
+    ["staticPayback", "全投资静态回收期（税后）", "年", cashPayback(initialProjectInvestment, projectFlows)],
+    ["discountedPayback", "全投资动态回收期（税后）", "年", cashPayback(initialProjectInvestment, projectFlows, discount)],
+    ["projectIrrBeforeTax", "全投资内部收益率（税前）", "%", internalRate(initialProjectInvestment, beforeTaxFlows)],
     ["equityIrrBeforeTax", "资本金内部收益率（税前）", "%", internalRate(investment.equity, beforeEquityTaxFlows)],
     ["equityNpv", "资本金净现值（税后）", "元", netPresentValue(investment.equity, equityFlows, discount)],
     ["netProfit", "运营期累计净利润", "元", operations.length ? operations.reduce((sum, row) => sum + row.netProfit, 0) : NaN],
@@ -504,8 +606,8 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
       _financeConstructionInterest: investment.interest })) {
       if (finite(value)) proposalValues[key] = numberString(value);
     }
-    if (finite(investment.unleveredInvestment) && projectFlows.length && projectFlows.every(finite)) {
-      proposalValues._financeInitialProject = numberString(investment.unleveredInvestment);
+    if (finite(initialProjectInvestment) && projectFlows.length && projectFlows.every(finite)) {
+      proposalValues._financeInitialProject = numberString(initialProjectInvestment);
       proposalValues._financeProjectCashFlows = projectFlows.map(numberString).join(", ");
       if (sharedEngineering || entrustedScope) proposalValues._financeLinkedCashFlows = "是";
     }
@@ -519,18 +621,24 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
       conflicts.push({ id: "annualCashFlows", label: "运营期净现金流量", proposal: yearLabel(statedFlows), finance: yearLabel(projectFlows), proposalField: "annualCashFlows" });
     }
   }
+  const entrustmentItems = [
+    ["托管收入构成 · 电费及自来水费", proposalAmount(proposal, "serviceWaterElectricityFee")],
+    ["托管收入构成 · 人员工资及福利", proposalAmount(proposal, "serviceAnnualStaffCost")],
+    ["托管收入构成 · 维修费用", proposalAmount(proposal, "repairAverage")],
+  ] as const;
+  const entrustmentBreakdown = entrustmentItems.every(([, amount]) => finite(amount) && amount >= 0) &&
+    near(entrustmentItems.reduce((total, [, amount]) => total + amount, 0), projection.income)
+    ? entrustmentItems : undefined;
   const sections = financeSchedules({
     projection, operations, schedule, discount, workbookLayout: Boolean(workbook),
     constructionCosts, engineeringSplit,
+    constructionPlan, adjustedConstructionVat: n(credit.id), constructionVatAdjustmentRate, constructionPaymentTax,
+    incomeSensitivity: rate("financeIncomeSensitivityPct"), costSensitivity: rate("financeOperatingCostSensitivityPct"),
+    financeInputSummary: financeInputSummary(fields, financeValues),
+    entrustmentBreakdown,
     engineeringItems: componentFields.map(field => [field.label, n(field.id)]),
-    constructionVat: n(credit.id),
-    workbookInvestmentTax: workbook ? {
-      engineering: baseCredit,
-      construction: recoverable("Construction", constructionCosts[0]!),
-      equipment: recoverable("Equipment", constructionCosts[1]!),
-      otherConstruction: recoverable("OtherConstruction", investment.otherConstruction),
-      contingency: recoverable("Contingency", investment.contingency),
-    } : undefined,
+    constructionVat: invoiceVat,
+    workbookInvestmentTax: investmentTax,
     annualSavings: [
       ["可兑现年节约电费", proposalAmount(proposal, electricitySaving)],
       ["预计年节约水费", proposalAmount(proposal, waterSaving)],
@@ -542,19 +650,5 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
   const shownGroups = workbook ? groups.map(group => ({ ...group,
     fields: group.fields.filter(field => !optionalWorkbookFields.has(field.id) || valueFor(financeValues, field.id)),
   })) : groups;
-  if (workbook) {
-    const capitalIndicators = sections.find(section => section.id === "equity")?.rows;
-    const equitySources: Record<string, string> = {
-      equityIrr: "项目公司自有资金IRR（所得税后）",
-      equityIrrBeforeTax: "项目公司自有资金IRR（所得税前）",
-      equityNpv: "净现值（所得税后）",
-    };
-    for (const metric of metrics) {
-      if (!Object.hasOwn(equitySources, metric.id)) continue;
-      const amount = capitalIndicators?.find(row => row.label === equitySources[metric.id])?.values[0];
-      metric.value = typeof amount === "number" ? amount : null;
-      metric.label += "（首年进项税抵扣）";
-    }
-  }
   return { groups: shownGroups, metrics, sections, conflicts, proposalValues };
 }

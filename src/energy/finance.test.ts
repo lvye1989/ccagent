@@ -34,7 +34,10 @@ const row = (result: EnergyFinance, section: string, label: string) => result.se
 
 test("office workbook assumptions reproduce the project investment, operating flows, VAT, returns and recovery", () => {
   const { finance, calculations } = evaluate({}, workbookInputs);
-  assert.equal(finance.sections.length, 15);
+  const sectionIds = new Set(finance.sections.map(section => section.id));
+  assert.equal(sectionIds.size, finance.sections.length);
+  for (const id of ["construction-payments", "sources-and-uses-vat-comparison", "loss-offset",
+    "equity-vat-comparison", "sensitivity-investment", "lifetime-profit", "sensitivity"]) assert.ok(sectionIds.has(id), id);
   assert.deepEqual(finance.conflicts, []);
   close(metric(finance, "totalInvestment"), 419958);
   close(row(finance, "investment", "基本预备费")[0], 19998);
@@ -46,15 +49,15 @@ test("office workbook assumptions reproduce the project investment, operating fl
   close(row(finance, "profit", "资产摊销")[1], 37394.4902654867);
   close(row(finance, "profit", "企业所得税")[1], 8336.53332621832);
   close(row(finance, "profit", "盈余公积提取")[1], 2500.9599978655);
-  close(row(finance, "full-investment", "税前净现金流量")[2], 74134.2000877404);
-  close(row(finance, "full-investment", "税后净现金流量")[2], 65797.6667615221);
+  close(row(finance, "full-investment", "所得税前净现金流量")[2], 74134.2000877404);
+  close(row(finance, "full-investment", "调整所得税后净现金流量")[2], 65797.6667615221);
   close(metric(finance, "projectNpv"), 108445.968301924);
   close(metric(finance, "projectIrr"), 9.12475442763065);
   close(metric(finance, "staticPayback"), 6.38256674848519);
   close(metric(finance, "equityIrr"), 9.12475442763065);
   close(metric(finance, "equityNpv"), 108445.968301924);
-  const equityCashFlows = row(finance, "equity", "税后净现金流量");
-  const equityVat = row(finance, "equity", "增值税及附加");
+  const equityCashFlows = row(finance, "equity", "净现金流量");
+  const equityVat = row(finance, "equity", "增值税金及附加");
   const closingCredit = row(finance, "vat", "期末待抵扣进项税");
   assert.equal(equityCashFlows.length, 12);
   close(equityCashFlows[1], -419958);
@@ -135,11 +138,34 @@ test("workbook defaults do not overwrite a newer investment or typed operating a
   assert.equal(field(finance, "financeMaintenance")?.usingDefault, false);
   assert.equal(field(finance, "discountPct")?.value, "4.5");
   assert.equal(field(finance, "financeOtherConstruction")?.value, "75803.9");
-  assert.equal(field(finance, "financeInitialVatCredit")?.usingDefault, false);
+  assert.ok(!field(finance, "financeInitialVatCredit")?.usingDefault);
   assert.equal(field(finance, "financePower")?.value, "37841.2582455926");
   assert.equal(field(finance, "financePower")?.usingDefault, true);
   assert.equal(field(finance, "annualNetSaving")?.value, "");
   assert.equal(field(evaluate({ ...plan, projectName: "另一办公楼" }, {}).finance, "financeConstructionMonths")?.value, "");
+});
+
+test("base data shows effective input provenance and operating costs reconcile by tax category", async () => {
+  const { finance } = evaluate({ projectName: "独立办公楼", contractYears: "2" }, {
+    ...workbookInputs, contractYears: "2", financeBankRatePct: "0",
+  });
+  assert.deepEqual(row(finance, "base-data", "运营期"), [2, "编辑方案联动"]);
+  assert.deepEqual(row(finance, "base-data", "银行贷款年利率"), [0, "投资运营测算填报"]);
+  assert.deepEqual(row(finance, "base-data", "银行贷款偿还期"), [null, "未填写"]);
+  const names = ["人员工资及福利", "电费", "水、气、暖费", "维修运维费", "其他运营成本"];
+  for (let year = 1; year <= 2; year++) {
+    close(row(finance, "operating-costs", "运营成本进项税合计")[year],
+      names.reduce((sum, name) => sum + Number(row(finance, "operating-costs", `${name}（进项税）`)[year]), 0));
+    close(row(finance, "operating-costs", "运营成本（不含税）")[year],
+      names.reduce((sum, name) => sum + Number(row(finance, "operating-costs", `${name}（不含税）`)[year]), 0));
+  }
+  const manualIncome = finance.sections.find(section => section.id === "income")!;
+  assert.match(manualIncome.note ?? "", /托管费总额/u);
+  assert.ok(manualIncome.rows.every(item => !item.label.startsWith("托管收入构成")));
+  const { bytes } = await exportEnergyFinance(finance, { format: "docx", signal: new AbortController().signal });
+  const word = strFromU8(unzipSync(bytes)["word/document.xml"]!);
+  assert.match(word, /表01 基础数据表[\s\S]*投资运营测算填报/u);
+  assert.ok(word.includes(manualIncome.note!));
 });
 
 test("the finance net saving uses the section 3.8 realizable amounts and requires an explicit incremental cost", () => {
@@ -286,14 +312,15 @@ test("project cash flows retain a different view from equity and financing sched
   const openingBank = initialInvestment * 0.4 - 10;
   close(metric(finance, "totalInvestment"), initialInvestment * 10000);
   close(row(finance, "plan", "建设期利息")[0], constructionInterest * 10000);
-  close(row(finance, "plan", "投资额合计")[1], initialInvestment * 6000);
+  assert.deepEqual(finance.sections.find(section => section.id === "plan")?.columns, ["合计", "第1季度"]);
+  close(row(finance, "plan", "完成投资额合计")[1], initialInvestment * 10000);
   for (const value of row(finance, "funding", "资金余额")) close(value, 0);
   close(row(finance, "debt", "银行贷款利息")[1], openingBank * 320);
   close(row(finance, "debt", "银行归还本金")[1], openingBank * 5000);
   close(row(finance, "debt", "银行借款期末余额")[2], 0);
   close(row(finance, "debt", "股东借款利息")[1], 3500);
   close(row(finance, "debt", "股东借款归还本金")[1], 50000);
-  close(row(finance, "full-investment", "回收流动资金及残值").at(-1), 20000);
+  close(row(finance, "full-investment", "回收流动资金").at(-1), 20000);
   assert.notEqual(metric(finance, "projectIrr"), metric(finance, "equityIrr"));
 });
 
@@ -586,15 +613,28 @@ test("an entrusted operating model uses the plan formulas and flags stale ledger
   const { finance } = evaluate(plan, overrides);
   for (const [id, value] of [
     ["financeEngineering", "10000"], ["financeIncome", "1740"], ["financePayroll", "240"],
-    ["financePower", "1100"], ["financeUtilities", "200"], ["financeMaintenance", "200"], ["serviceStaffCost", "120"],
+    ["financePower", "1100"], ["financeUtilities", "200"], ["serviceStaffCost", "120"],
   ]) {
     assert.equal(field(finance, id!)?.value, value, id);
     assert.equal(field(finance, id!)?.calculated, true, id);
     assert.ok(finance.conflicts.some(item => item.id === id && item.proposal === value));
   }
+  assert.equal(field(finance, "financeMaintenance")?.value, "999");
+  assert.equal(field(finance, "financeMaintenance")?.calculated, undefined);
+  assert.ok(!finance.conflicts.some(item => item.id === "financeMaintenance"));
   assert.equal(field(finance, "financeConstruction")?.value, "7000");
   close(metric(finance, "totalInvestment"), 10500);
   assert.equal(finance.proposalValues._financeEngineeringInvestment, "10000");
+  const components = finance.sections.find(section => section.id === "income")!.rows
+    .filter(item => item.label.startsWith("托管收入构成"));
+  assert.deepEqual(components.map(item => item.values[1]), [1300, 240, 200]);
+  assert.equal(components.reduce((sum, item) => sum + Number(item.values[1]), 0),
+    row(finance, "income", "托管能源费收入（含税）")[1]);
+  const grew = evaluate(plan, { ...overrides, financeIncomeGrowthPct: "10" }).finance;
+  const grewComponents = grew.sections.find(section => section.id === "income")!.rows
+    .filter(item => item.label.startsWith("托管收入构成"));
+  close(grewComponents.reduce((sum, item) => sum + Number(item.values[2]), 0), 1914);
+  close(row(grew, "income", "托管能源费收入（含税）")[2], 1914);
 
   const linkedFlows = evaluate({ ...plan, discountPct: "5", annualCashFlows: "999999,999999" }, overrides);
   assert.equal(linkedFlows.finance.proposalValues._financeLinkedCashFlows, "是");
@@ -607,6 +647,39 @@ test("an entrusted operating model uses the plan formulas and flags stale ledger
   assert.equal(field(pending, "financeUtilities")?.value, "140");
   assert.ok(pending.conflicts.some(item => item.id === "financeUtilities" && item.proposal === "140"));
   assert.equal(metric(pending, "projectNpv"), null);
+});
+
+test("the workbook payment rules recalculate construction VAT and annual cash flows on changed project inputs", () => {
+  const inputs = {
+    contractYears: "2", discountPct: "5", financeConstructionMonths: "6", financeConstruction: "80000",
+    financeEquipment: "20000", financeOtherConstruction: "20000", contingencyPct: "10",
+    financeConstructionQuarterShares: "75,25", financeEquipmentQuarterShares: "20,80",
+    financeOtherConstructionQuarterShares: "40,60", financeContingencyQuarterShares: "50,50",
+    financeConstructionProgressPaymentPct: "80", financeConstructionAcceptancePaymentPct: "95", financeConstructionRetentionPct: "5",
+    financeVatAdjustmentPct: "9", financeVatContingencyPct: "0", financeVatContingencyPaymentPct: "13",
+    financeIncome: "100000", financePayroll: "0", financePower: "0", financeUtilities: "0", financeMaintenance: "0",
+    financeIncomeTaxReliefSchedule: "500,0",
+  };
+  const { finance, calculations } = evaluate({}, inputs);
+  close(metric(finance, "totalInvestment"), 132000);
+  close(Number(field(finance, "financeInitialVatCredit")?.value), 128000 * 0.09 / 1.09);
+  close(Number(field(finance, "financeDepreciableBase")?.value), 132000 - 120000 * 0.13 / 1.13);
+  assert.equal(finance.proposalValues._financeInitialProject, "128000");
+  close(metric(finance, "projectNpv"), calculations.netPresentValue.value!);
+  assert.ok(finance.sections.some(section => section.id === "construction-payments"));
+  const noCredit = evaluate({}, { ...inputs, financeInitialVatCredit: "0", financeIncomeTaxReliefSchedule: "0,0" }).finance;
+  assert.equal(field(noCredit, "financeInitialVatCredit")?.value, "0");
+  assert.equal(field(noCredit, "financeDepreciableBase")?.value, field(finance, "financeDepreciableBase")?.value);
+  assert.ok(metric(finance, "projectNpv")! > metric(noCredit, "projectNpv")!);
+  const withPaymentsChanged = evaluate({}, { ...inputs, financeConstruction: "100000" }).finance;
+  close(Number(field(withPaymentsChanged, "financeInitialVatCredit")?.value), (154000 - 5000) * 0.09 / 1.09);
+
+  const invalidTerms = evaluate({}, { ...inputs, financeConstructionRetentionPct: "10" }).finance;
+  assert.ok(field(invalidTerms, "financeConstructionRetentionPct")?.error);
+  assert.equal(metric(invalidTerms, "projectNpv"), null);
+  const invalidRelief = evaluate({}, { ...inputs, financeIncomeTaxReliefSchedule: "500" }).finance;
+  assert.ok(field(invalidRelief, "financeIncomeTaxReliefSchedule")?.error);
+  assert.equal(metric(invalidRelief, "projectNpv"), null);
 });
 
 test("Hui County workbook views compare current investment and model the source quarterly and VAT treatments", () => {
@@ -631,8 +704,10 @@ test("Hui County workbook views compare current investment and model the source 
   assert.deepEqual(row(finance, "plan", "完成投资额合计"), [419958, 419958, 0]);
   assert.equal(section("participant"), undefined);
   assert.equal(section("vat-comparison")?.columns.length, 12);
-  close(row(finance, "equity", "增值税金及附加")[2], -35035.6772363133);
-  close(row(finance, "equity", "净现金流量")[2], 100833.343997835);
+  close(row(finance, "equity", "增值税金及附加")[2], 0);
+  close(row(finance, "equity", "净现金流量")[2], 65797.6667615221);
+  close(row(finance, "equity-vat-comparison", "增值税金及附加")[2], -35035.6772363133);
+  close(row(finance, "equity-vat-comparison", "净现金流量")[2], 100833.343997835);
   close(row(finance, "full-investment", "调整所得税后净现金流量")[2], 65797.6667615221);
   close(row(finance, "vat-comparison", "调整所得税后净现金流量")[2], 100833.343997835);
   close(row(finance, "vat-comparison", "调整所得税后净现金流量").at(-1), 61996.8610620551);

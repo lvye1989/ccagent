@@ -64,8 +64,10 @@ export function renderFinanceWordBlocks(finance: EnergyFinance, headingStyle = "
     for (let first = 0; first < section.columns.length; first += 7) {
       const columns = section.columns.slice(first, first + 7);
       const title = section.columns.length <= 7 ? section.label : `${section.label}（${columns[0]}至${columns.at(-1)}）`;
-      blocks.push(heading(title), table(["项目", "单位", ...columns],
-        section.rows.map(row => [row.label, row.unit, ...row.values.slice(first, first + 7).map(value => result(value, pending || row.pending))]), false, 1));
+      blocks.push(heading(title));
+      if (!first && section.note) blocks.push(paragraph(section.note));
+      blocks.push(table(["项目", "单位", ...columns],
+        section.rows.map(row => [row.label, row.unit, ...row.values.slice(first, first + 7).map(value => result(value, row.pending ?? pending))]), false, 1));
     }
   }
   for (const group of finance.groups) {

@@ -1415,7 +1415,11 @@ const financeDefaultsUI = createEnergyFinanceUI({
 document.body.append(financeDefaultsUI.panel);
 const financeDefaultDraft = {
   workspace: "default-test", financeValues: financeDefaultOverrides,
-  snapshot: { state: {}, finance: { metrics: [], sections: [], conflicts: [], groups: [{ id: "default-test", label: "财务输入", fields: [
+  snapshot: { state: {}, finance: { metrics: [], sections: [{
+    id: "base-data", label: "表01 基础数据表", columns: ["测算取值", "取值依据"], note: "取值和来源随当前项目变化。",
+    rows: [{ label: "费率", unit: "%", values: [0, "采用项目填报"] },
+      { label: "不适用借款", unit: "元", values: [null, "未填写"], pending: false }],
+  }], conflicts: [], groups: [{ id: "default-test", label: "财务输入", fields: [
     { id: "examplePct", label: "费率", unit: "%", value: "0", defaultValue: "0", usingDefault: true, defaultSource: "示例依据" },
     { id: "linkedAmount", label: "联动金额", unit: "元", value: "30", calculated: true, usingDefault: true, defaultSource: "来自方案默认参数" },
     { id: "requiredAmount", label: "核定金额", unit: "元", value: "", required: true },
@@ -1434,6 +1438,11 @@ assert.match(financeDefaultDetail.textContent, /0 %。 示例依据/u);
 assert.equal(financeDefaultDetail.querySelector("button").hidden, true);
 assert.equal(financeField("linkedAmount").querySelector("button[aria-controls]").textContent, "默认值");
 assert.equal(financeField("requiredAmount").querySelector("button[aria-controls]").hidden, true);
+assert.equal(financeDefaultsUI.panel.querySelector(".energy-finance-schedule").value, "base-data");
+assert.match(financeDefaultsUI.panel.querySelector(".energy-finance-sheet-note").textContent, /来源随当前项目变化/u);
+assert.deepEqual(Array.from(financeDefaultsUI.panel.querySelectorAll("td.energy-finance-table-basis"), cell => cell.textContent),
+  ["采用项目填报", "未填写"]);
+assert.match(financeDefaultsUI.panel.querySelector("tbody").textContent, /不适用借款元—未填写/u);
 financeDefaultOverrides.examplePct = "8";
 financeDefaultsUI.update(financeDefaultDraft);
 assert.equal(financeDefaultBadge.textContent, "查看默认值");

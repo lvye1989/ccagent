@@ -146,12 +146,14 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
     const section = current?.sections.find(item => item.id === schedules.value);
     if (!section) return;
     const pending = pendingFields(current).length > 0;
+    if (section.note) sheet.append(node("p", "energy-finance-sheet-note", section.note));
     const table = node("table", "energy-finance-table");
     table.setAttribute("aria-label", section.label);
     const headings = table.createTHead().insertRow();
     for (const label of ["项目", ...section.columns]) {
       const th = node("th", "", label);
       th.scope = "col";
+      if (label === "取值依据") th.classList.add("energy-finance-table-basis");
       headings.append(th);
     }
     const tableBody = table.createTBody();
@@ -165,7 +167,8 @@ export function createEnergyFinanceUI({ onInput, onBlur, onResolve, onSave }) {
         const value = row.values[index];
         const cell = item.insertCell();
         const unit = row.unit || (/（元）$/u.test(section.columns[index]) ? "元" : "");
-        cell.textContent = (pending || row.pending) && value === null ? "【待核】" : text(value, unit);
+        if (section.columns[index] === "取值依据") cell.classList.add("energy-finance-table-basis");
+        cell.textContent = (row.pending ?? pending) && value === null ? "【待核】" : text(value, unit);
         if (typeof value === "number" && value < 0) cell.classList.add("energy-finance-negative");
       });
     }

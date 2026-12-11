@@ -27,7 +27,6 @@ const workbookDefaults: Readonly<Record<string, WorkbookDefault>> = {
   financeConstructionInterest: source(0, "表02 E12", "原表建设期无借款利息"),
   financeWorkingCapital: source(0, "表01 D17、表02 E13"),
   financeResidual: source(0, "表09 C31"),
-  financeDepreciableBase: source(373944.902654867, "表02 F14、表09 C30", "只在原表投资及税务口径适用时采用"),
   financeDepreciationYears: source(10, "表09 E9", "按运营期摊销"),
   financeIncome: source(214811.333333333, "表06 D5、G21", "原表含税托管收入"),
   financePayroll: source(49400, "表07 D22"),
@@ -50,6 +49,8 @@ const workbookDefaults: Readonly<Record<string, WorkbookDefault>> = {
   financeVatEquipmentPct: source(13, "表01 D58"),
   financeVatOtherConstructionPct: source(13, "表01 D59"),
   financeVatContingencyPct: source(0, "表02 G11", "原表实际将预备费进项税计为 0"),
+  financeVatContingencyPaymentPct: source(13, "表01 D60、表04-2 第45–46行"),
+  financeVatAdjustmentPct: source(9, "表04-2 C47", "按本期施工付款重新计算调整进项税"),
   financeVatPowerPct: source(13, "表01 D65"),
   financeVatUtilitiesPct: source(9, "表01 G65"),
   financeVatMaintenancePct: source(9, "表01 D64"),
@@ -57,7 +58,6 @@ const workbookDefaults: Readonly<Record<string, WorkbookDefault>> = {
   financeIncomeTaxPct: source(25, "表01 D71"),
   financeLossYears: source(5, "表09 第36–40行"),
   financeVatCreditMode: source("carry", "表08-2 G40", "建设期可抵扣额结转至运营期"),
-  financeInitialVatCredit: source(34675.4311926606, "表08-2 G40", "仅原表投资及税率口径适用"),
 };
 
 export function financeWorkbookDefaults(projectName: string | undefined) {

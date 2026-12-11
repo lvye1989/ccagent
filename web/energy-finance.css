@@ -37,6 +37,7 @@
 .energy-finance-result-header { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 9px 12px; }
 .energy-finance-schedule { max-width: 100%; }
 .energy-finance-sheet { min-width: 0; max-width: 100%; overflow-x: auto; }
+.energy-finance-sheet-note { margin: 0; padding: 0 12px 10px; color: #526070; font-size: 12px; line-height: 1.5; }
 .energy-finance-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
 .energy-finance-table :is(th,td) { min-width: 90px; padding: 9px 11px; border-top: 1px solid #e5e9ed; white-space: nowrap; }
 .energy-finance-table th { font-weight: 550; }
@@ -46,6 +47,7 @@
 .energy-finance-table thead tr > th:first-child { background: #f5f7fa; }
 .energy-finance-table tbody tr:nth-child(even) > th:first-child { background: #fafbfc; }
 .energy-finance-table-unit { margin-inline-start: 6px; color: #5e6a7a; font-size: 10px; }
+.energy-finance-table .energy-finance-table-basis { min-width: 165px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .energy-finance-negative { color: #a22b31; }
 .energy-finance-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 8px; padding: 10px clamp(14px, 2.2vw, 38px); border-top: 1px solid #e0e5eb; background: #fff; }
 .energy-finance-status { margin-inline-end: auto; color: #4c586a; font-size: 12px; }
