@@ -17,6 +17,7 @@ const image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAw
 const key = "ccagent_" + randomBytes(32).toString("base64url"), fresh = randomUUID();
 let published = true, creates = 0, uploads = 0, hold = false;
 const files = new Map<string, { owner: string; bytes: Buffer; ready: boolean; token: string }>(), tasks = new Map<string, { owner: string; input: any; file: string }>();
+const polledTasks = new Set<string>();
 const routes = ["text-to-image", "image-to-image"].map(mode => ({ id: `fixture-${mode}`, name: mode, service: "image", protocol: "kie-images", upstreamModel: `gpt-image-2-5-sunburst-${mode}`,
   pricing: { currency: "CNY", definition: { rates: ["1k", "2k", "4k"].map(resolution => ({ metric: `output_images_${resolution}`, price: "0.2", unitQuantity: "1" })), tariff: { kind: "constant" } }, markup: "1.3", version: 1, sourceUrl: "https://kie.ai/gpt-image-2-5", fingerprint: "1".repeat(64) }, limits: { contextWindow: 20000, maxOutputTokens: 1, maxImages: 16 } }));
 let account: Awaited<ReturnType<typeof startAccountFixture>>;
@@ -47,6 +48,7 @@ account = await startAccountFixture(base, { handleService: async (req, res, user
   }
   if (url.pathname.startsWith("/v1/images/tasks/")) {
     const id = url.pathname.split("/").at(-1)!, task = tasks.get(id); if (!task || task.owner !== user.id) return reply(404, {});
+    polledTasks.add(id);
     return reply(200, { id, call_id: id, status: hold ? "processing" : "succeeded", poll_after_ms: 500, images: hold ? [] : [{ file_id: task.file, mime_type: "image/png", expires_at: new Date(Date.now() + 60000).toISOString() }] });
   }
   return false;
@@ -85,9 +87,14 @@ try {
   const refInput = { ...input, requestId: randomUUID(), assetIds: [asset.assetId] }, ref = await json(await request("/api/whiteboards/design/start", cookie, refInput), 202);
   assert.equal((await finished(ref.runId, cookie)).status, "completed"); assert.equal(tasks.get(refInput.requestId)!.input.model, "fixture-image-to-image"); assert.equal(tasks.get(refInput.requestId)!.input.input_images.length, 1); assert.equal(uploads, 1);
   published = false; assert.equal((await json(await request(query("config"), cookie))).config.configured, false); assert.equal((await request("/api/whiteboards/design/start", cookie, { ...input, requestId: randomUUID() })).status, 503); assert.equal(creates, 2); published = true;
-  hold = true; const slowInput = { ...input, requestId: randomUUID() }, slow = await json(await request("/api/whiteboards/design/start", cookie, slowInput), 202); while (!tasks.has(slowInput.requestId)) await pause();
-  assert.equal((await json(await request("/api/whiteboards/design/stop", cookie, { workspace, runId: slow.runId }))).status, "stopped"); await pause(80); hold = false;
-  const resumed = await json(await request("/api/whiteboards/design/resume", cookie, { workspace, runId: slow.runId }), 202); assert.equal((await finished(resumed.runId, cookie)).status, "completed"); assert.equal(creates, 3);
+  hold = true; const slowInput = { ...input, requestId: randomUUID() }, slow = await json(await request("/api/whiteboards/design/start", cookie, slowInput), 202);
+  for (let check = 0; check < 100 && !polledTasks.has(slowInput.requestId); check++) await pause();
+  assert(polledTasks.has(slowInput.requestId), "The worker had acknowledged the submission and entered polling");
+  assert.equal((await json(await request("/api/whiteboards/design/stop", cookie, { workspace, runId: slow.runId }))).status, "stopped"); hold = false;
+  const resumed = await json(await request("/api/whiteboards/design/resume", cookie, { workspace, runId: slow.runId }), 202);
+  const resumedResult = await finished(resumed.runId, cookie);
+  assert.equal(resumedResult.status, "completed", resumedResult.error);
+  assert.equal(creates, 3);
   const other = await login(1); assert.equal((await request(query("config"), other)).status, 503); assert.equal((await request(query("run", { runId: text.runId }), other)).status, 404);
   assert.equal((await request("/api/whiteboards/design/assets", cookie, { workspace, image: { dataURL: "file:///private.png" } })).status, 400);
   console.log("Whiteboard gateway HTTP passed: actual account workers, managed-only config, legacy/env ignored, automatic no-base and reference modes, live admin catalog, no model fields, owned private uploads, single submission, stop/resume and account isolation. No external calls.");

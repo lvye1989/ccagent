@@ -39,6 +39,7 @@ const group = (id: string) => captures.filter(value => value.caseId === id);
 const supplier = createServer(async (request, response) => {
   try {
     assert.equal(request.url, "/v1/chat/completions");
+    request.setEncoding("utf8");
     let raw = ""; for await (const bytes of request) raw += bytes;
     const body = JSON.parse(raw), history = JSON.stringify(body.messages);
     const summary = history.includes("Your task is to create a detailed summary of the conversation so far");
@@ -101,8 +102,9 @@ const supplier = createServer(async (request, response) => {
 });
 await new Promise<void>(resolve => supplier.listen(0, "127.0.0.1", resolve));
 const supplierAddress = supplier.address(); assert.ok(supplierAddress && typeof supplierAddress !== "string");
+// Leave room for the current tool catalogs while keeping the long evidence above the compaction threshold.
 await fs.writeFile(path.join(home, "settings.json"), JSON.stringify({ model: "runtime-fixture", defaultModel: "runtime-fixture", disableAllHooks: true, alwaysThinkingEnabled: false,
-  models: { "runtime-fixture": { protocol: "openai-chat", model: "runtime-fixture", baseURL: `http://127.0.0.1:${supplierAddress.port}/v1`, apiKey: "fixture-only", contextWindow: 32_768, maxTokens: 512 } }, mcpServers: {} }));
+  models: { "runtime-fixture": { protocol: "openai-chat", model: "runtime-fixture", baseURL: `http://127.0.0.1:${supplierAddress.port}/v1`, apiKey: "fixture-only", contextWindow: 49_152, maxTokens: 512 } }, mcpServers: {} }));
 const preload = path.join(temporary, "loopback-only.mjs");
 await fs.writeFile(preload, `const original = globalThis.fetch; globalThis.fetch = (input, options) => { const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url); if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) throw new Error("Runtime parity forbids external fetch: " + url.hostname); return original(input, options); };\n`);
 const emptyEnv = path.join(temporary, "empty.env"); await fs.writeFile(emptyEnv, "");
