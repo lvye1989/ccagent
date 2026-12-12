@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { SOLAR_PV_TOOL_REQUEST } from "./office-chat-intent.js";
 import { calculateOfficeFields } from "./office-formulas.js";
 import { pvInvestmentByArea } from "./office-pv.js";
-import { calculateSolarPv, reviewSolarPvInputs } from "./solar-pv.js";
+import { calculateSolarPv, compareSolarPvMethods, reviewSolarPvInputs } from "./solar-pv.js";
 import { EnergyWorkbench, publicEnergySnapshot } from "./workbench.js";
 
 test("solar measurement reuses proposal figures for a combination of three placements", () => {
@@ -104,4 +104,20 @@ test("pv investment by area: wall needs explicit unit cost, invalid input is NaN
   assert.equal(custom.panelCount, Math.floor(1600 / 2.58));
   assert.ok(Number.isNaN(pvInvestmentByArea({ areaM2: 0 }).investmentYuan));
   assert.ok(Number.isNaN(pvInvestmentByArea({ areaM2: 100, usableRatio: 1.5 }).panelCount));
+});
+
+test("pv dual-method comparison: area method vs load method", () => {
+  const inputs = reviewSolarPvInputs({ solarAnnualElectricityKwh: "400000" });
+  const areaLimited = compareSolarPvMethods(inputs, { areaM2: 1000 });
+  assert.equal(areaLimited.areaMethod.capacityKw, 138.05);
+  assert.ok(Number.isFinite(areaLimited.loadMethod.capacityKw));
+  assert.ok(["area_limited", "load_limited", "matched"].includes(areaLimited.constraint));
+  assert.equal(areaLimited.recommendedCapacityKw,
+    Math.min(areaLimited.loadMethod.capacityKw, areaLimited.areaMethod.capacityKw));
+  assert.ok(Math.abs(areaLimited.delta.capacityKw
+    - (areaLimited.areaMethod.capacityKw - areaLimited.loadMethod.capacityKw)) < 1e-9);
+
+  const huge = compareSolarPvMethods(inputs, { areaM2: 100000 });
+  assert.equal(huge.constraint, "load_limited");
+  assert.equal(huge.recommendedCapacityKw, huge.loadMethod.capacityKw);
 });
