@@ -64,7 +64,7 @@ async function checkPackagedApps(origin: string) {
     "/cadcraft-parking.js", "/parking-cad-runtime.js", "/parking-cad-io.js", "/parking-cad-picker.js", "/parking-cad-layers.js",
     "/parking-question-card.js", "/parking-gate-input.js", "/parking-level-editor.js", "/parking-worker.js", "/energy-rainwater.js",
     "/energy-water-saving.js", "/energy-lighting-optimization.js", "/energy-monitoring-platform.js", "/energy-solar-pv.js",
-    "/energy-transformer-efficiency.js", "/energy-database.js", "/energy-survey-review-card.js"]) {
+    "/energy-transformer-efficiency.js", "/energy-database.js", "/energy-weather.js", "/energy-survey-review-card.js"]) {
     const response = await authorizedFetch(origin + asset);
     assert.equal(response.status, 200, asset);
     assert.match(response.headers.get("content-type") ?? "", asset.endsWith(".css") ? /text\/css/ : /(?:text|application)\/javascript/, asset);

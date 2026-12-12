@@ -51,6 +51,8 @@ const productCatalogs = new Map();
 const rainfallCatalog = [];
 const rainfallOffer = { locality: "福建省宁德市", token: "fixture-rainfall-offer" };
 let rainfallDownloadFailed = false;
+const weatherCatalog = [];
+let weatherDownloadFailed = false;
 const baselineHistory = new Map();
 const addedTask = "4e614d31-d03f-425b-ba4c-87428edc54ea";
 const freshTask = "a018069f-48b5-4d69-98fe-1abd591d2a98";
@@ -166,6 +168,7 @@ function snapshot(taskId = "default") {
   return snapshots.get(scope);
 }
 
+const heatSourceSettings = new Map();
 const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: () => [{ id: "fixture", label: "测试模型", available: true }], getSelectedModel: () => "fixture",
   api: async (route, options) => {
     const body = options?.body ? JSON.parse(options.body) : null;
@@ -216,6 +219,16 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
     const privateSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults) });
     const publicSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults), products: undefined, template: { ...current.template, blocks: [] },
       state: { ...state, edits: {}, exhibits: [], outline: undefined, financeValues: undefined } });
+    if (pathname === "/api/energy/database/heat-source-comparison") {
+      assert.equal(url.searchParams.get("workspace"), workspace);
+      const scope = taskScope(taskId);
+      const saved = heatSourceSettings.get(scope) ?? { revision: 0, enabled: false, input: null, result: null, savedAt: null };
+      if (method === "GET") return saved;
+      assert.deepEqual(body, { revision: saved.revision, enabled: !saved.enabled });
+      const next = { ...saved, revision: saved.revision + 1, enabled: body.enabled, savedAt: "2026-12-12T11:00:00Z" };
+      heatSourceSettings.set(scope, next);
+      return next;
+    }
     if (pathname === "/api/energy/database/processing/send") {
       assert.equal(method, "POST");
       assert.equal(url.searchParams.get("workspace"), processingWorkspace);
@@ -283,6 +296,30 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       if (id) return { item: rainfallCatalog.find(item => item.id === id), annual: [{ year: 2025, days: 1, mm: 10, complete: false }],
         days: [{ date: "2025-08-01", mm: 10 }], offset: 0, totalDays: 1 };
       return { items: rainfallCatalog.filter(item => !url.searchParams.get("query") || item.city.includes(url.searchParams.get("query"))) };
+    }
+    if (pathname === "/api/energy/database/weather") {
+      const id = url.searchParams.get("id");
+      const locality = "河南省辉县市";
+      if (id) {
+        const date = url.searchParams.get("date");
+        return { item: weatherCatalog.find(item => item.id === id),
+          daily: [{ date, meanTempC: -3.1 }], hourly: [{ time: date + "T00:00", tempC: -5.2 }] };
+      }
+      if (body) {
+        assert.deepEqual(body, { offerToken: "weather-test-token", decision: "download", startDate: "2025-11-16", endDate: "2026-03-14" });
+        if (!weatherDownloadFailed) {
+          weatherDownloadFailed = true;
+          throw new Error("气象来源暂不可用。");
+        }
+        weatherCatalog.push({ id: "weather-download", locality, startDate: body.startDate, endDate: body.endDate,
+          timezone: "Asia/Shanghai", label: "Open-Meteo ERA5-Land", sourceUrl: "https://open-meteo.com/en/docs/historical-weather-api" });
+        return { message: "气温记录已保存到本地。" };
+      }
+      const startDate = url.searchParams.get("startDate") ?? "2025-11-15";
+      const endDate = url.searchParams.get("endDate") ?? "2026-03-15";
+      const coverage = weatherCatalog.some(item => item.startDate <= startDate && item.endDate >= endDate);
+      return { locality, startDate, endDate, coverage, items: weatherCatalog,
+        ...(coverage ? {} : { offer: { locality, startDate, endDate, token: "weather-test-token" } }) };
     }
     if (pathname === "/api/energy/admin" || surface) {
       if (cloudLoginExpired) throw Object.assign(new Error("CCAGENT 云端登录已失效，请联网重新登录后再试。"), { status: 401, code: "cloud_session_required" });
@@ -581,6 +618,7 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         assert.match(body.importId, /^[\da-f-]{36}$/);
         activeImportId = body.importId;
         await finishImport.promise;
+        state.values.heatingPeriod = "2025-11-15 至 2026-03-15";
         if (body.archiveToLibrary) archives().push({ id: "survey-archive", name: body.files[0].name, size: 99, sectionCount: 1, enabled: true });
         state.sources.push({ id: "source", kind: "document", status: "processed", name: body.files[0].name });
         state.conflicts.push({ id: "conflict", field: "area", label: "建筑面积", options: [{ source: "调研.docx", value: "800" }, { source: "手工填写", value: "500" }] });
@@ -858,6 +896,9 @@ assert.match(rainfallConsent().textContent, /降水数据已入库并加载/u);
 button("查看降水数据").click();
 await wait(1);
 assert.match(root.querySelector("#energy-database-rainfall").textContent, /宁德市代表点日降水量/u);
+assert.match(rainfallConsent().textContent, /河南省辉县市.*2025-11-15 至 2026-03-15.*是否下载日平均及逐小时气温/u);
+assert.equal(calls.filter(call => call.route === "/api/energy/database/weather" && call.method === "POST").length, 0);
+byText("dialog.energy-modal[open] button", "暂不下载").click();
 root.querySelector('[aria-label="关闭数据库"]').click();
 assert.equal(rainfallConsent(), null);
 assert.equal(root.querySelector(".energy-status progress"), null);
@@ -1030,7 +1071,18 @@ openDatabasePage("调研报告");
 const survey = root.querySelector("#energy-survey");
 assert(survey && root.querySelector(".energy-work").classList.contains("hidden"));
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据"]);
+  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据", "气象数据"]);
+openDatabasePage("热源比选");
+await wait(1);
+const heatSourceHost = root.querySelector("#energy-database-heatSource");
+const heatSourceToggle = heatSourceHost.querySelector('[role="switch"]');
+assert.equal(databaseTab("热源比选").getAttribute("aria-current"), "page");
+assert.equal(heatSourceToggle.checked, false);
+heatSourceToggle.click();
+await wait(1);
+assert(heatSourceToggle.checked);
+assert(!heatSourceHost.querySelector(".hs-form").hidden);
+assert(heatSourceSettings.get(taskScope("default")).enabled);
 openDatabasePage("数据处理");
 await wait(1);
 const processingHost = root.querySelector("#energy-database-processing");
@@ -2407,6 +2459,35 @@ assert.match(rainList()[0].textContent, /分页城市24/u);
 nextRain().click();
 assert.equal(rainList().length, 2);
 assert.equal(nextRain().disabled, true);
+closeDatabase();
+
+openDatabasePage("气象数据");
+await wait(1);
+assert.match(taskModal().textContent, /河南省辉县市.*2025-11-15 至 2026-03-15.*是否下载日平均及逐小时气温/u);
+const weatherWrites = () => calls.filter(call => call.route === "/api/energy/database/weather" && call.method === "POST");
+assert.equal(weatherWrites().length, 0);
+byText("dialog.energy-modal[open] button", "暂不下载").click();
+const weatherPanel = root.querySelector("#energy-database-weather");
+const weatherDates = weatherPanel.querySelectorAll('input[type="date"]');
+assert.equal(weatherDates[0].value, "2025-11-15");
+setInput(weatherDates[0], "2025-11-16");
+setInput(weatherDates[1], "2026-03-14");
+weatherPanel.querySelector("form").requestSubmit();
+await wait(1);
+assert.equal(weatherWrites().length, 0, "Checking a different range only reads the local catalog.");
+assert.match(taskModal().textContent, /2025-11-16 至 2026-03-14/u);
+byText("dialog.energy-modal[open] button", "同意并下载").click();
+await wait(1);
+assert.match(taskModal().textContent, /气象来源暂不可用/u);
+assert.equal(weatherWrites().length, 1);
+byText("dialog.energy-modal[open] button", "同意并下载").click();
+await wait(1);
+assert.equal(weatherWrites().length, 2);
+assert.equal(root.querySelector("dialog.energy-modal[open]"), null);
+assert.match(weatherPanel.textContent, /本地已有完整气温数据。.*Open-Meteo ERA5-Land/u);
+byText("#energy-database-weather button", "查看记录").click();
+await wait(1);
+assert.match(weatherPanel.textContent, /2025-11-16 日平均气温 -3.1 ℃.*2025-11-16T00:00-5.2/u);
 closeDatabase();
 
 workspace = processingWorkspace;

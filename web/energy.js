@@ -10,6 +10,7 @@ import { createEnergyLightingOptimizationCard } from "./energy-lighting-optimiza
 import { createEnergyMonitoringPlatformCard } from "./energy-monitoring-platform.js";
 import { createEnergySolarPvCard } from "./energy-solar-pv.js";
 import { createEnergyTransformerEfficiencyCard } from "./energy-transformer-efficiency.js";
+import { showWeatherDownload } from "./energy-weather.js";
 
 const TYPES = [
   { id: "office", label: "办公楼合同能源管理", icon: "office" },
@@ -505,6 +506,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     ["mv", "实施核验与结算", ""],
     ["processing", "数据处理", ""],
     ["rainfall", "降水数据", ""],
+    ["weather", "气象数据", ""],
   ];
   const databaseItems = new Map(databasePages.map(([key, label, className]) => {
     const host = element("div", `energy-database-host ${className}`.trim());
@@ -2610,7 +2612,49 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     }
   }
 
-  modal.addEventListener("close", () => openRainfallOffer(draft));
+  function openWeatherOffer(record) {
+    const offer = record?.weatherOffer;
+    if (!offer || !currentOffice(record) || record.pending || record.loading || modal.open) return;
+    delete record.weatherOffer;
+    if (databasePage === "weather") return;
+    const fingerprint = JSON.stringify([offer.locality, offer.startDate, offer.endDate]);
+    if (fingerprint === record.weatherOfferShown) return;
+    record.weatherOfferShown = fingerprint;
+    showWeatherDownload(offer, {
+      openModal,
+      closeModal: body => { if (modalBody.contains(body)) modal.close(); },
+      canConfirm: () => currentOffice(record) && !record.pending && !record.loading,
+      request: body => api(taskURL(record, "database/weather"), { method: "POST", body: JSON.stringify(body) }),
+      onSuccess(result) {
+        record.message = result.message || "已保存项目采暖期气温数据。";
+        record.error = "";
+        renderStatus();
+        setDatabase("weather");
+      },
+    });
+  }
+
+  async function checkWeatherOffer(record) {
+    const values = record?.snapshot?.state?.values;
+    if (!values?.heatingPeriod?.trim() || !currentOffice(record)) return;
+    const request = (record.weatherOfferCheck ?? 0) + 1;
+    record.weatherOfferCheck = request;
+    try {
+      const { offer } = await api(taskURL(record, "database/weather", {}, true));
+      if (!currentOffice(record) || record.weatherOfferCheck !== request) return;
+      record.weatherOffer = offer;
+      openWeatherOffer(record);
+    } catch {
+      if (!currentOffice(record) || record.weatherOfferCheck !== request) return;
+      record.message = "调研资料已处理，暂时无法检查本地气象数据。";
+      renderStatus();
+    }
+  }
+
+  modal.addEventListener("close", () => {
+    openRainfallOffer(draft);
+    openWeatherOffer(draft);
+  });
 
   function showPublishTemplate() {
     const record = draft;
@@ -3033,7 +3077,10 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       setProgress(record, job, { phase: "uploading", totalFiles });
       return { files: packed };
     }, job);
-    if (imported) await checkRainfallOffer(record);
+    if (imported) {
+      await checkRainfallOffer(record);
+      await checkWeatherOffer(record);
+    }
     return imported;
   }
   documents.addEventListener("change", () => {

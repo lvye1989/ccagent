@@ -165,7 +165,7 @@ command[info]:
   | - Output style: default
   | - Messages in context: 2
   | - Session tokens: in 100 / out 50
-  | - Tools enabled (66): Read, ReadImage, GenerateImage, AnalyzeData, Write, Edit, MultiEdit, Glob, Grep, Bash, PowerShell, ReviewPowerPoint, InspectPowerPoint, ComposePowerPoint, ComputerObserve, ComputerActionGroup, ComputerAction, ComputerNavigate, RhinoObserve, RhinoInspect, RhinoAction, RhinoSequence, CadCraftParkingRules, CadCraftParkingScan, CadCraftParkingQuestions, CadCraftParkingPreview, CadCraftParkingApply, CadCraftOpen, CadCraftInspect, CadCraftEdit, SpaceSyntaxAnalyze, CadCraftExport, TransformerEfficiency, HeatingClimateCompensation, EnergyPortfolioComparison, EnergyTierCoefficientTable, EnergyPortfolioWorkflow, EnergyProjectContext, Mail, KnowledgeSearch, MarkdownToPdf, WordToPdf, PdfToWord, PdfToMarkdown, WebFetch, WebSearch, classic_words, ListMcpResources, ReadMcpResource, MemoryWrite, TaskCreate, TaskUpdate, TaskGet, TaskList, EnterPlanMode, ExitPlanMode, Skill, AskUserQuestion, WorkfriendAssess, WorkfriendSchedule, WorkfriendDeliver, AgentTeamMode, Agent, TeamCreate, TeamDelete, SendMessage
+  | - Tools enabled (68): Read, ReadImage, GenerateImage, AnalyzeData, Write, Edit, MultiEdit, Glob, Grep, Bash, PowerShell, ReviewPowerPoint, InspectPowerPoint, ComposePowerPoint, ComputerObserve, ComputerActionGroup, ComputerAction, ComputerNavigate, RhinoObserve, RhinoInspect, RhinoAction, RhinoSequence, CadCraftParkingRules, CadCraftParkingScan, CadCraftParkingQuestions, CadCraftParkingPreview, CadCraftParkingApply, CadCraftOpen, CadCraftInspect, CadCraftEdit, SpaceSyntaxAnalyze, CadCraftExport, TransformerEfficiency, HeatingClimateCompensation, HeatSourceComparison, EnergyWeatherData, EnergyPortfolioComparison, EnergyTierCoefficientTable, EnergyPortfolioWorkflow, EnergyProjectContext, Mail, KnowledgeSearch, MarkdownToPdf, WordToPdf, PdfToWord, PdfToMarkdown, WebFetch, WebSearch, classic_words, ListMcpResources, ReadMcpResource, MemoryWrite, TaskCreate, TaskUpdate, TaskGet, TaskList, EnterPlanMode, ExitPlanMode, Skill, AskUserQuestion, WorkfriendAssess, WorkfriendSchedule, WorkfriendDeliver, AgentTeamMode, Agent, TeamCreate, TeamDelete, SendMessage
   | - MCP servers: none configured
 <<< handled=true
 
@@ -178,7 +178,7 @@ command[info]:
   |
   |   System prompt <PATH-DEPENDENT TOKEN ESTIMATE>
   |   AGENT.md + memory      ░░░░░░░░░░░░░░░░░░░░   0.0%  4 tok
-  |   Tool definitions       █████░░░░░░░░░░░░░░░  24.5%  48,987 tok
+  |   Tool definitions       █████░░░░░░░░░░░░░░░  26.4%  52,794 tok
   |   Conversation history   ░░░░░░░░░░░░░░░░░░░░   0.0%  42 tok
   |   Free space <PATH-DEPENDENT TOKEN ESTIMATE>
   |

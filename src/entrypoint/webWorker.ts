@@ -138,6 +138,9 @@ import { enableEnergyReportComposeTool, type EnergyReportComposeRequest } from "
 import { enableEnergySurveyReviewTool, type EnergySurveyReviewRequest } from "../tools/energySurveyReviewTool.js";
 import { energyAsk } from "../energy/agent.js";
 import { RAINFALL_DOWNLOAD_TIMEOUT_MS } from "../energy/rainfall-download.js";
+import { WEATHER_DOWNLOAD_TIMEOUT_MS } from "../energy/weather-download.js";
+import type { ProjectWeatherOffer } from "../energy/office-project-weather.js";
+import type { ProjectWeatherLookup, ProjectWeatherRequest } from "../tools/energyWeatherDataTool.js";
 import { searchOfficeDatabase } from "../energy/office-database-search.js";
 
 const execFileAsync = promisify(execFile);
@@ -647,6 +650,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
   };
   const energyTurnRoutes = new WeakMap<WebSession, OfficeToolRoute>();
   const preparedEnergyTools = new WeakMap<WebSession, { turnId: string; tasks: Map<string, Promise<WorkbenchToolOpened>> }>();
+  const weatherDecisions = new WeakMap<WebSession, { turnId: string; offers: Map<string, Promise<ProjectWeatherLookup>> }>();
 
   function energyToolTurn(session: WebSession, signal: AbortSignal) {
     const turnId = session.execution?.id;
@@ -715,6 +719,58 @@ export async function runWebWorker(args: string[]): Promise<void> {
         : error instanceof Error ? error.message : "降水数据获取失败。";
       publish(session, { type: "notice", tone: "error", message });
     }
+  }
+
+  async function confirmWeatherInConversation(session: WebSession, offer: ProjectWeatherOffer, signal: AbortSignal): Promise<ProjectWeatherLookup> {
+    const scope = session.energyScope;
+    if (!scope || scope.projectMode || session.scheduled) return { status: "pending", message: "请在项目对话或「气象数据」中确认下载。" };
+    const { turnId, assertCurrent } = energyToolTurn(session, signal);
+    await assertCurrent();
+    let decisions = weatherDecisions.get(session);
+    if (decisions?.turnId !== turnId) {
+      decisions = { turnId, offers: new Map() };
+      weatherDecisions.set(session, decisions);
+    }
+    const existing = decisions.offers.get(offer.token);
+    if (existing) return existing;
+    const decision = (async (): Promise<ProjectWeatherLookup> => {
+      const { token, ...request } = offer;
+      const question = `本地缺少「${request.locality}」${request.startDate} 至 ${request.endDate} 的完整气温数据。是否查询并下载？`;
+      const download = "查询并下载";
+      const answer = await waitForQuestion(session, { questions: [{ header: "气象数据", question, options: [
+        { label: download, description: "在线查询仅使用行政区名、代表坐标和日期。逐日日均气温和逐小时气温保存到气象数据。" },
+        { label: "暂不下载", description: "继续使用已确认的项目资料。" },
+      ] }] });
+      signal.throwIfAborted();
+      if (answer?.answers[question] !== download) return { status: "declined", request, message: "本次暂不下载。气象数据仍待补充。" };
+      const deadline = AbortSignal.timeout(WEATHER_DOWNLOAD_TIMEOUT_MS);
+      const context = { signal: AbortSignal.any([signal, deadline]), assertCurrent };
+      publish(session, { type: "notice", tone: "info", message: `正在获取「${request.locality}」的逐日和逐小时气温…` });
+      try {
+        const data = await energyTasks.use(scope.taskId, false, workbench => workbench.projectWeather.acquire(token, request, context));
+        await assertCurrent();
+        publish(session, { type: "notice", tone: "info", message: `已加载「${request.locality}」的气温数据。来源 ${data.dataset.label}。` });
+        return { status: "available", data };
+      } catch (error) {
+        signal.throwIfAborted();
+        const message = deadline.aborted ? "气象数据下载超时，可在数据库中重新查询。"
+          : error instanceof Error ? error.message : "气象数据下载失败。";
+        publish(session, { type: "notice", tone: "error", message });
+        return { status: "missing", request, message };
+      }
+    })();
+    decisions.offers.set(offer.token, decision);
+    return decision;
+  }
+
+  async function readProjectWeather(session: WebSession, request: ProjectWeatherRequest, signal = new AbortController().signal): Promise<ProjectWeatherLookup> {
+    const scope = session.energyScope;
+    if (!scope || scope.projectMode || session.scheduled) return { status: "pending", message: "请在对应的合同能源任务中查询气象数据。" };
+    const context = energyToolTurn(session, signal);
+    await context.assertCurrent();
+    const result = await energyTasks.use(scope.taskId, false, workbench => workbench.projectWeather.lookup(request, signal));
+    await context.assertCurrent();
+    return result.status === "missing" ? confirmWeatherInConversation(session, result.offer, signal) : result;
   }
 
   async function readEnergyProject(session: WebSession, request: EnergyProjectContextRequest, signal = new AbortController().signal) {
@@ -977,6 +1033,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runDistributedPhotovoltaicWorkbench: (request, signal) => runEnergyWorkbench(session, "solar-pv", request, snapshot => snapshot.solarPv, signal),
         runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
+        readProjectWeather: (request, signal) => readProjectWeather(session, request, signal),
         runEnergyPortfolioWorkflow: (request, signal) => runEnergyPortfolioWorkflow(session, request, signal),
         previewEnergyTiers: (request, signal) => previewEnergyTiers(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
@@ -1052,6 +1109,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runDistributedPhotovoltaicWorkbench: (request, signal) => runEnergyWorkbench(session, "solar-pv", request, snapshot => snapshot.solarPv, signal),
         runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
+        readProjectWeather: (request, signal) => readProjectWeather(session, request, signal),
         runEnergyPortfolioWorkflow: (request, signal) => runEnergyPortfolioWorkflow(session, request, signal),
         previewEnergyTiers: (request, signal) => previewEnergyTiers(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
@@ -1237,10 +1295,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
   }
 
   async function runTurn(session: WebSession, input: string, queueMs = 0, canvas?: { token: string; accountId: string },
-    rainfallOffer?: ProjectRainfallOffer): Promise<boolean> {
+    rainfallOffer?: ProjectRainfallOffer, weatherOffer?: ProjectWeatherOffer): Promise<boolean> {
     const isPrompt = classifyUserInput(input).isLlmTriggering;
     energyTurnRoutes.set(session, routeOfficeToolRequest(input));
-    const liveTurn = isPrompt || rainfallOffer ? new LiveTurnInput() : undefined;
+    const liveTurn = isPrompt || rainfallOffer || weatherOffer ? new LiveTurnInput() : undefined;
     let settleTurn!: () => void;
     session.liveTurn = liveTurn;
     session.turnSettled = new Promise<void>(resolve => { settleTurn = resolve; });
@@ -1299,6 +1357,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
       if (input) publish(session, { type: "user", text: input });
       if (rainfallOffer && liveTurn && !liveTurn.stopSignal.aborted) {
         await confirmRainfallInConversation(session, rainfallOffer, liveTurn.stopSignal);
+      }
+      if (weatherOffer && liveTurn && !liveTurn.stopSignal.aborted) {
+        await confirmWeatherInConversation(session, weatherOffer, liveTurn.stopSignal);
       }
       if (liveTurn?.stopSignal.aborted) {
         await finishTurn("stopped_before_request");
@@ -1764,6 +1825,38 @@ export async function runWebWorker(args: string[]): Promise<void> {
             }
             const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(RAINFALL_DOWNLOAD_TIMEOUT_MS)]);
             return json(res, 200, await energy.acquireProjectRainfall(offerToken, { signal: downloadSignal, assertCurrent }));
+          }
+          if (action === "database/weather") {
+            if (req.method !== "GET" && req.method !== "POST") return json(res, 405, { error: "不支持此气象数据操作。" });
+            const params = url.searchParams;
+            if (params.getAll("task").length > 1 || (params.has("workspace") && params.get("workspace") !== workspace)) {
+              throw new EnergyError("请在当前任务中重新打开气象数据。", 409, "ENERGY_WEATHER_SCOPE");
+            }
+            res.setHeader("cache-control", "no-store");
+            await assertCurrent();
+            if (req.method === "GET") {
+              const id = params.get("id"), date = params.get("date");
+              if (id !== null || date !== null) {
+                if (!id || !date) throw new EnergyError("请选择气象数据集及要查看的日期。");
+                const detail = await energy.projectWeather.detail(id, date, signal);
+                await assertCurrent();
+                return json(res, 200, detail);
+              }
+              const result = await energy.projectWeather.overview({
+                startDate: params.get("startDate") ?? undefined, endDate: params.get("endDate") ?? undefined,
+              }, signal);
+              await assertCurrent();
+              return json(res, 200, result);
+            }
+            const { offerToken, decision, startDate, endDate, ...extra } = await readJson(req, 1024);
+            if (decision !== "download" || typeof offerToken !== "string" || !/^[a-f0-9]{64}$/u.test(offerToken)
+              || typeof startDate !== "string" || typeof endDate !== "string" || Object.keys(extra).length) {
+              throw new EnergyError("请核对项目所在地和日期范围，并确认下载气象数据。");
+            }
+            const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(WEATHER_DOWNLOAD_TIMEOUT_MS)]);
+            const { dataset } = await energy.projectWeather.acquire(offerToken, { startDate, endDate }, { signal: downloadSignal, assertCurrent });
+            await assertCurrent();
+            return json(res, 200, { item: dataset, message: `已加载「${dataset.locality}」的气温数据。来源 ${dataset.label}。` });
           }
           if (req.method === "POST" && action === "report-template") {
             const authorize = () => requireEnergyAdmin("proposal");
@@ -2574,6 +2667,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
             return json(res, 409, taskConflict(session));
           }
           let rainfallOffer: ProjectRainfallOffer | undefined;
+          let weatherOffer: ProjectWeatherOffer | undefined;
           if (body.energySurveyFiles !== undefined) {
             if (!session.energyScope || session.energyScope.projectMode || live || body.steering || body.resumeTurnId) {
               throw new EnergyError("请在合同能源任务的下一条新消息中发送调研附件。", 409);
@@ -2592,6 +2686,14 @@ export async function runWebWorker(args: string[]): Promise<void> {
                     ? error.message : "暂时无法检查降水数据库。" });
                   return undefined;
                 });
+              weatherOffer = await energyTasks.use(session.energyScope.taskId, false, async workbench => {
+                const lookup = await workbench.projectWeather.lookup({}, signal);
+                return lookup.status === "missing" ? lookup.offer : undefined;
+              }).catch(error => {
+                if (!signal.aborted) publish(session, { type: "notice", tone: "error", message: error instanceof Error
+                  ? error.message : "暂时无法检查气象数据库。" });
+                return undefined;
+              });
             } catch (error) {
               if (timeout.aborted && !controller.signal.aborted) throw new EnergyError("读取调研资料超时，请分批上传后重试。", 504, "ENERGY_IMPORT_TIMEOUT");
               throw error;
@@ -2614,7 +2716,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
           }
           // Reserve the process-wide file-history store before returning 202.
           activeTurn = session.id;
-          void runTurn(session, input, 0, token ? { token, accountId: account.user.id } : undefined, rainfallOffer);
+          void runTurn(session, input, 0, token ? { token, accountId: account.user.id } : undefined, rainfallOffer, weatherOffer);
           if (consumedIds.length) await persistTranscript(session, { type: "steering_consumed", timestamp: new Date().toISOString(), ids: consumedIds });
           return json(res, 202, { accepted: true });
         }

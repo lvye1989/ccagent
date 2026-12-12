@@ -123,6 +123,8 @@ const PLAN_ALLOWED_TOOLS = new Set([
   "AnalyzeData",
   "EnergyProjectContext",
   "HeatingClimateCompensation",
+  "HeatSourceComparison",
+  "EnergyWeatherData",
   "EnergyPortfolioComparison",
   "EnergyTierCoefficientTable",
   "InspectPowerPoint",

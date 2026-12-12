@@ -226,6 +226,9 @@ function compare(input: HeatSourceComparisonInput, base: Dispatch, current: Disp
   const npv = original ? 0 : difference(pv, investment);
   const paybackYears = investment !== null && annualSaving !== null && annualSaving > 0
     ? finite(investment / annualSaving) : null;
+  if (finance && paybackYears !== null && paybackYears > finance.analysisYears) {
+    issues.push("静态回收期超过输入的财务分析期。");
+  }
   if (annualSaving !== null && annualSaving <= 0 && investment !== null && investment > 0) {
     issues.push("年净节省非正，新增投资无法靠节省费用收回。");
   }
@@ -237,15 +240,35 @@ function compare(input: HeatSourceComparisonInput, base: Dispatch, current: Disp
     difference(sum(delta.gas, delta.purchased), annualOperatingCost), product(saved.electricityKwh, -1));
   const breakEvenGasPricePerM3 = positiveRoot(
     difference(annualOperatingCost, sum(delta.electric, delta.purchased)), saved.gasM3);
+  const pumpOutputKwh = product(current.heatPumpHeatGj, 1 / .0036);
+  const effectiveHeatPumpCop = current.heatPumpKwh && pumpOutputKwh ? finite(pumpOutputKwh / current.heatPumpKwh) : null;
+  const boilerAuxSaving = product(difference(base.boilerHours, current.boilerHours), input.boilerAuxKw);
+  const breakEvenHeatPumpCop = positiveRoot(product(pumpOutputKwh, electricity?.pricePerKwh),
+    difference(sum(delta.gas, delta.purchased, product(boilerAuxSaving, electricity?.pricePerKwh)), annualOperatingCost));
   const id = kind === "hybrid" ? "hybrid-" + switchC : kind;
   const name = original ? (existing.kind === "gas" ? "现状燃气锅炉" : "现状外购热力")
     : kind === "control" ? "既有热源控制优化" : "热泵与锅炉联供（" + switchC + "℃切换）";
   return {
     ...current, id, name, switchTemperatureC: switchC, investment, annualOperatingCost,
     annualEnergyCost, annualCost, grossAnnualSaving, annualSaving, npv, paybackYears, carbonTons, carbonSavingTons,
-    breakEvenElectricityPricePerKwh, breakEvenGasPricePerM3,
+    breakEvenElectricityPricePerKwh, breakEvenGasPricePerM3, effectiveHeatPumpCop, breakEvenHeatPumpCop,
     breakEvenInvestment: pv !== null && pv > 0 ? pv : null,
   };
+}
+
+function bestByObjective(rows: ReturnType<typeof compare>[], hasBasis: boolean) {
+  const best = (metric: "npv" | "annualCost" | "carbonTons") => {
+    if (!hasBasis || rows[0].feasibility !== "feasible" || rows[0][metric] === null) return [];
+    const known = rows.flatMap(row => {
+      const value = row[metric];
+      return row.feasibility === "feasible" && value !== null ? [{ id: row.id, value }] : [];
+    });
+    if (known.length < 2) return [];
+    const optimum = (metric === "npv" ? Math.max : Math.min)(...known.map(r => r.value));
+    const tolerance = Math.max(metric === "carbonTons" ? 1e-9 : 1e-6, Math.abs(optimum) * 1e-12);
+    return known.filter(r => Math.abs(r.value - optimum) <= tolerance).map(r => r.id);
+  };
+  return { npv: best("npv"), annualCost: best("annualCost"), carbon: best("carbonTons") };
 }
 
 export function calculateHeatSourceComparison(value: unknown) {
@@ -261,7 +284,8 @@ export function calculateHeatSourceComparison(value: unknown) {
     "共用辅机在有负荷时运行，锅炉专用辅机在该档平均负荷需锅炉供热时运行。共同用量在差额中抵消。",
     "年净节省为能源费差额减新增年运维。现状作为增量基准，未计税费、融资或残值。",
     "净现值采用期初增量投资和等额年末净节省，静态回收期未截断。临界投资对应净现值为零。",
-    "平衡电价和气价仅按年净节省为零求正值。工程条件待核时仅供试算。",
+    "平衡电价、气价和热泵 COP 按供热分配不变、年净节省为零求正值。工程条件待核时仅供试算。",
+    "各目标仅比较工程条件满足且该指标已知的情景，含现状。缺少资料来源或可比情景不足两个时不排序。",
   ];
   if (input.control) assumptions.push("控制优化仅按确认的同等服务节热率计算，不降低设计峰值。");
   if (input.hybrid) {
@@ -274,6 +298,7 @@ export function calculateHeatSourceComparison(value: unknown) {
   }
   return {
     draft: true as const, basis: input.basis ?? null, assumptions, scenarios,
+    bestByObjective: bestByObjective(scenarios, Boolean(input.basis)),
     hours: input.bins.reduce((s,b) => s+b.hours, 0),
   };
 }

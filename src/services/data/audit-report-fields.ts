@@ -290,6 +290,28 @@ function literalRows(text: string): LiteralRow[] {
   return values;
 }
 
+function overviewNarrativeRows(text: string, topic: AuditTopic, heading: string): LiteralRow[] {
+  if (topic !== "overview" && !/公共机构基本情况|项目基本情况|项目概况|建筑概况/u.test(heading)) return [];
+  const rows: LiteralRow[] = [];
+  const site = /(?:^|[。；;\r\n])[ \t]*(?<name>[\p{L}\p{N}（）()· \t]{2,68}?(?:大院|办公楼|办公区|园区|综合楼|办公中心))\s*(?:位于|坐落于|坐落在|地处)\s*(?<address>[^，,。；;\r\n]{3,100})/gu;
+  const recordQuote = (value: string) => value.replace(/^[，,。；;\r\n]\s*/u, "").trim();
+  for (const match of text.matchAll(site)) {
+    const name = match.groups!.name!.trim();
+    if (/^(?:本|该|此|上述)(?:(?:项目|单位|机构)的?)?(?:大院|办公楼|办公区|园区|综合楼|办公中心)$/u.test(name)) continue;
+    const quote = recordQuote(match[0]);
+    rows.push({ label: "项目名称", value: name, quote }, { label: "地址", value: match.groups!.address!.trim(), quote });
+  }
+  const quantities = [
+    ["建筑栋数", /(?:^|[，,。；;\r\n])\s*(?:本项目|本院区|院区|院内|大院|园区)?\s*共(?:计|有)?\s*(\d+)\s*(栋|幢)\s*(?:独立)?(?:建筑|楼栋)(?!面积)/gu],
+    ["建筑面积", /(?:^|[，,。；;\r\n])\s*(?:(?:本项目|本院区|院区|大院|园区)的?\s*)?(?:总建筑面积|建筑总面积|建筑面积)\s*(?:约为|约|为|[:：])?\s*([\d,，]+(?:\.\d+)?)\s*((?:万|千)?(?:平方米|㎡|m²|m2))/giu],
+    ["日均用能人数", /(?:^|[，,。；;\r\n])\s*(?:日均用能人数|日均办公人数)\s*(?:约为|约|为|[:：])?\s*([\d,，]+)\s*(人)/gu],
+  ] as const;
+  for (const [label, pattern] of quantities) {
+    for (const match of text.matchAll(pattern)) rows.push({ label, value: match[1]!, unit: match[2], quote: recordQuote(match[0]) });
+  }
+  return rows;
+}
+
 const literalBasicFields = new Map(auditReportFieldSchema.filter(field => literalBasicIds.has(field.id))
   .flatMap(field => [field.label, ...field.aliases].map(label => [labelKey(label), field] as const)));
 
@@ -345,7 +367,7 @@ function explicitBaselineFacts(chunk: AuditEvidenceChunk): RawFact[] {
 function basicLiteralFacts(chunk: AuditEvidenceChunk) {
   const facts: Array<{ field: AuditFieldDescriptor; fact: RawFact }> = [];
   if (/填写示例|填报示例|填写说明|样例/u.test(chunk.heading)) return facts;
-  for (const row of literalRows(chunk.text)) {
+  for (const row of [...literalRows(chunk.text), ...overviewNarrativeRows(chunk.text, chunk.topic, chunk.heading)]) {
     const field = literalBasicFields.get(row.label);
     if (!field || row.value.length > 600 || row.quote.length > 1000) continue;
     if (field.id === "baselineYear" && !calendarYear.test(normalizedLiteral(row.value))) continue;
@@ -498,7 +520,8 @@ function candidateFrom(item: RawFact, descriptor: AuditFieldDescriptor, chunk: A
   if (evidence && reviewable) {
     const labels = [descriptor.label, ...descriptor.aliases].map(labelKey).filter(Boolean);
     const hasLabel = (text: string) => labels.some(label => label.length >= 3 && normalizedWords(text).includes(label));
-    const literals = literalRows(evidence.quote).filter(row => labels.includes(row.label));
+    const literals = [...literalRows(evidence.quote), ...overviewNarrativeRows(evidence.quote, chunk.topic, chunk.heading)]
+      .filter(row => labels.includes(row.label));
     const labeledRows = evidence.quote.split(/\r?\n|[。；;]|，(?!\d)/u).filter(hasLabel);
     if (descriptor.kind !== "number" && !descriptor.options) {
       const claimed = compactLiteral(item.value);
@@ -645,16 +668,18 @@ const extractionInstructions = [
 
 export async function extractAuditReportFields(chunks: readonly AuditEvidenceChunk[], ask: EnergyAsk, signal?: AbortSignal,
   onProgress?: (progress: AuditBatchProgress) => void | Promise<void>): Promise<AuditReportExtraction> {
+  signal?.throwIfAborted();
   const notices: string[] = [];
   const deduped = new Map<string, AuditReportField>();
   let ignored = 0;
   let completed = 0;
+  let requestFailed = false;
   const literalCandidates = chunks.flatMap(chunk => basicLiteralFacts(chunk).map(({ field, fact }) => candidateFrom(fact, field, chunk)))
     .filter(candidate => !candidate.reasons.length);
   const declaredYears = new Set(literalCandidates.filter(candidate => candidate.fieldId === "baselineYear").map(candidate => candidate.value));
   const baselineYear = declaredYears.size === 1 ? declaredYears.values().next().value : undefined;
 
-  async function processBatch({ topic, chunks }: EvidenceBatch, fields: readonly AuditFieldDescriptor[], errors: string[]): Promise<void> {
+  async function processBatch({ topic, chunks }: EvidenceBatch, fields: readonly AuditFieldDescriptor[], errors: Set<string>): Promise<void> {
     signal?.throwIfAborted();
     if (!fields.length) return;
     let result: z.output<typeof modelResult>;
@@ -669,7 +694,15 @@ export async function extractAuditReportFields(chunks: readonly AuditEvidenceChu
       result = parsed.data;
     } catch (error) {
       signal?.throwIfAborted();
-      if (!(error instanceof EnergyModelOutputError)) throw error;
+      if (!(error instanceof EnergyModelOutputError)) {
+        requestFailed = true;
+        for (const chunk of chunks) {
+          const heading = chunk.heading.replace(/[\p{C}\s]+/gu, " ").trim().slice(0, 125) || "报告片段";
+          const location = [chunk.page === undefined ? undefined : `第 ${chunk.page} 页`, `第 ${chunk.startLine}–${chunk.endLine} 行`].filter(Boolean).join(" · ");
+          errors.add(`「${heading}」（${location}）模型请求失败，相关字段可重新提取。`);
+        }
+        return;
+      }
       if (error.reason === "max_tokens" && chunks.length > 1) {
         const midpoint = Math.ceil(chunks.length / 2);
         await processBatch({ topic, chunks: chunks.slice(0, midpoint) }, fields, errors);
@@ -682,7 +715,7 @@ export async function extractAuditReportFields(chunks: readonly AuditEvidenceChu
         await processBatch({ topic, chunks }, fields.slice(midpoint), errors);
         return;
       }
-      errors.push(`「${chunks[0]!.heading}」${error.message}`);
+      errors.add(`「${chunks[0]!.heading}」${error.message}`);
       return;
     }
     completed++;
@@ -701,7 +734,7 @@ export async function extractAuditReportFields(chunks: readonly AuditEvidenceChu
   }
 
   const batches = makeBatches(chunks);
-  async function extractBatch(batch: EvidenceBatch, errors: string[]) {
+  async function extractBatch(batch: EvidenceBatch, errors: Set<string>) {
     const matching = new Set(batch.chunks.flatMap(chunk => [...matchAuditSurveyFields(chunk.text)]));
     const direct = auditReportFieldSchema.filter(field => matching.has(field.id));
     const topical = auditReportFieldSchema.filter(field => !matching.has(field.id) && topicField(field, batch.topic));
@@ -713,9 +746,9 @@ export async function extractAuditReportFields(chunks: readonly AuditEvidenceChu
   for (let index = 0; index < batches.length; index += 2) {
     const group = batches.slice(index, index + 2);
     const results = await Promise.allSettled(group.map(async batch => {
-      const errors: string[] = [];
+      const errors = new Set<string>();
       await extractBatch(batch, errors);
-      if (errors.length) {
+      if (errors.size) {
         failed++;
         notices.push(...errors);
       }
@@ -724,14 +757,17 @@ export async function extractAuditReportFields(chunks: readonly AuditEvidenceChu
     if (rejected?.status === "rejected") throw rejected.reason;
     await onProgress?.({ total: batches.length, processed: index + group.length, failed });
   }
+  signal?.throwIfAborted();
   for (const candidate of literalCandidates) {
     const key = `${candidate.fieldId}\0${candidate.value}`;
     if (!deduped.get(key)?.reviewable) deduped.set(key, candidate);
   }
-  if (batches.length > 0 && completed === 0 && !literalCandidates.length) throw new Error(notices.join(" ") || "模型未返回可核验的审计字段。");
   if (ignored) notices.push(`跳过 ${ignored} 个结构无效、字段或章节编号不匹配的模型条目。`);
   const order = new Map(auditReportFieldSchema.map((field, index) => [field.id, index]));
   const candidates = [...deduped.values()].sort((a, b) => (order.get(a.fieldId)! - order.get(b.fieldId)!) || a.id.localeCompare(b.id));
+  if (batches.length > 0 && (!completed || requestFailed) && !candidates.some(candidate => candidate.reviewable && candidate.evidence)) {
+    throw new Error(notices.join(" ") || "模型未返回可核验的审计字段。");
+  }
   markConflicts(candidates);
   return { accepted: candidates.filter(candidate => candidate.reasons.length === 0), review: candidates.filter(candidate => candidate.reasons.length > 0), notices };
 }

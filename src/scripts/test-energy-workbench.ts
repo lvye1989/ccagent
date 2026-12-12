@@ -14,6 +14,8 @@ import { fixture as studyWorkbook } from "../energy/office-study-workbook-fixtur
 import type { StudyRun } from "../energy/office-study.js";
 import type { calculateHeatSourceComparison } from "../energy/heat-source-comparison.js";
 import { EnergyWorkbench } from "../energy/workbench.js";
+import { energyWorkspaceFolder } from "../energy/office-workbench-input.js";
+import { WeatherDatabase, weatherTimezone } from "../energy/weather-database.js";
 import { energyProductCategories } from "../energy/types.js";
 import type { EnergyChatProgress, EnergyImportProgress, EnergySnapshot } from "../energy/types.js";
 import { accountHome } from "../platform/account.js";
@@ -938,6 +940,40 @@ try {
   assert.equal(restoredHeat.status, 200, await restoredHeat.clone().text());
   assert.deepEqual((await restoredHeat.json()).result, heatComparison.result);
   console.log("PASS heat-source comparison HTTP: project opt-in, same-service Atushi economics, stale-write protection and task isolation.");
+
+  const weatherRoute = taskRoute("database/weather", { task: parallel.taskId });
+  assert.equal((await request("/energy-weather.js")).status, 200);
+  await snapshot(await request(taskRoute("database/surveys/save", { task: parallel.taskId }), {
+    revision: 0, values: { projectAddress: "河南省郑州市东风路6号", heatingPeriod: "2025-11-15 至 2025-11-15" },
+  }));
+  const weatherView = await (await request(weatherRoute)).json();
+  assert.equal(weatherView.coverage, false);
+  assert.deepEqual(weatherView.items, []);
+  const { token: offerToken, locality, startDate, endDate } = weatherView.offer;
+  assert.equal(locality, "河南省郑州市");
+  assert.equal(startDate, "2025-11-15");
+  await assertError(await request(weatherRoute, { offerToken: "0".repeat(64), decision: "download", startDate, endDate }),
+    409, "ENERGY_WEATHER_REQUEST_CHANGED");
+  assert.equal((await request(weatherRoute, { offerToken, decision: "decline", startDate, endDate })).status, 400);
+  assert.equal((await request(weatherRoute, undefined, secondCookie)).status, 404);
+
+  const weatherFile = path.join(energyWorkspaceFolder(accountHome(home, account.users[0]!.id), workspace), "database", "weather.json");
+  const record = await new WeatherDatabase(weatherFile).save({ locality, startDate, endDate, timezone: weatherTimezone,
+    latitude: 34.75, longitude: 113.65, label: "气温样本", sourceUrl: "https://example.com/weather", downloadedAt: "2026-01-01T00:00:00.000Z",
+    daily: [{ date: startDate, meanTempC: 3 }],
+    hourly: Array.from({ length: 24 }, (_, hour) => ({ time: `${startDate}T${String(hour).padStart(2, "0")}:00`, tempC: 3 })),
+  });
+  const repeatedApproval = await request(weatherRoute, { offerToken, decision: "download", startDate, endDate });
+  assert.equal(repeatedApproval.status, 200, await repeatedApproval.clone().text());
+  assert.equal((await repeatedApproval.json()).item.id, record.id);
+  const localWeather = await (await request(weatherRoute)).json();
+  assert.equal(localWeather.coverage, true);
+  assert.equal(localWeather.offer, undefined);
+  const temperatures = await (await request(taskRoute("database/weather", { task: parallel.taskId, id: record.id, date: startDate }))).json();
+  assert.equal(temperatures.item.id, record.id);
+  assert.equal(temperatures.daily[0].meanTempC, 3);
+  assert.equal(temperatures.hourly.length, 24);
+  console.log("PASS weather HTTP: local lookup, scoped approval and daily/hourly source preview.");
 
   const taskImportId = randomUUID();
   const newDraft = await snapshot(await request(taskRoute("import"), {

@@ -16,6 +16,7 @@ const administrativeInstances = new Set([
   "Q1289426", "Q1336099", "Q806869", "Q834614", "Q288653", "Q4259749", "Q2301018", "Q113414331",
 ]);
 const country = "Q148";
+const entityId = /^Q[1-9]\d{0,11}$/u;
 const userAgent = "CCAGENT-Rainfall/1.0 (https://github.com/lvye1989/ccagent)";
 const primaryTimeLimitMs = 24_000;
 const backupTimeLimitMs = 60_000;
@@ -48,29 +49,84 @@ function claimValues(claims: JsonObject, property: string) {
   return (preferred.length ? preferred : statements).map(row => object(object(row?.mainsnak)?.datavalue)?.value);
 }
 
-async function resolvePlace(locality: RainfallLocality, fetcher: typeof fetch, signal: AbortSignal): Promise<RainfallPoint> {
+function administrativeParents(claims: JsonObject) {
+  return claimValues(claims, "P131").flatMap(value => {
+    const id = object(value)?.id;
+    return typeof id === "string" && entityId.test(id) && id !== country ? [id] : [];
+  });
+}
+
+type AdministrativeNames = { names: unknown[]; parents: string[] };
+type PlaceCandidate = RainfallPoint & { description: string; parents: string[] };
+const administrativeDepth = 3;
+
+function matchesAdministrativeChain(parents: string[], expected: readonly string[], graph: ReadonlyMap<string, AdministrativeNames>, depth = 0): boolean {
+  if (!expected.length) return true;
+  if (depth >= administrativeDepth) return false;
+  return parents.some(id => {
+    const place = graph.get(id);
+    if (!place) return false;
+    const found = place.names.some(name => matchesRainfallLocality(name, expected.at(-1)!));
+    return matchesAdministrativeChain(place.parents, found ? expected.slice(0, -1) : expected, graph, depth + 1);
+  });
+}
+
+async function qualifyInteractivePlaces(places: PlaceCandidate[], qualifiers: string[], fetcher: typeof fetch, signal: AbortSignal) {
+  if (!qualifiers.length) return places;
+  const explicitlyDescribed = (place: PlaceCandidate) => qualifiers.every(part => place.description.includes(normalRainfallLocality(part)));
+  const graph = new Map<string, AdministrativeNames>();
+  const unchecked = places.filter(place => !explicitlyDescribed(place));
+  let frontier = unchecked.flatMap(place => place.parents);
+  for (let depth = 0; depth < administrativeDepth; depth++) {
+    const ids = [...new Set(frontier)].filter(id => !graph.has(id));
+    if (!ids.length) break;
+    if (ids.length > 50) throw rainfallLocalityAmbiguous();
+    const response = await fetchObject(fetcher, endpoint(wikidataApi, {
+      action: "wbgetentities", ids: ids.join("|"), props: "claims|labels|aliases", format: "json",
+      languages: "zh|zh-cn|zh-hans", languagefallback: "",
+    }), signal, "Wikidata 上级行政区", 4 * 1024 * 1024);
+    const entities = object(response.entities);
+    frontier = [];
+    for (const id of ids) {
+      const entity = object(entities?.[id]);
+      const names = [...Object.values(object(entity?.labels) ?? {}),
+        ...Object.values(object(entity?.aliases) ?? {}).flatMap(items => Array.isArray(items) ? items : [])]
+        .map(entry => object(entry)?.value);
+      const parents = administrativeParents(object(entity?.claims) ?? {});
+      graph.set(id, { names, parents });
+      frontier.push(...parents);
+    }
+    if (unchecked.every(place => matchesAdministrativeChain(place.parents, qualifiers, graph))) break;
+  }
+  return places.filter(place => explicitlyDescribed(place) || matchesAdministrativeChain(place.parents, qualifiers, graph));
+}
+
+export async function resolvePlace(locality: RainfallLocality, fetcher: typeof fetch, signal: AbortSignal,
+  { interactive = false }: { interactive?: boolean } = {}): Promise<RainfallPoint> {
   const { name, qualifiers } = locality;
+  // MediaWiki's maxlag admission control is intended for automated background jobs.
+  const maxlag: Record<string, string> = interactive ? {} : { maxlag: "5" };
   const search = await fetchObject(fetcher, endpoint(wikidataApi, {
     action: "wbsearchentities", type: "item", format: "json", language: "zh-cn", uselang: "zh-cn",
-    limit: "35", maxlag: "5", search: name,
+    limit: "35", search: name, ...maxlag,
   }), signal, "Wikidata 地点检索", 768 * 1024);
   const results = Array.isArray(search.search) ? search.search : [];
   const candidates = results.flatMap(value => {
     const row = object(value);
-    if (!row || typeof row.id !== "string" || !/^Q[1-9]\d{0,11}$/u.test(row.id) || typeof row.label !== "string") return [];
+    if (!row || typeof row.id !== "string" || !entityId.test(row.id) || typeof row.label !== "string") return [];
     const aliases = Array.isArray(row.aliases) ? row.aliases : [];
     if (![row.label, object(row.match)?.text, ...aliases].some(alias => matchesRainfallLocality(alias, name))) return [];
     const description = normalRainfallLocality(row.description);
-    if (qualifiers.some(part => !description.includes(stripRainfallAdminSuffix(part)))) return [];
+    if (!interactive && qualifiers.some(part => !description.includes(stripRainfallAdminSuffix(part)))) return [];
     return [{ id: row.id, name: row.label, description }];
   });
   if (!candidates.length) throw rainfallLocalityUnavailable();
   if (candidates.length > 12) throw rainfallLocalityAmbiguous();
   const details = await fetchObject(fetcher, endpoint(wikidataApi, {
-    action: "wbgetentities", ids: [...new Set(candidates.map(row => row.id))].join("|"), props: "claims", format: "json", maxlag: "5",
+    action: "wbgetentities", ids: [...new Set(candidates.map(row => row.id))].join("|"), props: "claims", format: "json", ...maxlag,
   }), signal, "Wikidata 地点坐标", 4 * 1024 * 1024);
   const entities = object(details.entities);
-  const places = candidates.flatMap(candidate => {
+  const places: PlaceCandidate[] = candidates.flatMap(candidate => {
     const claims = object(object(entities?.[candidate.id])?.claims);
     if (!claims || claimValues(claims, "P576").length || !claimValues(claims, "P17").some(value => object(value)?.id === country)) return [];
     const isAdministrative = administrativeType.test(candidate.description) || claimValues(claims, "P31")
@@ -85,12 +141,14 @@ async function resolvePlace(locality: RainfallLocality, fetcher: typeof fetch, s
       return [{ latitude, longitude }];
     });
     if (coordinates.length !== 1) return [];
-    return [{ id: candidate.id, name: candidate.name, ...coordinates[0]! }];
+    return [{ ...candidate, ...coordinates[0]!, parents: interactive ? administrativeParents(claims) : [] }];
   });
-  const unique = [...new Map(places.map(place => [place.id, place])).values()];
+  const qualified = interactive ? await qualifyInteractivePlaces(places, qualifiers, fetcher, signal) : places;
+  const unique = [...new Map(qualified.map(place => [place.id, place])).values()];
   if (!unique.length) throw rainfallLocalityUnavailable();
   if (unique.length > 1) throw rainfallLocalityAmbiguous();
-  return unique[0]!;
+  const { id, name: label, latitude, longitude } = unique[0]!;
+  return { id, name: label, latitude, longitude };
 }
 
 function rainfallCsv(data: JsonObject, firstYear: number, lastYear: number) {

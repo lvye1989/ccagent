@@ -364,9 +364,29 @@ function results(parent, result) {
   const bar = node("div", "hs-bar");
   bar.append(node("h3", "", "税前增量试算"), node("span", "hs-muted", "供热 " + fmt(result.hours) + " h · 金额单位 元"));
   parent.append(bar);
-  compare(parent, "热源比选", [["annualCost", "年度成本"], ["investment", "初投资"], ["annualSaving", "年净节省"],
+  if (result.bestByObjective && rows.length > 1) {
+    const goals = node("div", "hs-goals");
+    for (const [goal, title, field, unit] of [["annualCost", "最低年成本", "annualCost", "元"],
+      ["npv", "最高净现值", "npv", "元"], ["carbon", "最低年排放", "carbonTons", "tCO₂"]]) {
+      const best = rows.filter(row => result.bestByObjective[goal].includes(row.id));
+      const card = node("div");
+      card.append(node("span", "hs-muted", title));
+      if (best.length) {
+        card.append(node("strong", "", fmt(best[0][field]) + " " + unit));
+        if (best.length === 1) card.append(node("span", "", best[0].name));
+        else {
+          const list = node("details");
+          list.append(node("summary", "", best.length + " 个并列方案"), node("p", "", best.map(row => row.name).join("、")));
+          card.append(list);
+        }
+      } else card.append(node("span", "", "可比方案不足"));
+      goals.append(card);
+    }
+    parent.append(goals);
+  }
+  compare(parent, "热源比选", [["annualEnergyCost", "年能源费"], ["grossAnnualSaving", "年能源费差额"], ["investment", "初投资"], ["annualSaving", "年净节省"],
     ["npv", "净现值"], ["paybackYears", "静态回收期 (年)"], ["carbonSavingTons", "年减排 (tCO₂)"]], true);
-  parent.append(node("p", "hs-muted hs-note", "工程条件与财务结果分别核对。年净节省按能源费差额扣除新增运维费计算，供热收费收入另核。"));
+  parent.append(node("p", "hs-muted", "各目标均含现状，只比较工程可行且指标可算的方案。年净节省为能源费差额减去新增运维费，供热收费收入另核。"));
   const review = rows.filter(s => s.issues?.length || s.missing?.length);
   if (review.length) {
     const box = section("待核项与限制", true);
@@ -383,11 +403,14 @@ function results(parent, result) {
     }
   }
   const finance = section("成本与盈亏平衡");
-  compare(finance, "费用明细", [["annualEnergyCost", "年能源费"], ["grossAnnualSaving", "年能源费差"],
-    ["annualOperatingCost", "新增年运维费"], ["annualSaving", "年净节省"]]);
+  compare(finance, "费用明细", [["annualEnergyCost", "年能源费"], ["annualOperatingCost", "新增年运维费"],
+    ["annualCost", "年度成本"], ["annualSaving", "年净节省"]]);
   compare(finance, "盈亏平衡点", [["breakEvenElectricityPricePerKwh", "临界电价 (元/kWh)", 4],
     ["breakEvenGasPricePerM3", "临界气价 (元/m³)", 4], ["breakEvenInvestment", "临界投资 (元)"]]);
-  finance.append(node("p", "hs-muted", "临界电价、气价按年净节省为零计算，临界投资按净现值为零计算。"));
+  if (rows.some(s => s.kind === "hybrid")) {
+    compare(finance, "热泵能效", [["effectiveHeatPumpCop", "热泵本体季均 COP", 3], ["breakEvenHeatPumpCop", "临界 COP", 3]]);
+  }
+  finance.append(node("p", "hs-muted", "供热分配不变时，临界电价、气价和 COP 按年净节省为零计算，临界投资按净现值为零计算。"));
   const heat = section("供热量、用能与容量");
   compare(heat, "年度供热量", [["heatGj", "总热量 (GJ)"], ["purchasedHeatGj", "外购 (GJ)"],
     ["boilerHeatGj", "锅炉 (GJ)"], ["heatPumpHeatGj", "热泵 (GJ)"]]);

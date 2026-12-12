@@ -58,6 +58,24 @@
 .hs-editor .energy-single-line-input { min-width: 72px; min-height: 30px; padding: 5px 6px; border-radius: 5px; }
 .hs-remove.energy-button { width: 28px; min-height: 29px; padding: 2px; color: var(--hs-muted); font-size: 17px; }
 .hs-results h3 { font-size: 15px; }
+.hs-goals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  gap: 9px;
+  margin-top: 10px;
+}
+.hs-goals > div {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  padding: 11px 13px;
+  border-radius: 8px;
+  background: #f3f7f5;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.hs-goals strong { font-size: 15px; font-weight: 650; color: var(--hs-green); }
+.hs-goals summary { cursor: pointer; }
 .hs-results .hs-scroll { margin-block: 10px; }
 .hs-results .hs-table th:first-child {
   position: sticky;

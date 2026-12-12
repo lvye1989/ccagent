@@ -86,7 +86,7 @@ export function stripRainfallAdminSuffix(value: unknown): string {
 export function exactRainfallLocality(raw: string): RainfallLocality {
   const parts = raw.normalize("NFKC").trim().split(/[\s,，、/]+/u);
   if (parts.length === 1) {
-    const prefix = /[\p{Script=Han}·]{1,25}?(?:特别行政区|自治区|自治州|自治县|自治旗|新区|地区|林区|特区|[省市区县盟旗])/gu;
+    const prefix = /[\p{Script=Han}·]{1,25}?(?:特别行政区|自治区|自治州|自治县|自治旗|新区|地区|林区|特区|县市|[省市区县盟旗])/gu;
     const split = [...parts[0]!.matchAll(prefix)].map(([part]) => part);
     if (split.length && split.join("") === parts[0]) parts.splice(0, 1, ...split);
   }

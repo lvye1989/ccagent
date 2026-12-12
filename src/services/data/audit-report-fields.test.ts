@@ -37,6 +37,23 @@ test("text values must be taken from their own labeled row or cell and audit aut
   assert.deepEqual(result.review.map(row => [row.fieldId, row.reviewable]).sort(), [["author", false], ["owner", false], ["projectName", false]]);
 });
 
+test("keeps a named audited site and its explicit totals while flagging different addresses", async () => {
+  const summary = { ...chunk("p1", "办公地址：南街 5 号", "overview"), heading: "项目概况" };
+  const body = ["示例市机关办公大院位于团结路 2 号，建筑面积 13000平方米。", "共11幢建筑，包括附楼。",
+    "其中采暖/", "制冷总面积7600平方米，全年共计用能人数1500人。"].join("\n");
+  const overview = { ...chunk("p2", body, "overview"), heading: "公共机构基本情况", page: 6 };
+  const result = await extractAuditReportFields([summary, overview], async () => ({ facts: [] }));
+  assert.deepEqual(Object.fromEntries(result.accepted.map(row => [row.fieldId, row.value])), {
+    projectName: "示例市机关办公大院", buildingArea: "13000", buildingCount: "11",
+  });
+  assert.deepEqual(result.review.map(row => [row.fieldId, row.evidence?.quote]).sort((a, b) => String(a[1]).localeCompare(String(b[1]), "zh")), [
+    ["projectAddress", "办公地址：南街 5 号"], ["projectAddress", "示例市机关办公大院位于团结路 2 号"],
+  ]);
+  assert.ok(result.review.every(row => row.reviewable && row.reasons.some(reason => /多个不同/u.test(reason))));
+  assert.equal(result.accepted.find(row => row.fieldId === "buildingCount")?.evidence?.quote, "共11幢建筑");
+  assert.equal(result.accepted.find(row => row.fieldId === "projectName")?.evidence?.page, 6);
+});
+
 test("extracts only explicitly declared baseline years and keeps distinct declarations in review", async () => {
   const declared = "本项目选用2025年作为基准年。";
   const range = "2023—2025年为项目基准期。";
@@ -243,4 +260,45 @@ test("retries a truncated model batch in smaller sections and keeps malformed re
   assert.equal(partial.accepted.length, 0);
   assert.match(partial.notices.join(""), /结构化结果/u);
   await assert.rejects(extractAuditReportFields(sections, async () => ({ invalid: true })), /结构化结果/u);
+});
+
+test("retains verified and reviewable fields when a later provider request fails", async () => {
+  const power = "单台额定容量 500 kVA\n院区在役变压器总台数 2 台";
+  const sections = [chunk("p1", power), chunk("p2", "用水资料", "water"),
+    { ...chunk("p3", "光伏项目资料", "solar"), heading: "光伏\u0000附录" }];
+  const progress: Array<[number, number]> = [];
+  const result = await extractAuditReportFields(sections, async (_, payload) => {
+    const { topic } = payload as { topic: string };
+    if (topic === "solar") throw new Error("upstream request failed: private-provider-detail");
+    if (topic === "water") return { facts: [] };
+    return { facts: [
+      fact("transformerCapacity", "500", "kVA", "单台额定容量 500 kVA"),
+      fact("transformerCount", "2", "台", "院区在役变压器总台数 2 台", { confidence: 0.6 }),
+    ] };
+  }, undefined, ({ processed, failed }) => { progress.push([processed, failed]); });
+  assert.deepEqual(result.accepted.map(row => row.fieldId), ["transformerCapacity"]);
+  assert.deepEqual(result.review.map(row => [row.fieldId, row.reviewable]), [["transformerCount", true]]);
+  assert.deepEqual(progress, [[0, 0], [2, 0], [3, 1]]);
+  assert.match(result.notices.join(""), /光伏 附录.*第 12 页.*模型请求失败/u);
+  assert.doesNotMatch(result.notices.join(""), /private-provider-detail|\u0000/u);
+});
+
+test("returns trusted literals after a provider failure and fails if no result is verifiable", async () => {
+  const reject = async () => { throw new Error("private-provider-detail"); };
+  const literal = await extractAuditReportFields([chunk("p1", "项目名称：现场调研项目", "overview")], reject);
+  assert.deepEqual(literal.accepted.map(row => [row.fieldId, row.value]), [["projectName", "现场调研项目"]]);
+  assert.match(literal.notices.join(""), /模型请求失败/u);
+  await assert.rejects(extractAuditReportFields([chunk("p1", "实测数据记录"), chunk("p2", "用水资料", "water")],
+    async (_, payload) => (payload as { topic: string }).topic === "water" ? reject()
+      : { facts: [fact("transformerCapacity", "500", "kVA", "非原文片段 500 kVA")] }),
+  error => error instanceof Error && /模型请求失败/u.test(error.message) && !error.message.includes("private-provider-detail"));
+});
+
+test("propagates actual cancellation instead of completing with partial or literal results", async () => {
+  const controller = new AbortController();
+  const cancelled = new Error("test cancellation");
+  await assert.rejects(extractAuditReportFields([chunk("p1", "项目名称：现场调研项目", "overview")], async () => {
+    controller.abort(cancelled);
+    throw new Error("upstream closed while cancelling");
+  }, controller.signal), error => error === cancelled);
 });

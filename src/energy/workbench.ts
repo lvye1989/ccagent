@@ -25,6 +25,8 @@ import { OfficeLibrary } from "./office-library.js";
 import { OfficeSurveyStaging } from "./office-survey-staging.js";
 import { migrateOfficeDraft, OFFICE_DRAFT_TEMPLATE_VERSION, type StoredEnergy } from "./office-draft-migration.js";
 import { RainfallDatabase } from "./rainfall-database.js";
+import { WeatherDatabase } from "./weather-database.js";
+import { OfficeProjectWeather } from "./office-project-weather.js";
 import { OfficeProjectRainfall } from "./office-project-rainfall.js";
 import type {
   EnergyChatProgress, EnergyImage, EnergyImportProgress, EnergySnapshot, OfficeChatMode,
@@ -62,6 +64,7 @@ export class EnergyWorkbench {
   readonly products: OfficeProductDatabase;
   readonly rainfall: RainfallDatabase;
   private readonly projectRainfall: OfficeProjectRainfall;
+  readonly projectWeather: OfficeProjectWeather;
   readonly study: OfficeStudy;
   readonly heatSourceComparison: OfficeHeatSourceComparison;
   readonly execution: OfficeProjectExecution;
@@ -80,6 +83,7 @@ export class EnergyWorkbench {
     const database = path.join(energyWorkspaceFolder(accountHome, workspace), "database");
     this.products = new OfficeProductDatabase(path.join(database, "products.json"));
     this.rainfall = new RainfallDatabase(path.join(database, "rainfall.json"), workspace);
+    this.projectWeather = new OfficeProjectWeather(this.folder, new WeatherDatabase(path.join(database, "weather.json")), () => this.read());
     this.study = new OfficeStudy(this.folder, workspace);
     this.heatSourceComparison = new OfficeHeatSourceComparison(this.folder);
     this.execution = new OfficeProjectExecution(this.folder, workspace, () => this.databaseBaseline(), this.rainfall);

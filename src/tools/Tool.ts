@@ -83,6 +83,10 @@ export interface ToolContext {
     signal?: AbortSignal,
   ) => Promise<import("./transformerEfficiencyTool.js").TransformerEfficiencyToolResponse>;
   readEnergyProject?: (request: import("./energyProjectContextTool.js").EnergyProjectContextRequest, signal?: AbortSignal) => Promise<unknown>;
+  readProjectWeather?: (
+    request: import("./energyWeatherDataTool.js").ProjectWeatherRequest,
+    signal?: AbortSignal,
+  ) => Promise<import("./energyWeatherDataTool.js").ProjectWeatherLookup>;
   composeEnergyReport?: (request: import("./energyReportComposeTool.js").EnergyReportComposeRequest, signal?: AbortSignal) => Promise<unknown>;
   runEnergySurveyReview?: (request: import("./energySurveyReviewTool.js").EnergySurveyReviewRequest, signal?: AbortSignal) => Promise<unknown>;
   runEnergyPortfolioWorkflow?: (request: import("./energyPortfolioWorkflowTool.js").EnergyPortfolioWorkflowRequest, signal?: AbortSignal) => Promise<unknown>;

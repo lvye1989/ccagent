@@ -3,6 +3,7 @@ import { createStudyPanel } from "./energy-study.js";
 import { createPortfolioPanel } from "./energy-portfolio-review.js";
 import { createMvPanel } from "./energy-mv-records.js";
 import { createHeatSourcePanel } from "./energy-heat-source.js";
+import { createWeatherPanel } from "./energy-weather.js";
 
 // Keep one short window per control. No project values or user text are recorded.
 // Queue a task after the frame callback. A second rAF can cost a full extra second
@@ -745,7 +746,7 @@ function createProcessingPanel({ api, getWorkspace, request, canInteract, getTas
 }
 
 export function createEnergyDatabasePanels(options) {
-  const builders = { products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel,
+  const builders = { products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel, weather: createWeatherPanel,
     study: createStudyPanel, heatSource: createHeatSourcePanel, portfolio: createPortfolioPanel, mv: createMvPanel };
   const pages = new WeakMap();
   let processing;

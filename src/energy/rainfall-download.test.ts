@@ -60,6 +60,7 @@ test("downloads only the exact province-qualified place and preserves leap dates
   assert.match(result.label, /NASA POWER PRECTOTCORR.*网格再分析/);
   assert.equal(result.sourceUrl, calls.at(-1)?.toString());
   assert.deepEqual(calls.map(url => url.searchParams.get("action")), ["wbsearchentities", "wbgetentities", null]);
+  assert(calls.slice(0, 2).every(url => url.searchParams.get("maxlag") === "5"));
   const days = parseRainfallRows(result.csv);
   assert.equal(days.length, 3653);
   assert.equal(days[0]?.date, "2016-01-01");
