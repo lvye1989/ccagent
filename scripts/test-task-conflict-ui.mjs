@@ -3,6 +3,12 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { Window } from "happy-dom";
+import { createEnergyLightingOptimizationCard } from "../web/energy-lighting-optimization.js";
+import { createEnergyMonitoringPlatformCard } from "../web/energy-monitoring-platform.js";
+import { createEnergyRainwaterCard } from "../web/energy-rainwater.js";
+import { createEnergySolarPvCard } from "../web/energy-solar-pv.js";
+import { createEnergyTransformerEfficiencyCard } from "../web/energy-transformer-efficiency.js";
+import { createEnergyWaterSavingCard } from "../web/energy-water-saving.js";
 
 const app = await readFile(new URL("../web/app.js", import.meta.url), "utf8");
 const html = await readFile(new URL("../web/index.html", import.meta.url), "utf8");
@@ -30,6 +36,8 @@ function harness() {
   const context = vm.createContext({
     console, window, document: window.document, location: window.location, history: window.history,
     URL, URLSearchParams, AbortController, Date, Event: window.Event,
+    createEnergyLightingOptimizationCard, createEnergyMonitoringPlatformCard, createEnergyRainwaterCard,
+    createEnergySolarPvCard, createEnergyTransformerEfficiencyCard, createEnergyWaterSavingCard,
     setTimeout(fn, delay) { const id = ++sequence; timers.set(id, { fn, at: clock + delay }); return id; },
     clearTimeout(id) { timers.delete(id); }, setInterval: () => 0, clearInterval: noop,
     EventSource: class { close() {} },
@@ -39,9 +47,18 @@ function harness() {
     libraryUI: { open: noop }, memoryUI: { open: noop }, schedulesUI: { open: noop },
     cloudTVUI: { open: noop }, visualizationUI: { open: noop },
     whiteboardUI: { beforeLeave: async () => true, open: noop },
+    cadcraftUI: { visible: () => false, show: noop, prepareTurn: async () => null, startTurn: noop, cancelTurn: noop },
+    refreshSidebarSize: noop,
     composerTools: {
-      prepare: value => value, sync: noop, close: noop,
+      prepare(input, id) {
+        const submitted = attachments.get(id) ?? [];
+        if (!input && !submitted.length) return null;
+        return { input, filePaths: submitted, consume: () => attachments.delete(id) };
+      },
+      sync: noop, close: noop,
       clear(id) { attachments.delete(id); },
+      getDraft(id) { return { files: attachments.get(id) ?? [], search: false }; },
+      setDraft(id, draft) { attachments.set(id, draft?.files ?? []); },
       move(from, to) { attachments.set(to, attachments.get(from)); attachments.delete(from); },
     },
     async fetch(route, options = {}) {
