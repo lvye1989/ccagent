@@ -10,6 +10,7 @@ import { compactMessages, microCompactMessages, OLD_TOOL_RESULT_PLACEHOLDER, sel
 import { estimateSystemPromptTokens, estimateToolDefinitionTokens, roughTokenCountEstimationForMessages, tokenCountWithEstimation } from "../utils/tokens.js";
 import { QueryEngine } from "../core/queryEngine.js";
 import { query } from "../core/agenticLoop.js";
+import { configureFileHistory, getFileHistoryState } from "../session/fileHistory.js";
 import { toolToApiParam, type Tool } from "../tools/Tool.js";
 import { loginForTest } from "./helpers/accountFixture.js";
 
@@ -119,6 +120,8 @@ const oversized: MessageParam[] = [{ role: "user", content: "z".repeat(100_000) 
 function reset(next: Mode) { mode = next; summaries = 0; mainCalls = 0; summaryStarted = undefined; latestSummary = undefined; }
 try {
   await fs.writeFile(path.join(account.home, "settings.json"), JSON.stringify({ disableAllHooks: true, mcpServers: {}, models: { "context-continuity": { protocol: "openai-chat", model: "context-fixture", baseURL: `http://127.0.0.1:${address.port}/v1`, apiKey: "fixture-only", maxTokens: 512, contextWindow: 32_768 } } }));
+  // Match temporary Web sessions so checkpoint writes cannot race fixture cleanup.
+  await configureFileHistory(workspace, "context-continuity", true);
   reset("success");
   const empty = await compactMessages([], undefined, { model: "context-continuity", force: true });
   assert.equal(empty.didCompact, false); assert.equal(summaries, 0); assert.equal(mainCalls, 0);
@@ -229,6 +232,7 @@ try {
   await collect(engine.submitMessage("/clear")); assert.deepEqual(engine.getState().messages, []);
   await collect(engine.submitMessage("Fresh task.")); assert.equal(summaries, 0);
   passed("stable schemas do not trigger extra summaries across user turns or after /clear");
+  assert.equal(getFileHistoryState().snapshotSequence, 0, "Temporary context fixtures do not write file history");
   assert.deepEqual(supplierErrors, []);
 } finally {
   supplier.closeAllConnections(); await new Promise<void>(resolve => supplier.close(() => resolve())); await account.close();
@@ -236,6 +240,6 @@ try {
   for (const key of Object.keys(process.env)) if (!(key in previousEnvironment)) delete process.env[key]; Object.assign(process.env, previousEnvironment);
   const relative = path.relative(temporaryParent, temporary);
   assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative) && path.basename(temporary).startsWith("ccagent-context-continuity-"));
-  await fs.rm(temporary, { recursive: true, force: true });
+  await fs.rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 console.log(`Context continuity: ${scenarios} scenarios passed; no production accounts, sessions, models, or billing.`);
