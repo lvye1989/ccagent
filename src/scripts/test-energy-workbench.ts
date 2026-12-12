@@ -12,6 +12,7 @@ import { parseEnergyXml, WORD_NS, wordChildren, wordParagraphText } from "../ene
 import { OFFICE_DRAFT_TEMPLATE_VERSION, type StoredEnergy } from "../energy/office-draft-migration.js";
 import { fixture as studyWorkbook } from "../energy/office-study-workbook-fixture.js";
 import type { StudyRun } from "../energy/office-study.js";
+import type { calculateHeatSourceComparison } from "../energy/heat-source-comparison.js";
 import { EnergyWorkbench } from "../energy/workbench.js";
 import { energyProductCategories } from "../energy/types.js";
 import type { EnergyChatProgress, EnergyImportProgress, EnergySnapshot } from "../energy/types.js";
@@ -441,10 +442,17 @@ try {
   const run = JSON.parse(runBody) as Awaited<ReturnType<EnergyWorkbench["execution"]["prepare"]>>;
   assert.equal(run.baseline.approvalFingerprint, signedV2.approvalFingerprint);
   assert.equal(run.coefficientTable.rows[0]?.annualNetBenefit, 308);
+  assert.equal(run.review.decision?.status, "evaluated");
+  if (run.review.decision?.status === "evaluated") {
+    assert.equal(run.review.decision.result.backend, "rule");
+    assert.equal(run.review.decision.result.choice, run.review.ranking[0]!.id);
+    assert.equal(run.review.decision.result.gate.autoRecommend, false);
+  }
   await assertError(await request(databaseRoute("database/portfolio/export", { id: run.id })), 409, "ENERGY_PORTFOLIO_EXPORT_REVIEW");
   const approvedScheme = await databaseJson<typeof run>("database/portfolio/approve", { id: run.id, revision: run.revision,
     candidateId: run.review.ranking[0]!.id, reason: "样板区审核通过", contract: { companySharePct: 60, companyInvestment: 1200, years: 10, sourceId: "AGREEMENT" } });
   assert.equal(approvedScheme.approval?.reviewer, account.users[0]?.email);
+  assert.deepEqual(approvedScheme.review.decision, run.review.decision);
   const exportResponse = await request(databaseRoute("database/portfolio/export", { id: run.id }));
   assert.equal(exportResponse.status, 200);
   const bundle = unzipSync(new Uint8Array(await exportResponse.arrayBuffer()));
@@ -476,6 +484,7 @@ try {
   assert.ok(manifest);
   const issued = JSON.parse(strFromU8(manifest[1]));
   assert.equal(issued.reviewFingerprint, approvedScheme.fingerprint);
+  assert.deepEqual(issued.decision, run.review.decision);
   assert.equal(issued.settlementVersions[0]?.fingerprint, feedback.versions[0]?.fingerprint);
   console.log("PASS project baseline → tiers → signed portfolio → Word/XLSX → measured settlement and feedback over authenticated HTTP.");
 
@@ -867,6 +876,69 @@ try {
   assert.equal((await request(taskRoute(), undefined, secondCookie)).status, 404);
   assert.equal((await request("/api/energy?task=../default")).status, 400);
   assert.equal((await request("/api/energy/sync?task=../default")).status, 400);
+
+  // The same heating service is priced with the original boiler and a heat pump
+  // assisted boiler. The reference records do not substantiate electrical headroom or added O&M.
+  const heatRoute = taskRoute("database/heat-source-comparison");
+  const unconfiguredHeat = { revision: 0, enabled: false, input: null, result: null, savedAt: null };
+  assert.deepEqual(await (await request(heatRoute)).json(), unconfiguredHeat);
+  for (const asset of ["energy-heat-source.js", "energy-heat-source.css"]) {
+    assert.equal((await request("/" + asset)).status, 200);
+  }
+  const heatInput = {
+    basis: "阿图什学院《供热方案》温区及费用表。温区用代表温度、55%负荷率按原表反推，峰值取原表暖段和冷段设计负荷。热泵按5℃/55℃单点性能作情景复算。",
+    bins: [[12.5, 326], [7.5, 652], [2.5, 761], [-2.5, 797], [-7.5, 544], [-12.5, 399], [-17.5, 127], [-22.5, 18]]
+      .map(([temperatureC, hours]) => ({ temperatureC, hours, averageLoadKw: temperatureC >= 5 ? 3_300 : 7_920,
+        peakLoadKw: temperatureC >= 5 ? 6_000 : 14_400 })),
+    existing: { kind: "gas", boilerCapacityKw: 14_400, annualFixedCost: 0 },
+    gas: { heatingValueMjPerM3: 35.6, efficiencyPct: 90, pricePerM3: 1.22 },
+    electricity: { pricePerKwh: .4 },
+    commonAuxKw: 420.75,
+    boilerAuxKw: 27.5,
+    hybrid: { switchTemperaturesC: [5, 10], heatPump: [{ temperatureC: 5, capacityKw: 6_134, cop: 3.02 }],
+      investment: 5_287_302, fullBackupRequired: true },
+    finance: { analysisYears: 10, discountRatePct: 3.5 },
+  };
+  const enabledHeat = await request(heatRoute, { revision: 0, enabled: true, input: heatInput });
+  assert.equal(enabledHeat.status, 200, await enabledHeat.clone().text());
+  const heatComparison = await enabledHeat.json() as {
+    revision: number; enabled: boolean; result: ReturnType<typeof calculateHeatSourceComparison>;
+  };
+  assert.equal(heatComparison.enabled, true);
+  assert.equal(heatComparison.result.draft, true);
+  const existingHeat = heatComparison.result.scenarios.find(scenario => scenario.kind === "existing")!;
+  const hybridHeat = heatComparison.result.scenarios.find(scenario => scenario.switchTemperatureC === 5)!;
+  assert.equal(heatComparison.result.scenarios.length, 3);
+  assert.ok(existingHeat.heatGj !== null && hybridHeat.heatGj !== null);
+  assert.ok(Math.abs(existingHeat.heatGj - 87_061.392) < .001);
+  assert.ok(Math.abs(hybridHeat.heatGj - existingHeat.heatGj) < .001);
+  assert.ok(Math.abs((hybridHeat.annualEnergyCost ?? 0) - 3_939_159.49) < .02);
+  assert.ok(Math.abs((hybridHeat.grossAnnualSaving ?? 0) - 25_695.44) < .02);
+  assert.equal(hybridHeat.feasibility, "pending");
+  assert.equal(hybridHeat.annualSaving, null);
+  assert.equal(hybridHeat.npv, null);
+  assert.equal(hybridHeat.carbonSavingTons, null);
+  assert.equal((await request(heatRoute, { revision: 0, enabled: false })).status, 409);
+  assert.equal((await request(heatRoute, { revision: heatComparison.revision, enabled: true, input: { ...heatInput, bins: [] } })).status, 422);
+  assert.equal((await request(taskRoute("database/heat-source-comparison", { workspace: other }), {
+    revision: heatComparison.revision, enabled: false,
+  })).status, 409);
+  assert.deepEqual(await (await request(heatRoute)).json(), heatComparison);
+  for (const task of ["default", parallel.taskId]) {
+    const otherHeatRoute = taskRoute("database/heat-source-comparison", { task });
+    assert.deepEqual(await (await request(otherHeatRoute)).json(), unconfiguredHeat);
+  }
+  assert.equal((await request(heatRoute, undefined, secondCookie)).status, 404);
+  assert.deepEqual((await adminSnapshot(created.taskId)).state, clean.state);
+  const disabledHeat = await request(heatRoute, { revision: heatComparison.revision, enabled: false });
+  assert.equal(disabledHeat.status, 200, await disabledHeat.clone().text());
+  const disabledHeatState = await disabledHeat.json();
+  assert.equal(disabledHeatState.enabled, false);
+  const restoredHeat = await request(heatRoute, { revision: disabledHeatState.revision, enabled: true });
+  assert.equal(restoredHeat.status, 200, await restoredHeat.clone().text());
+  assert.deepEqual((await restoredHeat.json()).result, heatComparison.result);
+  console.log("PASS heat-source comparison HTTP: project opt-in, same-service Atushi economics, stale-write protection and task isolation.");
+
   const taskImportId = randomUUID();
   const newDraft = await snapshot(await request(taskRoute("import"), {
     revision: 0, importId: taskImportId, archiveToLibrary: true,

@@ -63,6 +63,26 @@ function block(title, content) {
   return details;
 }
 
+function showDecision(decision) {
+  if (decision.status === "unavailable") {
+    return node("p", "暂无符合决策条件的候选。", "energy-database-muted");
+  }
+  const { result, evaluatedCount, eligibleCount, scope, fallback } = decision;
+  const source = result.backend === "jev" ? "Jev" : "本地规则";
+  const content = node("div");
+  content.append(node("p", `${scope === "financial" ? "财务复算" : "技术筛选"} · 评估 ${evaluatedCount} / ${eligibleCount} 个合格候选 · 工程师审定`));
+  content.append(node("p", "综合偏好建议供取舍参考。各目标的优选方案见下方比选结果。"));
+  content.append(node("p", `决策来源 ${source} · 模型 ${result.model} · 策略 ${result.policyVersion}`));
+  if (fallback === "jev_unavailable") content.append(node("p", "Jev 暂未返回可用决策，已使用本地规则。"));
+  content.append(node("p", `${result.calibrated ? "已校准" : "未经真实项目标注校准，仅供参考"} · ${result.gate.autoRecommend ? "达到推荐门槛" : "需人工复核"}`));
+  content.append(node("p", `置信度 ${format(result.confidence * 100)}% · 估计接受概率 ${format(result.acceptanceProbability * 100)}%`));
+  for (const reason of result.gate.reasons) content.append(node("p", reason));
+  content.append(table(["候选", "决策评分（0–10）", "相对选择概率", "待核项"], result.rows.map(row => [
+    row.candidateId, format(row.score), `${format(row.probability * 100)}%`, row.reasons.join("、") || "—",
+  ])));
+  return block(`决策建议 ${result.choice} · ${source}`, content);
+}
+
 function conflictText(row) {
   const { relaxation } = row;
   if (relaxation?.status === "feasible" && relaxation.suggestedLimit !== undefined) return `保持其他约束时，可将限值调整至 ${format(relaxation.suggestedLimit)}。`;
@@ -157,6 +177,7 @@ export function createPortfolioPanel(options, record) {
     detail.append(node("p", basis ? `${basis.type === "entrusted" ? "托管型" : "效益分享型"} · 合同依据 ${basis.sourceId} · 按完整现金流复核入围方案` :
       "筛选草案 · 财务待核。初筛按年净收益估算，正式审定需补充合同与造价依据。", "energy-database-muted"));
     if (run.approval && !canExport) detail.append(node("p", "该审定记录缺少签认的合同年数或效益分享依据，联合出件待核。", "energy-database-muted"));
+    if (review.decision) detail.append(showDecision(review.decision));
 
     if (review.objectives?.length) {
       detail.append(table(["目标", "可比方案", "优选", "指标值", "并列", "取舍依据"], review.objectives.map(goal => {

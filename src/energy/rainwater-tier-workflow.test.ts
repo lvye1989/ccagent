@@ -85,3 +85,37 @@ test("confirms and reopens comparable rainwater tiers while preserving the exist
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test("rainwater uses project survey economics for a confirmed known-use installation", async () => {
+  const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-project-rainwater-economics-")));
+  try {
+    const workbench = new EnergyWorkbench(home, path.join(home, "workspace"), "");
+    const surveyed = await workbench.mutate("survey-save", { revision: 0, values: {
+      projectAddress: "陕西省西安市", waterM3: "1000", waterCost: "5000", waterTargetPct: "4",
+      rainUnitAnnualM3: "25", rainUnitCost: "100", rainMaxUnits: "8", contractYears: "10", discountPct: "6",
+      rainAnnualFixedOperatingCost: "12 元/年", rainAnnualOperatingCostPerUnit: "5 元/(套·年)",
+      rainNetEnergySavingKwhPerM3: "-0.2 kWh/m³", rainNetCarbonReductionKgCo2ePerM3: "0",
+    } }, context);
+    const started = await workbench.mutate("rainwater", { op: "start", revision: surveyed.state.revision }, context);
+    const card = started.rainwater!;
+    assert.equal(card.inputs.mode, "known");
+    assert.deepEqual(card.inputs.tierAssumptions, {
+      waterPrice: 5, analysisYears: 10, discountRatePct: 6, annualFixedOperatingCost: 12, annualOperatingCostPerUnit: 5,
+      netEnergySavingKwhPerM3: -0.2, netCarbonReductionKgCo2ePerM3: 0,
+    });
+    const reviewed = await workbench.mutate("rainwater", { op: "review", id: card.id, rainwaterRevision: card.revision,
+      inputs: { ...card.inputs, tierAssumptions: { ...card.inputs.tierAssumptions, sourceIds: ["PROJECT-RAINWATER"] } },
+    }, context);
+    const done = await workbench.mutate("rainwater", { op: "confirm", id: card.id, rainwaterRevision: reviewed.rainwater!.revision }, context);
+    const result = done.rainwater?.result?.tiers?.[0];
+    assert.equal(result?.units, 2);
+    assert.equal(result?.annualOperatingCost, 22);
+    assert.equal(result?.annualNetBenefit, 228);
+    assert.equal(result?.annualEnergySavingKwh, -10);
+    assert.equal(result?.annualCarbonReductionTons, 0);
+    assert.deepEqual(result?.sourceIds, ["PROJECT-RAINWATER"]);
+    assert.deepEqual(result?.missing, []);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

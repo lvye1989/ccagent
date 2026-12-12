@@ -187,9 +187,11 @@ rule("baselineWaterCost", "基准年水费", "元", "基准年实报水费，或
 });
 scaled("baselineElectricityCostWan", "基准年电费", "元", "baselineElectricityCost", 1, "按元计列");
 scaled("baselineWaterCostWan", "基准年水费", "元", "baselineWaterCost", 1, "按元计列");
-rule("baselineWaterDifference", "与上一完整年度用水量之差", "m³", "基准年用水量 − 上一完整年度用水量", (r, s, _, hasInput) => {
+rule("previousYearWaterFromBills", "账单中的上一完整年度用水量", "m³", "取基准年前一年唯一匹配的年度账单用水量", (r, s) =>
+  historyValue(s, "historyWaterM3", r("baselineYearUsed") - 1));
+rule("baselineWaterDifference", "与上一完整年度用水量之差", "m³", "基准年用水量 − 上一完整年度用水量", (r, _, __, hasInput) => {
   if (hasInput("previousYearWaterM3")) return r("baselineWater") - r("previousYearWaterM3");
-  const previous = historyValue(s, "historyWaterM3", r("baselineYearUsed") - 1);
+  const previous = r("previousYearWaterFromBills");
   return r("baselineWater") - (Number.isFinite(previous) ? previous : r("previousYearWaterM3"));
 });
 rule("baselineWaterChange", "与上一完整年度用水量的变动幅度", "m³", "基准年用水量差的绝对值", r => Math.abs(r("baselineWaterDifference")));
@@ -216,6 +218,7 @@ for (const [prefix, annual, label, unit] of [["electricity", "baselineElectricit
   }
 }
 function monthRange(value: string): number[] | null {
+  value = value.normalize("NFKC");
   const range = /^(1[0-2]|[1-9])月?\s*[-—–至~～]\s*(1[0-2]|[1-9])月?$/u.exec(value);
   if (range) {
     const start = Number(range[1]), end = Number(range[2]);
@@ -228,10 +231,13 @@ rule("summerElectricity", "6—8月用电量", "kWh", "6月用电量＋7月用�
   r("electricityMonth6") + r("electricityMonth7") + r("electricityMonth8"));
 scaled("summerElectricityWan", "6—8月用电量", "万kWh", "summerElectricity", .0001, "6—8月用电量（kWh）÷ 10,000");
 partShare("summerElectricityPct", "6—8月用电量占全年比例", "summerElectricity", "baselineElectricity", "6—8月用电量 ÷ 全年用电量 × 100%");
+rule("highWaterFromMonthlyBills", "账单中的旺季用水量", "m³", "按确认的旺季月份范围汇总完整的月度用水量", (r, _, text) => {
+  const months = monthRange(text("highWaterMonths"));
+  return months ? sum(months.map(month => r(`waterMonth${month}`))) : NaN;
+});
 rule("highWaterTotal", "用水旺季用水量", "m³", "项目核定旺季用水量，或按确认的月份范围汇总月度用水量", (r, _, text, hasInput) => {
   if (hasInput("highWaterM3")) return r("highWaterM3");
-  const months = monthRange(text("highWaterMonths"));
-  return months ? sum(months.map(month => r(`waterMonth${month}`))) : r("highWaterM3");
+  return monthRange(text("highWaterMonths")) ? r("highWaterFromMonthlyBills") : r("highWaterM3");
 });
 partShare("highWaterPct", "用水旺季水量占比", "highWaterTotal", "baselineWater", "旺季用水量 ÷ 全年用水量 × 100%");
 ratio("electricityIntensity", "单位建筑面积电耗", "kWh/㎡", "baselineElectricity", "buildingArea", "基准年用电量 ÷ 建筑面积");
@@ -265,12 +271,12 @@ for (const [field, label, rows] of [
   ["waterMeterCount", "水表", [4, 5, 6]],
   ["heatMeterCount", "热量表", [7]],
 ] as const) {
+  const installedFields = rows.map(index => `meter${index}Installed`);
+  rule(`${field}FromInventory`, `分类计量台账已装${label}数量`, "块", "汇总所有相关类别的已装数量，明确不适用的类别计为 0", (r, _, text) =>
+    sum(installedFields.map(installed => noMeteringPoint(text(installed)) ? 0 : r(installed))));
   rule(`${field}Used`, `现有${label}数量`, "块", "优先使用核定的已装总量，缺少时汇总表1-2相应已装数量（未填数量按0）", (r, _, text, hasInput) => {
     if (hasInput(field)) return noMeteringPoint(text(field)) ? notApplicable : r(field);
-    return sum(rows.map(index => {
-      const installed = `meter${index}Installed`;
-      return noMeteringPoint(text(installed)) ? 0 : inputOrDefault(r, hasInput, installed);
-    }));
+    return sum(installedFields.map(installed => noMeteringPoint(text(installed)) ? 0 : inputOrDefault(r, hasInput, installed)));
   });
 }
 
@@ -279,6 +285,8 @@ rule("heatingBillingAreaUsed", "供热计费面积", "㎡", "采用确认的计�
 rule("heatingAreaFee", "单位面积采暖季热费", "元/㎡", "采暖季单价，或每日单位面积热费 × 采暖期天数", (r, _, __, hasInput) =>
   hasInput("heatingSeasonPrice") ? r("heatingSeasonPrice") : r("heatingDailyPrice") * r("heatingDays"));
 amount("heatingCostCalculated", "按计费面积估算的年热费", "元", "heatingBillingAreaUsed", "heatingAreaFee", "计费面积 × 采暖季面积单价");
+rule("heatCostFromAnnualBills", "年度账单中的基准年热费", "元", "取基准年对应的热费账单金额", (_, supplied, __, hasInput) =>
+  annualBasis(supplied, hasInput, "heatCost", "historyHeatCost"));
 rule("basisHeatCost", "基准年热费", "元", "账单热费优先；按适用的面积或热量计价核算", (r, supplied, text, hasInput) => {
   if (hasInput("heatCost")) return r("heatCost");
   const value = annualBasis(supplied, hasInput, "heatCost", "historyHeatCost");
@@ -298,6 +306,8 @@ function statedHeatBaseline(read: NumberReader, supplied: NumberReader, hasInput
   const value = annualBasis(supplied, hasInput, "heatGj", "historyHeat");
   return Number.isFinite(value) ? value : undefined;
 }
+rule("statedBaselineHeat", "核定的基准年供热量", "GJ", "取实测或基准年对应年度的热量记录", (r, supplied, _, hasInput) =>
+  statedHeatBaseline(r, supplied, hasInput) ?? NaN);
 rule("baselineHeat", "基准年供热量", "GJ", "实测供热量；或对应年度热量；或按账单折算", (r, supplied, _, hasInput) =>
   statedHeatBaseline(r, supplied, hasInput) ?? r("heatFromInvoice"));
 scaled("basisHeatCostWan", "基准年供热费用", "元", "basisHeatCost", 1, "按元计列");
@@ -475,17 +485,31 @@ for (const [id, label, suffix] of [["lightingBeforeKw", "纳入改造灯具总�
 }
 rule("lightingDeltaKw", "照明减少输入功率", "kW", "改造范围原总功率 − 改造后总功率", r => r("lightingBeforeKw") - r("lightingAfterKw"));
 partShare("lightingLegacyPct", "低效在役灯具占比", "lightingLegacyCount", "lightingCount", "低效灯具数量 ÷ 现有灯具总数 × 100%");
+function fullLightingRetrofit(read: NumberReader) {
+  const existing = read("lightingCount");
+  return existing > 0 && read("lightingRetrofitCount") === existing;
+}
 rule("lightingRetrofitElectricityKwh", "改造范围照明基准用电量", "kWh",
-  "优先采用改造回路基准用电量；有照明台账原总功率时，按基准年照明用电量 ÷ 台账原总功率 × 改造范围原总功率估算；仅有基准年照明用电量时，同范围引用该值",
+  "优先采用改造回路基准用电量；全量改造时引用全范围基准照明用电量；其他情况下按原总输入功率占比分摊估算",
   (r, _, __, hasInput) => {
     if (hasInput("lightingRetrofitBaselineKwh")) return r("lightingRetrofitBaselineKwh");
+    if (fullLightingRetrofit(r)) return r("lightingKwh");
     if (hasInput("lightingOldRatedKw") && hasInput("lightingKwh")) {
       const hours = validAnnualHours(fraction(r("lightingKwh"), r("lightingOldRatedKw")));
       return r("lightingBeforeKw") * hours;
     }
-    return r(r("lightingRetrofitCount") === r("lightingCount") ? "lightingKwh" : "lightingRetrofitBaselineKwh");
+    return r("lightingRetrofitBaselineKwh");
   });
-rule("lightingEquivalentHours", "照明年等效运行时长", "h", "项目确认的等效时长；或改造范围照明用电量 ÷ 原总功率", (r, _, __, hasInput) =>
+rule("lightingEquivalentHoursFromBaseline", "按基准照明用电推算的年等效运行时长", "h", "同一改造范围内照明基准用电量 ÷ 原总输入功率",
+  (r, _, __, ___, hasConfirmedInput) => {
+    let field = "lightingRetrofitBaselineKwh";
+    if (!hasConfirmedInput(field)) {
+      if (!hasConfirmedInput("lightingKwh") || !hasConfirmedInput("lightingCount") || !fullLightingRetrofit(r)) return NaN;
+      field = "lightingKwh";
+    }
+    return validAnnualHours(fraction(r(field), r("lightingBeforeKw")));
+  });
+rule("lightingEquivalentHours", "照明年等效运行时长", "h", "项目确认的等效时长；或改造范围照明基准用电量（可按原功率占比分摊估算）÷ 原总输入功率", (r, _, __, hasInput) =>
   hasInput("lightingHours") ? r("lightingHours") : validAnnualHours(fraction(r("lightingRetrofitElectricityKwh"), r("lightingBeforeKw"))));
 rule("lightingSavingKwh", "照明年节电量", "kWh", "Σ（单灯输入功率差（W）× 数量 × 对应年等效运行小时）÷ 1,000", (r, _, __, hasInput) =>
   sum(lampIds.map(id => {

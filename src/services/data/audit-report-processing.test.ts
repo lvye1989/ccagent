@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { access, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { EnergyWorkbench } from "../../energy/workbench.js";
 import { AuditProcessingError, AuditReportProcessing } from "./audit-report-processing.js";
 import type { AuditReportField } from "./audit-report-fields.js";
 
@@ -44,6 +46,13 @@ test("persists imported evidence and review decisions in the submitting account 
       return {};
     }, async () => { checks++; });
     assert.equal(run.status, "queued");
+    const otherWorker = new AuditReportProcessing({ home });
+    for (const worker of [service, otherWorker]) {
+      await assert.rejects(worker.remove(scope, run.id), { status: 409, code: "audit_processing_busy" });
+    }
+    await assert.rejects(otherWorker.remove(scope, "../" + run.id), { status: 400 });
+    await assert.rejects(otherWorker.remove({ ...scope, accountId: "other" }, run.id), { status: 404 });
+    await assert.rejects(otherWorker.remove({ ...scope, workspace: other }, run.id), { status: 404 });
     await assert.rejects(service.start(scope, report, () => async () => ({}), async () => {}), /已.*报告正在处理/u);
     await assert.rejects(service.get({ ...scope, accountId: "account-b" }, run.id), { status: 404 });
     await assert.rejects(service.source({ ...scope, workspace: other }, run.id), { status: 404 });
@@ -82,9 +91,129 @@ test("persists imported evidence and review decisions in the submitting account 
     await reopened.review(scope, run.id, { revision: persistent.revision, fieldId: "waterM3", decision: "reject" });
     const [summary] = await reopened.list(scope);
     assert.deepEqual([summary?.acceptedCount, summary?.reviewCount, summary?.rejectedCount], [2, 0, 1]);
+    let deletion!: ReturnType<typeof service.remove>;
+    const sent = await reopened.withCompletedRun(scope, run.id, summary.revision, async current => {
+      deletion = service.remove(scope, run.id);
+      await delay(35);
+      assert.deepEqual((await reopened.source(scope, run.id)).bytes, source);
+      return current.fields.filter(field => field.status === "accepted");
+    });
+    assert.deepEqual(await deletion, { deleted: true, id: run.id });
+    assert.equal(sent.length, 2);
+    assert.deepEqual(await reopened.list(scope), []);
+    await assert.rejects(reopened.remove(scope, run.id), { status: 404 });
+    await assert.rejects(reopened.get(scope, run.id), { status: 404 });
+    await assert.rejects(reopened.source(scope, run.id), { status: 404 });
+    await assert.rejects(reopened.retry(scope, run.id, () => async () => ({}), async () => {}), { status: 404 });
   } finally {
     release();
     service.dispose();
     await rm(base, { recursive: true, force: true });
   }
+});
+
+test("deletion handles interrupted runs and recovers only staged removals without following linked files", async () => {
+  const home = await mkdtemp(path.join(await realpath(os.tmpdir()), "ccagent-audit-delete-"));
+  const scope = { accountId: "test", workspace: home };
+  const service = new AuditReportProcessing({ home });
+  try {
+    await service.list(scope);
+    const root = path.join(home, "data-processing"), directory = path.join(root, (await readdir(root))[0]!);
+    async function fixture(status: string) {
+      const id = randomUUID(), file = path.join(directory, id + ".json"), source = path.join(directory, id + ".source");
+      await writeFile(file, JSON.stringify({ id, name: "audit.md", createdAt: new Date().toISOString(), status, fields: [], notices: [] }));
+      await writeFile(source, "original");
+      return { id, file, source };
+    }
+    const interrupted = await fixture("extracting");
+    assert.equal((await service.get(scope, interrupted.id)).status, "failed");
+    await service.remove(scope, interrupted.id);
+    await assert.rejects(access(interrupted.file), { code: "ENOENT" });
+    await assert.rejects(access(interrupted.source), { code: "ENOENT" });
+
+    const failed = await fixture("failed"), keep = await fixture("completed"), staged = await fixture("failed");
+    await rename(staged.file, staged.file + ".deleting");
+    await rename(failed.file, failed.file + ".deleting");
+    await unlink(failed.source);
+    assert.deepEqual((await service.list(scope)).map(row => row.id), [keep.id]);
+    for (const file of [staged.source, staged.file + ".deleting", failed.file + ".deleting"]) {
+      await assert.rejects(access(file), { code: "ENOENT" });
+    }
+    const extra = path.join(home, "copy");
+    await link(keep.source, extra);
+    await assert.rejects(service.remove(scope, keep.id), { status: 500 });
+    assert.equal((await service.get(scope, keep.id)).id, keep.id);
+    assert.equal(await readFile(extra, "utf8"), "original");
+    await unlink(extra);
+    await unlink(keep.source);
+    await service.remove(scope, keep.id);
+    assert.deepEqual(await service.list(scope), []);
+  } finally {
+    service.dispose();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("verified bills survive missing model fields and require a matching survey baseline", async hooks => {
+  const home = await mkdtemp(path.join(await realpath(os.tmpdir()), "ccagent-audit-bills-"));
+  const scope = { workspace: home, accountId: "test" };
+  const authorize = async () => {};
+  const evidence = { chunkId: "bill-4-10", page: 4, section: "逐月用水发票", table: "表5-7",
+    quote: "2025年1月 110 605 5.50", startLine: 10, endLine: 10 };
+  const january: AuditReportField = { id: "pdf-month-1", fieldId: "waterMonth1", label: "1月用水量", value: "110", unit: "m³",
+    reportedValue: "110", reportedUnit: "m³", confidence: 1, periodYear: 2025, evidence, reasons: [], reviewable: true };
+  const february: AuditReportField = { ...january, id: "pdf-month-2", fieldId: "waterMonth2", value: "120",
+    evidence: { ...evidence, quote: "2025年2月 120 660 5.50" } };
+  const baseline: AuditReportField = { ...january, id: "year", fieldId: "baselineYear", label: "基准年", value: "2025",
+    unit: "年", reportedValue: "2025", reportedUnit: "年", periodYear: undefined, reasons: ["请确认基准年"],
+    evidence: { ...evidence, quote: "表5-11 2025年能源资源实物消费平衡表" } };
+  let modelUnavailable = false;
+  const service = new AuditReportProcessing({ home,
+    parse: async () => ({ parser: "mineru", warnings: [], verifiedBillFields: [baseline, january, february],
+      sections: [{ id: "bills", heading: "账单", topic: "water", text: evidence.quote, startLine: 1, endLine: 1 }] }),
+    extract: async () => {
+      if (modelUnavailable) throw new Error("model unavailable");
+      return { accepted: [{ ...february, id: "model-conflict", value: "140" }],
+        review: [{ ...january, id: "model-duplicate", reasons: ["表头缺失"], periodYear: undefined }], notices: [] };
+    },
+  });
+  hooks.after(async () => { service.dispose(); await rm(home, { recursive: true, force: true }); });
+  async function complete(id: string) {
+    for (let i = 0; i < 100; i++) {
+      const run = await service.get(scope, id);
+      if (run.status === "completed") return run;
+      assert.notEqual(run.status, "failed", run.error);
+      await delay(20);
+    }
+    assert.fail("bill extraction did not finish");
+  }
+  const started = await service.start(scope, { name: "账单.pdf", data: Buffer.from("%PDF-1.7").toString("base64") },
+    () => async () => ({}), authorize);
+  const extracted = await complete(started.id);
+  assert.deepEqual(extracted.fields.map(field => [field.fieldId, field.status]), [
+    ["waterMonth1", "accepted"], ["baselineYear", "review"], ["waterMonth2", "review"],
+  ]);
+  assert.equal(extracted.fields.find(field => field.fieldId === "waterMonth1")?.id, january.id);
+  assert.deepEqual(extracted.fields.find(field => field.fieldId === "waterMonth2")?.candidates?.map(field => field.value), ["120", "140"]);
+
+  const context = { signal: new AbortController().signal, assertCurrent: authorize };
+  const workbench = new EnergyWorkbench(path.join(home, "account"), home, path.resolve(import.meta.dirname, "../../../web"));
+  const transfer = (run: typeof extracted) => service.withCompletedRun(scope, run.id, run.revision, source => workbench.fillSurveyFromAudit(source, context));
+  assert.equal((await transfer(extracted)).skippedConflict, 1, "A pending baseline cannot be assumed during transfer");
+  const confirmed = await service.review(scope, extracted.id, { revision: extracted.revision, fieldId: "baselineYear", decision: "approve" });
+  assert.equal((await transfer(confirmed)).applied, 2);
+  const survey = await workbench.view();
+  assert.equal(survey.state.values.waterMonth1, "110");
+  assert.equal(survey.state.values.waterMonth2, undefined);
+  assert.match(survey.surveySources.waterMonth1 ?? "", /第 4 页.*表5-7/u);
+
+  const other = new EnergyWorkbench(path.join(home, "other"), home, path.resolve(import.meta.dirname, "../../../web"));
+  await other.mutate("survey-save", { revision: 0, values: { baselineYear: "2024" } }, context);
+  assert.equal((await other.fillSurveyFromAudit(confirmed, context)).skippedConflict, 2);
+  assert.equal((await other.view()).state.values.waterMonth1, undefined);
+
+  modelUnavailable = true;
+  const retried = await complete((await service.retry(scope, extracted.id, () => async () => ({}), authorize)).id);
+  assert.deepEqual(retried.fields.filter(field => field.status === "accepted").map(field => field.fieldId), ["waterMonth1", "waterMonth2"]);
+  assert.match(retried.notices.join(" "), /已保留可独立核验的月度账单/u);
 });

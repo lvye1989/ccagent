@@ -13,6 +13,7 @@ import { officeChatMode, routeOfficeToolRequest } from "./office-chat-intent.js"
 import { officeChatParagraphText } from "./office-chat-edits.js";
 import { energyReportComposeTool } from "../tools/energyReportComposeTool.js";
 import { OfficeStudy } from "./office-study.js";
+import { OfficeHeatSourceComparison } from "./office-heat-source-comparison.js";
 import { OfficeReportComposition, type OfficeReportCompositionRequest } from "./office-report-composition.js";
 import { EnergyError } from "./energy-error.js";
 import { officeSurveyFields } from "./office-survey-form.js";
@@ -49,6 +50,7 @@ export { ENERGY_DRAFT_LIMIT, ENERGY_REQUEST_LIMIT, ENERGY_LOCAL_IMPORT_MODEL_TIM
 
 const calculationWorkerId = randomUUID();
 const baselineAuditFields = /^(?:baselineYear|electricity(?:Kwh|Cost|Month\d+)|water(?:M3|Cost|Month\d+)|(?:measuredBaselineHeat|heat)Gj|heatCost|gasM3|gasoline(?:L|Cost)|(?:domestic|nonDomestic|green)WaterM3)$/u;
+type SurveyTransferSkip = "unverified" | "existing" | "field_conflict" | "year_conflict" | "year_missing";
 
 export class EnergyWorkbench {
   private readonly folder: string;
@@ -61,6 +63,7 @@ export class EnergyWorkbench {
   readonly rainfall: RainfallDatabase;
   private readonly projectRainfall: OfficeProjectRainfall;
   readonly study: OfficeStudy;
+  readonly heatSourceComparison: OfficeHeatSourceComparison;
   readonly execution: OfficeProjectExecution;
   private readonly survey: OfficeSurveyImport;
   private readonly editor: OfficeProposalEditor;
@@ -78,6 +81,7 @@ export class EnergyWorkbench {
     this.products = new OfficeProductDatabase(path.join(database, "products.json"));
     this.rainfall = new RainfallDatabase(path.join(database, "rainfall.json"), workspace);
     this.study = new OfficeStudy(this.folder, workspace);
+    this.heatSourceComparison = new OfficeHeatSourceComparison(this.folder);
     this.execution = new OfficeProjectExecution(this.folder, workspace, () => this.databaseBaseline(), this.rainfall);
     this.projectRainfall = new OfficeProjectRainfall(this.folder, this.rainfall, () => this.read());
     this.survey = new OfficeSurveyImport(workspace, this.surveyStaging, this.library);
@@ -394,30 +398,60 @@ export class EnergyWorkbench {
       const { state, provenance } = stored;
       const unresolved = new Set(state.conflicts.filter(conflict => conflict.resolved === undefined).map(conflict => conflict.field));
       const accepted = run.fields.filter(field => field.status === "accepted" && field.reviewable && field.evidence);
-      const auditedValues = new Map(accepted.map(field => [field.fieldId, field.value]));
+      const auditedValues = new Map<string, string>();
+      const auditedConflicts = new Set<string>();
+      for (const { fieldId, value } of accepted) {
+        const previous = auditedValues.get(fieldId);
+        if (previous !== undefined && !equivalent(previous, value)) auditedConflicts.add(fieldId);
+        auditedValues.set(fieldId, value);
+      }
       const conflictingYears = new Set(["baselineYear", "historyYear1", "historyYear2", "historyYear3"].filter(id => {
         const existing = state.values[id]?.trim();
         const audited = auditedValues.get(id);
-        return unresolved.has(id) || Boolean(existing && audited && !equivalent(existing, audited));
+        return unresolved.has(id) || auditedConflicts.has(id) || Boolean(existing && audited && !equivalent(existing, audited));
       }));
+      const skippedFields: { id: string; label: string; reason: SurveyTransferSkip }[] = [];
       const result = { revision: state.revision, applied: 0, alreadyPresent: 0, skippedExisting: 0,
-        skippedUnverified: run.fields.length - accepted.length, skippedConflict: 0 };
-      for (const { fieldId, value, evidence } of accepted) {
+        skippedUnverified: 0, skippedConflict: 0, skippedFields };
+      function skip(id: string, reason: SurveyTransferSkip) {
+        skippedFields.push({ id, label: surveyWritableFields.get(id)?.label ?? id, reason });
+        if (reason === "unverified") result.skippedUnverified++;
+        else if (reason === "existing") result.skippedExisting++;
+        else result.skippedConflict++;
+      }
+      const acceptedRows = new Set(accepted);
+      for (const field of run.fields) if (!acceptedRows.has(field)) skip(field.fieldId, "unverified");
+      const baseline = state.values.baselineYear?.trim() || auditedValues.get("baselineYear")
+        || state.values.historyYear3?.trim() || auditedValues.get("historyYear3");
+      for (const { fieldId, value, evidence, periodYear } of accepted) {
         const field = surveyWritableFields.get(fieldId);
         if (!field || field.archiveOnly || !evidence || !value.trim() || value.length > 3000 || value.includes("\0")) {
-          result.skippedUnverified++;
+          skip(fieldId, "unverified");
+          continue;
+        }
+        if (unresolved.has(fieldId) || auditedConflicts.has(fieldId)) {
+          skip(fieldId, "field_conflict");
           continue;
         }
         const historicalYear = /^history[A-Za-z]+([1-3])$/u.exec(fieldId)?.[1];
-        if (unresolved.has(fieldId) || baselineAuditFields.test(fieldId) && conflictingYears.has("baselineYear")
-          || historicalYear && conflictingYears.has(`historyYear${historicalYear}`)) {
-          result.skippedConflict++;
+        const yearField = historicalYear ? `historyYear${historicalYear}` : baselineAuditFields.test(fieldId) ? "baselineYear" : undefined;
+        const isDatedMonth = periodYear !== undefined && /^(?:electricity|water)Month\d+$/u.test(fieldId);
+        if (yearField && conflictingYears.has(yearField) || isDatedMonth && baseline && !equivalent(baseline, String(periodYear))) {
+          skip(fieldId, "year_conflict");
           continue;
         }
         const existing = state.values[fieldId]?.trim();
+        if (existing && equivalent(existing, value)) {
+          result.alreadyPresent++;
+          continue;
+        }
+        const sourceYear = isDatedMonth ? baseline : yearField && auditedValues.get(yearField)?.trim();
+        if (yearField && yearField !== fieldId && !sourceYear) {
+          skip(fieldId, "year_missing");
+          continue;
+        }
         if (existing) {
-          if (equivalent(existing, value)) result.alreadyPresent++;
-          else result.skippedExisting++;
+          skip(fieldId, "existing");
           continue;
         }
         const section = evidence.section.replace(/\s+/gu, " ").trim().slice(0, 160);

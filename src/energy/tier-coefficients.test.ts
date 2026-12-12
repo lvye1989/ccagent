@@ -178,7 +178,9 @@ test("explicit alternatives reuse common assumptions, bind their own constructio
 });
 
 test("builds seven independently measured coefficient rows and supplies the exact portfolio input", async () => {
-  const input = { baseline, finance, assumptions: { waterCarbonFactor: 0.32, sourceIds: ["WATER-FACTOR"] }, tiers: [
+  const signedBaseline = { ...baseline, projectData: { fields: [...baseline.projectData.fields,
+    { id: "waterCarbonFactor", value: "0.32 kgCO₂e/m³", unit: "kgCO₂e/m³", kind: "actual", evidenceSource: "WATER-FACTOR", sourceDate: "2025-12-31" }] } };
+  const input = { baseline: signedBaseline, finance, tiers: [
     { ...reviewed, id: "water-1", measureId: "water-saving", inputs: defaultWaterSavingInputs },
     { ...reviewed, id: "rain-6", measureId: "rainwater", rainwaterUnits: 6, inputs: { mode: "known", city: "西安市", unitAnnualM3: 25, unitCost: 100, maxUnits: 10 } },
     { ...reviewed, id: "light-1", measureId: "lighting", inputs: lighting, overlapKey: "COINCI-01" },
@@ -197,6 +199,7 @@ test("builds seven independently measured coefficient rows and supplies the exac
   assert.equal(output.fingerprint, (await buildEnergyTierCoefficientTable(input)).fingerprint);
   const [water, rain, light, pv, monitoring, heat, transformerRow] = output.rows;
   assert.ok(water!.annualWaterSavingM3! >= 66);
+  assert.ok(water!.sourceIds.includes("WATER-FACTOR"));
   assert.equal(rain!.investment, 600);
   assert.equal(rain!.annualWaterSavingM3, 150);
   assert.equal(rain!.annualNetBenefit, 750);
@@ -218,6 +221,43 @@ test("builds seven independently measured coefficient rows and supplies the exac
   assert.ok(portfolio.candidates.some(x => x.tierIds.includes("monitor-1") && x.tierIds.includes("rain-6")));
 });
 
+test("rainwater tiers use signed survey coefficients, preserve negative and zero values, and honor tier overrides", async () => {
+  const sourced = (id: string, value: string, sourceId: string, kind = "actual") =>
+    ({ id, value, kind, evidenceSource: sourceId, sourceDate: "2025-12-31" });
+  const signedFields = [
+    sourced("waterCarbonFactor", "0.32", "POTABLE-FACTOR"),
+    sourced("rainAnnualFixedOperatingCost", "10", "RAIN-FIXED-OPEX"),
+    sourced("rainAnnualOperatingCostPerUnit", "0", "RAIN-UNIT-OPEX"),
+    sourced("rainNetEnergySavingKwhPerM3", "-0.2", "RAIN-NET-ENERGY"),
+    sourced("rainNetCarbonReductionKgCo2ePerM3", "-0.4", "RAIN-NET-CARBON"),
+  ];
+  const tier = { id: "rain", measureId: "rainwater", basis: "approved_design", sourceIds: ["INSTALL-2025"], rainwaterUnits: 6,
+    inputs: { mode: "known", city: "西安市", unitAnnualM3: 25, unitCost: 100, maxUnits: 10 } };
+  const run = async (fields = signedFields, design = tier) => (await buildEnergyTierCoefficientTable({
+    baseline: { ...baseline, projectData: { fields: [...baseline.projectData.fields, ...fields] } }, finance, tiers: [design],
+  })).rows[0]!;
+  const row = await run();
+  assert.equal(row.status, "confirmed");
+  assert.equal(row.annualOperatingCost, 10);
+  assert.equal(row.annualNetBenefit, 740);
+  assert.equal(row.associatedEnergySavingKwh, -30);
+  assert.equal(row.annualCarbonReductionTons, -0.06);
+  assert.deepEqual(new Set(row.sourceIds), new Set(["INSTALL-2025", "RAIN-FIXED-OPEX", "RAIN-UNIT-OPEX",
+    "RAIN-NET-ENERGY", "RAIN-NET-CARBON", "WATER-2025"]));
+
+  const override = { ...tier, annualOperatingCost: 0, inputs: { ...tier.inputs,
+    tierAssumptions: { netCarbonReductionKgCo2ePerM3: 0, sourceIds: ["RAIN-DESIGN-OVERRIDE"] } } };
+  const overridden = await run(signedFields, override);
+  assert.equal(overridden.annualOperatingCost, 0);
+  assert.equal(overridden.annualCarbonReductionTons, 0);
+  assert.deepEqual(new Set(overridden.sourceIds), new Set(["INSTALL-2025", "RAIN-DESIGN-OVERRIDE", "RAIN-NET-ENERGY", "WATER-2025"]));
+
+  const estimated = await run(signedFields.map(field => field.id.startsWith("rain") ? { ...field, kind: "estimate" } : field));
+  assert.equal(estimated.status, "pending");
+  assert.equal(estimated.annualOperatingCost, null);
+  assert.equal(estimated.associatedEnergySavingKwh, null);
+  assert.equal(estimated.annualCarbonReductionTons, 0.048);
+});
 test("excludes sample, incomplete evidence, disabled direction and invoice-only heat from optimization", async () => {
   const output = await buildEnergyTierCoefficientTable({ baseline: { ...baseline, enabledDirections: ["solar-pv", "rainwater", "heating-climate-compensation"] }, finance, tiers: [
     { ...reviewed, id: "sample", measureId: "rainwater", inputs: { mode: "sample" } },

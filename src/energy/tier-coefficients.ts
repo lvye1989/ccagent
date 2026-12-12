@@ -10,7 +10,7 @@ import { officePvPlacements } from "./office-pv.js";
 import type { PortfolioBenefit, PortfolioTier } from "./portfolio-input.js";
 import { calculateRainwater, RainwaterInputError, reviewRainwaterInputs, type RainwaterResult } from "./rainwater.js";
 import { MissingRainfallCoverageError, projectRainfallRequest, RainfallDatabase, type RainfallReader } from "./rainfall-database.js";
-import { calculateRainwaterTierEconomics } from "./rainwater-tier-economics.js";
+import { calculateRainwaterTierEconomics, rainwaterProjectAssumptionFields } from "./rainwater-tier-economics.js";
 import { calculateSolarPv, reviewSolarPvInputs } from "./solar-pv.js";
 import { calculateTransformerEfficiency, reviewTransformerEfficiencyInputs } from "./transformer-efficiency.js";
 import { calculateWaterSaving, reviewWaterSavingInputs } from "./water-saving.js";
@@ -237,11 +237,12 @@ function validDate(value: string) {
   return Number.isFinite(parsed) && new Date(parsed).toISOString().startsWith(value);
 }
 
-function baselineAssumption(request: Request, key: Assumption) {
+function baselineAssumption(request: Request, key: string, allowsNegative = false) {
   const field = request.baseline?.projectData?.fields.find(item => item.id === key && item.kind === "actual" && item.evidenceSource && item.sourceDate);
   if (!field) return undefined;
   const amount = parseFinanceNumber(field.value, field.unit);
-  return Number.isFinite(amount) && amount >= 0 && amount <= maxCoefficient ? { amount, source: field.evidenceSource! } : undefined;
+  return Number.isFinite(amount) && (allowsNegative || amount >= 0) && Math.abs(amount) <= maxCoefficient
+    ? { amount, source: field.evidenceSource! } : undefined;
 }
 
 function inputAssumptions(tier: Tier, request: Request) {
@@ -336,11 +337,24 @@ async function calculateTier(tier: Tier, request: Request, missing: string[], co
         if (tier.rainwaterUnits === undefined && result.status === "unattainable") missing.push("档位雨水回用目标超过已核实能力");
         if (result.units === 0) missing.push("档位没有计划安装的雨水回用设备");
         const refs = [...(reviewed.tierAssumptions?.sourceIds ?? []), ...(result.rainfall?.datasetId ? [result.rainfall.datasetId] : [])];
-        const economics = calculateRainwaterTierEconomics(result.units, result.investment, result.annualReuseM3, reviewed.tierAssumptions);
+        const settings = { ...reviewed.tierAssumptions };
+        for (const [key, fieldId, allowsNegative] of rainwaterProjectAssumptionFields) {
+          const usesTierOperatingCost = tier.annualOperatingCost !== undefined
+            && (key === "annualFixedOperatingCost" || key === "annualOperatingCostPerUnit");
+          if (settings[key] !== undefined || usesTierOperatingCost) continue;
+          const signed = baselineAssumption(request, fieldId, allowsNegative);
+          if (signed) {
+            settings[key] = signed.amount;
+            refs.push(signed.source);
+          }
+        }
+        const economics = calculateRainwaterTierEconomics(result.units, result.investment, result.annualReuseM3, settings);
         const quantity = value(result.annualReuseM3);
+        const carbon = settings.netCarbonReductionKgCo2ePerM3 === undefined
+          ? apply(quantity, assumption("waterCarbonFactor"), 1000)
+          : value(economics.annualCarbonReductionTons);
         return { investment: value(result.investment), annualOperatingCost: economics.annualOperatingCost, capacity: result.units, capacityUnit: "套",
-          benefits: primary(tier, quantity, apply(quantity, assumption("waterPrice") ?? reviewed.tierAssumptions?.waterPrice),
-            apply(quantity, assumption("waterCarbonFactor"), 1000) ?? value(economics.annualCarbonReductionTons), "annualWaterSavingM3", "water"),
+          benefits: primary(tier, quantity, apply(quantity, assumption("waterPrice") ?? settings.waterPrice), carbon, "annualWaterSavingM3", "water"),
           ...(rainfall && { rainfall: result.rainfall, rainfallFingerprint: rainfall.fingerprint }),
           extraSources: refs, associatedEnergySavingKwh: value(economics.annualEnergySavingKwh) };
       }

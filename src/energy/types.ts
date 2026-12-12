@@ -195,6 +195,8 @@ export type EnergySnapshot = {
   linkedValues: Record<string, string>;
   projectDefaults: Record<string, EnergyProjectInputDefault>;
   surveyFields: readonly { id: string; label: string; unit?: string; group: string; subgroup?: string; description: string; archiveOnly?: true }[];
+  surveyDerivedFieldIds?: string[];
+  surveyDerivedValues?: Record<string, string>;
   surveySources: Record<string, string>;
   chatMode?: OfficeChatMode;
   rainwater?: EnergyRainwaterOperation;

@@ -23,7 +23,7 @@ const simulationFields = [
 const tierAssumptionFields = [
   { id: "waterPrice", label: "节水单价（元/m³）" },
   { id: "annualFixedOperatingCost", label: "每年固定运维费（元/年）" },
-  { id: "annualOperatingCostPerUnit", label: "单桶年运维费（元/桶·年）" },
+  { id: "annualOperatingCostPerUnit", label: "单套年运维费（元/(套·年)）" },
   { id: "analysisYears", label: "测算年限（年）", min: 1, max: 40, step: 1 },
   { id: "discountRatePct", label: "折现率（%）", min: -99.99 },
   { id: "netEnergySavingKwhPerM3", label: "每立方米净节能（kWh/m³）", signed: true },
@@ -126,12 +126,10 @@ function reviewCard(card, inputs, sources) {
   if (inputs.mode === "simulated" && inputs.roofProjectedM2 !== undefined && inputs.connectedRoofM2 === undefined) {
     rows.push([simulationFields[1].label, decimal.format(inputs.roofProjectedM2 / 3), "暂按屋面投影面积的三分之一"]);
   }
-  if (inputs.mode === "sample") {
-    for (const { id, label } of tierAssumptionFields) {
-      const value = inputs.tierAssumptions?.[id];
-      if (Number.isFinite(value) || Array.isArray(value) && value.length) {
-        rows.push([label, Array.isArray(value) ? value.join("、") : decimal.format(value), sources[`tierAssumptions.${id}`]]);
-      }
+  for (const { id, label } of tierAssumptionFields) {
+    const value = inputs.tierAssumptions?.[id];
+    if (Number.isFinite(value) || Array.isArray(value) && value.length) {
+      rows.push([label, Array.isArray(value) ? value.join("、") : decimal.format(value), sources[`tierAssumptions.${id}`]]);
     }
   }
   card.append(summary(rows));
@@ -142,10 +140,10 @@ function metric(value, format) {
   return Number.isFinite(value) ? format.format(value) : "待核";
 }
 
-function tierTable(card, tiers) {
+function tierTable(card, tiers, unit) {
   if (!tiers?.length) return;
   const rows = tiers.map(tier => [
-    `${tier.units} 桶（${!tier.eligible ? "超过安装上限" : tier.selected ? "选中" : tier.units === 0 ? "不建设" : tier.meetsTarget ? "达标" : "未达标"}）`,
+    `${tier.units} ${unit}（${!tier.eligible ? "超过安装上限" : tier.selected ? "选中" : tier.units === 0 ? "不建设" : tier.meetsTarget ? "达标" : "未达标"}）`,
     metric(tier.investment, money), metric(tier.annualOperatingCost, money), metric(tier.annualNetBenefit, money),
     metric(tier.annualWaterSavingM3, decimal), metric(tier.annualEnergySavingKwh, decimal), metric(tier.annualCarbonReductionTons, emissions),
     metric(tier.npv, money), tier.paybackStatus === "no_recovery" ? "无法回收"
@@ -206,7 +204,7 @@ function resultCard(card, result, inputs, sources) {
     }
     card.append(citation);
   }
-  tierTable(card, result.tiers);
+  tierTable(card, result.tiers, unit);
   if (result.annualBreakdown?.length) {
     const breakdown = node("details", "energy-rainwater-breakdown");
     breakdown.append(node("summary", "", "查看逐年水量"), rowsTable(["年份", "回用量（m³）", "溢流量（m³）", "未满足需求（m³）"],
@@ -299,7 +297,6 @@ export function createEnergyRainwaterCard(state, onAction) {
       const verified = select.value === "known";
       known.hidden = known.disabled = !verified;
       simulated.hidden = simulated.disabled = !daily;
-      tierAssumptions.hidden = tierAssumptions.disabled = select.value !== "sample";
       for (const field of knownFields) controls.get(field.id).disabled = !verified;
       for (const field of simulationFields) controls.get(field.id).disabled = !daily;
     }
@@ -322,14 +319,12 @@ export function createEnergyRainwaterCard(state, onAction) {
         const value = inputValue(controls.get(field.id));
         if (value !== "") selected[field.id] = field.type ? value : Number(value);
       }
-      if (selected.mode === "sample") {
-        const assumptions = {};
-        for (const [id, control] of tierControls) {
-          const value = inputValue(control);
-          if (value) assumptions[id] = id === "sourceIds" ? value.split(/\r?\n/u).map(item => item.trim()).filter(Boolean) : Number(value);
-        }
-        if (Object.keys(assumptions).length) selected.tierAssumptions = assumptions;
+      const assumptions = {};
+      for (const [id, control] of tierControls) {
+        const value = inputValue(control);
+        if (value) assumptions[id] = id === "sourceIds" ? value.split(/\r?\n/u).map(item => item.trim()).filter(Boolean) : Number(value);
       }
+      if (Object.keys(assumptions).length) selected.tierAssumptions = assumptions;
       void send("review", { inputs: selected });
     });
     const edit = button("输入项目参数", () => {

@@ -1,17 +1,21 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import lockfile from "proper-lockfile";
 import type { EnergyAsk } from "../../energy/agent.js";
 import { withFileTransaction, writeJsonAtomically } from "../../utils/fileTransaction.js";
 import { getCCAgentPath } from "../../utils/paths.js";
+import { auditFileBytes, auditSizeHint } from "../../../web/audit-upload.js";
 import { parseAuditReport } from "./audit-report-source.js";
-import { checkAuditFieldConsistency, extractAuditReportFields, type AuditReportField } from "./audit-report-fields.js";
+import { checkAuditFieldConsistency, extractAuditReportFields, type AuditBatchProgress, type AuditReportExtraction, type AuditReportField } from "./audit-report-fields.js";
 
-export const MAX_AUDIT_REPORT_BYTES = 24 * 1024 * 1024;
+export { AUDIT_PDF_BYTES as MAX_AUDIT_REPORT_BYTES } from "../../../web/audit-upload.js";
 const MAX_RUN_BYTES = 12 * 1024 * 1024;
-const RUN_TIMEOUT_MS = 15 * 60_000;
+const RUN_TIMEOUT_MS = 30 * 60_000;
+const sourceLease = { realpath: false, stale: 60_000 };
+const stagedSuffix = ".json.deleting";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -31,6 +35,7 @@ export type AuditProcessingRun = {
   revision: number;
   parser?: "mineru" | "pdf-text" | "markdown";
   sectionCount?: number;
+  progress?: AuditBatchProgress;
   notices: string[];
   error?: string;
   fields: AuditProcessingField[];
@@ -46,12 +51,14 @@ function inputReport(input: Record<string, unknown>) {
   const name = input.name.trim();
   if (!/\.(?:pdf|md|markdown)$/iu.test(name)) throw new AuditProcessingError("请选择 PDF 或 Markdown 格式的审计报告。");
   const data = input.data;
+  const limit = auditFileBytes(name);
+  const tooLarge = () => new AuditProcessingError(auditSizeHint + "。", 413, "audit_report_too_large");
+  if (typeof data === "string" && data.length > Math.ceil(limit / 3) * 4) throw tooLarge();
   if (typeof data !== "string" || !data || data.length % 4 !== 0 || /[^A-Za-z0-9+/=]|=(?!={0,1}$)/u.test(data)) {
     throw new AuditProcessingError("上传的报告数据无效。");
   }
-  if (data.length > Math.ceil(MAX_AUDIT_REPORT_BYTES / 3) * 4) throw new AuditProcessingError("报告文件不能超过 24 MB。", 413);
   const bytes = Buffer.from(data, "base64");
-  if (bytes.length > MAX_AUDIT_REPORT_BYTES) throw new AuditProcessingError("报告文件不能超过 24 MB。", 413);
+  if (bytes.length > limit) throw tooLarge();
   if (!bytes.length || /\.pdf$/iu.test(name) && !bytes.subarray(0, 1024).includes(Buffer.from("%PDF-"))) {
     throw new AuditProcessingError("上传文件不是有效的 PDF 或内容为空。");
   }
@@ -80,6 +87,28 @@ function reviewRows(fields: readonly AuditReportField[]): AuditProcessingField[]
   });
 }
 
+function mergeVerifiedBills(result: AuditReportExtraction, verified: readonly AuditReportField[]): AuditReportExtraction {
+  const ids = new Set(verified.map(field => field.fieldId));
+  const accepted = result.accepted.filter(field => !ids.has(field.fieldId));
+  const review = result.review.filter(field => !ids.has(field.fieldId));
+  const modelFields = [...result.accepted, ...result.review];
+  const conflict = "模型抽取与账单核验记录存在不同值，请核对基准年或计量边界";
+  for (const bill of verified) {
+    const sameField = modelFields.filter(field => field.fieldId === bill.fieldId && field.reviewable && field.evidence &&
+      (bill.periodYear === undefined || field.periodYear === bill.periodYear));
+    const confirmedMatch = sameField.find(field => Number(field.value) === Number(bill.value) && field.reasons.length === 0);
+    const alternatives = sameField.filter(field => Number(field.value) !== Number(bill.value));
+    if (alternatives.length) {
+      for (const candidate of [bill, ...alternatives]) review.push({ ...candidate, reasons: [...candidate.reasons, conflict] });
+    } else if (!bill.reasons.length || confirmedMatch) {
+      accepted.push(confirmedMatch && bill.reasons.length ? confirmedMatch : bill);
+    } else {
+      review.push(bill);
+    }
+  }
+  return { accepted, review, notices: result.notices };
+}
+
 async function safeDirectory(directory: string) {
   try { await mkdir(directory, { mode: 0o700 }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
@@ -92,11 +121,12 @@ function runFile(directory: string, id: string, extension: "json" | "source" = "
   return path.join(directory, `${id}.${extension}`);
 }
 
-async function checkTransactionFile(file: string) {
+async function privateFileExists(file: string) {
   try {
-    const info = await lstat(`${file}.transaction`);
+    const info = await lstat(file);
     if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) throw new AuditProcessingError("处理结果存储无效。", 500);
-  } catch (error) { if (!isMissing(error)) throw error; }
+    return true;
+  } catch (error) { if (!isMissing(error)) throw error; return false; }
 }
 
 async function readPrivateFile(file: string, limit: number): Promise<Buffer> {
@@ -107,7 +137,7 @@ async function readPrivateFile(file: string, limit: number): Promise<Buffer> {
       const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       try {
         const current = await handle.stat();
-        if (current.ino !== info.ino) continue; // An atomic update may land between lstat and open.
+        if (current.ino !== info.ino || current.nlink === 0) continue; // Concurrent update or deletion.
         if (!current.isFile() || current.nlink !== 1 || current.size > limit) break;
         return await handle.readFile();
       } finally { await handle.close(); }
@@ -142,13 +172,16 @@ export class AuditReportProcessing {
     return directory;
   }
 
-  private async readRun(directory: string, id: string) {
-    const data = JSON.parse((await readPrivateFile(runFile(directory, id), MAX_RUN_BYTES)).toString("utf8")) as AuditProcessingRun;
+  private async readRun(directory: string, id: string, deleting = false) {
+    const file = runFile(directory, id) + (deleting ? ".deleting" : "");
+    const data = JSON.parse((await readPrivateFile(file, MAX_RUN_BYTES)).toString("utf8")) as AuditProcessingRun;
     if (data.id !== id || typeof data.name !== "string" || !Array.isArray(data.fields) || !Array.isArray(data.notices)) {
       throw new AuditProcessingError("报告记录结构无效。", 500);
     }
-    const finished = !isActive(data) || this.active.get(directory)?.id === id;
-    return finished ? data : { ...data, status: "failed" as const, error: "上一次处理已中断，请重新上传报告。" };
+    // The web and desktop workers may share a workspace. A live worker is not an interrupted run.
+    if (!isActive(data) || this.active.get(directory)?.id === id ||
+      await lockfile.check(runFile(directory, id, "source"), sourceLease)) return data;
+    return { ...data, status: "failed" as const, error: "上一次处理已中断，可使用已保存的原件重新提取。" };
   }
 
   private async saveRun(directory: string, run: AuditProcessingRun) {
@@ -165,22 +198,37 @@ export class AuditReportProcessing {
 
   async list(scope: Scope) {
     const directory = await this.directory(scope);
-    const files = (await readdir(directory, { withFileTypes: true })).filter(entry => entry.isFile() && entry.name.endsWith(".json") && uuid.test(entry.name.slice(0, -5)));
+    const files = await readdir(directory, { withFileTypes: true });
     const runs: ReturnType<typeof summarize>[] = [];
-    for (const file of files) runs.push(summarize(await this.readRun(directory, file.name.slice(0, -5))));
+    for (const file of files) {
+      const staged = file.name.endsWith(stagedSuffix);
+      if (!file.isFile() || (!staged && !file.name.endsWith(".json"))) continue;
+      const id = file.name.slice(0, staged ? -stagedSuffix.length : -5);
+      if (!uuid.test(id)) continue;
+      try {
+        if (staged) await this.deleteRun(directory, id, true);
+        else runs.push(summarize(await this.readRun(directory, id)));
+      }
+      catch (error) {
+        // A concurrent deletion may have removed this record since readdir.
+        if (!(error instanceof AuditProcessingError && error.code === "audit_not_found")) throw error;
+      }
+    }
     return runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   async get(scope: Scope, id: string) { return this.readRun(await this.directory(scope), id); }
 
+  private async lockedRun<T>(directory: string, id: string, action: (run: AuditProcessingRun) => Promise<T>) {
+    const file = runFile(directory, id);
+    if (!await privateFileExists(file)) throw new AuditProcessingError("报告记录不存在。", 404, "audit_not_found");
+    await privateFileExists(file + ".transaction");
+    return withFileTransaction(file, async () => action(await this.readRun(directory, id)));
+  }
+
   async withCompletedRun<T>(scope: Scope, id: string, revision: number, transfer: (run: AuditProcessingRun) => Promise<T>): Promise<T> {
     if (!Number.isSafeInteger(revision) || revision < 1) throw new AuditProcessingError("处理结果版本无效。");
-    const directory = await this.directory(scope);
-    const file = runFile(directory, id);
-    await this.readRun(directory, id);
-    await checkTransactionFile(file);
-    return withFileTransaction(file, async () => {
-      const run = await this.readRun(directory, id);
+    return this.lockedRun(await this.directory(scope), id, async run => {
       if (run.revision !== revision) throw new AuditProcessingError("处理结果已有更新，请刷新后重试。", 409, "audit_review_conflict");
       if (run.status !== "completed") throw new AuditProcessingError("等待报告处理完成后再发送。", 409);
       return transfer(run);
@@ -190,7 +238,45 @@ export class AuditReportProcessing {
   async source(scope: Scope, id: string) {
     const directory = await this.directory(scope);
     const { name } = await this.readRun(directory, id);
-    return { name, bytes: await readPrivateFile(runFile(directory, id, "source"), MAX_AUDIT_REPORT_BYTES) };
+    return { name, bytes: await readPrivateFile(runFile(directory, id, "source"), auditFileBytes(name)) };
+  }
+
+  async remove(scope: Scope, id: string) {
+    await this.deleteRun(await this.directory(scope), id, false);
+    return { deleted: true as const, id };
+  }
+
+  private async deleteRun(directory: string, id: string, recovery: boolean) {
+    const file = runFile(directory, id), source = runFile(directory, id, "source"), staged = file + ".deleting";
+    if (!await privateFileExists(file) && !await privateFileExists(staged)) {
+      throw new AuditProcessingError("报告记录不存在。", 404, "audit_not_found");
+    }
+    await privateFileExists(file + ".transaction");
+    return withFileTransaction(file, async () => {
+      const resuming = await privateFileExists(staged);
+      // Only resume a staged deletion. A concurrent attempt may have rolled back or finished.
+      if (recovery && !resuming) return;
+      if (resuming && await privateFileExists(file)) throw new AuditProcessingError("报告记录与删除暂存文件冲突。", 409);
+      const run = await this.readRun(directory, id, resuming);
+      if (isActive(run)) throw new AuditProcessingError("报告正在处理，请等待处理结束后再删除。", 409, "audit_processing_busy");
+      const hasSource = await privateFileExists(source);
+      // Hide the result before removing its source. A retry can finish after interruption at either unlink.
+      try {
+        if (!resuming) await rename(file, staged);
+        if (hasSource) {
+          try { await unlink(source); }
+          catch (error) {
+            if (!isMissing(error)) {
+              await rename(staged, file);
+              throw error;
+            }
+          }
+        }
+        await unlink(staged);
+      } catch {
+        throw new AuditProcessingError("删除报告失败，请稍后重试。", 500, "audit_delete_failed");
+      }
+    });
   }
 
   async review(scope: Scope, id: string, input: Record<string, unknown>) {
@@ -200,11 +286,7 @@ export class AuditReportProcessing {
       throw new AuditProcessingError("复核参数无效。");
     }
     const directory = await this.directory(scope);
-    const file = runFile(directory, id);
-    await this.readRun(directory, id);
-    await checkTransactionFile(file);
-    return withFileTransaction(file, async () => {
-      const run = await this.readRun(directory, id);
+    return this.lockedRun(directory, id, async run => {
       if (run.revision !== revision) throw new AuditProcessingError("复核列表已有更新，请刷新后重试。", 409, "audit_review_conflict");
       if (run.status !== "completed") throw new AuditProcessingError("等待报告处理完成后再复核。", 409);
       const field = run.fields.find(row => row.fieldId === fieldId && row.status === "review");
@@ -233,21 +315,39 @@ export class AuditReportProcessing {
 
   async start(scope: Scope, input: Record<string, unknown>, model: Model, authorize: () => Promise<void>) {
     const { name, bytes } = inputReport(input);
+    return this.queue(await this.directory(scope), name, bytes, model, authorize);
+  }
+
+  async retry(scope: Scope, id: string, model: Model, authorize: () => Promise<void>) {
     const directory = await this.directory(scope);
+    return this.lockedRun(directory, id, async previous => {
+      if (isActive(previous)) throw new AuditProcessingError("这份报告仍在处理。", 409, "audit_processing_busy");
+      const bytes = await readPrivateFile(runFile(directory, id, "source"), auditFileBytes(previous.name));
+      return this.queue(directory, previous.name, bytes, model, authorize);
+    });
+  }
+
+  private async queue(directory: string, name: string, bytes: Buffer, model: Model, authorize: () => Promise<void>) {
     if (this.active.has(directory)) throw new AuditProcessingError("当前工作文件夹已有报告正在处理。", 409, "audit_processing_busy");
     const id = randomUUID(), now = new Date().toISOString();
     const run: AuditProcessingRun = { id, name, status: "queued", createdAt: now, updatedAt: now, revision: 1, notices: [], fields: [] };
     const abort = new AbortController();
     this.active.set(directory, { id, abort });
+    const source = runFile(directory, id, "source");
+    let release: (() => Promise<void>) | undefined;
+    let created = false;
     try {
-      await writeFile(runFile(directory, id, "source"), bytes, { mode: 0o600, flag: "wx" });
+      await writeFile(source, bytes, { mode: 0o600, flag: "wx" });
+      created = true;
+      release = await lockfile.lock(source, { ...sourceLease, update: 10_000, onCompromised: () => abort.abort() });
       await this.saveRun(directory, run);
     } catch (error) {
       this.active.delete(directory);
-      await unlink(runFile(directory, id, "source")).catch(() => {});
+      await release?.().catch(() => {});
+      if (created) await unlink(source).catch(() => {});
       throw error;
     }
-    void this.process(directory, run, bytes, model, authorize, abort.signal).catch(error => {
+    void this.process(directory, run, bytes, model, authorize, abort.signal).finally(release).catch(error => {
       console.warn("Unable to persist audit report processing state", (error as NodeJS.ErrnoException).code ?? "storage_error");
     });
     return run;
@@ -258,34 +358,50 @@ export class AuditReportProcessing {
     let run = initial;
     const update = async (fields: Partial<AuditProcessingRun>) => {
       const next = { ...run, ...fields, revision: run.revision + 1, updatedAt: new Date().toISOString() };
-      await this.saveRun(directory, next);
+      // A suspended worker must not recreate a record deleted while its lease was stale.
+      await this.lockedRun(directory, run.id, () => this.saveRun(directory, next));
       run = next;
     };
     try {
       await update({ status: "parsing" });
       const parsed = await this.parse({ filename: run.name, bytes, signal });
       signal.throwIfAborted();
+      const verified = parsed.verifiedBillFields ?? [];
       const diagnostics = { parser: parsed.parser, sectionCount: parsed.sections.length, notices: parsed.warnings };
-      if (!parsed.sections.length) {
+      if (!parsed.sections.length && !verified.length) {
         await update({ ...diagnostics, status: "failed", error: "没有定位到可用于抽取的审计报告正文。请核对解析提示后重试。" });
         return;
       }
       await update({ ...diagnostics, status: "extracting" });
-      const ask = model(signal);
-      const result = await this.extract(parsed.sections, async (system, payload, tokens) => {
-        signal.throwIfAborted();
-        await authorize();
-        return ask(system, payload, tokens);
-      }, signal);
+      let result: AuditReportExtraction = { accepted: [], review: [], notices: [] };
+      if (parsed.sections.length) {
+        try {
+          const ask = model(signal);
+          result = await this.extract(parsed.sections, async (system, payload, tokens) => {
+            signal.throwIfAborted();
+            await authorize();
+            return ask(system, payload, tokens);
+          }, signal, progress => update({ progress }));
+        } catch (error) {
+          if (!verified.length) throw error;
+          result.notices.push("模型抽取未完成。已保留可独立核验的月度账单，其他字段可重新提取。");
+        }
+      }
       signal.throwIfAborted();
       await authorize();
+      if (verified.length) {
+        result = mergeVerifiedBills(result, verified);
+        if (result.review.some(field => field.fieldId === "baselineYear")) {
+          result.notices.push("月度账单已核验。目标调研报告尚未填写基准年时，请先在待复核中确认基准年，再发送月度数据。");
+        }
+      }
       const fields: AuditProcessingField[] = [
         ...result.accepted.map(field => ({ ...field, status: "accepted" as const })),
         ...reviewRows(result.review),
       ];
       await update({ status: "completed", fields, notices: [...run.notices, ...result.notices] });
     } catch (error) {
-      const message = stop.aborted ? "处理已中断，请重新上传报告。" : signal.aborted ? "数据处理已超时，请拆分报告后重试。"
+      const message = stop.aborted ? "处理已中断，可使用已保存的原件重新提取。" : signal.aborted ? "数据处理已超时，可使用已保存的原件重新提取。"
         : error instanceof AuditProcessingError ? error.message
           : run.status === "parsing" ? "未能取得报告正文。请检查 PDF 是否加密，配置本地 MinerU，或上传结构化 Markdown。"
             : "字段抽取未完成，请检查主模型服务后重试。";

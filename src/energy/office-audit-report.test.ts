@@ -51,7 +51,8 @@ test("the editable audit report ties the existing template, recommendation and f
   const choice = run.candidates.find(c => c.id === candidateId)!;
   assert.ok(choice);
   assert.equal(fields.projectName, "星湾行政办公楼");
-  assert.equal(fields.electricityKwh, "12000");
+  assert.equal(fields.electricityKwh, undefined);
+  assert.equal(fields.historyElectricityKwh3, "12000");
   assert.equal(fields.historyRepair1, undefined);
   assert.equal(fields.contractYears, undefined);
   assert.ok(pending.length > 0, "missing quote and contract data cannot be presented as final");

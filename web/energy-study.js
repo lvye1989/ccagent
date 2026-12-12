@@ -1,3 +1,5 @@
+import { AUDIT_PDF_BYTES, AUDIT_PDF_MB } from "./audit-upload.js";
+
 const resource = "database/portfolio/study";
 const amount = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const count = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
@@ -108,7 +110,7 @@ function numericField(title, value) {
 
 function readFile(file, signal) {
   if (!/\.(pdf|xlsx|json)$/iu.test(file.name)) throw new Error("请选择审计 PDF、.xlsx 工作簿或 .json 项目情景文件。");
-  const limit = /\.pdf$/iu.test(file.name) ? 24 : 6;
+  const limit = /\.pdf$/iu.test(file.name) ? AUDIT_PDF_MB : 6;
   if (!file.size || file.size > limit * 1024 * 1024) throw new Error("请选择非空且不超过 " + limit + " MB 的文件。");
   return new Promise((resolve, reject) => {
     const reader = new document.defaultView.FileReader();
@@ -286,8 +288,9 @@ export function createStudyPanel(options, record) {
         if (!path || !/\.pdf$/iu.test(path)) throw new Error("请选择工作区中的审计 PDF。");
         const query = new URLSearchParams({ workspace: record.workspace, path });
         const response = await fetch("/api/files/content?" + query, { signal, cache: "no-store" });
-        if (!response.ok || Number(response.headers.get("content-length")) > 24 * 1024 * 1024) {
-          throw new Error("无法读取所选 PDF，请确认文件可用且不超过 24 MB。");
+        if (!response.ok || Number(response.headers.get("content-length")) > AUDIT_PDF_BYTES) {
+          await response.body?.cancel();
+          throw new Error("无法读取所选 PDF，请确认文件可用且不超过 " + AUDIT_PDF_MB + " MB。");
         }
         file = new document.defaultView.File([await response.blob()], path.split(/[\\/]/u).pop(), { type: "application/pdf" });
       }

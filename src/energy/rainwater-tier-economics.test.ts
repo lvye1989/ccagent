@@ -4,7 +4,7 @@ import { calculateRainwaterTierEconomics, reviewRainwaterTierAssumptions } from 
 
 test("reviews explicit zero, units, signs and deduplicated source IDs", () => {
   const reviewed = reviewRainwaterTierAssumptions({
-    waterPrice: " 5.25 元/m³ ", annualFixedOperatingCost: "0 元/年", annualOperatingCostPerUnit: 2,
+    waterPrice: " 5.25 元/m³ ", annualFixedOperatingCost: "0 元/年", annualOperatingCostPerUnit: "2 元/(套·年)",
     analysisYears: "10 年", discountRatePct: 4.2, netEnergySavingKwhPerM3: "-1 kWh/m³",
     netCarbonReductionKgCo2ePerM3: "-0.2 kgCO₂e/m³", sourceIds: [" 资料-12 ", "资料-12", "Q-004", ""],
   });
@@ -15,6 +15,7 @@ test("reviews explicit zero, units, signs and deduplicated source IDs", () => {
   });
   assert.equal(reviewRainwaterTierAssumptions({ waterPrice: " ", annualFixedOperatingCost: null, sourceIds: [] }), undefined);
   assert.throws(() => reviewRainwaterTierAssumptions({ annualOperatingCostPerUnit: -1 }), /非负/u);
+  assert.equal(reviewRainwaterTierAssumptions({ annualOperatingCostPerUnit: "2 元/桶·年" })?.annualOperatingCostPerUnit, 2);
   assert.throws(() => reviewRainwaterTierAssumptions({ analysisYears: 41 }), /1 至 40/u);
   assert.throws(() => reviewRainwaterTierAssumptions({ analysisYears: 1.25 }), /整数/u);
   assert.throws(() => reviewRainwaterTierAssumptions({ discountRatePct: -100 }), /-99.99/u);
@@ -52,7 +53,7 @@ test("keeps unknown costs pending and represents the no-installation baseline ex
   assert.equal(pending.annualCarbonReductionTons, null);
   assert.equal(pending.npv, null);
   assert.equal(pending.paybackStatus, "pending");
-  assert.deepEqual(pending.missing, ["单桶年新增运维费", "净减碳系数", "测算年限", "折现率"]);
+  assert.deepEqual(pending.missing, ["单套年新增运维费", "净减碳系数", "测算年限", "折现率"]);
 });
 
 test("retains negative annual benefits and identifies an investment with no payback", () => {

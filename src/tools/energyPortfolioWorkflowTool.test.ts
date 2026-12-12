@@ -20,7 +20,7 @@ test("formal workflow is dispatched in a task and only offers draft generation o
     const calls: unknown[] = [];
     const ctx: ToolContext = { cwd: home, runEnergyPortfolioWorkflow: async request => { calls.push(request); return { operation: request.operation }; } };
     const permissionSettings = { mode: "default" as const, allow: [], deny: [] };
-    const prepare = { operation: "prepare", input: { baselineVersion: 1, baselineFingerprint: "a".repeat(64),
+    const prepare = { operation: "prepare", input: { baselineVersion: 1, baselineFingerprint: "a".repeat(64), decisionBackend: "jev",
       finance: { analysisYears: 10, discountRatePct: 6 }, constraints: { budget: 2000 },
       tiers: [{ id: "LED-1", measureId: "lighting", inputs: {}, basis: "estimate" }],
     } };

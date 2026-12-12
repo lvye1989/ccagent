@@ -221,10 +221,22 @@ function meets(actual: number, target: number): boolean {
   return actual >= target || target - actual <= Math.max(Math.abs(actual), Math.abs(target)) * Number.EPSILON * 8;
 }
 
-function result(inputs: RainwaterInputs, targetM3: number, units: number, reuse: number, maximum: number): RainwaterResult {
+function result(inputs: RainwaterInputs, targetM3: number, units: number, reuse: number, maximum: number, rainfallSourceId?: string): RainwaterResult {
   const investment = money(units * inputs.unitCost);
+  const meetsTarget = meets(reuse, targetM3);
+  const assumptions = inputs.mode === "sample" ? undefined : inputs.tierAssumptions;
+  const tiers: RainwaterTierResult[] = [];
+  if (assumptions) {
+    const economics = calculateRainwaterTierEconomics(units, investment, reuse, assumptions);
+    const sourceIds = [...new Set([...(assumptions.sourceIds ?? []), ...(rainfallSourceId ? [rainfallSourceId] : [])])];
+    tiers.push({
+      ...economics, id: `rainwater-${inputs.mode}-${units}`, units, eligible: true, selected: true, meetsTarget,
+      investment, annualWaterSavingM3: reuse, sourceIds,
+      missing: units > 0 && !assumptions.sourceIds?.length ? [...economics.missing, "测算参数来源编号"] : economics.missing,
+    });
+  }
   return {
-    status: meets(reuse, targetM3) ? "feasible" : "unattainable",
+    status: meetsTarget ? "feasible" : "unattainable",
     mode: inputs.mode,
     city: inputs.city,
     baselineM3: inputs.baselineM3,
@@ -236,7 +248,7 @@ function result(inputs: RainwaterInputs, targetM3: number, units: number, reuse:
     unitCost: inputs.unitCost,
     investment,
     maxAnnualReuseM3: maximum,
-    shortfallM3: meets(reuse, targetM3) ? 0 : targetM3 - reuse,
+    shortfallM3: meetsTarget ? 0 : targetM3 - reuse,
     items: units ? [{
       label: inputs.equipmentName ?? "雨水回用设备",
       quantity: units,
@@ -244,6 +256,7 @@ function result(inputs: RainwaterInputs, targetM3: number, units: number, reuse:
       unitCost: inputs.unitCost,
       subtotal: investment,
     }] : [],
+    ...(tiers.length && { tiers }),
   };
 }
 
@@ -345,7 +358,7 @@ function simulatedResult(inputs: RainwaterInputs, target: number, rainfall: Rain
   }
   const selected = lower === inputs.maxUnits ? largest : evaluate(lower);
   return {
-    ...result(inputs, target, lower, selected.average, largest.average),
+    ...result(inputs, target, lower, selected.average, largest.average, rainfall.datasetId),
     annualBreakdown: selected.annual,
     rainfall: { label: rainfall.label, location: rainfall.location, years: selected.annual.map(entry => entry.year),
       ...(rainfall.sourceUrl ? { sourceUrl: rainfall.sourceUrl } : {}),

@@ -278,6 +278,31 @@ function projectGrid(grid: Grid, columns: readonly number[], rows = grid.rows) {
   return { columns: columns.map(index => grid.columns[index]!), rows: rows.map(row => columns.map(index => row[index] ?? null)) };
 }
 
+function decisionAppendix(run: OfficePortfolioRun, approval: NonNullable<OfficePortfolioRun["approval"]>, candidateGrid: Grid) {
+  const paragraphs = [`工程师定案 ${approval.candidateId} · ${approval.reviewer} · ${approval.approvedAt}`, approval.reason,
+    `审定指纹 ${run.fingerprint}`, `系数表指纹 ${run.coefficientTable.fingerprint}`];
+  const tables = [projectGrid(candidateGrid, [0, 1, 2, 14, 16, 17, 18])];
+  const decision = run.review.decision;
+  if (!decision) return { paragraphs, tables };
+  if (decision.status === "unavailable") {
+    paragraphs.push("暂无符合决策条件的候选。");
+    return { paragraphs, tables };
+  }
+  const { result, evaluatedCount, eligibleCount, scope, fallback } = decision;
+  const source = result.backend === "jev" ? "Jev" : "本地规则";
+  const percentage = (value: number) => (value * 100).toFixed(1) + "%";
+  paragraphs.push(`决策建议 ${result.choice} · ${source} · 模型 ${result.model} · 策略 ${result.policyVersion}`,
+    `${scope === "financial" ? "财务复算" : "技术筛选"} · 评估 ${evaluatedCount} / ${eligibleCount} 个合格候选`,
+    "综合偏好建议供取舍参考。各目标的优选方案见方案比选章节。",
+    `${result.calibrated ? "已校准" : "未经真实项目标注校准，仅供参考"} · ${result.gate.autoRecommend ? "达到推荐门槛" : "需人工复核"}`,
+    `置信度 ${percentage(result.confidence)} · 估计接受概率 ${percentage(result.acceptanceProbability)}`,
+    ...result.gate.reasons);
+  if (fallback === "jev_unavailable") paragraphs.push("Jev 暂未返回可用决策，已使用本地规则。");
+  tables.push({ columns: ["候选", "决策评分（0–10）", "相对选择概率", "待核项"],
+    rows: result.rows.map(row => [row.candidateId, row.score, percentage(row.probability), row.reasons.join("、") || "—"]) });
+  return { paragraphs, tables };
+}
+
 export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: readonly OfficePortfolioSettlementFeedback[] = []) {
   const audit = reconciled(run);
   const { approval, decision, finance } = audit;
@@ -301,6 +326,10 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
   const unissued = run.baseline.metrics.filter(metric => metric.value === undefined);
   const evidence = evidenceGrid(run, decision);
   const title = run.projectName + (finance ? "合同能源方案审定报告" : "合同能源技术筛选草案");
+  const advice = run.review.decision;
+  const decisionSummary = advice?.status === "evaluated"
+    ? `${advice.result.choice} · ${advice.result.backend === "jev" ? "Jev" : "本地规则"} · 评估 ${advice.evaluatedCount} / ${advice.eligibleCount} 个合格候选`
+    : undefined;
   const shareRows = approval.contract ? audit.years : 1;
   const investmentSummary = finance ? [
     `措施工程费（元）${money(decision.metrics.investment)}，项目总投资（元）${money(finance.totalInvestment)}`,
@@ -323,6 +352,7 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
           "综合评分采用极差标准化，权重为 " + Object.entries(run.review.preference.weights ?? {}).map(([k,v]) => k + " " + v).join("、") + "。缺少必要指标的组合不参与该项排名。"] : []),
         ...run.result.scenarios.filter(scenario => scenario.status !== "optimal").map(scenario => `${scenario.label} ${scenario.status === "infeasible" ? "无可行方案" : "待核"}`)] },
     { title: finance ? "6 推荐方案与审定理由" : "6 技术筛选与复核理由", paragraphs: [`入选 ${decision.id} · ${decision.metrics.measures.map(item => item.name ?? item.id).join(" + ")}`, `审定人 ${approval.reviewer}`, `审定时间 ${approval.approvedAt}`, `工程师理由 ${approval.reason}`,
+      ...(decisionSummary ? [`综合偏好建议 ${decisionSummary}，详见附录 C。`] : []),
       `规则排名 ${decision.rank} / 规则评分 ${decision.score}`, "审定闸门为人工复核。", ...approval.riskResolutions.map(item => `风险 ${item.riskId} · 处置 ${item.reason} · 依据 ${item.sourceId}`)] },
     { title: "7 投资与效益测算", paragraphs: [...investmentSummary, `筛选年净收益（元）${money(decision.metrics.annualNetBenefit)}`,
       `财务测算期 ${run.portfolio.finance.analysisYears} 年，折现率 ${run.portfolio.finance.discountRatePct}%`, approval.contract
@@ -337,8 +367,7 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
       "实施后在核验结算台账补录实测节能量。"] },
     { title: "附录 A 参数来源登记表", tables: [evidence] },
     { title: "附录 B 系数表全档位", tables: [projectGrid(coefficients, coefficientFinance), projectGrid(coefficients, coefficientEvidence)] },
-    { title: "附录 C 决策记录", paragraphs: [`规则后端 · 人工定案 · ${approval.reviewer} · ${approval.approvedAt}`, approval.reason, `审定指纹 ${run.fingerprint}`, `系数表指纹 ${run.coefficientTable.fingerprint}`],
-      tables: [projectGrid(candidates, [0, 1, 2, 14, 16, 17, 18])] },
+    { title: "附录 C 决策记录", ...decisionAppendix(run, approval, candidates) },
     ...(revisions.length ? [{ title: "附录 D 签认实施核验与结算", paragraphs: revisions.map(item => `${item.periodStart} 至 ${item.periodEnd} · ${item.id} / r${item.version} · ${item.approval!.reviewer} · ${item.approval!.reason} · 指纹 ${item.fingerprint}`),
       tables: [projectGrid(sharing, [14, 16, 17, 18, 19, 27, 20], sharing.rows.slice(shareRows)),
         projectGrid(sharing, [14, 21, 22, 23, 24, 25, 26], sharing.rows.slice(shareRows))] }] : []),
@@ -347,7 +376,9 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
   const book = utils.book_new();
   book.Props = { Title: title, Subject: version, Comments: `审定指纹 ${run.fingerprint} · 系数表 ${run.coefficientTable.fingerprint}` };
   for (const grid of objectives ? [...tables, objectives] : tables) {
-    const sheet = utils.aoa_to_sheet([grid.columns, ...grid.rows, [], ["出件版本", version], ["审定指纹", run.fingerprint], ["系数表指纹", run.coefficientTable.fingerprint], ...(warning ? [["资料口径", warning]] : [])]);
+    const sheet = utils.aoa_to_sheet([grid.columns, ...grid.rows, [], ["出件版本", version], ["审定指纹", run.fingerprint],
+      ["系数表指纹", run.coefficientTable.fingerprint], ...(warning ? [["资料口径", warning]] : []),
+      ...(grid === candidates && decisionSummary ? [["综合偏好建议", decisionSummary], ["工程师定案", approval.candidateId]] : [])]);
     sheet["!cols"] = grid.columns.map((label, index) => ({ wch: index === 0 ? 22 : Math.min(36, Math.max(13, label.length * 2 + 4)) }));
     if (grid.rows.length) sheet["!autofilter"] = { ref: utils.encode_range({ s: { r: 0, c: 0 }, e: { r: grid.rows.length, c: grid.columns.length - 1 } }) };
     for (let index = 0; index < grid.rows.length; index++) for (const column of grid.money) {
@@ -369,7 +400,7 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
       annualNetBenefit: money(decision.metrics.annualNetBenefit), npv: money(finance?.projectNpv ?? decision.metrics.npv),
       npvBasis: finance ? "project_after_tax" : "screening", screeningNpv: money(decision.metrics.npv),
       financialReview: finance ?? null, financeEvidence: run.financialReview ?? null, sourceIds: finance?.sourceIds ?? decision.metrics.sourceIds,
-      objectives: run.review.objectives, preference: run.review.preference, approval, settlementFingerprint, settlementVersions: revisions, files: [reportName, workbookName],
+      objectives: run.review.objectives, preference: run.review.preference, decision: run.review.decision, approval, settlementFingerprint, settlementVersions: revisions, files: [reportName, workbookName],
       fileFingerprints: { [reportName]: checksum(report), [workbookName]: checksum(workbook) } }, null, 2)) }, { level: 5 });
   return { name: `${tag}-联合出件.zip`, mimeType: "application/zip", bytes };
 }

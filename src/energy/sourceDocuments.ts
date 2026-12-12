@@ -7,6 +7,7 @@ import { DOMParser } from "@xmldom/xmldom";
 import { unzipSync, strFromU8 } from "fflate";
 import { read as readWorkbook, utils as sheetUtils } from "xlsx";
 import { convertDocumentBytes } from "../tools/documentConversionRuntime.js";
+import { AUDIT_PDF_BYTES, AUDIT_PDF_MB } from "../../web/audit-upload.js";
 
 export const WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MAX_UPLOAD_BYTES = 24 * 1024 * 1024;
@@ -143,7 +144,8 @@ function readSpreadsheet(bytes: Uint8Array): string {
 }
 
 async function withInputPdf<T>(bytes: Uint8Array, read: (dir: string, input: string) => Promise<T>) {
-  if (bytes.length > MAX_UPLOAD_BYTES || Buffer.from(bytes.subarray(0, 1024)).indexOf("%PDF-") < 0) throw new Error("无法读取该 PDF 文件。");
+  if (bytes.length > AUDIT_PDF_BYTES) throw new Error("PDF 不能超过 " + AUDIT_PDF_MB + " MB。");
+  if (Buffer.from(bytes.subarray(0, 1024)).indexOf("%PDF-") < 0) throw new Error("无法读取该 PDF 文件。");
   const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-energy-pdf-"));
   try {
     const input = path.join(dir, "source.pdf");
@@ -274,8 +276,9 @@ type EnergyDocumentUpload = { name: string; mimeType: string; bytes: Uint8Array 
 
 export async function extractEnergySourceContent(file: EnergyDocumentUpload, signal?: AbortSignal): Promise<EnergySourceContent> {
   const { bytes } = file;
-  if (!bytes.length || bytes.length > MAX_UPLOAD_BYTES) throw new Error("文件为空或超过 24 MB。");
   const ext = path.extname(file.name).toLowerCase();
+  const limit = ext === ".pdf" ? AUDIT_PDF_BYTES : MAX_UPLOAD_BYTES;
+  if (!bytes.length || bytes.length > limit) throw new Error("文件为空或超过 " + limit / (1024 * 1024) + " MB。");
   let result: EnergySourceContent;
   try {
     if (ext === ".docx") result = readWord(bytes);

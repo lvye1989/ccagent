@@ -5,6 +5,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { strFromU8, unzipSync } from "fflate";
 import { read, utils } from "xlsx";
+import type { JevDecisionRequest } from "../services/jev/openRouterJev.js";
+import type { DecisionBackend } from "./decision-layer.js";
 import { approveOfficeDatabaseBaseline } from "./office-database-baseline.js";
 import { exportOfficePortfolioBundle, type OfficePortfolioSettlementFeedback } from "./office-portfolio-export.js";
 import { OfficePortfolioReview } from "./office-portfolio-review.js";
@@ -26,7 +28,7 @@ const lock = { revision: source.revision, enabledDirections: ["lighting"], revie
     companySharePct: actual("SIGNED-CONTRACT"), contractYears: actual("SIGNED-CONTRACT"), companyInvestment: actual("SIGNED-CONTRACT"),
   } };
 
-async function setup() {
+async function setup(secondTierWatts = 28) {
   const workspace = await mkdtemp(path.join(await realpath(os.tmpdir()), "ccagent-scheme-review-"));
   const service = new OfficePortfolioReview(workspace);
   const baseline = approveOfficeDatabaseBaseline(source, lock, "2026-02-01T00:00:00.000Z");
@@ -37,13 +39,125 @@ async function setup() {
       ] }] } },
     { id: "LIGHT-2", name: "重点区域照明", measureId: "lighting", basis: "approved_design", sourceIds: ["QUOTE-LIGHT-2"], annualOperatingCost: 10,
       inputs: { baselineKwh: 2000, installationUnitCost: 35, groups: [{ id: "g1", name: "走廊", beforeW: 40, count: 10, candidates: [
-        { id: "led", name: "高效灯", afterW: 28, unitCost: 45, quantity: 3 },
+        { id: "led", name: "高效灯", afterW: secondTierWatts, unitCost: 45, quantity: 3 },
       ] }] } },
   ] });
   const portfolio = { finance, tiers: coefficientTable.portfolioTiers, constraints: { budget: 600, maxPaybackYears: 10, requiredMeasures: ["lighting"] } };
   assert.ok(coefficientTable.rows.every(item => item.status === "confirmed"), JSON.stringify(coefficientTable.rows));
   return { service, baseline, coefficientTable, portfolio, dispose: () => rm(workspace, { recursive: true, force: true }) };
 }
+
+test("persists the advisory decision and preserves an engineer's independent choice", async () => {
+  // The second tier saves more electricity, while the first is cheaper.
+  const { service, baseline, coefficientTable, portfolio, dispose } = await setup(4);
+  try {
+    const run = await service.create({ portfolio }, baseline, ctx, coefficientTable);
+    const decision = run.review.decision;
+    assert.ok(decision && decision.status === "evaluated");
+    assert.equal(decision.scope, "technical");
+    assert.equal(decision.eligibleCount, 2);
+    assert.equal(decision.evaluatedCount, 2);
+    assert.equal(decision.result.calibrated, false);
+    assert.equal(decision.result.gate.autoRecommend, false);
+    assert.equal(run.approval, undefined);
+    assert.deepEqual((await service.read(run.id)).review.decision, decision);
+
+    const other = run.review.ranking.find(candidate => candidate.id !== decision.result.choice);
+    assert.ok(other);
+    const approved = await service.approve({
+      id: run.id, revision: run.revision, candidateId: other.id, reason: "根据现场施工安排选择另一组合。",
+    }, baseline, ctx);
+    assert.equal(approved.approval?.candidateId, other.id);
+    assert.deepEqual(approved.review.decision, decision);
+    assert.deepEqual((await service.read(run.id)).review.decision, decision);
+    const bundle = unzipSync(exportOfficePortfolioBundle(approved).bytes);
+    const word = unzipSync(Object.entries(bundle).find(([name]) => name.endsWith(".docx"))![1]);
+    const document = strFromU8(word["word/document.xml"]!);
+    assert.ok(document.includes("综合偏好建议 " + decision.result.choice));
+    assert.ok(document.includes("工程师定案 " + other.id));
+    const excel = read(Object.entries(bundle).find(([name]) => name.endsWith(".xlsx"))![1], { type: "array" });
+    const rows = utils.sheet_to_json<(string | number)[]>(excel.Sheets["比选矩阵表"]!, { header: 1 });
+    assert.ok(String(rows.find(row => row[0] === "综合偏好建议")?.[1]).startsWith(decision.result.choice + " · "));
+    assert.deepEqual(rows.find(row => row[0] === "工程师定案"), ["工程师定案", other.id]);
+
+    const risks = portfolio.tiers.map(tier => ({
+      id: `R-${tier.id}`, tierId: tier.id, level: "blocking", reason: "尚未核定施工接入条件。",
+    }));
+    const blocked = await service.create({ portfolio, risks }, baseline, ctx, coefficientTable);
+    assert.equal(blocked.review.ranking.length, 2);
+    const unavailable = blocked.review.decision;
+    assert.ok(unavailable && unavailable.status === "unavailable");
+    assert.equal(unavailable.scope, "technical");
+    assert.equal(unavailable.eligibleCount, 0);
+    assert.equal(unavailable.evaluatedCount, 0);
+  } finally { await dispose(); }
+});
+
+test("calls Jev only on request, excludes project text, and handles provider failure or cancellation", async () => {
+  const { service, baseline, coefficientTable, portfolio, dispose } = await setup(4);
+  try {
+    const projectName = "项目名仅供本地保存";
+    const risks = [{ id: "R1", tierId: "LIGHT-1", level: "medium", reason: "现场风险说明仅供本地保存", sourceId: "PRIVATE-REPORT" }];
+    const input = { portfolio, projectName, risks };
+    const requests: JevDecisionRequest[] = [];
+    const jevBackend: DecisionBackend = {
+      kind: "jev",
+      calibrated: false,
+      async decide(request) {
+        requests.push(request);
+        return { model: "test-jev", answers: {
+          best_scheme: { type: "choice", choice: "C2", probabilities: { C1: 0.1, C2: 0.9 }, confidence: 0.9 },
+          score_C1: { type: "score", score: 6 },
+          score_C2: { type: "score", score: 9 },
+          accepts_C2: { type: "noul", noul: 0.75 },
+        } };
+      },
+    };
+    const local = await service.create(input, baseline, { ...ctx, jevBackend }, coefficientTable);
+    assert.equal(requests.length, 0);
+    assert.ok(local.review.decision && local.review.decision.status === "evaluated");
+    assert.equal(local.review.decision.result.backend, "rule");
+
+    const remoteInput = { ...input, decisionBackend: "jev" };
+    const remote = await service.create(remoteInput, baseline, { ...ctx, jevBackend }, coefficientTable);
+    assert.equal(requests.length, 1);
+    const request = requests[0]!;
+    const choice = request.questions.best_scheme;
+    assert.ok(choice && choice.type === "choice");
+    assert.deepEqual(Object.keys(choice.criteria).sort(), ["C1", "C2"]);
+    const payload = JSON.stringify(request);
+    for (const privateText of [projectName, ctx.actor, lock.boundary, risks[0]!.reason, risks[0]!.sourceId, "LIGHT-1", "走廊照明", "重点区域照明", "QUOTE-LIGHT-1"]) {
+      assert.equal(payload.includes(privateText), false, privateText);
+    }
+    assert.ok(remote.review.decision && remote.review.decision.status === "evaluated");
+    assert.equal(remote.review.decision.result.backend, "jev");
+    assert.equal(remote.review.decision.result.model, "test-jev");
+    assert.equal(remote.review.decision.result.choice, "C2");
+    assert.equal(remote.review.decision.result.acceptanceProbability, 0.75);
+    assert.equal(remote.review.decision.result.gate.autoRecommend, false);
+    assert.equal(remote.approval, undefined);
+    assert.deepEqual(remote.review.ranking, local.review.ranking);
+
+    const failed = await service.create(remoteInput, baseline, { ...ctx, jevBackend: {
+      ...jevBackend, async decide() { throw new Error("fixture provider down"); },
+    } }, coefficientTable);
+    assert.ok(failed.review.decision && failed.review.decision.status === "evaluated");
+    assert.equal(failed.review.decision.fallback, "jev_unavailable");
+    assert.deepEqual(failed.review.decision.result, local.review.decision.result);
+
+    const cancellation = new AbortController();
+    const before = await service.list();
+    await assert.rejects(() => service.create(remoteInput, baseline, { ...ctx, signal: cancellation.signal, jevBackend: {
+      ...jevBackend, async decide(_request, signal) {
+        assert.equal(signal, cancellation.signal);
+        cancellation.abort(new Error("fixture cancelled"));
+        signal?.throwIfAborted();
+        throw new Error("expected cancellation");
+      },
+    } }, coefficientTable), /fixture cancelled/u);
+    assert.deepEqual(await service.list(), before);
+  } finally { await dispose(); }
+});
 
 test("persists signed solver output, prevents stale or automatic approval and retains manual resolution evidence", async () => {
   const { service, baseline, coefficientTable, portfolio, dispose } = await setup();

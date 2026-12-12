@@ -7,7 +7,7 @@ import { readAuditStudy } from "./office-audit-study.js";
 import { evaluateStudy } from "./office-study-evaluation.js";
 import type { StudyRun } from "./office-study.js";
 import { officeSurveyFields } from "./office-survey-form.js";
-import { officeTemplate } from "./template.js";
+import { calculateOfficeFields, officeTemplate } from "./template.js";
 
 async function sample(): Promise<StudyRun> {
   const file = { name: "办公楼样本.pdf", data: Buffer.from("%PDF-1.7\nSample\n%%EOF").toString("base64") };
@@ -27,16 +27,20 @@ test("PDF to editable report uses only normalized survey inputs, with invoice un
   }
   const expected = {
     projectName: "星湾行政办公楼", buildingArea: "900", buildingCount: "2", occupants: "34", coolingArea: "600",
-    baselineYear: "2021", statisticsPeriod: "3", electricityKwh: "12000", electricityPrice: "0.7", electricityCost: "8400",
-    waterM3: "60", waterPrice: "5", waterCost: "300", historyYear1: "2019", historyYear3: "2021",
+    baselineYear: "2021", electricityPrice: "0.7", waterPrice: "5", historyYear1: "2019", historyYear3: "2021",
     historyElectricityKwh1: "9600", historyElectricityCost2: "7560", historyWaterM33: "60", historyWaterCost1: "300",
     historySalary1: "1200", historySalary2: "1800", historySalary3: "3000", historyRepair2: "300", historyRepair3: "500",
     hvacKwh: "5000", lightingKwh: "2000", officeKwh: "3000", pumpKwh: "1000", miscElectricityKwh: "700",
-    distributionKwh: "300", electricityCarbonFactor: "0.51", acCount: "14", acLargeCount: "4", coolingDays: "99",
+    distributionKwh: "300", electricityCarbonFactor: "0.51", coolingDays: "99",
     lightingGroupCount: "2", lightingCount: "52", lightingOldRatedKw: "1.94", transformerOldModel: "S8-100",
     transformerOldIdleW: "400", transformerOldLoadW: "1800",
   };
   for (const [id, value] of Object.entries(expected)) assert.equal(fields[id], value, id);
+  const calculated = calculateOfficeFields(fields);
+  assert.equal(calculated.baselineElectricity.value, 12000);
+  assert.equal(calculated.baselineElectricityCost.value, 8400);
+  assert.equal(calculated.baselineWater.value, 60);
+  assert.equal(calculated.baselineWaterCost.value, 300);
   for (let i = 1; i <= 12; i++) {
     assert.equal(fields["electricityMonth" + i], "1000");
     assert.equal(fields["waterMonth" + i], "5");
@@ -45,8 +49,8 @@ test("PDF to editable report uses only normalized survey inputs, with invoice un
   assert.match(fields.equipmentLedger, /台式电脑60台/u);
   assert.match(fields.lightingSurvey, /第10页.*平板灯 50 W × 22/u);
   assert.match(fields.waterIssue, /缺少3块水表/u);
-  // No 1.5 HP units, first-year repair value, or signed commercial terms in this report.
-  for (const id of ["acSmallCount", "historyRepair1", "historyElectricity1", "lightingRetrofitBaselineKwh",
+  for (const id of ["statisticsPeriod", "acCount", "acLargeCount", "acSmallCount", "electricityKwh", "electricityCost",
+    "waterM3", "waterCost", "previousYearWaterM3", "historyRepair1", "historyElectricity1", "lightingRetrofitBaselineKwh",
     "transformerNewModel", "transformerAuditSavingKwh", "contractYears", "discountRate", "lightingInvestment",
     "serviceHeatIncluded", "projectAddress", "heatCarbonFactor"]) assert.equal(fields[id], undefined, id);
 });

@@ -11,6 +11,13 @@ export type RainwaterTierAssumptions = {
   sourceIds?: string[];
 };
 
+export const rainwaterProjectAssumptionFields = [
+  ["annualFixedOperatingCost", "rainAnnualFixedOperatingCost", false],
+  ["annualOperatingCostPerUnit", "rainAnnualOperatingCostPerUnit", false],
+  ["netEnergySavingKwhPerM3", "rainNetEnergySavingKwhPerM3", true],
+  ["netCarbonReductionKgCo2ePerM3", "rainNetCarbonReductionKgCo2ePerM3", true],
+] as const;
+
 export type RainwaterTierEconomics = {
   annualOperatingCost: number | null;
   annualNetBenefit: number | null;
@@ -25,16 +32,17 @@ export type RainwaterTierEconomics = {
 const assumptionLabels = {
   waterPrice: "测算水价",
   annualFixedOperatingCost: "年固定新增运维费",
-  annualOperatingCostPerUnit: "单桶年新增运维费",
+  annualOperatingCostPerUnit: "单套年新增运维费",
   analysisYears: "测算年限",
   discountRatePct: "折现率",
   netEnergySavingKwhPerM3: "净节能系数",
   netCarbonReductionKgCo2ePerM3: "净减碳系数",
 } as const;
 
-function assumedNumber(value: unknown, label: string, unit?: string): number | undefined {
+function assumedNumber(value: unknown, label: string, unit: string, oldUnit?: string): number | undefined {
   if (value == null || typeof value === "string" && !value.trim()) return undefined;
-  const amount = typeof value === "number" ? value : typeof value === "string" ? parseFinanceNumber(value, unit) : NaN;
+  let amount = typeof value === "number" ? value : typeof value === "string" ? parseFinanceNumber(value, unit) : NaN;
+  if (Number.isNaN(amount) && typeof value === "string" && oldUnit) amount = parseFinanceNumber(value, oldUnit);
   if (!Number.isFinite(amount)) throw new Error(`${label}须为有限数值。`);
   return amount === 0 ? 0 : amount;
 }
@@ -58,10 +66,10 @@ export function reviewRainwaterTierAssumptions(value: unknown): RainwaterTierAss
   if (Array.isArray(value) || typeof value !== "object") throw new Error("请核对雨水分档测算参数。");
   const input = value as Record<string, unknown>;
   const assumptions: RainwaterTierAssumptions = {};
-  for (const [key, unit] of [
-    ["waterPrice", "元/m³"], ["annualFixedOperatingCost", "元/年"], ["annualOperatingCostPerUnit", "元/桶·年"],
+  for (const [key, unit, oldUnit] of [
+    ["waterPrice", "元/m³"], ["annualFixedOperatingCost", "元/年"], ["annualOperatingCostPerUnit", "元/(套·年)", "元/桶·年"],
   ] as const) {
-    const amount = assumedNumber(input[key], assumptionLabels[key], unit);
+    const amount = assumedNumber(input[key], assumptionLabels[key], unit, oldUnit);
     if (amount !== undefined) {
       if (amount < 0) throw new Error(`${assumptionLabels[key]}须为非负数。`);
       assumptions[key] = amount;

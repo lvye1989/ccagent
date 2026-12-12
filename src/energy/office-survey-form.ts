@@ -1,11 +1,11 @@
 import { officeTemplate } from "./template.js";
 import { annualBillUsageAliases, defaultLightingInstallationUnitCost } from "./office-fields.js";
-import type { EnergyField } from "./types.js";
+import type { EnergyCalculations, EnergyField } from "./types.js";
 
 const groups = [
   {
     id: "project", name: "项目基本信息与现状", section: /^1\.1/u,
-    match: /^(?:staffOccupants|residentOccupants|visitorOccupants|acType|acCount|acGroup\dHorsepower|acSmallCount|acLargeCount)$/u,
+    match: /^(?:(?:staff|resident|visitor)Occupants|acType|acCount|acGroup\dHorsepower|acSmallCount|acLargeCount)$/u,
     evidence: "可用项目批复、权属资料、竣工图、设备台账或现场记录核对，注明对应的楼栋及使用范围。",
   },
   {
@@ -15,12 +15,12 @@ const groups = [
   },
   {
     id: "electric", name: "月度与分项用电、用电诊断", section: /^1\.2\.[23]/u,
-    match: /^(?:highElectricityMonths|electricityIssue)$/u,
+    match: /^electricityIssue$/u,
     evidence: "优先取分项电表和负荷记录。使用估算时附运行时长、设备输入功率和分摊方法，避免分项与总表重复计量。",
   },
   {
     id: "water", name: "用水现状与需求", section: /^1\.2\.4/u,
-    match: /^(?:greenWater(?:M3|Source)|domesticWaterM3|nonDomesticWaterM3|previousYearWaterM3|highWaterM3|waterEquipmentState|waterIssue|waterSaving[A-Z]\w+)$/u,
+    match: /^(?:greenWater(?:M3|Source)|(?:domestic|nonDomestic)WaterM3|previousYearWaterM3|highWaterM3|waterEquipmentState|waterIssue|waterSaving[A-Z]\w+)$/u,
     evidence: "按总表、分表或现场调查记录填报，采用与基准年相同的统计边界，并注明水源、用途和计量周期。",
   },
   {
@@ -30,7 +30,7 @@ const groups = [
   },
   {
     id: "benchmark", name: "折标准煤、碳排放因子与能耗定额", section: /^1\.5/u,
-    match: /^(?:(?:electricity|heat|gas|gasoline)(?:Coal|Carbon)Factor|(?:coal|carbon|otherCarbon)FactorSource|heating(?:SupplementCoal|ElectricityKwh|GasM3)|sizeStandardClause|correctionClause|areaCorrectionFactor|benchmarkAnnualUseHours|benchmark\d)/u,
+    match: /^(?:(?:electricity|heat|gas|gasoline)(?:Coal|Carbon)Factor|waterCarbonFactor|(?:coal|carbon|otherCarbon)FactorSource|heating(?:SupplementCoal|ElectricityKwh|GasM3)|correctionClause|areaCorrectionFactor|benchmarkAnnualUseHours|benchmark\d)/u,
     evidence: "带默认值的常用系数一般无需修改。当地标准、供能单位或项目核定另有取值时，填写适用值并记录版本、地区、年度及对应条款。",
   },
   {
@@ -45,12 +45,12 @@ const groups = [
   },
   {
     id: "lighting", name: "照明改造", section: /^3\.1/u,
-    match: /^lighting(?:Issue|MeasureName|GroupCount|Count|OldRatedKw|Type|LegacyCount|Hours|RetrofitBaselineKwh|InstallationCost|InstallationUnitCost|Investment)$/u,
+    match: /^(?:lighting(?:Issue|MeasureName|GroupCount|Count|OldRatedKw|Type|LegacyCount|Hours|HoursSource|RetrofitBaselineKwh|InstallationCost|InstallationUnitCost|Investment)|lamp[1-5]\w+)$/u,
     evidence: "以灯具台账、铭牌、回路测量或确认的采购清单为依据，注明灯具类别和改造范围。",
   },
   {
     id: "pv", name: "分布式光伏", section: /^3\.2/u,
-    match: /^(?:roofUtilization|solar(?:AnnualElectricityKwh|DaytimeLoadPct|TargetDaytimeCoveragePct|MountType|ActualKwh|TheoryKwh|CountsForEnergy|MeasureName|(?:Roof|Ground|Wall)(?:Area|CapacityKw|UnitCost)))$/u,
+    match: /^(?:roofUtilization|solar(?!(?:BudgetTotal|IncrementalOpexWan|NetSavingWan)$)[A-Z]\w+)$/u,
     evidence: "依据屋顶、地面和建筑墙面的勘测资料、分项报价、并网接入资料、设备清单或发电测算填写，注明方案版本和计量点。",
   },
   {
@@ -60,12 +60,12 @@ const groups = [
   },
   {
     id: "meter", name: "计量设备与能源监测平台", section: /^3\.4/u,
-    match: /^(?:electricMeterCount|waterMeterCount|heatMeterCount|offlineMeterCount|monitor(?:MeasureName|\w+UnitCost|IntegrationCost|InvestmentBasis)|meteringMethod|meter\d+\w+)$/u,
+    match: /^(?:electricMeterCount|waterMeterCount|heatMeterCount|offlineMeter(?:Scope|Count)|monitor[A-Z]\w+|meteringMethod|meter\d+\w+)$/u,
     evidence: "用计量点位表、仪表铭牌、系统拓扑或工程量清单核对，注明计量对象、安装状态及数据接口。",
   },
   {
     id: "heating", name: "供暖气候补偿", section: /^3\.5/u,
-    match: /^(?:heating(?:Issue|MeasureName|InvestmentBasis|Location|\w+UnitCost|IntegrationCost|OtherMeasuresBaseCost|TargetPct|TargetSource|(?:Cold|Warm)?(?:Outdoor|Supply)TempC|VerificationConditionsConfirmed|AdjustedBaselineHeatGj|ReportingMeasuredHeatGj|VerificationSource)|heatRealizableSavingWan)$/u,
+    match: /^(?:heating(?:Issue|MeasureName|Investment|InvestmentBasis|Location|\w+UnitCost|IntegrationCost|OtherMeasuresBaseCost|TargetPct|TargetSource|(?:Cold|Warm)?(?:Outdoor|Supply)TempC|VerificationConditionsConfirmed|AdjustedBaselineHeatGj|ReportingMeasuredHeatGj|VerificationSource)|heatRealizableSavingWan|solarBudgetTotal)$/u,
     evidence: "根据供热水力图、室温及供回水记录、调试方案或合同核定资料填报。",
   },
   {
@@ -96,10 +96,21 @@ type SurveyField = Pick<EnergyField, "id" | "label" | "unit"> & {
 // Keep legacy labels and IDs available to imports and saved projects.
 const archiveOnlyOfficeSurveyFields = new Set([
   "acType",
+  "acGroup1Horsepower",
+  "acSmallCount",
+  "acGroup2Horsepower",
+  "acLargeCount",
+  "highElectricityMonths",
+  "sizeStandardClause",
+  "serviceTeamDescription",
   "salaryStartSuffix",
   "targetDescription",
   "lightingType",
   "lightingInstallationCost",
+  "solarYieldSource",
+  "solarInvestmentBasis",
+  "solarBaseUnitCost",
+  "solarOtherMeasuresBaseCost",
   "rainEffectiveReuseM3",
   "rainReplaceableDemandM3",
   "rainSavingsSource",
@@ -132,7 +143,7 @@ const fieldHelp: Record<string, string> = {
   heatSource: "填集中供热、锅炉、热泵或其他供热方式，说明覆盖建筑和运行边界。",
   coolingType: "填写冷源形式和冷量供应方式，注明集中、分体或混合系统覆盖的建筑。",
   acType: "按空调台账填写系统或设备主要类型，区分分体、柜式、集中系统等。",
-  acCount: "按设备台账核对纳入统计的空调设备总数。多类型设备分别填写规格和对应数量。",
+  acCount: "按设备台账核对纳入统计的空调设备总数。各类设备的型号、规格和台数记录在设备台账中。",
   exchangerCount: "按热力站及现场设备台账核对在运换热器数量，说明备用设备是否纳入。",
   exchangerType: "填换热器的技术类型、规格或型号，可对照铭牌和设备台账。",
   equipmentLedger: "填供核对的主要设备台账名称、版本或日期，并注明覆盖的设备系统。",
@@ -152,8 +163,8 @@ const fieldHelp: Record<string, string> = {
   waterM3: "填基准年水表或账单的总用水量，采用同一统计边界。可用该年度账单或完整 12 个月用水量作为备用输入。",
   waterCost: "填同一基准年水费合计，注明污水处理费等费用的包含口径。",
   waterPrice: "填可用于核算节水收益的确认水价，注明适用水类及是否包含随用量变化的费用。",
-  heatGj: "按同一基准年供热计量填实际供热量。无热量表时，可填写可核验的账单或核定热量单价供公式折算。",
-  heatCost: "填实际供热结算费用，记录采暖期和面积、热量等计费方式。",
+  heatGj: "已有同口径实测基准供热量或当年供热量记录时自动引用。需补录时填写核定的实际供热量。热费折算的热量只用于初算。",
+  heatCost: "与基准年对应的年度热费账单已经填写时自动引用。缺少该记录时可补录实际结算费用，注明计费方式。",
   heatPrice: "仅填以单位供热量计收的热价。面积计费按对应面积单价字段填报。",
   heatingEquivalentHeatPrice: "填适用于该基准期和计费边界、可追溯的单位热量折算价格。用基准年热费除以该值初算热量，供热核验和实际热费结算采用单独确认的数据。",
   heatBillingMode: "按供热合同填热量计费、面积计费或其他。同一项目有不同方式时注明各自计费边界。",
@@ -170,15 +181,16 @@ const fieldHelp: Record<string, string> = {
   heatCostBasis: "注明热费来自结算账单还是按核定费率测算，并记录含税、调价和采暖期口径。",
   gasolineCostBasis: "填写能够核对燃油费用的账单、油卡或报销凭证名称和覆盖时段。",
   electricityCarbonFactor: "按项目所在地及基准年采用适用的省级电力平均二氧化碳排放因子。全国平均值和跨年因子可供初算，正式核算依据适用公告复核。",
+  waterCarbonFactor: "填写同一计量范围内供水的核定排放因子，注明供水环节、年度和来源编号。器具节水分档用节水量乘该系数估算减排。",
   heatCarbonFactor: "根据项目适用的外购热力排放因子填报。外购热力暂无适用因子时可参考 110 kgCO₂/GJ，自备供热按对应能源核算。",
   gasCarbonFactor: "根据实际燃气品种和适用依据填报。天然气可参考 2.184 kgCO₂/m³，其他气种核对对应排放因子。",
   carbonFactorSource: "填电力碳排放因子取值的文件名、发布日期、数据表和适用年份或地区。",
   highWaterMonths: "填连续月份的范围，例如 6—8。确保月度用水全部来自同一年度。",
-  highWaterM3: "填已核定的旺季用水合计，保持旺季起止月份和统计边界一致。",
+  highWaterM3: "已填旺季月份范围和各月同口径用水量时自动汇总。只有月度资料不齐时才补录核定的旺季用水合计。",
   domesticWaterM3: "填同一基准年可归为生活用途的用水量。",
   nonDomesticWaterM3: "填同一基准年绿化、设备等非生活用水的合计，可用于由总用水量分离生活用水。",
   greenWaterM3: "填基准年用于绿化浇洒的用水量，注明按分表或按浇灌频率、面积和定额估算。",
-  previousYearWaterM3: "填基准年前一个完整年度的同口径总用水量，用于判断年际变化。",
+  previousYearWaterM3: "有与基准年前一年对应的完整年度账单时自动取值。缺少该年度账单时才补录同口径核定用水量。",
   greenWaterSource: "记录绿化目前使用的市政水、回用雨水、中水或其他来源，说明能否分开计量。",
   waterIssue: "记录用水器具、运行用水量与替代需求，给出观察时间、位置和对应台账。",
   waterEquipmentState: "记录主要用水器具的数量、节水等级、运行异常、漏损或改造条件。",
@@ -259,7 +271,7 @@ const fieldHelp: Record<string, string> = {
   serviceRepairBasis: "注明维修费用统计包含的维修类别、支付主体和对应账期。",
   sharedBenefit: "填经合同确认可分享的节能效益，核对计价、扣费及统计周期。",
   companySharePct: "填写节能服务公司在合同确认可分享效益中的占比。",
-  lightingHours: "填改造照明回路年等效点亮小时数。可依据回路监测或设备运行记录，分灯型差异可在对应灯具行单列。",
+  lightingHours: "由拟改造范围内原照明年用电量除以同范围改造前灯具总输入功率。资料不齐时可补填核定等效时长，各灯型实测时长在对应灯具行单列。",
   lightingRetrofitBaselineKwh: "填实际拟改造回路的基准年电量，用作节电合理性校验。照明总表含非改造回路时应先明确边界。",
   lightingOldRatedKw: "按灯具台账汇总原有灯具的铭牌输入功率，统计范围须与基准年照明用电量一致。",
   lightingGroupCount: "填照明设备调查后归纳的灯具类别数量，每一种规格或用途的口径保持一致。",
@@ -321,6 +333,10 @@ const fieldHelp: Record<string, string> = {
   rainUnitAnnualM3: "只有各套设备的屋面与用水端互相独立时才填入经核定的单套年回用量。共用屋面或用水端采用逐日模拟。",
   rainUnitCost: "填同时包含设备与安装的单套项目含税报价。总投资另填核定总额。",
   rainMaxUnits: "按布置、承重、排水和维护条件核定现场可安装套数上限。实际拟配置套数另填设备总套数。",
+  rainAnnualFixedOperatingCost: "填写与配置套数无关的核定年度运维费用。可按运维合同或报价核验，确认没有该项费用时填 0。",
+  rainAnnualOperatingCostPerUnit: "填写每增加一套设备所需的年度运维费用。与整项固定运维费采用相同费用边界，避免重计。",
+  rainNetEnergySavingKwhPerM3: "按同口径每立方米回用水填写扣除雨水收集、处理和输送耗电后的净节电量。净耗电时填负数，并提供实测或核定依据。",
+  rainNetCarbonReductionKgCo2ePerM3: "按每立方米回用水填写包含系统运行排放后的净减排量。净增排时填负数，注明排放因子、边界和来源。",
   waterTargetPct: "填写雨水回收的设计节水率。基准年用水量乘以该比例得到设计年节水量，再乘以测算水价得到预计年节约水费。",
   rainEffectiveReuseM3: "归档回用端水表或计量记录中的年有效回用量，并标注统计周期。拟建项目可归档有依据的预测值。",
   rainReplaceableDemandM3: "归档可由雨水替代的自来水需求记录，注明经确认的用途、季节和统计周期。",
@@ -501,6 +517,7 @@ function getSubgroup(id: string, group: Group["id"]) {
   if (group === "lighting" && /^lamp[1-5]/u.test(id)) return `拟改造灯具第 ${id[4]} 类`;
   if (group === "heating" && id.endsWith("TempC")) return "供水温度补偿曲线";
   if (group === "heating" && /^heating(?:Verification|AdjustedBaseline|ReportingMeasured)/u.test(id)) return "节热量实测核验";
+  if (group === "rain" && /^rain(?:Annual|Net)/u.test(id)) return "雨水回用年度运维与净减排";
   if (group === "rain" && /^rain(?:CatchmentRoofType|RoofProjectedM2|ConnectedRoofM2|RunoffCoefficient|FirstFlushM3|TankEffectiveM3|DailyDemandM3|PumpM3PerDay|UnitAnnualM3|UnitCost|MaxUnits)$/u.test(id)) {
     return "雨水回用工具测算参数";
   }
@@ -508,6 +525,7 @@ function getSubgroup(id: string, group: Group["id"]) {
     if (/^solarRoof(?:Area|CapacityKw|UnitCost)$/u.test(id)) return "屋顶铺设";
     if (/^solarGround(?:Area|CapacityKw|UnitCost)$/u.test(id)) return "地面铺设";
     if (/^solarWall(?:Area|CapacityKw|UnitCost)$/u.test(id)) return "建筑墙面铺设";
+    if (/^solar(?:DaytimeLoadPct|TargetDaytimeCoveragePct|EquivalentHours|SelfUsePct|PanelWp|HorizontalIrradiation|StorageMode)$/u.test(id)) return "发电、消纳与设备测算参数";
   }
   if (group === "meter" && /^meter\d/u.test(id)) return "分类计量设备应装与已装";
   if (group === "benchmark" && /^benchmark\d/u.test(id)) return "项目适用的定额限值、参考值和目标值";
@@ -550,3 +568,54 @@ function makeSurveyFields(): SurveyField[] {
 
 export const officeSurveyGroups = groups.map(group => group.name);
 export const officeSurveyFields: readonly SurveyField[] = makeSurveyFields();
+
+// These are alternative data-entry fields. Keep explicit values editable, and rely
+// on the calculation engine to verify that the raw inputs can replace a blank field.
+const baselineSurveyAlternatives = [
+  ["electricityKwh", "baselineElectricity"],
+  ["electricityCost", "baselineElectricityCost"],
+  ["waterM3", "baselineWater"],
+  ["waterCost", "baselineWaterCost"],
+  ["heatGj", "statedBaselineHeat"],
+  ["heatCost", "heatCostFromAnnualBills"],
+  ["gasolineL", "baselineGasoline"],
+] as const;
+
+const surveyFormulaAlternatives = [
+  ...baselineSurveyAlternatives,
+  ["previousYearWaterM3", "previousYearWaterFromBills"],
+  ["highWaterM3", "highWaterFromMonthlyBills"],
+  ["lightingHours", "lightingEquivalentHoursFromBaseline"],
+  ["solarAnnualElectricityKwh", "solarAnnualElectricityUsedKwh"],
+  ["electricMeterCount", "electricMeterCountFromInventory"],
+  ["waterMeterCount", "waterMeterCountFromInventory"],
+  ["heatMeterCount", "heatMeterCountFromInventory"],
+  ["transformerLoadPct", "transformerVerifiedLoadPct"],
+  ["lightingInvestment", "lightingInvestmentUsed"],
+  ["solarInvestment", "solarInvestmentUsed"],
+  ["monitorInvestment", "monitorInvestmentUsed"],
+  ["heatingInvestment", "heatingInvestmentUsed"],
+  ["policy2025WaterPerPerson", "policy2025WaterPerPersonUsed"],
+] as const;
+
+function derivedSurveyValue([id, metric]: typeof surveyFormulaAlternatives[number],
+  values: Readonly<Record<string, string>>, calculations: EnergyCalculations): number | undefined {
+  const result = calculations[metric];
+  const value = result?.value;
+  if (values[id]?.trim() || typeof value !== "number" || !Number.isFinite(value)
+    || result?.missing.length || result?.issues?.length) return;
+  if (id === "transformerLoadPct" && (!values.transformerActualKva?.trim() || !values.transformerCapacity?.trim())) return;
+  return value;
+}
+
+export function derivedSurveyFieldIds(values: Readonly<Record<string, string>>, calculations: EnergyCalculations): string[] {
+  return surveyFormulaAlternatives.filter(entry => derivedSurveyValue(entry, values, calculations) !== undefined)
+    .map(([id]) => id);
+}
+
+export function derivedSurveyValues(values: Readonly<Record<string, string>>, calculations: EnergyCalculations): Record<string, string> {
+  return Object.fromEntries(baselineSurveyAlternatives.flatMap(entry => {
+    const value = derivedSurveyValue(entry, values, calculations);
+    return value === undefined ? [] : [[entry[0], String(value)]];
+  }));
+}

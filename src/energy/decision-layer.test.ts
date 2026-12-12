@@ -43,7 +43,8 @@ test("calibrated backend passing all gates auto-recommends", async () => {
         model: "test-jev",
         answers: {
           best_scheme: { type: "choice", choice: "lighting-pv130", probabilities: { "lighting-pv130": 0.9, pv60: 0.07, "lighting-only": 0.03 }, confidence: 0.9 },
-          user_accepts: { type: "noul", noul: 0.82, confidence: 0.9 },
+          "accepts_lighting-pv130": { type: "noul", noul: 0.82, confidence: 0.9 },
+          accepts_pv60: { type: "noul", noul: 0.12, confidence: 0.9 },
           "score_lighting-pv130": { type: "score", score: 8.7 },
           score_pv60: { type: "score", score: 5.1 },
           "score_lighting-only": { type: "score", score: 6.4 },
@@ -53,6 +54,7 @@ test("calibrated backend passing all gates auto-recommends", async () => {
   };
   const result = await decideScheme(candidates(), undefined, backend);
   assert.equal(result.choice, "lighting-pv130");
+  assert.equal(result.model, "test-jev");
   assert.equal(result.gate.autoRecommend, true);
   assert.equal(result.acceptanceProbability, 0.82);
 });
@@ -66,7 +68,7 @@ test("close candidates escalate to human review", async () => {
         model: "test-jev",
         answers: {
           best_scheme: { type: "choice", choice: "pv60", probabilities: { "lighting-pv130": 0.49, pv60: 0.51, "lighting-only": 0.0 }, confidence: 0.51 },
-          user_accepts: { type: "noul", noul: 0.55, confidence: 0.51 },
+          accepts_pv60: { type: "noul", noul: 0.55, confidence: 0.51 },
         },
       };
     },
@@ -96,4 +98,23 @@ test("invalid backend output is rejected", async () => {
     },
   };
   await assert.rejects(decideScheme(candidates(), undefined, backend), /有效的方案选择/);
+});
+
+test("incomplete or contradictory Choice probabilities cannot pass the decision gate", async () => {
+  const invalidDistributions: Record<string, number>[] = [
+    { "lighting-pv130": 1 },
+    { "lighting-pv130": 0.1, pv60: 0.9, "lighting-only": 0 },
+  ];
+  for (const probabilities of invalidDistributions) {
+    const backend: DecisionBackend = {
+      kind: "jev", calibrated: true,
+      async decide() {
+        return { model: "test-jev", answers: {
+          best_scheme: { type: "choice", choice: "lighting-pv130", probabilities },
+          "accepts_lighting-pv130": { type: "noul", noul: 1 },
+        } };
+      },
+    };
+    await assert.rejects(decideScheme(candidates(), undefined, backend), /候选选择/);
+  }
 });

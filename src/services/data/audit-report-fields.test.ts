@@ -11,6 +11,49 @@ function fact(fieldId: string, value: string, unit: string, quote: string, optio
   return { fieldId, value, unit, quote, chunkId: options.chunkId ?? "p1", confidence: options.confidence ?? 0.98 };
 }
 
+test("basic literal source values fill omitted fields without guessing a project name, date or billing year", async () => {
+  const text = ["1. 被审计单位：**机关事务中心**", "| 字段 | 数值 |", "| --- | --- |", "| 地址 | 测试路 18 号 |",
+    "<tr><td>建筑用途</td><td>公共办公</td></tr>", "总建筑面积（平方米）：1,234", "建筑总栋数 3 幢",
+    "日均办公人数：102 人", "审计机构：示例评估所", "报告日期：2025年12月31日", "账单统计期：2023—2025年", "账单统计年数：3 年"].join("\n");
+  const result = await extractAuditReportFields([chunk("p1", text, "overview")], async () => ({ facts: [] }));
+  assert.deepEqual(Object.fromEntries(result.accepted.map(row => [row.fieldId, row.value])), {
+    owner: "机关事务中心", projectAddress: "测试路 18 号", facilityUse: "公共办公", buildingCount: "3", buildingArea: "1234", occupants: "102", statisticsPeriod: "3",
+  });
+  assert.equal(result.accepted.find(row => row.fieldId === "projectAddress")?.evidence?.quote, "| 地址 | 测试路 18 号 |");
+  assert.equal(result.accepted.find(row => row.fieldId === "buildingCount")?.reportedUnit, "幢");
+  assert.deepEqual(result.review, []);
+});
+
+test("text values must be taken from their own labeled row or cell and audit authors remain separate", async () => {
+  const organization = "受审单位：乙方机构\n编制单位：甲方机构";
+  const table = "| 项目名称 | 项目地址 |\n| --- | --- |\n| 东楼改造 | 新城路 1 号 |";
+  const result = await extractAuditReportFields([chunk("p1", `${organization}\n${table}`, "overview")], async () => ({ facts: [
+    fact("owner", "甲方机构", "", organization), fact("author", "甲方机构", "", "编制单位：甲方机构"),
+    fact("projectName", "新城路 1 号", "", table),
+  ] }));
+  assert.deepEqual(Object.fromEntries(result.accepted.map(row => [row.fieldId, row.value])), {
+    owner: "乙方机构", projectName: "东楼改造", projectAddress: "新城路 1 号",
+  });
+  assert.deepEqual(result.review.map(row => [row.fieldId, row.reviewable]).sort(), [["author", false], ["owner", false], ["projectName", false]]);
+});
+
+test("extracts only explicitly declared baseline years and keeps distinct declarations in review", async () => {
+  const declared = "本项目选用2025年作为基准年。";
+  const range = "2023—2025年为项目基准期。";
+  const result = await extractAuditReportFields([chunk("p1", `${range}\n${declared}`, "overview")], async (_, payload) => {
+    assert.equal((payload as { baselineYear?: string }).baselineYear, "2025");
+    return { facts: [] };
+  });
+  assert.deepEqual(result.accepted.map(row => [row.fieldId, row.value, row.evidence?.startLine]), [["baselineYear", "2025", 21]]);
+  const conflict = await extractAuditReportFields([chunk("p1", `${declared}\n基准年度：2024年`, "overview")], async (_, payload) => {
+    assert.equal((payload as { baselineYear?: string }).baselineYear, undefined);
+    return { facts: [] };
+  });
+  assert.deepEqual(conflict.accepted, []);
+  assert.deepEqual(conflict.review.map(row => row.value).sort(), ["2024", "2025"]);
+  assert.ok(conflict.review.every(row => row.reviewable && row.reasons.some(reason => /多个不同/u.test(reason))));
+});
+
 test("uses writable office fields by topic and returns verifiable physical page and line anchors", async () => {
   assert.ok(auditReportFieldSchema.length > 400);
   const text = "设备运行记录\n单台额定容量 500 千伏安\n变压器实际负载 200 kVA\n变压器实际负载率 40.0%\n";
@@ -70,6 +113,69 @@ test("matches cited utility table columns to the declared baseline and historica
   assert.equal(accepted.evidence?.table, "表8-2");
   assert.match(result.review.find(row => row.fieldId === "historyElectricityKwh2")?.reasons.join() ?? "", /年度顺序不符/u);
   assert.match(result.review.find(row => row.fieldId === "electricityKwh")?.reasons.join() ?? "", /基准年/u);
+});
+
+test("identifies water invoice months from table headers and checks the year, month and usage column", async () => {
+  const table = [
+    "表 5-7 自来水消耗数据",
+    "月份\t发票用水量（m³）\t发票金额（元）",
+    "号",
+    "12\t2024年1月\t90\t495",
+    "13\t2025年1月\t110\t605",
+    "14\t2025年2月\t130\t715",
+  ].join("\n");
+  const result = await extractAuditReportFields([chunk("p1", `2025年为本项目的基准年。\n${table}`, "unclassified")], async (_, payload) => {
+    const { fields, baselineYear } = payload as { fields: typeof auditReportFieldSchema; baselineYear?: string };
+    assert.equal(baselineYear, "2025");
+    assert.equal(fields.filter(field => /^waterMonth\d+$/u.test(field.id)).length, 12);
+    return { facts: [
+      fact("waterMonth1", "110", "m³", table),
+      fact("waterMonth1", "90", "m³", table),
+      fact("waterMonth1", "130", "m³", table),
+      fact("waterMonth1", "605", "m³", table),
+    ] };
+  });
+  assert.deepEqual(result.accepted.map(row => [row.fieldId, row.value, row.periodYear]), [
+    ["baselineYear", "2025", undefined], ["waterMonth1", "110", 2025],
+  ]);
+  assert.equal(result.accepted.find(row => row.fieldId === "waterMonth1")?.evidence?.table, "表5-7");
+  assert.equal(result.review.find(row => row.value === "90")?.periodYear, 2024);
+  assert.ok(result.review.every(row => !row.reviewable));
+});
+
+test("supports MinerU monthly tables and keeps undated or incorrectly labelled months out of automatic acceptance", async () => {
+  const mineru = [
+    "<table>",
+    "<tr><td>年度</td><td>月</td><td>发票用电量（万kWh）</td><td>月</td><td>发票用电量（万kWh）</td></tr>",
+    "<tr><td>2025年</td><td>1月</td><td>0.81</td><td>7月</td><td>2.1</td></tr>",
+    "</table>",
+  ].join("\n");
+  const undated = "| 月份 | 水量（m³） |\n| --- | --- |\n| 1月 | 110 |";
+  const mislabelled = "| 月份 | 发票用电量（m³） | 电费单价（元/kWh） |\n| --- | --- | --- |\n| 2025年1月 | 8931 | 0.68 |";
+  const range = "基准期（2023年—2025年）\n" + undated + "\n" + mineru + "\n" + mislabelled;
+  const result = await extractAuditReportFields([chunk("p1", range, "consumption")], async (_, payload) => {
+    assert.equal((payload as { baselineYear?: string }).baselineYear, undefined);
+    return { facts: [
+      fact("waterMonth1", "110", "m³", undated),
+      fact("electricityMonth1", "8931", "kWh", mislabelled),
+    ] };
+  });
+  assert.equal(result.accepted.length, 0);
+  assert.equal(result.review.find(row => row.fieldId === "waterMonth1")?.periodYear, undefined);
+  assert.equal(result.review.find(row => row.fieldId === "electricityMonth1")?.reviewable, false);
+
+  const confirmed = await extractAuditReportFields(
+    [chunk("p1", "以2025年作为基准年。\n" + mineru, "consumption")],
+    async () => ({ facts: [
+      fact("electricityMonth7", "2.1", "万kWh", mineru),
+      fact("electricityMonth1", "2.1", "万kWh", mineru),
+      fact("electricityMonth1", "0.81", "万kWh", mineru),
+    ] }),
+  );
+  assert.deepEqual(confirmed.accepted.map(row => [row.fieldId, row.value, row.periodYear]), [
+    ["baselineYear", "2025", undefined], ["electricityMonth1", "8100", 2025], ["electricityMonth7", "21000", 2025],
+  ]);
+  assert.equal(confirmed.review.find(row => row.fieldId === "electricityMonth1")?.reviewable, false);
 });
 
 test("queues low confidence, distinct conflicts and unsupported candidates with reviewability", async () => {

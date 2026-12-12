@@ -5,7 +5,20 @@ import path from "node:path";
 import test from "node:test";
 import { strToU8, zipSync } from "fflate";
 import { LocalMineruError, prepareLocalMineru, runLocalMineru } from "../../energy/local-mineru.js";
+import { extractAuditReportFields } from "./audit-report-fields.js";
 import { parseAuditReport, readMineruReportArchive } from "./audit-report-source.js";
+
+test("keeps cover-only labeled audit facts and preserves page and line evidence", async () => {
+  const cover = ["<!-- Page 1 -->", "# 经济用能审计报告", "# 审计项目名称：办公楼改造", "# 被审计单位：机关事务中心",
+    "<!-- Page 2 -->", "# 封页信息", "地址：建设路 8 号", "审计机构：独立评估所", "报告日期：2026年12月1日",
+    "# 附录 人员名单", "地址：不属于项目的地址"].join("\n");
+  const report = await parseAuditReport({ filename: "report.md", bytes: Buffer.from(cover) });
+  const result = await extractAuditReportFields(report.sections, async () => ({ facts: [] }));
+  assert.deepEqual(Object.fromEntries(result.accepted.map(field => [field.fieldId, [field.value, field.evidence?.page, field.evidence?.startLine]])), {
+    projectName: ["办公楼改造", 1, 3], projectAddress: ["建设路 8 号", 2, 7], owner: ["机关事务中心", 1, 4],
+  });
+  assert.deepEqual(result.review, []);
+});
 
 async function markdown(lines: string[]) {
   return parseAuditReport({ filename: "审计报告.md", bytes: Buffer.from(lines.join("\n")) });
@@ -33,18 +46,49 @@ test("locates audit headings using the contents while excluding index entries an
   assert.match(result.sections[0]!.text, /\| 变压器 \| 200 kVA \| 100 kVA \|/u);
 });
 
-test("bounds long topic excerpts and retains another topic with useful text", async () => {
-  const lines = ["# 建筑概况", "地上建筑面积 2,000 m²", "# 能源消费情况", "能源消费量 100 tce", "# 照明系统",
-    ...Array.from({ length: 1600 }, (_, index) => `照明设备检修记录第 ${index + 1} 条，设备当年维护检查正常，后续安排继续运行。`),
-    "# 空调系统", "两台风冷冷水机组", "# 节能潜力", "年节能 5,000 kWh",
-    "# 人员名单", ...Array.from({ length: 300 }, () => "与审计无关的名单"),
-  ];
-  const result = await markdown(lines);
-  assert.ok(result.sections.every(({ text }) => text.length <= 4800 && !text.includes("名单")));
-  assert.ok(result.sections.filter(({ topic }) => topic === "lighting").reduce((sum, section) => sum + section.text.length, 0) <= 14000);
-  assert.ok(result.sections.some(section => section.topic === "hvac"));
-  assert.ok(result.sections.some(section => section.topic === "potential"));
-  assert.match(result.warnings.join(" "), /限额/u);
+test("keeps all relevant pages beyond 72 excerpts and 160k characters, and sends late conflicts to review", async () => {
+  const pages = Array.from({ length: 95 }, (_, index) => index + 1);
+  const lines = ["# 项目概况"];
+  for (const page of pages) {
+    lines.push("<!-- Page " + page + " -->", page === 95 ? "建筑面积 6100 ㎡" : "建筑面积 5000 ㎡",
+      "现场核查记录第" + page + "号。" + "核对建筑图纸与分栋使用范围。".repeat(page === 1 ? 400 : 140));
+  }
+  const conflictLine = lines.indexOf("建筑面积 6100 ㎡") + 1;
+  const expected = lines.slice(1).filter(line => !line.startsWith("<!--")).join("");
+  lines.push("<!-- Page 96 -->", "# 空调系统", "两台风冷冷水机组", "# 节能潜力", "年节能 5,000 kWh",
+    "# 附录 人员名单", "建筑面积 9999 ㎡", "与审计无关的名单");
+  const { sections, warnings } = await markdown(lines);
+  const overview = sections.filter(s => s.topic === "overview");
+  assert.deepEqual(overview.filter(s => s.text.includes("建筑面积")).map(s => s.page), pages);
+  assert.ok(expected.length > 160_000);
+  assert.equal(overview.map(s => s.text).join("").replaceAll("\n", ""), expected);
+  assert.equal(new Set(sections.map(s => s.id)).size, sections.length);
+  assert.ok(sections.every(s => s.text.length <= 4800 && !/名单|9999/u.test(s.text)));
+  assert.ok(sections.some(s => s.topic === "hvac"));
+  assert.ok(sections.some(s => s.topic === "potential"));
+  assert.doesNotMatch(warnings.join(" "), /限额/u);
+
+  const visited = new Set<number>();
+  const result = await extractAuditReportFields(sections, async (_instructions, payload) => {
+    const batch = payload as { sections: { id: string; text: string; page: number }[]; fields: { id: string }[] };
+    if (!batch.fields.some(field => field.id === "buildingArea")) return { facts: [] };
+    return { facts: batch.sections.flatMap(({ id, text, page }) => {
+      const match = /建筑面积 (\d+) ㎡/u.exec(text);
+      if (!match) return [];
+      visited.add(page);
+      return [{ chunkId: id, fieldId: "buildingArea", value: match[1], unit: "㎡", quote: match[0],
+        confidence: page === 94 ? 1 : .95 }];
+    }) };
+  });
+  assert.deepEqual(visited, new Set(pages));
+  assert.deepEqual(result.accepted, []);
+  assert.deepEqual(result.review.map(f => f.value).sort(), ["5000", "6100"]);
+  assert.ok(result.review.every(f => f.fieldId === "buildingArea" && f.reviewable));
+  assert.equal(result.review.find(f => f.value === "5000")?.evidence?.page, 94);
+  const conflict = result.review.find(f => f.value === "6100")!.evidence;
+  assert.equal(conflict?.page, 95);
+  assert.equal(conflict?.startLine, conflictLine);
+  assert.equal(conflict?.quote, lines[conflictLine - 1]);
 });
 
 test("prioritizes survey values late in long reports and keeps page anchors in an untitled attachment", async () => {
@@ -56,6 +100,27 @@ test("prioritizes survey values late in long reports and keeps page anchors in a
   assert.equal(result.sections.find(section => section.text.includes("照明灯具总数 820 盏"))?.page, 218);
   assert.equal(result.sections.find(section => section.text.includes("电网二氧化碳排放因子"))?.page, 260);
   assert.ok(result.sections.every(section => !section.text.includes("名单")));
+});
+
+test("extracts documented negative rainwater net coefficients while rejecting a negative maintenance cost", async () => {
+  const values = [
+    { fieldId: "rainNetEnergySavingKwhPerM3", value: "−0.2", unit: "kWh/m³", quote: "雨水回用净节能系数 −0.2 kWh/m³" },
+    { fieldId: "rainNetCarbonReductionKgCo2ePerM3", value: "-0.4", unit: "kgCO₂e/m³", quote: "雨水回用净减碳系数 -0.4 kgCO₂e/m³" },
+    { fieldId: "rainAnnualFixedOperatingCost", value: "-10", unit: "元/年", quote: "雨水系统年固定新增运维费 -10 元/年" },
+  ];
+  const { sections } = await markdown(["# 雨水回用", ...values.map(({ quote }) => quote)]);
+  const result = await extractAuditReportFields(sections, async (_instructions, payload) => {
+    const batch = payload as { sections: { id: string; text: string }[]; fields: { id: string }[] };
+    return { facts: batch.sections.flatMap(chunk => values.filter(({ fieldId, quote }) =>
+      batch.fields.some(field => field.id === fieldId) && chunk.text.includes(quote),
+    ).map(fact => ({ ...fact, chunkId: chunk.id, confidence: 0.98 }))) };
+  });
+  assert.deepEqual(Object.fromEntries(result.accepted.map(({ fieldId, value }) => [fieldId, value])), {
+    rainNetEnergySavingKwhPerM3: "-0.2", rainNetCarbonReductionKgCo2ePerM3: "-0.4",
+  });
+  const cost = result.review.find(({ fieldId }) => fieldId === "rainAnnualFixedOperatingCost");
+  assert.equal(cost?.reviewable, false);
+  assert.match(cost?.reasons.join(" ") ?? "", /低于允许下限 0/u);
 });
 
 test("uses MinerU structured page numbering and tolerates Markdown-only output", () => {

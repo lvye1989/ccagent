@@ -72,6 +72,7 @@ test("transformer card keeps draft defaults outside the verified calculation and
     const workbench = new EnergyWorkbench(home, path.join(home, "workspace"), "");
     const saved = await workbench.mutate("save", { revision: 0, values: {
       projectName: "辉县市市委市政府办公大院合同能源管理项目", electricityCarbonFactor: "0.5896", transformerInvestment: "46400",
+      electricityKwh: "20000", electricityCost: "14000",
     } }, context);
     assert.equal(saved.projectDefaults.transformerActualKva?.requiresVerification, true);
     const opened = await workbench.mutate("chat", { revision: saved.state.revision, message: TRANSFORMER_EFFICIENCY_TOOL_REQUEST }, context);
@@ -81,6 +82,7 @@ test("transformer card keeps draft defaults outside the verified calculation and
     assert.equal(card.inputs.transformerLoadPct, undefined);
     assert.equal(card.inputs.transformerInBaseline, "待核");
     assert.equal(card.inputs.transformerInvestment, "46400");
+    assert.equal(card.inputs.electricityPrice, "0.7");
     const request = { id: card.id, transformerEfficiencyRevision: card.revision };
     const reviewed = await workbench.mutate("transformer-efficiency", { ...request, op: "review", inputs: {
       ...card.inputs, transformerActualKva: "60", transformerInBaseline: "是", transformerInvestment: "48000",
@@ -91,6 +93,7 @@ test("transformer card keeps draft defaults outside the verified calculation and
     }, context);
     assert.deepEqual(confirmed.transformerEfficiency?.result, reviewed.transformerEfficiency?.preview);
     assert.equal(confirmed.transformerEfficiency?.result?.calculations.transformerInvestmentUsed?.value, 48_000);
+    assert.ok(Math.abs(confirmed.transformerEfficiency!.result!.calculations.transformerSavingCost!.value! - 1469.2272) < 1e-8);
     assert.deepEqual(confirmed.state.values, saved.state.values);
     const fresh = await workbench.mutate("transformer-efficiency", { op: "start", revision: confirmed.state.revision }, context);
     assert.deepEqual(fresh.transformerEfficiency?.previousResult, { operationId: card.id, result: confirmed.transformerEfficiency?.result });

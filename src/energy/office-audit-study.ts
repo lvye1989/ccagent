@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { AUDIT_PDF_BASE64, AUDIT_PDF_BYTES, AUDIT_PDF_MB } from "../../web/audit-upload.js";
 import { EnergyError } from "./energy-error.js";
 import { readEnergyPdfPages } from "./sourceDocuments.js";
 import { extractAuditEvidence, type AuditEvidence } from "./office-audit-extraction.js";
@@ -49,8 +50,11 @@ export function auditOverview(e: AuditEvidence) {
 
 export async function readAuditStudy(file: { name: string; data: string }, signal?: AbortSignal,
   readPages: typeof readEnergyPdfPages = readEnergyPdfPages) {
+  const tooLarge = () => new EnergyError("审计 PDF 不能超过 " + AUDIT_PDF_MB + " MB。", 413, "ENERGY_STUDY_TOO_LARGE");
+  if (file.data.length > AUDIT_PDF_BASE64) throw tooLarge();
+  const bytes = Buffer.from(file.data, "base64");
+  if (bytes.length > AUDIT_PDF_BYTES) throw tooLarge();
   try {
-    const bytes = Buffer.from(file.data, "base64");
     if (bytes.toString("base64") !== file.data || !bytes.subarray(0, 5).equals(Buffer.from("%PDF-"))) {
       throw new Error("文件内容不是有效的 PDF。");
     }

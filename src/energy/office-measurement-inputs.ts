@@ -7,6 +7,7 @@ import { EnergyError } from "./energy-error.js";
 import { officePvPlacements, pvMountType } from "./office-pv.js";
 import { defaultLightingInstallationUnitCost, lightingRows, noMeteringPoint } from "./office-fields.js";
 import { defaultRainwaterInputs, reviewRainwaterInputs, type RainwaterInputs } from "./rainwater.js";
+import { rainwaterProjectAssumptionFields } from "./rainwater-tier-economics.js";
 import { rainwaterSurveyFirstFlushDefault } from "./rainwater-survey-defaults.js";
 import { projectRainfallLocality } from "./rainfall-locality.js";
 import { defaultWaterSavingInputs, previewWaterSaving, reviewWaterSavingInputs, type WaterSavingDraftInputs } from "./water-saving.js";
@@ -168,6 +169,14 @@ function transformerEfficiencyStart(snapshot: EnergySnapshot): EnergyTransformer
       sources[key] = "当前项目 · 调研参数";
       continue;
     }
+    if (key === "electricityPrice") {
+      const price = snapshot.calculations.basisElectricityPrice?.value;
+      if (typeof price === "number" && price >= 0) {
+        inputs[key] = String(price);
+        sources[key] = "当前项目 · 账单折算测算电价";
+        continue;
+      }
+    }
     const fallback = snapshot.projectDefaults[key];
     if (!fallback || fallback.requiresVerification || key === "transformerActualKva" || key === "transformerLoadPct"
       || key === "transformerInvestment" || (key === "transformerInBaseline" && fallback.value !== "待核")) continue;
@@ -242,6 +251,7 @@ export function rainwaterStart(snapshot: EnergySnapshot): EnergyRainwaterOperati
   const city = projectRainfallLocality(projectAddress, projectName) ?? projectAddress?.trim();
   const projectInputsRequired = Boolean(projectName?.trim() || city || typeof baseline === "number" ||
     Number.isFinite(target) || values.rainCatchmentRoofType?.trim() ||
+    rainwaterProjectAssumptionFields.some(([, id]) => values[id]?.trim()) ||
     Object.values(rainwaterSurveyParameters).some(id => values[id]?.trim()));
   const knownPerUnit = parseFinanceNumber(values.rainUnitAnnualM3, "m³/年");
   const inputs: EnergyRainwaterOperation["inputs"] = projectInputsRequired
@@ -290,6 +300,13 @@ export function rainwaterStart(snapshot: EnergySnapshot): EnergyRainwaterOperati
   if (Number.isFinite(discountRatePct) && discountRatePct >= -99.99) {
     assumptions.discountRatePct = discountRatePct;
     sources["tierAssumptions.discountRatePct"] = "当前项目 · 指定折现率";
+  }
+  for (const [key, id, allowsNegative] of rainwaterProjectAssumptionFields) {
+    const field = fieldById.get(id)!;
+    const amount = parseFinanceNumber(values[id], field.unit);
+    if (!Number.isFinite(amount) || !allowsNegative && amount < 0) continue;
+    assumptions[key] = amount;
+    sources[`tierAssumptions.${key}`] = snapshot.surveySources[id] || `项目调研 · ${field.label}`;
   }
   if (Object.keys(assumptions).length) inputs.tierAssumptions = assumptions;
   return { id: randomUUID(), revision: 0, status: "choose", inputs, sources, projectInputsRequired,

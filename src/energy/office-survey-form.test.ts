@@ -1,13 +1,14 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { officeSurveyFields, officeSurveyGroups } from "./office-survey-form.js";
+import { derivedSurveyFieldIds, derivedSurveyValues, officeSurveyFields, officeSurveyGroups } from "./office-survey-form.js";
 import { annualBillUsageAliases } from "./office-fields.js";
 import { officeProjectInputDefaults } from "./office-project-defaults.js";
-import { officeTemplate } from "./template.js";
+import { evaluateEnergy, evaluateSurvey } from "./office-proposal-evaluation.js";
+import { calculateOfficeFields, officeTemplate } from "./template.js";
 
 const surveyById = new Map(officeSurveyFields.map(field => [field.id, field]));
 
-test("survey form uses every writable template field once and preserves its unit", () => {
+test("the survey catalogue preserves input IDs and units for saved projects and imports", () => {
   const expected = new Map(officeTemplate.fields.filter(field => field.classification === "input" && !annualBillUsageAliases.has(field.id))
     .map(({ id, label, unit }) => [id, { label, unit }]));
   assert.equal(officeSurveyFields.length, surveyById.size);
@@ -21,8 +22,11 @@ test("survey form uses every writable template field once and preserves its unit
 
 test("the survey catalogue keeps archival inputs for existing records and omits them from active fields", () => {
   const archival = new Set([
-    "acType", "salaryStartSuffix", "targetDescription", "lightingType", "lightingInstallationCost",
-    "rainEffectiveReuseM3", "rainReplaceableDemandM3", "rainSavingsSource",
+    "acType", "acGroup1Horsepower", "acSmallCount", "acGroup2Horsepower", "acLargeCount",
+    "highElectricityMonths", "sizeStandardClause", "serviceTeamDescription",
+    "salaryStartSuffix", "targetDescription", "lightingType", "lightingInstallationCost", "solarYieldSource",
+    "solarInvestmentBasis", "solarBaseUnitCost", "solarOtherMeasuresBaseCost", "rainEffectiveReuseM3",
+    "rainReplaceableDemandM3", "rainSavingsSource",
   ]);
   assert.deepEqual(new Set(officeSurveyFields.filter(field => field.archiveOnly).map(field => field.id)), archival);
   const paragraphs = officeTemplate.blocks.flatMap(block => block.kind === "paragraph" ? [block] : block.rows.flat(2));
@@ -34,6 +38,104 @@ test("the survey catalogue keeps archival inputs for existing records and omits 
     assert(surveyById.has(id), id);
     assert.equal(surveyById.get(id)?.archiveOnly, undefined, id);
   }
+});
+
+test("keeps collected project, invoice, water and metering facts in their survey groups", () => {
+  for (const [group, ids] of [
+    ["项目基本信息与现状", ["staffOccupants", "visitorOccupants", "acCount"]],
+    ["基准年、近三年账单与单价", ["statisticsPeriod"]],
+    ["用水现状与需求", ["domesticWaterM3", "nonDomesticWaterM3", "waterEquipmentState", "greenWaterSource"]],
+    ["计量设备与能源监测平台", ["offlineMeterCount"]],
+  ] as const) {
+    for (const id of ids) {
+      assert.equal(surveyById.get(id)?.group, group, id);
+      assert.equal(surveyById.get(id)?.archiveOnly, undefined, id);
+    }
+  }
+});
+
+test("the form keeps editable tool assumptions and groups them with the matching calculation", () => {
+  for (const [group, ids] of [
+    ["照明改造", ["lamp1BeforeW", "lamp1Hours", "lightingInstallationUnitCost"]],
+    ["分布式光伏", ["solarEquivalentHours", "solarSelfUsePct", "solarPanelWp", "solarHorizontalIrradiation"]],
+    ["用水现状与需求", ["waterSavingFaucetAfterLpm", "waterSavingFaucetMinutesPerDay"]],
+    ["雨水回收与实际回用", ["rainRunoffCoefficient", "rainAnnualFixedOperatingCost", "rainAnnualOperatingCostPerUnit",
+      "rainNetEnergySavingKwhPerM3", "rainNetCarbonReductionKgCo2ePerM3", "waterInvestment"]],
+    ["折标准煤、碳排放因子与能耗定额", ["electricityCoalFactor", "heatCarbonFactor", "waterCarbonFactor"]],
+    ["计量设备与能源监测平台", ["meter1Installed", "monitorGatewayUnitCost", "monitorInvestmentBasis"]],
+    ["供暖气候补偿", ["heatingColdOutdoorTempC", "heatingReportingMeasuredHeatGj", "heatingOutdoorTempC"]],
+    ["变压器改造与计量", ["transformerCapacity", "transformerActualKva", "transformerHours"]],
+  ] as const) {
+    for (const id of ids) {
+      assert.equal(surveyById.get(id)?.group, group, id);
+      assert.equal(surveyById.get(id)?.archiveOnly, undefined, id);
+    }
+  }
+  for (const id of ["lightingAfterKw", "lightingSavingKwh", "rainSavedWater", "solarGenerationKwh", "annualRealizableNetSaving", "netPresentValue"]) {
+    assert.equal(surveyById.has(id), false, id);
+  }
+});
+
+test("both calculation views identify alternative inputs only when raw data can replace them", () => {
+  const values = {
+    baselineYear: "2025", historyYear2: "2024", historyYear3: "2025",
+    historyWaterM32: "0", historyWaterM33: "1100", historyWaterCost3: "3300",
+    historyElectricityKwh1: "900", historyElectricityKwh2: "990", historyElectricityKwh3: "1110", historyElectricityCost3: "790",
+    highWaterMonths: "6—7", waterMonth6: "220", waterMonth7: "230", historyHeatCost3: "1800", historyHeat3: "150",
+    lightingRetrofitBaselineKwh: "60", lamp1Count: "10", lamp1BeforeW: "60",
+    lamp2Count: "0", lamp3Count: "0", lamp4Count: "0",
+    meter1Installed: "3", meter2Installed: "0", meter3Installed: "不适用",
+    transformerActualKva: "40", transformerCapacity: "100", occupants: "20",
+  };
+  const calculatedAlternatives = [
+    "electricityKwh", "electricityCost", "waterM3", "waterCost", "previousYearWaterM3", "highWaterM3", "heatGj", "heatCost",
+    "lightingHours", "solarAnnualElectricityKwh", "electricMeterCount", "transformerLoadPct", "policy2025WaterPerPerson",
+  ];
+  for (const calculate of [evaluateSurvey, evaluateEnergy]) {
+    const result = calculate(values);
+    for (const id of calculatedAlternatives) assert(result.surveyDerivedFieldIds.includes(id), id);
+    for (const id of ["waterMeterCount", "electricityPrice", "waterPrice", "waterInvestment", "heatingEquivalentHeatPrice"]) {
+      assert(!result.surveyDerivedFieldIds.includes(id), id);
+    }
+    const incomplete = calculate({
+      ...values, historyYear1: "2024", waterMonth7: "", meter3Installed: "", transformerActualKva: "150",
+      lightingRetrofitBaselineKwh: "", lightingHours: "", lightingKwh: "900", lightingOldRatedKw: "5", lightingCount: "30",
+    }).surveyDerivedFieldIds;
+    for (const id of ["previousYearWaterM3", "highWaterM3", "electricMeterCount", "transformerLoadPct", "lightingHours"]) {
+      assert(!incomplete.includes(id), id);
+    }
+    const explicit = calculate({
+      ...values, electricityKwh: "1101", highWaterM3: "400", previousYearWaterM3: "800",
+      lightingHours: "110", electricMeterCount: "4",
+    }).surveyDerivedFieldIds;
+    for (const id of ["electricityKwh", "highWaterM3", "previousYearWaterM3", "lightingHours", "electricMeterCount"]) {
+      assert(!explicit.includes(id), id);
+    }
+    const heatEstimate = calculate({ heatCost: "1500", heatingEquivalentHeatPrice: "30" });
+    assert.equal(heatEstimate.calculations.baselineHeat.value, 50);
+    assert(!heatEstimate.surveyDerivedFieldIds.includes("heatGj"));
+  }
+});
+
+test("surfaces only supported baseline observations as derived survey values", () => {
+  const values = {
+    baselineYear: "2025", historyYear3: "2025", historyElectricityKwh3: "1110", historyElectricityCost3: "790",
+    historyWaterM33: "1100", historyWaterCost3: "3300", historyHeat3: "150", historyHeatCost3: "1800",
+    historyGasoline3: "0", historyWaterM32: "600", historyYear2: "2024",
+  };
+  const derive = (input: Record<string, string>) => derivedSurveyValues(input, calculateOfficeFields(input));
+  const expected = { electricityKwh: "1110", electricityCost: "790", waterM3: "1100", waterCost: "3300",
+    heatGj: "150", heatCost: "1800", gasolineL: "0" };
+  assert.deepEqual(derive(values), expected);
+  const { electricityKwh: _, gasolineL: __, ...withoutOverrides } = expected;
+  assert.deepEqual(derive({ ...values, electricityKwh: "1101", gasolineL: "4" }), withoutOverrides);
+  assert.deepEqual(derive({ ...values, historyYear2: "2025" }), {});
+  const missingFuel = { ...values, historyGasoline3: "" };
+  const calculated = calculateOfficeFields(missingFuel);
+  assert.equal(calculated.baselineGasoline.value, null);
+  assert.equal(derivedSurveyValues(missingFuel, calculated).gasolineL, undefined);
+  assert(!derivedSurveyFieldIds(missingFuel, calculated).includes("gasolineL"));
+  assert.equal(derive({ heatCost: "1500", heatingEquivalentHeatPrice: "30" }).heatGj, undefined);
 });
 
 test("survey help explains where crucial formula inputs come from", () => {

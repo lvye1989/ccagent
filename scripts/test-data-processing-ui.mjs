@@ -28,19 +28,35 @@ const fields = [
     ] },
   { id: "row-load", fieldId: "transformerLoad", label: "变压器负载", value: null, confidence: 0, status: "review", evidence: null, reviewable: false, reasons: ["缺少来源"] },
 ];
-let run, oldWorkspaceRequest;
+let run, previousRun, oldWorkspaceRequest, deleteError;
 
 async function api(path, options = {}) {
   const url = new URL(path, window.location.href), method = options.method ?? "GET";
   const input = options.body ? JSON.parse(options.body) : undefined;
-  history.push({ workspace: url.searchParams.get("workspace"), id: url.searchParams.get("id"), method, input });
+  const retry = url.searchParams.get("retry") === "1";
+  history.push({ workspace: url.searchParams.get("workspace"), id: url.searchParams.get("id"), method, input, retry });
   assert.equal(url.pathname, "/api/data/processing");
   assert.equal(url.searchParams.get("workspace"), workspace);
   if (method === "POST") {
+    if (retry) {
+      assert.equal(url.searchParams.get("id"), run.id);
+      assert.equal(options.body, undefined);
+      previousRun = run;
+      run = { id: "run-002", name: previousRun.name, status: "queued", createdAt: now, updatedAt: now, revision: 0, fields: [], notices: [] };
+      return { run };
+    }
     assert.equal(input.name, "办公楼报告.md");
     assert.equal(Buffer.from(input.data, "base64").toString("utf8"), report);
     run = { id: "run-001", name: input.name, status: "queued", createdAt: now, updatedAt: now, revision: 0, fields: [], notices: [] };
     return { run };
+  }
+  if (method === "DELETE") {
+    assert.equal(url.searchParams.get("id"), run.id);
+    assert.equal(options.body, undefined);
+    if (deleteError) throw deleteError;
+    const id = run.id;
+    run = undefined;
+    return { deleted: true, id };
   }
   if (method === "PUT") {
     assert.equal(url.searchParams.get("id"), run.id);
@@ -54,12 +70,13 @@ async function api(path, options = {}) {
     return { run: run = { ...run, revision: run.revision + 1, fields: [...fields] } };
   }
   if (url.searchParams.get("id")) {
-    assert.equal(url.searchParams.get("id"), run.id);
     if (workspace !== firstWorkspace) assert.fail("Cannot display the other workspace's run");
+    if (previousRun && url.searchParams.get("id") === previousRun.id) return { run: previousRun };
+    assert.equal(url.searchParams.get("id"), run.id);
     return { run: run = { ...run, status: "completed", revision: run.revision || 1, parser: "markdown", sectionCount: 1, fields: [...fields] } };
   }
   if (oldWorkspaceRequest && workspace === firstWorkspace) return oldWorkspaceRequest;
-  return { runs: run && workspace === firstWorkspace ? [{ ...run, fields: undefined }] : [] };
+  return { runs: workspace === firstWorkspace ? [run, previousRun].filter(Boolean).map(row => ({ ...row, fields: undefined })) : [] };
 }
 
 const record = { workspace: firstWorkspace, taskId: "default", title: "任务 A" };
@@ -107,15 +124,22 @@ try {
   selectFile("a,b", "work.csv");
   assert.match(root.querySelector('[role="alert"]').textContent, /PDF 或 Markdown/);
   assert(byText("开始提取").disabled);
-  Object.defineProperty(fileInput, "files", { value: [{ name: "超限.pdf", size: 24 * 1024 * 1024 + 1 }], configurable: true });
-  fileInput.dispatchEvent(new window.Event("change"));
-  assert.match(root.querySelector('[role="alert"]').textContent, /24 MB/);
-  assert(byText("开始提取").disabled);
+  for (const [name, mb] of [["审计.PDF", 50], ["审计.markdown", 24]]) {
+    const size = mb * 1024 * 1024;
+    Object.defineProperty(fileInput, "files", { value: [{ name, size }], configurable: true });
+    fileInput.dispatchEvent(new window.Event("change"));
+    assert(!byText("开始提取").disabled);
+    Object.defineProperty(fileInput, "files", { value: [{ name, size: size + 1 }], configurable: true });
+    fileInput.dispatchEvent(new window.Event("change"));
+    assert.match(root.querySelector('[role="alert"]').textContent, new RegExp(mb + " MB"));
+    assert(byText("开始提取").disabled);
+  }
 
   selectFile(report, "办公楼报告.md");
   assert(!byText("开始提取").disabled);
   byText("开始提取").click();
   await waitFor(() => root.textContent.includes("等待处理"));
+  assert(byText("删除").disabled);
   await waitFor(() => root.querySelector('.dp-detail [data-status="completed"]'));
   assert.match(root.textContent, /已定位 1 个片段/);
   assert.match(root.textContent, /已入库（1）/);
@@ -177,7 +201,43 @@ try {
   assert(send.disabled);
   assert.equal(history.filter(({ method }) => method === "POST").length, 1);
   assert.equal(history.filter(({ method }) => method === "PUT").length, 2);
-  console.log("Data processing UI passed: upload, polling, review, source evidence, survey transfer and task/workspace isolation.");
+  workspace = firstWorkspace;
+  oldWorkspaceRequest = undefined;
+  await open();
+  const deletion = root.querySelector(".dp-delete-dialog");
+  byText("删除").click();
+  assert(deletion.open);
+  assert.match(deletion.textContent, /办公楼报告\.md.*上传原件和处理结果.*已发送到调研报告的字段会保留/);
+  byText("取消", deletion).click();
+  assert(!deletion.open);
+  assert.equal(history.filter(({ method }) => method === "DELETE").length, 0);
+  deleteError = Object.assign(new Error("报告正在处理，请等待处理结束后再删除。"), { status: 409 });
+  byText("删除").click();
+  byText("确认删除", deletion).click();
+  await waitFor(() => root.querySelector('[role="alert"]').textContent.includes(deleteError.message));
+  assert(!byText("删除").disabled);
+  deleteError = undefined;
+  const completed = run;
+  byText("删除").click();
+  byText("确认删除", deletion).click();
+  await waitFor(() => root.textContent.includes("处理记录已删除。"));
+  assert.match(root.textContent, /暂无处理记录/);
+  assert(!root.querySelector('a[download]'));
+  assert(send.disabled);
+
+  // A successful legacy extraction can miss fields. Reuse its original file and keep the reviewed run.
+  run = completed;
+  await open();
+  assert(!byText("重新提取").disabled);
+  byText("重新提取").click();
+  await waitFor(() => root.querySelector('.dp-detail [data-status="completed"]') &&
+    new URL(root.querySelector(".dp-detail a[download]").href).searchParams.get("id") === "run-002");
+  assert.equal(root.querySelectorAll(".dp-history .dp-run").length, 2);
+  assert.equal(previousRun.revision, completed.revision);
+  assert.deepEqual(history.findLast(({ method }) => method === "POST"), {
+    workspace: firstWorkspace, id: completed.id, method: "POST", input: undefined, retry: true,
+  });
+  console.log("Data processing UI passed: upload, retry, polling, review, source evidence, survey transfer and task/workspace isolation.");
 } finally {
   db.close("processing");
   window.happyDOM.abort();

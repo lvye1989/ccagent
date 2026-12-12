@@ -4,6 +4,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { createJevDecisionBackend, decideScheme, type DecisionBackend, type DecisionBackendKind, type SchemeDecisionResult, type SchemePreferences } from "./decision-layer.js";
 import { EnergyError } from "./energy-error.js";
 import { parseFinanceNumber } from "./finance-math.js";
 import type { OfficeDatabaseBaselineVersion } from "./office-database-baseline.js";
@@ -18,6 +19,7 @@ const shortText = z.string().trim().min(1).max(160).regex(/^[^\u0000-\u001f\u007
 const description = z.string().trim().min(1).max(1200).regex(/^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+$/u);
 const weight = z.number().min(0).max(100);
 const orientation = objectiveSchema;
+export const officeDecisionBackendSchema = z.enum(["rule", "jev"]).describe("默认本地规则。仅在用户明确要求用 Jev 辅助决策时选 jev。");
 const risk = z.strictObject({ id: shortText, tierId: shortText, level: z.enum(["low", "medium", "high", "blocking"]), reason: description, sourceId: shortText.optional() });
 const preference = z.strictObject({ orientation: orientation.optional(), weights: z.strictObject({ npv: weight.optional(),
   carbon: weight.optional(), payback: weight.optional(), investment: weight.optional(), risk: weight.optional() }).optional() });
@@ -25,7 +27,7 @@ const contract = z.strictObject({ companySharePct: z.number().min(0).max(100), c
   years: z.number().int().min(1).max(40).optional(), sourceId: shortText });
 const createRequest = z.strictObject({ portfolio: energyPortfolioInputSchema, projectName: shortText.optional(),
   financialReview: portfolioFinanceReviewSchema.optional(),
-  risks: z.array(risk).max(200).optional(), preference: preference.optional() });
+  risks: z.array(risk).max(200).optional(), preference: preference.optional(), decisionBackend: officeDecisionBackendSchema.optional() });
 const approveRequest = z.strictObject({ id: z.string().regex(runId), revision: z.number().int().positive(), candidateId: shortText,
   reason: description, acceptEconomyConstraints: z.boolean().optional(), contract: contract.optional(),
   riskResolutions: z.array(z.strictObject({ riskId: shortText, reason: description, sourceId: shortText })).max(120).optional() });
@@ -36,16 +38,22 @@ type Risk = z.infer<typeof risk>;
 type Contract = z.infer<typeof contract>;
 type Preference = z.infer<typeof preference>;
 type RankedCandidate = { id: string; score: number; rank: number; risk: Risk[]; metrics: Candidate; financialReview?: PortfolioFinanceReview };
+type DecisionScope = "technical" | "financial";
+export type OfficePortfolioDecision =
+  | { status: "unavailable"; scope: DecisionScope; eligibleCount: 0; evaluatedCount: 0 }
+  | { status: "evaluated"; scope: DecisionScope; eligibleCount: number; evaluatedCount: number;
+      result: SchemeDecisionResult; fallback?: "jev_unavailable" };
 export type OfficePortfolioRun = {
   id: string; schemaVersion: 1; revision: number; fingerprint: string;
   projectName: string; createdAt: string; createdBy: string;
   baseline: OfficeDatabaseBaselineVersion; coefficientTable: EnergyTierCoefficientTable; portfolio: PortfolioInput;
   financialReview?: PortfolioFinanceInputs;
-  result: PortfolioResult; review: { mode: "rule"; gate: "human_review"; preference: Preference; ranking: RankedCandidate[]; objectives?: ObjectiveResult[]; combinations?: number; risks: Risk[] };
+  result: PortfolioResult; review: { mode: "rule"; gate: "human_review"; preference: Preference; ranking: RankedCandidate[]; objectives?: ObjectiveResult[]; combinations?: number; risks: Risk[];
+    decision?: OfficePortfolioDecision };
   approval?: { candidateId: string; reviewer: string; approvedAt: string; reason: string; acceptedEconomyConstraints: boolean; scope?: "technical" | "financial";
     riskResolutions: NonNullable<z.infer<typeof approveRequest>["riskResolutions"]>; contract?: Contract };
 };
-export type OfficePortfolioContext = { actor: string; signal?: AbortSignal; assertCurrent?: () => Promise<void> };
+export type OfficePortfolioContext = { actor: string; signal?: AbortSignal; assertCurrent?: () => Promise<void>; jevBackend?: DecisionBackend };
 
 function readRequest<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
@@ -84,6 +92,81 @@ function evidenceContract(baseline: OfficeDatabaseBaselineVersion): Contract | u
   const parsed = contract.safeParse({ companySharePct: parseFinanceNumber(share.value, "%"), sourceId: share.evidenceSource,
     ...(years && { years: parseFinanceNumber(years.value, "年") }), ...(investment && { companyInvestment: parseFinanceNumber(investment.value, "元") }) });
   return parsed.data;
+}
+
+function requiresEconomyConsent(candidate: Candidate, portfolio: PortfolioInput) {
+  const target = portfolio.constraints.minElectricitySavingKwh;
+  return target !== undefined && candidate.annualElectricitySavingKwh < target
+    && candidate.orientations.length > 0 && candidate.orientations.every(item => item === "economy");
+}
+
+function decisionPreferences(requested: Preference | undefined): SchemePreferences | undefined {
+  const weights = requested?.weights;
+  if (!weights) return undefined;
+  return {
+    npvWeight: (weights.npv ?? 0) / 100,
+    carbonWeight: (weights.carbon ?? 0) / 100,
+    paybackWeight: (weights.payback ?? 0) / 100,
+    investmentWeight: (weights.investment ?? 0) / 100,
+    riskAversion: (weights.risk ?? 0) / 100,
+    budgetUseWeight: 0,
+  };
+}
+
+function configuredJevBackend() {
+  const model = process.env.JEV_MODEL?.trim();
+  let endpoint: string | undefined;
+  try {
+    const url = new URL(process.env.JEV_BASE_URL ?? "");
+    if (url.protocol === "https:" && (url.hostname === "openrouter.ai" || url.hostname.endsWith(".openrouter.ai"))) endpoint = url.toString();
+  } catch { /* Use the default OpenRouter endpoint. */ }
+  return createJevDecisionBackend({
+    apiKey: process.env.OPENROUTER_API_KEY?.trim() ?? "",
+    model: model && /^~?typesafe\/jev[-/]/i.test(model) ? model : undefined,
+    endpoint,
+    timeoutMs: 8_000,
+  });
+}
+
+async function assessCandidates(ranking: RankedCandidate[], scope: DecisionScope, portfolio: PortfolioInput,
+  baseline: OfficeDatabaseBaselineVersion, requested: Preference | undefined, backend: DecisionBackendKind | undefined,
+  context: OfficePortfolioContext): Promise<OfficePortfolioDecision> {
+  const eligible = ranking.filter(({ metrics, risk, financialReview }) =>
+    metrics.tierIds.length > 0 && metrics.checks.every(check => check.passed)
+    && !baselineConsumptionIssues(metrics, baseline).length && !requiresEconomyConsent(metrics, portfolio)
+    && !risk.some(item => item.level === "blocking") && (scope === "technical" || financialReview?.status === "verified"));
+  if (!eligible.length) return { status: "unavailable", scope, eligibleCount: 0, evaluatedCount: 0 };
+
+  const riskLevels = { low: 0.15, medium: 0.45, high: 0.8, blocking: 1 };
+  // Limit paid requests and keep the shortlist in the selected objective's order.
+  const candidates = eligible.slice(0, 12).map(({ id, metrics, risk, financialReview }) => {
+    const finance = scope === "financial" && financialReview?.status === "verified" ? financialReview : undefined;
+    const incompleteRisk = metrics.tierIds.some(tierId => !risk.some(item => item.tierId === tierId));
+    return {
+      id, name: id,
+      investment: finance?.totalInvestment ?? metrics.investment,
+      npvYuan: finance?.projectNpv ?? metrics.npv,
+      paybackYears: finance ? finance.staticPayback : metrics.paybackYears,
+      annualKwhSaved: metrics.annualElectricitySavingKwh,
+      annualWaterSavedM3: metrics.annualWaterSavingM3,
+      co2ReductionT: metrics.annualCarbonReductionTons,
+      riskLevel: risk.length ? Math.max(incompleteRisk ? 0.3 : 0, ...risk.map(item => riskLevels[item.level])) : undefined,
+      notes: risk.length && incompleteRisk ? "部分档位尚缺实施风险评估。" : undefined,
+    };
+  });
+  const preferences = decisionPreferences(requested);
+  const summary = { status: "evaluated" as const, scope, eligibleCount: eligible.length, evaluatedCount: candidates.length };
+  if (backend === "jev" && candidates.length > 1) {
+    try {
+      const result = await decideScheme(candidates, preferences, context.jevBackend ?? configuredJevBackend(), {}, context.signal);
+      return { ...summary, result };
+    } catch {
+      context.signal?.throwIfAborted();
+      const result = await decideScheme(candidates, preferences, undefined, {}, context.signal);
+      return { ...summary, result, fallback: "jev_unavailable" };
+    }
+  }
+  return { ...summary, result: await decideScheme(candidates, preferences, undefined, {}, context.signal) };
 }
 
 async function rank(result: PortfolioResult, requested: Preference | undefined, risks: readonly Risk[],
@@ -218,7 +301,7 @@ export class OfficePortfolioReview {
   }
 
   async create(value: unknown, baseline: OfficeDatabaseBaselineVersion, context: OfficePortfolioContext, coefficientTable: EnergyTierCoefficientTable) {
-    const { portfolio, preference, financialReview, risks = [], projectName } = readRequest(createRequest, value);
+    const { portfolio, preference, financialReview, risks = [], projectName, decisionBackend } = readRequest(createRequest, value);
     const actor = actorName(context), ids = new Set(portfolio.tiers.map(tier => tier.id));
     if (new Set(risks.map(item => item.id)).size !== risks.length || risks.some(item => !ids.has(item.tierId))) {
       throw new EnergyError("风险编号须唯一，档位须来自本次比选。", 400, "ENERGY_PORTFOLIO_REVIEW_RISK");
@@ -232,10 +315,13 @@ export class OfficePortfolioReview {
     }
     await current(context);
     const result = await compareEnergyPortfolio(portfolio, context.signal);
+    const review = await rank(result, preference, risks, portfolio, baseline, coefficientTable, financialReview, context.signal);
+    await current(context);
+    const decision = await assessCandidates(review.ranking, financialReview ? "financial" : "technical", portfolio, baseline, preference, decisionBackend, context);
     const run = signed({ id: randomUUID(), schemaVersion: 1, revision: 1,
       projectName: projectName ?? baseline.projectData.fields.find(field => field.id === "projectName")?.value ?? "合同能源项目",
       createdAt: new Date().toISOString(), createdBy: actor, baseline, coefficientTable, portfolio,
-      result, ...(financialReview && { financialReview }), review: await rank(result, preference, risks, portfolio, baseline, coefficientTable, financialReview, context.signal) });
+      result, ...(financialReview && { financialReview }), review: { ...review, decision } });
     const file = this.filename(run.id);
     await withFileTransaction(file, async () => { await current(context); await this.save(file, run); });
     return run;
@@ -259,9 +345,7 @@ export class OfficePortfolioReview {
       if (!selected || selected.metrics.checks.some(check => !check.passed)) throw new EnergyError("选择的候选方案未通过约束校验。", 409);
       const issues = baselineConsumptionIssues(selected.metrics, baseline);
       if (issues.length) throw new EnergyError(issues.join(" "), 409, "ENERGY_PORTFOLIO_BOUNDARY");
-      const onlyEconomy = selected.metrics.orientations.length > 0 && selected.metrics.orientations.every(item => item === "economy");
-      const originalTarget = existing.portfolio.constraints.minElectricitySavingKwh;
-      if (onlyEconomy && originalTarget !== undefined && selected.metrics.annualElectricitySavingKwh < originalTarget && !form.acceptEconomyConstraints) {
+      if (requiresEconomyConsent(selected.metrics, existing.portfolio) && !form.acceptEconomyConstraints) {
         throw new EnergyError("该省钱候选未达到基准节电目标，请确认使用降低后的约束。", 409, "ENERGY_PORTFOLIO_REVIEW_ECONOMY");
       }
       const resolutions = form.riskResolutions ?? [];

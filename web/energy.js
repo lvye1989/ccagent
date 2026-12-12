@@ -500,6 +500,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     ["products", "产品库", ""],
     ["baseline", "项目数据包与基线核定", ""],
     ["study", "多目标比选", ""],
+    ["heatSource", "热源比选", ""],
     ["portfolio", "组合与方案审定", ""],
     ["mv", "实施核验与结算", ""],
     ["processing", "数据处理", ""],
@@ -578,8 +579,15 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (!refreshed()) throw new Error("数据已保存，但调研报告暂未刷新。请再次点击「发送至调研报告」重试。");
       const kept = result.alreadyPresent + result.skippedExisting;
       const pendingReview = result.skippedUnverified + result.skippedConflict;
+      const summarize = (...reasons) => {
+        const labels = [...new Set((result.skippedFields ?? []).filter(field => reasons.includes(field.reason)).map(field => field.label))];
+        return labels.length > 4 ? `${labels.slice(0, 4).join("、")}等 ${labels.length} 项` : labels.join("、");
+      };
+      const years = summarize("year_conflict", "year_missing");
+      const unverified = summarize("unverified", "field_conflict");
       record.surveyTransferMessage = [`已补填 ${result.applied} 项。`, kept ? `已保留 ${kept} 项现有值。` : "",
-        pendingReview ? `${pendingReview} 项待核对。` : "", record.dirty ? "当前未保存的编辑仍在。" : ""].join("");
+        pendingReview ? `${pendingReview} 项待核对。` : "", years ? `请核对 ${years} 的账期。` : "",
+        unverified ? `请在数据处理中核对 ${unverified}。` : "", record.dirty ? "当前未保存的编辑仍在。" : ""].join("");
       setDatabase("survey", true);
     },
     afterBaseline: async record => { if (currentOffice(record)) await load(record, true); },
@@ -2005,6 +2013,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         record.snapshot.finance = result.finance;
         record.snapshot.linkedValues = result.linkedValues;
         if (result.projectDefaults) record.snapshot.projectDefaults = result.projectDefaults;
+        record.snapshot.surveyDerivedFieldIds = result.surveyDerivedFieldIds;
+        record.snapshot.surveyDerivedValues = result.surveyDerivedValues;
         record.snapshot.audit = result.audit;
       } catch (error) {
         if (record.calcSequence === sequence) record.calcError = `公式计算失败。${error.message || "请重试。"}`;
@@ -2054,9 +2064,13 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       : Boolean(field.automatic || Object.hasOwn(draft.snapshot.calculations || {}, field.id));
   }
 
+  function usesSurveyDerivation(id) {
+    return draft.snapshot.surveyDerivedFieldIds?.includes(id) && !draft.values[id]?.trim();
+  }
+
   function reviewInputsFor(id, fields = new Map(draft.snapshot.template.fields.map(field => [field.id, field]))) {
     const { missing = [], issues = [], adjustableInputs = [] } = draft.snapshot.calculations?.[id] ?? {};
-    const isEditable = key => fields.has(key) && !isCalculated(fields.get(key));
+    const isEditable = key => fields.has(key) && !isCalculated(fields.get(key)) && !usesSurveyDerivation(key);
     const required = [...new Set([...missing, ...issues.flatMap(issue => issue.fields)])].filter(isEditable);
     const inputs = [...new Set([...required, ...adjustableInputs.filter(isEditable)])];
     return { required, inputs };
@@ -2742,7 +2756,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       ids = [...new Set(ids.flatMap(id => conditionalDefaultInputs.has(id) ? [conditionalDefaultInputs.get(id), id] : [id]))];
     }
     const archivalFields = new Set((record.snapshot.surveyFields || []).filter(field => field.archiveOnly).map(field => field.id));
-    const fields = record.snapshot.template.fields.filter(field => !isCalculated(field) && !archivalFields.has(field.id) &&
+    const fields = record.snapshot.template.fields.filter(field => !isCalculated(field) && !archivalFields.has(field.id) && !usesSurveyDerivation(field.id) &&
       (ids ? ids.includes(field.id) : !fieldNodes.has(field.id) || defaultParameter(field.id) || conditionalDefaultFields.has(field.id)));
     if (singleTransformer) fields.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
     const conflicts = new Map((draft.snapshot.finance?.conflicts || []).map(conflict => [conflict.proposalField || conflict.id, conflict]));

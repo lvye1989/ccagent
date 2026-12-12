@@ -10,7 +10,7 @@ function tierMetric(value: number | null, format: Intl.NumberFormat): string {
   return value === null ? "待核" : format.format(value);
 }
 
-function printTiers(tiers: RainwaterResult["tiers"]): void {
+function printTiers(tiers: RainwaterResult["tiers"], unit: string): void {
   if (!tiers?.length) return;
   console.log("分档测算结果");
   console.log(["设备档位", "投资（元）", "年运维费（元）", "年净收益（元）", "年节水（m³）", "年节能（kWh）",
@@ -19,7 +19,7 @@ function printTiers(tiers: RainwaterResult["tiers"]): void {
     const status = !tier.eligible ? "超过安装上限" : tier.selected ? "选中" : tier.units === 0 ? "不建设" : tier.meetsTarget ? "达标" : "未达标";
     const payback = tier.paybackStatus === "not_applicable" ? "不适用"
       : tier.paybackStatus === "no_recovery" ? "无法回收" : tierMetric(tier.paybackYears, quantity);
-    console.log([`${tier.units} 桶（${status}）`, tierMetric(tier.investment, yuan), tierMetric(tier.annualOperatingCost, yuan),
+    console.log([`${tier.units} ${unit}（${status}）`, tierMetric(tier.investment, yuan), tierMetric(tier.annualOperatingCost, yuan),
       tierMetric(tier.annualNetBenefit, yuan), tierMetric(tier.annualWaterSavingM3, quantity), tierMetric(tier.annualEnergySavingKwh, quantity),
       tierMetric(tier.annualCarbonReductionTons, quantity), tierMetric(tier.npv, yuan), payback,
       tier.sourceIds.join("、") || "待核"].join("\t"));
@@ -56,11 +56,11 @@ export async function runRainwaterCommand(args: string[]): Promise<number> {
       if (result.status === "feasible") {
         console.log(`年回用量 ${result.annualReuseM3.toFixed(2)} m³`);
       } else console.log(`目标不可达 · 最高年回用量 ${result.maxAnnualReuseM3.toFixed(2)} m³ · 缺口 ${result.shortfallM3.toFixed(2)} m³`);
-      const unit = result.items[0]?.unit ?? "套";
+      const unit = result.mode === "sample" ? "桶" : "套";
       const price = result.unitCost.toLocaleString("zh-CN", { maximumFractionDigits: 20 });
       const investmentLabel = result.status === "feasible" ? "初始投资" : "上限方案投资";
       console.log(`设备数量 ${result.units}${unit} × 单价 ${price} 元/${unit} = ${investmentLabel} ${result.investment.toFixed(2)} 元`);
-      printTiers(result.tiers);
+      printTiers(result.tiers, unit);
     }
     return result.status === "feasible" ? 0 : 2;
   } catch (error) {

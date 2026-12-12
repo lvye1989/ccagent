@@ -94,7 +94,8 @@ import { getRunningAsyncAgents } from "../state/asyncAgentStore.js";
 import { browseWorkingFolders, listFolderLocations, pickNativeWorkingFolder, resolveWorkingFolder } from "./webWorkspaces.js";
 import { browseWorkspaceFiles, previewWorkspaceFile, serveWorkspaceFile, saveWorkspaceAttachment, resolveWorkspaceFile, MAX_UPLOAD } from "./webFiles.js";
 import { handleVisualization } from "./webVisualization.js";
-import { AuditProcessingError, AuditReportProcessing, MAX_AUDIT_REPORT_BYTES } from "../services/data/audit-report-processing.js";
+import { AuditProcessingError, AuditReportProcessing } from "../services/data/audit-report-processing.js";
+import { AUDIT_BODY_BYTES, AUDIT_PDF_MB, auditSizeHint } from "../../web/audit-upload.js";
 import { getAllUserCommands } from "../commands/userCommands/registry.js";
 import { isBuiltinCommandName, isTimedTurn } from "../commands/builtinCommandNames.js";
 import { requireCurrentPlatformAccess, requirePlatformScope, withVerifiedPlatformRequest } from "../platform/account.js";
@@ -324,13 +325,22 @@ function json(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES, oversized?: () => Error): Promise<Record<string, unknown>> {
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new Error("Expected application/json");
+  if (oversized && Number(req.headers["content-length"]) > maxBytes) {
+    req.resume();
+    throw oversized();
+  }
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req) {
+  // Preserve the socket long enough to return a structured 413 even on chunked uploads.
+  for await (const chunk of oversized ? req.iterator({ destroyOnReturn: false }) : req) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += bytes.length;
+    if (size > maxBytes && oversized) {
+      req.resume();
+      throw oversized();
+    }
     if (size > maxBytes) throw new Error("Request body is too large");
     chunks.push(bytes);
   }
@@ -762,11 +772,14 @@ export async function runWebWorker(args: string[]): Promise<void> {
       const run = request.operation === "read" ? await execution.review.read(request.id)
         : await execution.prepare(request.input, { ...context, actor: user.email || user.id });
       await context.assertCurrent();
+      const decision = run.review.decision;
       return {
         taskId: scope.taskId, id: run.id, revision: run.revision, fingerprint: run.fingerprint, baselineVersion: run.baseline.version,
         coefficientFingerprint: run.coefficientTable.fingerprint, status: run.approval ? "approved" : run.result.status,
-        objectives: run.review.objectives, candidateCount: run.review.ranking.length,
-        candidates: run.review.ranking.filter((c, i) => i < 12 || run.review.objectives?.some(o => o.candidateId === c.id) || c.id === run.approval?.candidateId).map(({ id, rank, score, risk, metrics, financialReview }) => ({ id, rank, score, risk, metrics, financialReview })),
+        objectives: run.review.objectives, decision, candidateCount: run.review.ranking.length,
+        candidates: run.review.ranking.filter((c, i) => i < 12 || run.review.objectives?.some(o => o.candidateId === c.id)
+          || c.id === run.approval?.candidateId || decision?.status === "evaluated" && c.id === decision.result.choice)
+          .map(({ id, rank, score, risk, metrics, financialReview }) => ({ id, rank, score, risk, metrics, financialReview })),
         scenarios: run.result.scenarios.map(({ orientation, label, status, conflicts }) => ({ orientation, label, status, conflicts })),
         sensitivity: run.result.sensitivity?.robustness, excludedTiers: run.result.excludedTiers,
         ...(run.approval && { approval: run.approval }),
@@ -1638,6 +1651,19 @@ export async function runWebWorker(args: string[]): Promise<void> {
             return json(res, 200, req.method === "GET" ? await energy.databaseBaseline()
               : await energy.confirmDatabaseBaseline(await readJson(req, ENERGY_DRAFT_LIMIT), { signal, assertCurrent }));
           }
+          if (action === "database/heat-source-comparison") {
+            if (req.method !== "GET" && req.method !== "POST") return json(res, 405, { error: "不支持此热源比选操作。" });
+            if (url.searchParams.getAll("task").length > 1 ||
+              (url.searchParams.has("workspace") && url.searchParams.get("workspace") !== workspace)) {
+              throw new EnergyError("请重新打开当前任务的热源比选。", 409, "ENERGY_HEAT_SOURCE_SCOPE");
+            }
+            res.setHeader("cache-control", "no-store");
+            const context = { signal, assertCurrent };
+            const result = req.method === "GET" ? await energy.heatSourceComparison.read(context)
+              : await energy.heatSourceComparison.save(await readJson(req, ENERGY_DRAFT_LIMIT, () =>
+                new EnergyError("热源比选参数过多，请减少工况后重试。", 413, "ENERGY_HEAT_SOURCE_LIMIT")), context);
+            return json(res, 200, result);
+          }
           if (action === "database/portfolio" || action.startsWith("database/portfolio/") || action === "database/mv" || action.startsWith("database/mv/")) {
             const execution = energy.execution;
             const id = url.searchParams.get("id");
@@ -1648,7 +1674,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
               return json(res, 200, { run: await energy.study.read() });
             }
             if (action === "database/portfolio/study" && req.method === "POST") {
-              const result = await energy.study.execute(await readJson(req, 33 * 1024 * 1024), context);
+              const payload = await readJson(req, AUDIT_BODY_BYTES, () =>
+                new EnergyError("审计 PDF 不能超过 " + AUDIT_PDF_MB + " MB。", 413, "ENERGY_STUDY_TOO_LARGE"));
+              const result = await energy.study.execute(payload, context);
               await assertCurrent();
               return json(res, 200, result);
             }
@@ -1918,15 +1946,21 @@ export async function runWebWorker(args: string[]): Promise<void> {
             "x-content-type-options": "nosniff" });
           return res.end(bytes);
         }
+        if (req.method === "DELETE") {
+          if (!id || url.searchParams.getAll("id").length !== 1) throw new AuditProcessingError("请指定一条要删除的报告记录。");
+          return json(res, 200, await dataProcessing.remove(scope, id));
+        }
         if (req.method === "PUT" && id) return json(res, 200, { run: await dataProcessing.review(scope, id, await readJson(req, 4096)) });
-        if (req.method === "POST" && !id) {
-          const body = await readJson(req, Math.ceil(MAX_AUDIT_REPORT_BYTES / 3) * 4 + 4096);
+        if (req.method === "POST" && (!id || url.searchParams.get("retry") === "1")) {
           const context = await energyModelContext(effectiveModelHandle(model), true, new AbortController().signal);
           if (!context?.importModel) return json(res, 409, { error: "当前没有可用的主模型，请在设置中选择主模型后重试。" });
           const authorize = async () => {
             if ((await requirePlatformScope(0)).user.id !== scope.accountId) throw new AuditProcessingError("处理报告的账号已切换。", 403);
           };
-          return json(res, 202, { run: await dataProcessing.start(scope, body, context.importModel.ask, authorize) });
+          const ask = context.importModel.ask;
+          if (id) return json(res, 202, { run: await dataProcessing.retry(scope, id, ask, authorize) });
+          const upload = await readJson(req, AUDIT_BODY_BYTES, () => new AuditProcessingError(auditSizeHint + "。", 413, "audit_report_too_large"));
+          return json(res, 202, { run: await dataProcessing.start(scope, upload, ask, authorize) });
         }
         return json(res, 405, { error: "不支持的数据处理操作。" });
       }

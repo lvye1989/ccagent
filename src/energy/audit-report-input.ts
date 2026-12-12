@@ -1,9 +1,9 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { AUDIT_PDF_BYTES } from "../../web/audit-upload.js";
 import { prepareLocalMineru, runLocalMineru, type RunLocalMineru } from "./local-mineru.js";
 
-const maxPdfBytes = 24 * 1024 * 1024;
 const maxMarkdownBytes = 8 * 1024 * 1024;
 
 /** Use the same offline MinerU runtime as the workbench. */
@@ -11,7 +11,7 @@ export async function readAuditPdfMarkdown(
   bytes: Uint8Array, signal: AbortSignal, run: RunLocalMineru = runLocalMineru,
 ): Promise<string | undefined> {
   signal.throwIfAborted();
-  if (bytes.length > maxPdfBytes || !Buffer.from(bytes.subarray(0, 1024)).includes("%PDF-")) return;
+  if (bytes.length > AUDIT_PDF_BYTES || !Buffer.from(bytes.subarray(0, 1024)).includes("%PDF-")) return;
   const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-mineru-"));
   const input = path.join(dir, "report.pdf");
   const output = path.join(dir, "report.md");

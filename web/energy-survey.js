@@ -151,18 +151,25 @@ function createPanel(callbacks) {
 
   panel.append(header, toolbar, content, footer, dialog, clearDialog);
   let sections, rows, matches = "", restoreSections;
+  let hiddenDerivedIds = new Set();
+
+  function derivedValue(id) {
+    return record.values?.[id]?.trim() ? "" : record.snapshot?.surveyDerivedValues?.[id] ?? "";
+  }
 
   function fieldSource(id) {
+    if (derivedValue(id)) return "自动计算 · 依据已录入的调研数据";
     const savedValues = record.snapshot?.state?.values;
     return savedValues && savedValues[id] !== record.values?.[id] ? "" : record.surveySources?.[id] ?? "";
   }
 
   function updateDefault(id, input, defaultButton, defaultHint) {
     const reference = record.snapshot?.projectDefaults?.[id];
-    const overridden = Boolean(input.value.trim());
+    const overridden = Boolean(record.values?.[id]?.trim());
+    const calculated = derivedValue(id);
     defaultButton.hidden = !reference;
     defaultButton.textContent = overridden ? "查看默认值" : "默认值";
-    input.placeholder = reference?.value ?? "待填写";
+    input.placeholder = calculated ? `自动计算 ${calculated}` : reference?.value ?? "待填写";
     defaultHint.hidden = !reference || overridden || !/(?:Coal|Carbon)Factor$/u.test(id);
     defaultHint.textContent = reference?.requiresVerification ? "参考默认值，正式核算前请复核。" : "一般无需修改。";
     if (defaultHint.hidden) input.removeAttribute("aria-describedby");
@@ -178,10 +185,15 @@ function createPanel(callbacks) {
       clear.disabled ||= !canClear;
       return;
     }
-    const ids = [...rows.keys()];
+    const ids = [...rows].filter(([id, { input }]) => !hideDerived(id, input)).map(([id]) => id);
     const filled = ids.filter(id => String(record.values?.[id] ?? "").trim()).length;
-    count.textContent = `已填 ${filled} / ${rows.size} 项`;
+    const calculated = ids.filter(id => derivedValue(id)).length;
+    count.textContent = `已填 ${filled} / ${ids.length} 项${calculated ? ` · 自动计算 ${calculated} 项` : ""}`;
     clear.disabled ||= !filled && !canClear && !ids.some(id => state?.values?.[id]?.trim());
+  }
+
+  function hideDerived(id, input) {
+    return hiddenDerivedIds.has(id) && !record.values?.[id]?.trim() && document.activeElement !== input;
   }
 
   function applyFilter() {
@@ -190,7 +202,9 @@ function createPanel(callbacks) {
     let found = 0;
     for (const [name, section] of sections) {
       const sectionMatches = name.toLocaleLowerCase("zh-CN").includes(query);
-      for (const row of section.rows) row.element.hidden = !(sectionMatches || row.searchText.includes(query));
+      for (const row of section.rows) {
+        row.element.hidden = hideDerived(row.id, row.input) || !(sectionMatches || row.searchText.includes(query));
+      }
       for (const subgroup of section.subgroups.values()) subgroup.title.hidden = subgroup.rows.every(row => row.element.hidden);
       section.box.hidden = section.rows.every(row => row.element.hidden);
       if (!section.box.hidden) found++;
@@ -274,10 +288,15 @@ function createPanel(callbacks) {
         updateSource(source, fieldSource(field.id));
         refreshCount();
       });
+      input.addEventListener("blur", () => {
+        if (!hiddenDerivedIds.has(field.id)) return;
+        applyFilter();
+        refreshCount();
+      });
       controls.append(entry, defaultHint, source);
       rowElement.append(caption, controls);
       (subgroup?.list ?? section.list).append(rowElement);
-      const row = { element: rowElement, input, defaultButton, defaultHint, source,
+      const row = { id: field.id, element: rowElement, input, defaultButton, defaultHint, source,
         searchText: `${field.label} ${field.id} ${field.unit ?? ""} ${field.subgroup ?? ""}`.normalize("NFKC").toLocaleLowerCase("zh-CN") };
       rows.set(field.id, row);
       section.rows.push(row);
@@ -320,10 +339,15 @@ function createPanel(callbacks) {
   function update(options) {
     callbacks = options;
     record = options.record;
+    const computed = record.snapshot?.surveyDerivedValues ?? {};
+    const nextHiddenDerivedIds = new Set(record.snapshot?.surveyDerivedFieldIds?.filter(id => !computed[id]));
+    const visibilityChanged = nextHiddenDerivedIds.size !== hiddenDerivedIds.size ||
+      [...nextHiddenDerivedIds].some(id => !hiddenDerivedIds.has(id));
+    hiddenDerivedIds = nextHiddenDerivedIds;
     if (!rows || fields !== options.fields) {
       fields = options.fields;
       build();
-    }
+    } else if (visibilityChanged) applyFilter();
     const busy = !!record.busy;
     const editing = !!record.surveyEditing;
     panel.classList.toggle("is-editing", editing);
@@ -344,7 +368,9 @@ function createPanel(callbacks) {
       record.snapshot && record.surveyClearedRevision === record.snapshot.state.revision ? "调研数据已清除" : "");
     updateSources(callbacks.sourceItems, callbacks.sourceError);
     for (const [id, { input, defaultButton, defaultHint, source }] of rows) {
-      const value = record.values?.[id] ?? "";
+      let value = record.values?.[id] ?? "";
+      const calculated = derivedValue(id);
+      if (calculated) value = editing ? "" : calculated;
       if (input.value !== value) input.value = value;
       updateDefault(id, input, defaultButton, defaultHint);
       input.readOnly = busy || !editing;

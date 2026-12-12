@@ -69,9 +69,11 @@ try {
     }
     assert.fail(root.textContent.slice(0, 400));
   }
-  async function select(name) {
+  async function select(name, size) {
     const picker = find("input[type=file]");
-    Object.defineProperty(picker, "files", { value: [new window.File(["data"], name)], configurable: true });
+    const file = new window.File(["data"], name);
+    if (size !== undefined) Object.defineProperty(file, "size", { value: size });
+    Object.defineProperty(picker, "files", { value: [file], configurable: true });
     picker.dispatchEvent(new window.Event("change"));
     await waitFor(() => root.getAttribute("aria-busy") === "false");
   }
@@ -79,6 +81,10 @@ try {
   assert.match(root.textContent, /选择文件/);
   await select("bad.xls");
   assert.match(find("[role=status]").textContent, /请选择/);
+  await select("报告.PDF", 50 * 1024 * 1024 + 1);
+  assert.match(find("[role=status]").textContent, /50 MB/);
+  await select("超限.xlsx", 6 * 1024 * 1024 + 1);
+  assert.match(find("[role=status]").textContent, /6 MB/);
   await select("测算.xlsx");
   assert.equal(find("img"), null);
   assert.match(root.textContent, /测试假设/);

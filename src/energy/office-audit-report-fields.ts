@@ -71,11 +71,6 @@ export function auditReportFields(run: StudyRun): Record<string, string> {
     if (!e.issues.some(s => s.includes("空调面积"))) put("coolingArea", e.acAreaM2);
   }
   put("baselineYear", e.year);
-  if (years.every(row => e.year - row.year < years.length)) put("statisticsPeriod", years.length);
-  put("electricityKwh", e.electricityKwh);
-  put("electricityCost", e.electricityCost);
-  put("waterM3", e.waterM3);
-  put("waterCost", e.waterCost);
   if (Math.abs(e.electricityCost / e.electricityKwh - e.electricityPrice) <= .00005 + .005 / e.electricityKwh) {
     put("electricityPrice", e.electricityPrice);
   }
@@ -87,7 +82,6 @@ export function auditReportFields(run: StudyRun): Record<string, string> {
     put("historyElectricityCost" + i, row.electricityCost);
     put("historyWaterM3" + i, row.waterM3);
     put("historyWaterCost" + i, row.waterCost);
-    if (i === 2) put("previousYearWaterM3", row.waterM3);
     const history = e.operatingHistory.filter(h => h.year === row.year);
     if (pages("operations").length && history.length === 1) {
       put("historySalary" + i, history[0].payroll);
@@ -147,20 +141,10 @@ export function auditReportFields(run: StudyRun): Record<string, string> {
   const ledger: string[] = [];
   if (e.acUnits.length && e.acUnits.every(a => pages("ac").includes(a.page) && count(a.count)) &&
       e.acUnits.reduce((s,a) => s + a.count, 0) === e.acCount) {
-    const total = (name: string) => e.acUnits.reduce((s,a) => s + (name === a.name ? a.count : 0), 0);
-    put("acCount", e.acCount);
     put("coolingType", "分体式空调");
-    if (total("1.5匹挂机")) {
-      put("acSmallCount", total("1.5匹挂机"));
-      put("acGroup1Horsepower", 1.5);
-    }
-    if (total("2匹柜机")) {
-      put("acLargeCount", total("2匹柜机"));
-      put("acGroup2Horsepower", 2);
-    }
     if (!e.issues.some(s => /空调运行.*天/u.test(s))) put("coolingDays", e.acDays);
     put("coolingHoursPerDay", e.acHoursPerDay);
-    ledger.push("表6-1 空调机组" + e.acCount + "台");
+    ledger.push("表6-1 空调机组" + e.acCount + "台（" + e.acUnits.map(unit => unit.name + unit.count + "台").join("、") + "）");
   }
   if (e.lamps.length && !e.issues.some(s => s.includes("灯具数量与功率乘积不符")) &&
       e.lamps.every(l => pages("lighting").includes(l.page) && count(l.count) && amount(l.watts) && l.watts > 0)) {

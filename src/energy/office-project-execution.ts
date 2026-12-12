@@ -6,7 +6,7 @@ import { z } from "zod";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { EnergyError } from "./energy-error.js";
 import type { OfficeDatabaseBaselineVersion } from "./office-database-baseline.js";
-import { OfficePortfolioReview, type OfficePortfolioContext } from "./office-portfolio-review.js";
+import { OfficePortfolioReview, officeDecisionBackendSchema, type OfficePortfolioContext } from "./office-portfolio-review.js";
 import { objectiveSchema } from "./office-objectives.js";
 import { portfolioFinanceReviewSchema } from "./office-portfolio-finance.js";
 import { calculateMvSettlement, MAX_MV_METER_BYTES, parseMvMeterFile, type MvSettlementResult } from "./mv-settlement.js";
@@ -33,6 +33,7 @@ export const officePortfolioPreparationSchema = z.strictObject({
   economyElectricityTargetPct: portfolioOptions.economyElectricityTargetPct,
   waterPricePerM3: portfolioOptions.waterPricePerM3,
   sensitivity: portfolioOptions.sensitivity,
+  decisionBackend: officeDecisionBackendSchema.optional(),
   preference: z.strictObject({ orientation: objectiveSchema.optional(), weights: z.strictObject({
     npv: z.number().min(0).max(100).optional(), carbon: z.number().min(0).max(100).optional(), payback: z.number().min(0).max(100).optional(),
     investment: z.number().min(0).max(100).optional(), risk: z.number().min(0).max(100).optional(),
@@ -114,7 +115,7 @@ export class OfficeProjectExecution {
   }
 
   async prepare(value: unknown, context: OfficePortfolioContext) {
-    const { baselineVersion, baselineFingerprint, finance, financialReview, tiers, assumptions, risks, preference, ...options } = parse(officePortfolioPreparationSchema, value);
+    const { baselineVersion, baselineFingerprint, finance, financialReview, tiers, assumptions, risks, preference, decisionBackend, ...options } = parse(officePortfolioPreparationSchema, value);
     await guard(context);
     const baseline = await this.activeBaseline();
     if (baseline.version !== baselineVersion || baseline.fingerprint !== baselineFingerprint) {
@@ -140,7 +141,7 @@ export class OfficeProjectExecution {
       if (!declared) financialReview.costs.push({ tierId: row.id, construction: split.amount, sourceId: split.sourceId });
     }
     const portfolio = parse(energyPortfolioInputSchema, { ...options, mutualExclusions, finance, tiers: coefficientTable.portfolioTiers });
-    return this.review.create({ portfolio, financialReview, risks: inheritedRisks, preference }, baseline, this.forBaseline(baseline, context), coefficientTable);
+    return this.review.create({ portfolio, financialReview, risks: inheritedRisks, preference, decisionBackend }, baseline, this.forBaseline(baseline, context), coefficientTable);
   }
 
   async currentReport(id: string, fingerprint: string) {

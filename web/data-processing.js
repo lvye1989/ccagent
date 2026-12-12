@@ -1,5 +1,6 @@
+import { auditFileBytes, auditSizeHint } from "./audit-upload.js";
+
 const endpoint = "/api/data/processing";
-const fileLimit = 24 * 1024 * 1024;
 const pollInterval = 1500;
 const runLabels = { queued: "等待处理", parsing: "解析文档", extracting: "定位与提取", completed: "处理完成", failed: "处理失败" };
 const parserLabels = { mineru: "MinerU", "pdf-text": "PDF 文本提取", markdown: "Markdown" };
@@ -129,7 +130,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
   });
   const picker = element("div", "dp-file-picker"), fileInfo = element("div", "dp-file-info");
   const filename = element("strong", "", "拖放 PDF 或 Markdown 文件");
-  const fileSupport = element("small", "dp-muted", "单个文件不超过 24 MB");
+  const fileSupport = element("small", "dp-muted", auditSizeHint);
   const chooseFile = button("选择文件", () => fileInput.click());
   fileInfo.append(filename, fileSupport);
   picker.append(fileInfo, chooseFile);
@@ -177,7 +178,25 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
   const send = button("发送至调研报告", () => void sendRun(), "dp-button dp-primary");
   send.setAttribute("aria-describedby", transferHint.id);
   transfer.append(transferInfo, send);
-  root.replaceChildren(title, upload, notice, layout, transfer);
+  const deleteDialog = element("dialog", "dp-delete-dialog");
+  const deleteTitle = element("h2", "", "删除处理记录");
+  deleteTitle.id = "dp-delete-title";
+  const deleteMessage = element("p", "");
+  deleteMessage.id = "dp-delete-message";
+  deleteDialog.setAttribute("aria-labelledby", deleteTitle.id);
+  deleteDialog.setAttribute("aria-describedby", deleteMessage.id);
+  const deleteActions = element("div", "dp-delete-actions");
+  const cancelDelete = button("取消", () => deleteDialog.close(), "dp-button dp-small");
+  cancelDelete.autofocus = true;
+  let pendingDeleteId;
+  const confirmDelete = button("确认删除", () => {
+    const id = pendingDeleteId;
+    deleteDialog.close();
+    if (id) void deleteRun(id);
+  }, "dp-button dp-small dp-danger");
+  deleteActions.append(cancelDelete, confirmDelete);
+  deleteDialog.append(deleteTitle, deleteMessage, deleteActions);
+  root.replaceChildren(title, upload, notice, layout, transfer, deleteDialog);
 
   function url(id, source = false) {
     const query = new URLSearchParams({ workspace: state.workspace });
@@ -203,7 +222,12 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     start.disabled = !state.workspace || !state.file || !!state.mutation;
     start.textContent = state.mutation === "start" ? "正在提交…" : "开始提取";
     refresh.disabled = !state.workspace || state.listPending || !!state.mutation;
-    for (const control of historyList.querySelectorAll("button")) control.disabled = !!state.mutation;
+    for (const control of historyList.querySelectorAll("button")) {
+      control.disabled = !!state.mutation || control.dataset.dpDelete === "busy";
+    }
+    confirmDelete.disabled = !!state.mutation;
+    const retry = detail.querySelector("[data-dp-retry]");
+    if (retry) retry.disabled = !!state.mutation;
     for (const control of detail.querySelectorAll("[data-dp-review]")) {
       control.disabled = !!state.mutation || control.dataset.dpReview === "blocked";
     }
@@ -224,9 +248,9 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
 
   function selectFile(file) {
     if (!state.workspace || state.mutation) return;
-    if (!/\.(pdf|md|markdown)$/iu.test(file.name) || !file.size || file.size > fileLimit) {
+    if (!/\.(pdf|md|markdown)$/iu.test(file.name) || !file.size || file.size > auditFileBytes(file.name)) {
       resetFile();
-      showNotice("请选择非空且不超过 24 MB 的 PDF 或 Markdown 文件。", true);
+      showNotice("请选择非空的 PDF 或 Markdown 文件。" + auditSizeHint + "。", true);
       updateControls();
       return;
     }
@@ -241,28 +265,40 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     state.file = null;
     fileInput.value = "";
     filename.textContent = "拖放 PDF 或 Markdown 文件";
-    fileSupport.textContent = "单个文件不超过 24 MB";
+    fileSupport.textContent = auditSizeHint;
   }
 
   function renderHistory() {
-    const focusedId = historyList.contains(document.activeElement) ? document.activeElement.dataset.runId : null;
+    const active = document.activeElement;
+    const focusedRow = historyList.contains(active) ? active.closest(".dp-run-row") : null;
+    const focusedId = focusedRow?.dataset.runId;
+    const focusedDelete = active?.hasAttribute("data-dp-delete");
     historyList.replaceChildren();
     if (!state.runs.length) {
       historyList.append(element("li", "dp-muted dp-history-empty", state.listPending ? "正在读取…" : "暂无处理记录"));
       return;
     }
     for (const run of state.runs) {
-      const entry = element("li");
+      const entry = element("li", "dp-run-row");
+      entry.dataset.runId = run.id;
       const pick = button("", () => void selectRun(run.id), "dp-run");
-      pick.dataset.runId = run.id;
       pick.disabled = !!state.mutation;
-      if (run.id === state.runId) pick.setAttribute("aria-current", "true");
+      if (run.id === state.runId) {
+        entry.classList.add("dp-run-selected");
+        pick.setAttribute("aria-current", "true");
+      }
+      const busy = isRunning(run.status);
+      const remove = button("删除", () => confirmRunDeletion(run), "dp-run-delete");
+      remove.dataset.dpDelete = busy ? "busy" : "ready";
+      remove.disabled = busy || !!state.mutation;
+      remove.title = busy ? "处理结束后可删除" : "删除处理记录";
+      remove.setAttribute("aria-label", `删除 ${run.name}（${formatDate(run.createdAt)}）`);
       const line = element("span", "dp-run-meta");
       line.append(runStatus(run.status), element("span", "dp-muted", formatDate(run.createdAt)));
       pick.append(element("strong", "", run.name), line);
-      entry.append(pick);
+      entry.append(pick, remove);
       historyList.append(entry);
-      if (run.id === focusedId) pick.focus({ preventScroll: true });
+      if (run.id === focusedId) (focusedDelete ? remove : pick).focus({ preventScroll: true });
     }
   }
 
@@ -296,7 +332,15 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     const source = element("a", "dp-button dp-small", "下载原件");
     source.href = url(run.id, true);
     source.download = run.name;
-    head.append(heading, source);
+    const actions = element("div", "dp-detail-actions");
+    actions.append(source);
+    const legacyLimit = note => note.includes("摘录限额");
+    if (run.status === "failed" || run.status === "completed") {
+      const retry = button("重新提取", () => void startRun(run.id), "dp-button dp-small");
+      retry.dataset.dpRetry = "1";
+      actions.append(retry);
+    }
+    head.append(heading, actions);
     detail.replaceChildren(head);
 
     if (run.error) {
@@ -306,15 +350,23 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     }
     if (run.notices?.length) {
       const notes = element("div", "dp-run-notes");
-      for (const note of run.notices) notes.append(element("p", "", note));
+      for (const note of run.notices) notes.append(element("p", "", legacyLimit(note) ? "此记录仅处理了部分相关片段。可用原件重新提取全部相关片段。" : note));
       detail.append(notes);
     }
     if (isRunning(run.status)) {
-      const progress = element("p", "dp-muted dp-empty-detail", "任务正在后台处理，返回此页可继续查看结果。");
+      const label = run.progress
+        ? `已处理 ${run.progress.processed} / ${run.progress.total} 批`
+        : "正在后台处理，可随时返回查看。";
+      const progress = element("p", "dp-muted dp-empty-detail", label);
       progress.setAttribute("role", "status");
       detail.append(progress);
+    } else if (run.progress?.failed) {
+      detail.append(element("p", "dp-notice", `${run.progress.failed} / ${run.progress.total} 批未完整提取，可重新处理原件。`));
     }
-    if (run.status !== "completed") return;
+    if (run.status !== "completed") {
+      updateControls();
+      return;
+    }
     const fields = run.fields ?? [];
     const queue = fields.filter(({ status }) => status === "review");
     const accepted = fields.filter(({ status }) => status === "accepted");
@@ -450,7 +502,15 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
       if (!sameWorkspace(epoch) || request !== state.listRequest) return;
       state.listPending = false;
       state.runs = runs;
-      if (state.run && !state.runs.some(({ id }) => id === state.run.id)) rememberRun(state.run);
+      if (state.runId && !runs.some(({ id }) => id === state.runId)) {
+        if (state.mutation && state.run) rememberRun(state.run);
+        else {
+          state.runId = "";
+          state.run = null;
+          showTransferError();
+          renderDetail();
+        }
+      }
       renderHistory();
       if (state.mutation || !state.runs.length) return;
       if (state.runId) await fetchRun(state.runId);
@@ -467,23 +527,80 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     }
   }
 
-  async function startRun() {
-    if (!state.file || state.mutation || !state.workspace) return;
-    const epoch = state.epoch, file = state.file;
-    state.mutation = "start";
+  function confirmRunDeletion(run) {
+    if (!state.visible || state.mutation || isRunning(run.status)) return;
+    pendingDeleteId = run.id;
+    const date = formatDate(run.createdAt);
+    deleteMessage.textContent = `将永久删除「${run.name}」${date ? `（${date}）` : ""}的上传原件和处理结果。已发送到调研报告的字段会保留。`;
+    deleteDialog.showModal();
+    cancelDelete.focus();
+  }
+
+  function stopHistoryRequests() {
     ++state.runRequest;
+    ++state.listRequest;
+    state.listPending = false;
+    historyList.removeAttribute("aria-busy");
     clearTimeout(state.poll);
+  }
+
+  async function deleteRun(id) {
+    const index = state.runs.findIndex(run => run.id === id);
+    if (!state.visible || state.mutation || index < 0 || isRunning(state.runs[index].status)) return;
+    const epoch = state.epoch;
+    let deleted = false;
+    let nextId = "";
+    state.mutation = "delete";
+    stopHistoryRequests();
+    showNotice("");
+    updateControls();
+    try {
+      await api(url(id), { method: "DELETE" });
+      if (!sameWorkspace(epoch)) return;
+      state.runs = state.runs.filter(run => run.id !== id);
+      if (state.runId === id) {
+        nextId = (state.runs[index] ?? state.runs.at(-1))?.id ?? "";
+        state.runId = nextId;
+        state.run = null;
+        showTransferError();
+        renderDetail();
+      }
+      renderHistory();
+      showNotice("处理记录已删除。");
+      deleted = true;
+    } catch (error) {
+      if (sameWorkspace(epoch)) showNotice(error.message || "删除失败，请重试。", true);
+    } finally {
+      if (sameWorkspace(epoch)) {
+        state.mutation = "";
+        updateControls();
+        schedulePoll();
+      }
+    }
+    if (!deleted || !sameWorkspace(epoch) || !state.visible) return;
+    const selected = historyList.querySelector('.dp-run[aria-current="true"]');
+    (selected ?? refresh).focus({ preventScroll: true });
+    if (nextId) await fetchRun(nextId);
+  }
+
+  async function startRun(retryId) {
+    if ((!retryId && !state.file) || state.mutation || !state.workspace) return;
+    const epoch = state.epoch, file = state.file;
+    state.mutation = retryId ? "retry" : "start";
+    stopHistoryRequests();
     showNotice("");
     showTransferError();
     updateControls();
     try {
-      const data = await encodeFile(file);
+      const route = retryId ? url(retryId) + "&retry=1" : url();
+      const data = retryId ? undefined : await encodeFile(file);
       if (!sameWorkspace(epoch)) return;
-      const { run } = await api(url(), { method: "POST", body: JSON.stringify({ name: file.name, data }) });
+      const body = retryId ? undefined : JSON.stringify({ name: file.name, data });
+      const { run } = await api(route, { method: "POST", body });
       if (!sameWorkspace(epoch)) return;
       state.runId = run.id;
       applyRun(run);
-      resetFile();
+      if (!retryId) resetFile();
     } catch (error) {
       if (sameWorkspace(epoch)) showNotice(error.message || "提交失败，请重试。", true);
     } finally {
@@ -544,6 +661,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
 
   function workspaceChanged(workspace) {
     if (state.workspace === workspace) return false;
+    if (deleteDialog.open) deleteDialog.close();
     clearTimeout(state.poll);
     Object.assign(state, { workspace, epoch: state.epoch + 1, runs: [], run: null, runId: "", mutation: "", listPending: false });
     resetFile();
@@ -565,6 +683,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
 
   function close() {
     state.visible = false;
+    if (deleteDialog.open) deleteDialog.close();
     clearTimeout(state.poll);
     showTransferError();
   }

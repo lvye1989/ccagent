@@ -414,6 +414,25 @@ test("revised table units are direct inputs while legacy physical units remain u
   near(result.summerElectricityWan, 2.5);
 });
 
+test("water bill derivations require the matching year and the complete peak period", () => {
+  const values = { baselineYear: "2025", waterM3: "100", historyYear2: "2024", historyWaterM32: "0",
+    highWaterMonths: "11月—2月", waterMonth11: "10", waterMonth12: "20", waterMonth1: "0", waterMonth2: "15" };
+  const exact = calculateOfficeFields(values);
+  near(exact.previousYearWaterFromBills, 0);
+  near(exact.baselineWaterChange, 100);
+  near(exact.highWaterFromMonthlyBills, 45);
+  near(exact.highWaterTotal, 45);
+
+  const incomplete = calculateOfficeFields({ ...values, historyYear1: "2024", waterMonth1: "" });
+  assert.equal(incomplete.previousYearWaterFromBills.value, null);
+  assert.equal(incomplete.highWaterFromMonthlyBills.value, null);
+  assert.deepEqual(incomplete.highWaterFromMonthlyBills.missing, ["waterMonth1"]);
+
+  const reported = calculateOfficeFields({ ...values, previousYearWaterM3: "40", highWaterM3: "60" });
+  near(reported.baselineWaterChange, 60);
+  near(reported.highWaterTotal, 60);
+});
+
 test("meter, annual energy, monthly usage and maintenance rows update the dependent results", () => {
   const values = {
     historyYear1: "2023", historyYear2: "2024", historyYear3: "2025",
@@ -431,6 +450,7 @@ test("meter, annual energy, monthly usage and maintenance rows update the depend
   near(result.meter2Gap, 0);
   assert.equal(result.meter3Pct.displayValue, "—");
   near(result.electricMeterCountUsed, 11);
+  near(result.electricMeterCountFromInventory, 11);
   near(result.historyCoal1, 9.832);
   near(result.historyCoal3, 12.29);
   near(result.historyCoalAverage, 11.061);
@@ -445,6 +465,7 @@ test("meter, annual energy, monthly usage and maintenance rows update the depend
   near(tableOnly.meter1Pct, 0);
   near(tableOnly.meter1Gap, 10);
   near(tableOnly.electricMeterCountUsed, 4);
+  assert.equal(tableOnly.electricMeterCountFromInventory.value, null);
   near(tableOnly.meter7Gap, 0);
   assert.equal(tableOnly.meter7Pct.displayValue, "—");
   assert.equal(tableOnly.summerElectricity.value, null);
@@ -454,6 +475,10 @@ test("meter, annual energy, monthly usage and maintenance rows update the depend
   const noMeter = calculateOfficeFields({ meter7Target: "不适用" });
   assert.equal(noMeter.meter7Pct.displayValue, "—");
   assert.equal(noMeter.meter7Gap.displayValue, "—");
+  near(calculateOfficeFields({ meter7Installed: "不适用" }).heatMeterCountFromInventory, 0);
+  const catalog = calculateOfficeFields({ ...values, meter3Installed: "不适用", electricMeterCount: "15" });
+  near(catalog.electricMeterCountFromInventory, 11);
+  near(catalog.electricMeterCountUsed, 15);
   assert.equal(calculateOfficeFields({ meter7Target: "待核" }).meter7Gap.value, null);
 });
 
@@ -651,21 +676,28 @@ test("edited lighting scope uses ledger hours until scoped evidence supplies a b
   };
   const estimated = calculateOfficeFields(values);
   near(estimated.lightingRetrofitElectricityKwh, 300);
+  assert.equal(estimated.lightingEquivalentHoursFromBaseline.value, null);
   near(estimated.lightingEquivalentHours, 1500);
   near(estimated.lightingSavingKwh, 150);
 
   const measured = calculateOfficeFields({ ...values, lightingRetrofitBaselineKwh: "400" });
   near(measured.lightingRetrofitElectricityKwh, 400);
+  near(measured.lightingEquivalentHoursFromBaseline, 2000);
   near(measured.lightingEquivalentHours, 2000);
   near(measured.lightingSavingKwh, 200);
+  const recorded = calculateOfficeFields({ ...values, lightingHours: "1600" });
+  assert.equal(recorded.lightingEquivalentHoursFromBaseline.value, null);
+  near(recorded.lightingEquivalentHours, 1600);
 
   const pending = calculateOfficeFields({ ...values, lightingOldRatedKw: "" });
   assert.equal(pending.lightingRetrofitElectricityKwh.value, null);
   assert.equal(pending.lightingSavingKwh.value, null);
   assert.ok(pending.lightingSavingKwh.missing.includes("lightingRetrofitBaselineKwh"));
 
-  const wholeLedger = calculateOfficeFields({ ...values, lamp1Count: "10", lightingOldRatedKw: "" });
+  const wholeLedger = calculateOfficeFields({ ...values, lamp1Count: "10", lightingOldRatedKw: "0.5" });
   near(wholeLedger.lightingRetrofitElectricityKwh, 600);
+  near(wholeLedger.lightingEquivalentHoursFromBaseline, 1500);
+  near(wholeLedger.lightingEquivalentHours, 1500);
   near(wholeLedger.lightingSavingKwh, 300);
 });
 

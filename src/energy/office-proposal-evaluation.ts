@@ -6,6 +6,7 @@ import { financeReviewFields } from "./finance-export.js";
 import { LIGHTING_OPTIMIZATION_TOOL_REQUEST, MONITORING_PLATFORM_TOOL_REQUEST, RAINWATER_TOOL_REQUEST, SOLAR_PV_TOOL_REQUEST, TRANSFORMER_EFFICIENCY_TOOL_REQUEST, WATER_SAVING_TOOL_REQUEST } from "./office-chat-intent.js";
 import { officeProjectInputDefaults } from "./office-project-defaults.js";
 import { officePvPlacements } from "./office-pv.js";
+import { derivedSurveyFieldIds, derivedSurveyValues } from "./office-survey-form.js";
 import type { EnergySnapshot } from "./types.js";
 import { surveyValues, surveyWritableFields, surveyInputIds, publicFormulaIds, fieldById } from "./office-workbench-input.js";
 
@@ -108,7 +109,8 @@ export function evaluateSurvey(values: Record<string, string>, dependencies?: Ma
   const results = calculateOfficeFields(withDefaults, dependencies, defaultedInputs);
   const calculations = Object.fromEntries(publicFormulaIds.flatMap(id => results[id] ? [[id, results[id]]] : []));
   const linkedValues = Object.fromEntries([...defaultedInputs].map(id => [id, withDefaults[id]!]));
-  return { calculations, linkedValues, projectDefaults };
+  return { calculations, linkedValues, projectDefaults, surveyDerivedFieldIds: derivedSurveyFieldIds(withDefaults, results),
+    surveyDerivedValues: derivedSurveyValues(withDefaults, results) };
 }
 
 export function evaluateEnergy(values: Record<string, string>, financeValues: Record<string, string> = {}, dependencies?: Map<string, Set<string>>,
@@ -151,7 +153,11 @@ export function evaluateEnergy(values: Record<string, string>, financeValues: Re
   // Surface derived zeros without storing them as separately verified deductions.
   if (!resolved.heatingElectricityKwh?.trim() && calculations.baselineElectricity?.value === 0) linkedValues.heatingElectricityKwh = "0";
   if (!resolved.heatingGasM3?.trim() && parseFinanceNumber(resolved.gasM3, "m³") === 0) linkedValues.heatingGasM3 = "0";
-  return { calculations, finance, linkedValues, projectDefaults };
+  return {
+    calculations, finance, linkedValues, projectDefaults,
+    surveyDerivedFieldIds: derivedSurveyFieldIds(effective, preliminary),
+    surveyDerivedValues: derivedSurveyValues(effective, preliminary),
+  };
 }
 
 export function financeReportNote(finance: ReturnType<typeof calculateEnergyFinance>): string {

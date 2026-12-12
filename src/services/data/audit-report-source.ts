@@ -4,9 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { strFromU8, unzipSync } from "fflate";
+import { auditFileBytes, auditSizeHint } from "../../../web/audit-upload.js";
 import { LocalMineruError, prepareLocalMineru, runLocalMineru, type RunLocalMineru } from "../../energy/local-mineru.js";
 import { decodeEnergyText, extractEnergySource, rasterizeEnergyPdfPages, readEnergyPdfPages } from "../../energy/sourceDocuments.js";
-import { matchAuditSurveyFields } from "./audit-report-fields.js";
+import { hasBasicAuditRecord, matchAuditSurveyFields, type AuditReportField } from "./audit-report-fields.js";
+import { extractVerifiedMonthlyBills, readVerifiedMonthlyBills } from "./audit-report-monthly-bills.js";
 
 export type AuditReportTopic = "overview" | "consumption" | "power" | "water" | "lighting" | "hvac" | "solar" | "metering" | "finance" | "policy" | "potential" | "unclassified";
 
@@ -24,6 +26,7 @@ export type ParsedAuditReport = {
   parser: "mineru" | "pdf-text" | "markdown";
   sections: AuditReportSection[];
   warnings: string[];
+  verifiedBillFields?: AuditReportField[];
 };
 
 type SourcePart = { text: string; page?: number };
@@ -31,14 +34,9 @@ type SourceLine = { text: string; number: number; page?: number };
 type AuditReportSource = { filename: string; bytes: Uint8Array; signal?: AbortSignal };
 
 const run = promisify(execFile);
-const maxUpload = 24 * 1024 * 1024;
 const maxLocalOcrPages = 8;
 const maxChunk = 4800;
 const maxChunkLines = 90;
-const maxTopicBackground = 14_000;
-const maxTopic = 38_000;
-const maxSelection = 160_000;
-const maxSelectionChunks = 72;
 
 const topics: ReadonlyArray<readonly [AuditReportTopic, RegExp]> = [
   ["solar", /光伏|太阳能发电|新能源发电/u],
@@ -104,12 +102,12 @@ function trimLines(lines: SourceLine[]) {
   return lines.slice(start, end);
 }
 
-function sectionSelection(parts: readonly SourcePart[]) {
-  const candidates: Array<AuditReportSection & { score: number; fieldIds: Set<string> }> = [];
+function relevantSections(parts: readonly SourcePart[]) {
+  const sections: AuditReportSection[] = [];
   const indexEntries = new Set<string>();
   let selectedTitle: { topic: AuditReportTopic; heading: string; level: number } | undefined;
   let pending: SourceLine[] = [];
-  let pendingSize = 0, clipped = false, excluded = false;
+  let pendingSize = 0, excluded = false;
   let readingContents = false;
   let sectionAnchor: number | undefined;
 
@@ -117,16 +115,15 @@ function sectionSelection(parts: readonly SourcePart[]) {
     const lines = trimLines(pending);
     pending = [];
     pendingSize = 0;
-    if (!lines.length || lines.every(line => line.number === sectionAnchor)) return;
+    if (!lines.length) return;
     const { topic, heading } = selectedTitle ?? { topic: "unclassified" as const, heading: "未分节正文" };
     const start = lines[0]!;
     const end = lines.at(-1)!;
     const text = lines.map(line => line.text).join("\n");
-    const fieldIds = matchAuditSurveyFields(text);
-    if (topic === "unclassified" && !fieldIds.size) return;
-    const score = Number(looksLikeTable.test(text)) * 4 + Number(sectionAnchor === start.number) * 2;
-    candidates.push({ id: `audit-${start.number}-${candidates.length + 1}`, topic, heading, text, startLine: start.number, endLine: end.number,
-      ...(start.page ? { page: start.page } : {}), score, fieldIds });
+    if (lines.every(line => line.number === sectionAnchor) && !hasBasicAuditRecord(text)) return;
+    if (topic === "unclassified" && !matchAuditSurveyFields(text).size) return;
+    sections.push({ id: `audit-${start.number}-${sections.length + 1}`, topic, heading, text, startLine: start.number, endLine: end.number,
+      ...(start.page ? { page: start.page } : {}) });
   }
 
   const physicalLines = numberedLines(parts);
@@ -172,30 +169,7 @@ function sectionSelection(parts: readonly SourcePart[]) {
   }
   flush();
 
-  const selected: AuditReportSection[] = [];
-  const perTopic = new Map<AuditReportTopic, number>();
-  const seenFields = new Set<string>();
-  let total = 0;
-  const score = (item: (typeof candidates)[number]) => item.score + Math.min(12, item.fieldIds.size);
-  candidates.sort((left, right) => score(right) - score(left) || left.startLine - right.startLine);
-  const bestByTopic = new Map<AuditReportTopic, (typeof candidates)[number]>();
-  for (const candidate of candidates) if (!bestByTopic.has(candidate.topic)) bestByTopic.set(candidate.topic, candidate);
-  const first = [...bestByTopic.values()];
-  const ranked = [...first, ...candidates.filter(candidate => bestByTopic.get(candidate.topic) !== candidate)];
-  for (const { score: _score, fieldIds, ...candidate } of ranked) {
-    const topicLength = (perTopic.get(candidate.topic) ?? 0) + candidate.text.length;
-    const hasNewField = [...fieldIds].some(fieldId => !seenFields.has(fieldId));
-    const topicLimit = hasNewField || fieldIds.size >= 5 ? maxTopic : maxTopicBackground;
-    if (selected.length >= maxSelectionChunks || topicLength > topicLimit || total + candidate.text.length > maxSelection) {
-      clipped = true;
-      continue;
-    }
-    for (const fieldId of fieldIds) seenFields.add(fieldId);
-    perTopic.set(candidate.topic, topicLength);
-    total += candidate.text.length;
-    selected.push(candidate);
-  }
-  return { sections: selected.sort((left, right) => left.startLine - right.startLine), clipped };
+  return sections;
 }
 
 async function inTempDirectory<T>(label: string, action: (directory: string) => Promise<T>) {
@@ -327,6 +301,7 @@ async function localOcr(bytes: Uint8Array, target: number[], signal?: AbortSigna
 async function fallbackPdf(input: AuditReportSource, warnings: string[]) {
   const { filename, bytes, signal } = input;
   const pages = await readEnergyPdfPages(bytes, signal);
+  const verifiedBillFields = extractVerifiedMonthlyBills(pages);
   const missing = pages.flatMap(({ text }, index) => text.trim() ? [] : [index + 1]);
   if (missing.length) {
     const target = missing.slice(0, maxLocalOcrPages);
@@ -345,12 +320,12 @@ async function fallbackPdf(input: AuditReportSource, warnings: string[]) {
   if (pages.some(page => page.text.trim())) {
     const unreadable = pages.filter(page => !page.text.trim()).length;
     if (unreadable) warnings.push(`${unreadable} 页仍无可读正文。可使用本地 MinerU 或上传对应章节的 Markdown。`);
-    return pages.map(({ text }, index) => ({ text, page: index + 1 }));
+    return { parts: pages.map(({ text }, index) => ({ text, page: index + 1 })), verifiedBillFields };
   }
   try {
     const text = await extractEnergySource({ name: filename, mimeType: "application/pdf", bytes }, signal);
     if (!/^\s*<!--\s*Page\s+\d+\s*-->/mu.test(text)) warnings.push("本地转换没有保留页码，证据按解析后的行号定位。");
-    return [{ text }];
+    return { parts: [{ text }], verifiedBillFields };
   } catch (error) {
     signal?.throwIfAborted();
     throw new Error("暂未取得 PDF 正文。可配置本地 MinerU 或 OCR，或上传含标题和表格的 Markdown。", { cause: error });
@@ -360,11 +335,12 @@ async function fallbackPdf(input: AuditReportSource, warnings: string[]) {
 export async function parseAuditReport(input: AuditReportSource, runMineru = runLocalMineru): Promise<ParsedAuditReport> {
   const { bytes, filename, signal } = input;
   signal?.throwIfAborted();
-  if (!bytes.length || bytes.length > maxUpload) throw new Error("报告文件为空或超过 24 MB。");
+  if (!bytes.length || bytes.length > auditFileBytes(filename)) throw new Error("请上传非空报告。" + auditSizeHint + "。");
   const ext = path.extname(filename).toLowerCase();
   const warnings: string[] = [];
   let parser: ParsedAuditReport["parser"];
   let parts: SourcePart[];
+  let verifiedBillFields: AuditReportField[] | undefined;
   if (ext === ".md" || ext === ".markdown") {
     parser = "markdown";
     parts = [{ text: decodeEnergyText(bytes) }];
@@ -374,6 +350,7 @@ export async function parseAuditReport(input: AuditReportSource, runMineru = run
     try {
       parts = await parseWithMineru(bytes, signal, runMineru);
       parser = "mineru";
+      verifiedBillFields = await readVerifiedMonthlyBills(bytes, signal);
       if (!parts.some(part => part.page !== undefined)) warnings.push("MinerU 输出没有稳定页码，证据按解析后的行号定位。");
     } catch (error) {
       signal?.throwIfAborted();
@@ -381,13 +358,12 @@ export async function parseAuditReport(input: AuditReportSource, runMineru = run
       const reason = error instanceof LocalMineruError ? error.reason : "failed";
       const detail = reason === "missing" ? "未找到本地 MinerU 命令" : reason === "timeout" ? "本地 MinerU 解析超时" : "本地 MinerU 转换文件失败，请检查本地模型和 PDF";
       warnings.push(`${detail}，已改用本地 PDF 文本解析。复杂表格的行列结构可能需要复核。`);
-      parts = await fallbackPdf(input, warnings);
+      ({ parts, verifiedBillFields } = await fallbackPdf(input, warnings));
     }
   } else throw new Error("请上传 PDF 或 Markdown 审计报告。");
 
   signal?.throwIfAborted();
-  const { sections, clipped } = sectionSelection(parts);
-  if (!sections.length) warnings.push("未定位到调研报告所需的字段或相关章节。请检查文件是否含可读正文和表格。");
-  if (clipped) warnings.push("部分相关章节超过本次摘录限额。可将剩余章节另行上传处理。");
-  return { parser, sections, warnings };
+  const sections = relevantSections(parts);
+  if (!sections.length && !verifiedBillFields?.length) warnings.push("未定位到调研报告所需的字段或相关章节。请检查文件是否含可读正文和表格。");
+  return { parser, sections, warnings, ...(verifiedBillFields?.length && { verifiedBillFields }) };
 }

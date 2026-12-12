@@ -14,7 +14,7 @@ const { $schema, ...inputSchema } = z.toJSONSchema(request, { io: "input", targe
 
 export const energyPortfolioWorkflowTool: Tool = {
   name: "EnergyPortfolioWorkflow",
-  description: "在当前合同能源项目中生成可供工程师审定的组合候选。先用 EnergyProjectContext collection=baseline 读取当前核定版本、指纹和启用方向。从项目资料核对每档工程参数、运维、来源编号、预算、回收目标和财务年限，待核档位标为 estimate。prepare 从签认基线重算系数和组合。正式财务复算须按已核定资料传 financialReview，包含合同、逐档建安费和财务参数。资料缺失时仅作技术筛选，说明待核项，禁止编造输入。全投资与资本金 NPV、IRR、静态与动态回收期必须用完整现金流，按 preference.orientation 指定目标。IRR 或回收期口径不明确先询问。study 查询本任务最近多目标情景试算及待核问题，不得当作已签认结果。list 或 read 查询已有版本，工程师在数据库审定后联合导出。",
+  description: "在当前合同能源项目中生成可供工程师审定的组合候选。先用 EnergyProjectContext collection=baseline 读取当前核定版本、指纹和启用方向。从项目资料核对每档工程参数、运维、来源编号、预算、回收目标和财务年限，待核档位标为 estimate。prepare 从签认基线重算系数和组合。正式财务复算须按已核定资料传 financialReview，包含合同、逐档建安费和财务参数。资料缺失时仅作技术筛选，说明待核项，禁止编造输入。全投资与资本金 NPV、IRR、静态与动态回收期必须用完整现金流，按 preference.orientation 指定目标。IRR 或回收期口径不明确先询问。decision 是候选软偏好的辅助建议，工程师仍需审定。只有用户明确要求 Jev 才传 decisionBackend=jev。study 查询本任务最近多目标情景试算及待核问题，不得当作已签认结果。list 或 read 查询已有版本，工程师在数据库审定后联合导出。",
   inputSchema: { type: "object", ...inputSchema } as Tool["inputSchema"],
   decisionPolicy: "local",
   isEnabled: () => true,

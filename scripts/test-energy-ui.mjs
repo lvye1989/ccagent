@@ -141,7 +141,17 @@ function projectCalculation(values, projectDefaults = {}) {
     Object.assign(formulas.total, { value: null, estimate, estimateBasis: "基准用量按台账初算，须核定统计边界。",
       displayValue: `初算 ${estimate.toLocaleString("zh-CN")}【待核】`, missing: ["waterTargetPct"] });
   }
-  return { calculations: formulas, projectDefaults, linkedValues };
+  const surveyDerivedFieldIds = !values.previousYearWaterM3 && values.baselineYear === "2025" &&
+    values.historyYear2 === "2024" && values.historyWaterM32 === "979" ? ["previousYearWaterM3"] : [];
+  const surveyDerivedValues = {};
+  if (values.baselineYear && values.baselineYear === values.historyYear1) {
+    for (const [id, source] of [["waterM3", "historyWaterM31"], ["heatCost", "historyHeatCost1"]]) {
+      if (values[id]?.trim() || !values[source]?.trim()) continue;
+      surveyDerivedValues[id] = values[source];
+      surveyDerivedFieldIds.push(id);
+    }
+  }
+  return { calculations: formulas, projectDefaults, linkedValues, surveyDerivedFieldIds, surveyDerivedValues };
 }
 
 function snapshot(taskId = "default") {
@@ -1020,7 +1030,7 @@ openDatabasePage("调研报告");
 const survey = root.querySelector("#energy-survey");
 assert(survey && root.querySelector(".energy-work").classList.contains("hidden"));
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "多目标比选", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据"]);
+  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据"]);
 openDatabasePage("数据处理");
 await wait(1);
 const processingHost = root.querySelector("#energy-database-processing");
@@ -1689,6 +1699,123 @@ assert.equal(conditionalSurveyBadge(faucetId).hidden, false);
 conditionalSurveyBadge(faucetId).click();
 assert.equal(root.querySelector("#energy-survey dialog[open] a").textContent, "GB-25501-2019-TABLE-1");
 root.querySelector("#energy-survey dialog[open]").close();
+
+energy.close();
+workspace = "C:\\调研可推导参数";
+const derivationFixture = snapshot();
+const waterFields = [
+  { id: "baselineYear", label: "基准年度" },
+  { id: "historyYear2", label: "账单第 2 年年度" },
+  { id: "historyWaterM32", label: "账单第 2 年用水量", unit: "m³" },
+  { id: "previousYearWaterM3", label: "基准上一年用水量", unit: "m³" },
+];
+derivationFixture.template = { ...template, fields: [...template.fields,
+  ...waterFields.map(field => ({ ...field, classification: "input" }))] };
+derivationFixture.surveyFields.push(...waterFields.map(field => ({ ...field, group: "用水台账" })),
+  { id: "lightingInstallationCost", label: "照明安装及配套费用", unit: "元", group: "项目改造", archiveOnly: true });
+derivationFixture.state.values = { baselineYear: "2025", historyYear2: "2024", lightingInstallationCost: "600" };
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+openDatabasePage("调研报告");
+byText("#energy-survey button", "编辑").click();
+const ledgerWater = conditionalSurvey("historyWaterM32");
+const previousWater = () => conditionalSurvey("previousYearWaterM3");
+const previousWaterRow = () => previousWater().closest(".energy-survey-field");
+ledgerWater.closest("details").open = true;
+assert.equal(previousWaterRow().hidden, false);
+ledgerWater.focus();
+setInput(ledgerWater, "979");
+await wait(340);
+assert.equal(calculateCalls().at(-1).route.split("?")[0], "/api/energy/database/surveys/calculate");
+assert.equal(previousWaterRow().hidden, true);
+assert.equal(document.activeElement, ledgerWater);
+assert.equal(root.querySelector(".energy-survey-count").textContent, "已填 3 / 5 项");
+const surveyFilter = root.querySelector(".energy-survey-filter");
+setInput(surveyFilter, "previousYearWaterM3");
+assert.equal(root.querySelector(".energy-survey-empty").hidden, false);
+setInput(surveyFilter, "");
+byText("#energy-survey button", "保存").click();
+await wait(1);
+assert.equal(derivationFixture.state.values.previousYearWaterM3, undefined);
+assert.equal(derivationFixture.state.values.lightingInstallationCost, "600");
+
+button("数据库").click();
+button("编辑方案").click();
+await wait(1);
+context("p155");
+byText(".energy-context button", "项目参数").click();
+assert.equal(conditionalInput("previousYearWaterM3"), null);
+assert(conditionalInput("historyWaterM32"));
+taskModal().close();
+
+openDatabasePage("调研报告");
+byText("#energy-survey button", "编辑").click();
+setInput(conditionalSurvey("historyWaterM32"), "");
+await wait(340);
+assert.equal(previousWaterRow().hidden, false);
+setInput(previousWater(), "975");
+setInput(conditionalSurvey("historyWaterM32"), "979");
+byText("#energy-survey button", "保存").click();
+await wait(1);
+assert.equal(previousWaterRow().hidden, false);
+assert.equal(previousWater().value, "975");
+assert.equal(derivationFixture.state.values.previousYearWaterM3, "975");
+byText("#energy-survey button", "编辑").click();
+previousWater().focus();
+setInput(previousWater(), "");
+await wait(340);
+assert.equal(document.activeElement, previousWater());
+assert.equal(previousWaterRow().hidden, false);
+conditionalSurvey("historyWaterM32").focus();
+assert.equal(previousWaterRow().hidden, true);
+
+energy.close();
+workspace = "C:\\调研基础数据自动计算";
+const basicDerivationFixture = snapshot();
+const basicDerivationFields = [
+  { id: "baselineYear", label: "基准年度" },
+  { id: "historyYear1", label: "账单第 1 年年度" },
+  { id: "historyWaterM31", label: "账单第 1 年用水量", unit: "m³" },
+  { id: "historyHeatCost1", label: "账单第 1 年热费", unit: "元" },
+  { id: "waterM3", label: "基准年用水量", unit: "m³" },
+  { id: "heatCost", label: "基准年热费", unit: "元" },
+];
+basicDerivationFixture.surveyFields.push(...basicDerivationFields.map(field => ({ ...field, group: "基准年用能台账" })));
+basicDerivationFixture.state.values = { baselineYear: "2024", historyYear1: "2024", historyWaterM31: "1200", historyHeatCost1: "0" };
+energy.open();
+button("办公楼合同能源管理").click();
+await wait(1);
+openDatabasePage("调研报告");
+const readDerivedWater = () => conditionalSurvey("waterM3");
+const derivedWaterRow = () => readDerivedWater().closest(".energy-survey-field");
+assert.equal(readDerivedWater().value, "1200");
+assert.equal(readDerivedWater().readOnly, true);
+assert.equal(conditionalSurvey("heatCost").value, "0");
+assert.match(derivedWaterRow().querySelector(".energy-survey-source").textContent, /自动计算.*已录入的调研数据/u);
+assert.match(root.querySelector(".energy-survey-count").textContent, /自动计算 2 项/u);
+setInput(root.querySelector(".energy-survey-filter"), "基准年用水量");
+assert.equal(derivedWaterRow().hidden, false);
+assert.equal(derivedWaterRow().closest("details").open, true);
+setInput(root.querySelector(".energy-survey-filter"), "");
+byText("#energy-survey button", "编辑").click();
+assert.equal(readDerivedWater().value, "");
+assert.equal(readDerivedWater().placeholder, "自动计算 1200");
+setInput(conditionalSurvey("historyWaterM31"), "1300");
+await wait(340);
+assert.equal(readDerivedWater().placeholder, "自动计算 1300");
+byText("#energy-survey button", "保存").click();
+await wait(1);
+assert.equal(readDerivedWater().value, "1300");
+assert.equal(basicDerivationFixture.state.values.waterM3, undefined);
+assert.equal(basicDerivationFixture.state.values.heatCost, undefined);
+byText("#energy-survey button", "编辑").click();
+setInput(readDerivedWater(), "1250");
+byText("#energy-survey button", "保存").click();
+await wait(1);
+assert.equal(readDerivedWater().value, "1250");
+assert.equal(basicDerivationFixture.state.values.waterM3, "1250");
+assert.doesNotMatch(derivedWaterRow().querySelector(".energy-survey-source").textContent, /自动计算/u);
 
 energy.close();
 workspace = "C:\\调研清除验证";

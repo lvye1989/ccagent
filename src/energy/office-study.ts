@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { AUDIT_PDF_BASE64, AUDIT_PDF_MB } from "../../web/audit-upload.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { EnergyError } from "./energy-error.js";
 import { diagnoseStudy, type StudyDiagnosis } from "./office-study-diagnostics.js";
@@ -16,7 +17,7 @@ const sourceSchema = z.object(source);
 const quantity = z.number().nonnegative().max(1e12);
 const body = z.discriminatedUnion("operation", [
   z.strictObject({ operation: z.literal("audit"), name: z.string().min(5).max(220).regex(/^[^/\\\u0000-\u001f]+\.pdf$/iu),
-    data: z.string().min(8).max(32 * 1024 * 1024) }),
+    data: z.string().min(8).max(AUDIT_PDF_BASE64) }),
   z.strictObject({ operation: z.literal("reassess"), fingerprint: z.string().length(64), budget: quantity, minElectricitySavingKwh: quantity }),
   z.strictObject({ operation: z.literal("inspect"), ...source }),
   z.strictObject({ operation: z.literal("compare"), ...source, digest: z.string().length(64), budget: quantity, minElectricitySavingKwh: quantity }),
@@ -106,7 +107,12 @@ export class OfficeStudy {
 
   async execute(value: unknown, ctx: OfficePortfolioContext) {
     const request = body.safeParse(await this.workspaceSource(value, ctx));
-    if (!request.success) throw new EnergyError("请确认上传文件大小、预算和最低节电量。", 422);
+    if (!request.success) {
+      if (request.error.issues.some(issue => issue.code === "too_big" && issue.path[0] === "data")) {
+        throw new EnergyError("审计 PDF 不超过 " + AUDIT_PDF_MB + " MB，工作簿或 JSON 不超过 6 MB。", 413, "ENERGY_STUDY_TOO_LARGE");
+      }
+      throw new EnergyError("请确认上传文件大小、预算和最低节电量。", 422);
+    }
     await guard(ctx);
     const start = performance.now();
     const file = request.data;

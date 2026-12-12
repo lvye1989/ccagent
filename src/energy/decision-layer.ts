@@ -31,6 +31,8 @@ export interface SchemeCandidate {
 }
 
 export interface SchemePreferences {
+  /** 净现值权重 0..1。 */
+  npvWeight?: number;
   /** 碳减排权重 0..1。 */
   carbonWeight?: number;
   /** 风险厌恶 0..1（越高越怕麻烦）。 */
@@ -39,6 +41,8 @@ export interface SchemePreferences {
   paybackWeight?: number;
   /** 预算利用率权重 0..1（越高越倾向把预算用满换价值）。 */
   budgetUseWeight?: number;
+  /** 控制投资的权重 0..1。 */
+  investmentWeight?: number;
 }
 
 export interface DecisionGateOptions {
@@ -61,13 +65,15 @@ export interface DecisionBackend {
 
 export interface SchemeDecisionRow {
   candidateId: string;
-  score: number;
+  score: number | null;
   probability: number;
   reasons: string[];
 }
 
 export interface SchemeDecisionResult {
   backend: DecisionBackendKind;
+  model: string;
+  policyVersion: string;
   calibrated: boolean;
   choice: string;
   confidence: number;
@@ -80,6 +86,7 @@ export interface SchemeDecisionResult {
 }
 
 const maxCandidates = 64;
+const policyVersion = "energy-scheme-v1";
 
 function record(value: unknown, context: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`请填写${context}。`);
@@ -137,10 +144,12 @@ export function reviewSchemeCandidates(value: unknown): SchemeCandidate[] {
 function reviewPreferences(value: SchemePreferences | undefined): Required<SchemePreferences> {
   const preferences = value ?? {};
   return {
+    npvWeight: unitInterval(preferences.npvWeight, "净现值权重", 0.4),
     carbonWeight: unitInterval(preferences.carbonWeight, "碳减排权重", 0.3),
     riskAversion: unitInterval(preferences.riskAversion, "风险厌恶", 0.5),
     paybackWeight: unitInterval(preferences.paybackWeight, "回收期权重", 0.3),
     budgetUseWeight: unitInterval(preferences.budgetUseWeight, "预算利用权重", 0.2),
+    investmentWeight: unitInterval(preferences.investmentWeight, "投资控制权重", 0.1),
   };
 }
 
@@ -171,13 +180,8 @@ function decisionRequest(candidates: SchemeCandidate[], preferences: Required<Sc
   const questions: JevDecisionRequest["questions"] = {
     best_scheme: {
       type: "choice",
-      instructions: "在候选合同能源改造方案中，按用户偏好（碳减排权重、风险厌恶、回收期权重、预算利用权重）选出最适合推荐的一个方案。只依据 state 中的测算数字与偏好判断。",
+      instructions: "在候选合同能源改造方案中，按 state 中的测算数字和偏好权重选出一个综合建议。请为所有候选提供合计为 1 的概率，并选择概率最高的候选。风险为缺省值或回收期未知时保留不确定性。",
       criteria,
-    },
-    user_accepts: {
-      type: "noul",
-      instructions: "判断用户接受 best_scheme 所选方案的概率。考虑净现值、回收期、实施风险与用户偏好的匹配程度。",
-      criteria: { true: "用户会接受该方案并推进实施", false: "用户会拒绝或要求大幅修改该方案" },
     },
   };
   for (const candidate of candidates) {
@@ -185,6 +189,11 @@ function decisionRequest(candidates: SchemeCandidate[], preferences: Required<Sc
       type: "score",
       instructions: `给候选方案「${candidate.name}」按 0 到 10 分打分：经济性（净现值与回收期）、减碳、实施风险、与用户偏好的契合度综合判断。`,
       criteria: ["0-2 很差", "3-4 较差", "5-6 一般", "7-8 良好", "9-10 优秀"],
+    };
+    questions[`accepts_${candidate.id}`] = {
+      type: "noul",
+      instructions: `估计用户在当前偏好下接受候选「${candidate.id}」的概率。只评价这个候选，依据已有的测算和风险信息。`,
+      criteria: { true: "用户会接受该方案并推进实施", false: "用户会拒绝或要求大幅修改该方案" },
     };
   }
   return { state: candidateState(candidates, preferences), questions };
@@ -211,15 +220,16 @@ export function createRuleDecisionBackend(preferencesInput?: SchemePreferences):
       const candidates = state.candidates;
       const npvNorm = normalized(candidates.map(candidate => candidate.npvYuan));
       const carbonNorm = normalized(candidates.map(candidate => candidate.co2ReductionT));
-      const paybackNorm = normalized(candidates.map(candidate => candidate.paybackYears ?? 12));
+      const slowestKnown = Math.max(12, ...candidates.map(candidate => candidate.paybackYears ?? 0));
+      const paybackNorm = normalized(candidates.map(candidate => candidate.paybackYears ?? slowestKnown));
       const investNorm = normalized(candidates.map(candidate => candidate.investmentYuan));
       const rawScores = candidates.map((candidate, index) =>
-        0.4 * npvNorm[index]!
+        preferences.npvWeight * npvNorm[index]!
         + preferences.carbonWeight * 0.4 * carbonNorm[index]!
         + preferences.paybackWeight * 0.3 * (1 - paybackNorm[index]!)
         + preferences.budgetUseWeight * 0.2 * investNorm[index]!
         - preferences.riskAversion * 0.5 * candidate.riskLevel
-        - 0.1 * investNorm[index]!);
+        - preferences.investmentWeight * investNorm[index]!);
       const expScores = rawScores.map(score => Math.exp(score * 4));
       const total = expScores.reduce((sum, value) => sum + value, 0);
       const probabilities = expScores.map(value => value / total);
@@ -231,13 +241,13 @@ export function createRuleDecisionBackend(preferencesInput?: SchemePreferences):
           probabilities: Object.fromEntries(candidates.map((candidate, index) => [candidate.id, probabilities[index]!])),
           confidence: probabilities[bestIndex],
         },
-        user_accepts: {
-          type: "noul",
-          noul: 1 / (1 + Math.exp(-(rawScores[bestIndex]! * 3 - 1))),
-          confidence: probabilities[bestIndex],
-        },
       };
       candidates.forEach((candidate, index) => {
+        answers[`accepts_${candidate.id}`] = {
+          type: "noul",
+          noul: 1 / (1 + Math.exp(-(rawScores[index]! * 3 - 1))),
+          confidence: probabilities[index],
+        };
         answers[`score_${candidate.id}`] = {
           type: "score",
           score: Math.round(Math.min(1, Math.max(0, rawScores[index]!)) * 100) / 10,
@@ -265,16 +275,18 @@ function gateDecision(
   acceptanceProbability: number,
   margin: number,
   options: DecisionGateOptions,
+  evidenceGaps: string[],
 ): { autoRecommend: boolean; reasons: string[] } {
   const minConfidence = options.minConfidence ?? 0.8;
   const minAcceptance = options.minAcceptance ?? 0.5;
   const minMargin = options.minMargin ?? 0.05;
-  const reasons: string[] = [];
-  if (!backend.calibrated) reasons.push("当前决策后端概率未经真实数据校准，自动推荐仅作参考，正式定案需人工确认。");
+  const reasons = [...evidenceGaps];
+  if (!backend.calibrated) reasons.push("当前决策后端概率未经真实数据校准，正式定案需人工确认。");
   if (confidence < minConfidence) reasons.push(`置信度 ${confidence.toFixed(2)} 低于自动推荐门槛 ${minConfidence}。`);
   if (acceptanceProbability < minAcceptance) reasons.push(`用户接受概率 ${acceptanceProbability.toFixed(2)} 低于门槛 ${minAcceptance}。`);
   if (margin < minMargin) reasons.push(`第一名与第二名概率差 ${margin.toFixed(2)} 小于最小分差 ${minMargin}，候选接近，需人工取舍。`);
-  const autoRecommend = backend.calibrated && confidence >= minConfidence && acceptanceProbability >= minAcceptance && margin >= minMargin;
+  const autoRecommend = backend.calibrated && evidenceGaps.length === 0
+    && confidence >= minConfidence && acceptanceProbability >= minAcceptance && margin >= minMargin;
   if (autoRecommend) reasons.push("置信度、接受概率与分差均过闸门，可自动推荐。");
   return { autoRecommend, reasons };
 }
@@ -296,33 +308,56 @@ export async function decideScheme(
   const response = await backend.decide(decisionRequest(candidates, preferences), signal);
   signal?.throwIfAborted();
   const choiceAnswer = response.answers.best_scheme;
-  const noulAnswer = response.answers.user_accepts;
   if (!choiceAnswer || choiceAnswer.type !== "choice" || !candidates.some(candidate => candidate.id === choiceAnswer.choice)) {
     throw new Error("决策后端未返回有效的方案选择结果。");
   }
-  if (!noulAnswer || noulAnswer.type !== "noul") throw new Error("决策后端未返回有效的接受概率结果。");
+  const noulAnswer = response.answers[`accepts_${choiceAnswer.choice}`];
+  const validProbability = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+  if (noulAnswer?.type !== "noul" || !validProbability(noulAnswer.noul)) throw new Error("决策后端未返回有效的入选方案接受概率。");
   const probabilities = choiceAnswer.probabilities ?? {};
+  const values = candidates.map(candidate => Object.hasOwn(probabilities, candidate.id) ? probabilities[candidate.id] : undefined);
+  if (Object.keys(probabilities).length !== candidates.length || !values.every(validProbability)) {
+    throw new Error("决策后端未返回完整的候选选择概率。");
+  }
+  const sum = values.reduce((total, value) => total + value, 0);
+  if (Math.abs(sum - 1) > 0.01 || probabilities[choiceAnswer.choice]! < Math.max(...values)) {
+    throw new Error("决策后端的候选选择与概率分布不一致。");
+  }
   const rows: SchemeDecisionRow[] = candidates.map(candidate => {
     const scoreAnswer = response.answers[`score_${candidate.id}`];
     const reasons: string[] = [];
+    if (candidate.notes) reasons.push(candidate.notes);
     if (candidate.riskLevel === undefined) reasons.push("实施风险为缺省值 0.3，正式决策前应核定。");
-    if (candidate.paybackYears === null) reasons.push("回收期未知，打分按 12 年保守处理。");
+    if (candidate.paybackYears === null) reasons.push(backend.kind === "rule"
+      ? "回收期未知，按不优于已知最慢方案保守处理。" : "回收期未知，需核实。");
+    const score = scoreAnswer?.type === "score" && Number.isFinite(scoreAnswer.score) && scoreAnswer.score >= 0 && scoreAnswer.score <= 10
+      ? scoreAnswer.score : null;
+    if (score === null) reasons.push("决策后端未返回有效的候选评分。");
     return {
       candidateId: candidate.id,
-      score: scoreAnswer?.type === "score" ? scoreAnswer.score : 0,
-      probability: probabilities[candidate.id] ?? (candidate.id === choiceAnswer.choice ? 1 : 0),
+      score,
+      probability: probabilities[candidate.id]! / sum,
       reasons,
     };
-  }).sort((a, b) => b.probability - a.probability || b.score - a.score);
-  const confidence = choiceAnswer.confidence ?? rows[0]?.probability ?? 0;
+  }).sort((a, b) => b.probability - a.probability
+    || Number(b.candidateId === choiceAnswer.choice) - Number(a.candidateId === choiceAnswer.choice)
+    || (b.score ?? -1) - (a.score ?? -1));
+  const confidence = validProbability(choiceAnswer.confidence) ? choiceAnswer.confidence : rows[0]!.probability;
   const margin = (rows[0]?.probability ?? 0) - (rows[1]?.probability ?? 0);
+  const evidenceGaps = [];
+  if (rows.length < 2) evidenceGaps.push("可比较的候选不足两个。");
+  if (rows.some(row => row.score === null)) evidenceGaps.push("候选评分不完整，需人工复核。");
+  const chosen = candidates.find(candidate => candidate.id === choiceAnswer.choice)!;
+  if (chosen.riskLevel === undefined || chosen.paybackYears === null) evidenceGaps.push("建议方案的实施风险或回收期尚待核实。");
   return {
     backend: backend.kind,
+    model: response.model,
+    policyVersion,
     calibrated: backend.calibrated,
     choice: choiceAnswer.choice,
     confidence,
     acceptanceProbability: noulAnswer.noul,
     rows,
-    gate: gateDecision(backend, confidence, noulAnswer.noul, margin, gateOptions),
+    gate: gateDecision(backend, confidence, noulAnswer.noul, margin, gateOptions, evidenceGaps),
   };
 }
