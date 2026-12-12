@@ -83,6 +83,12 @@ export function reviewCandidateFinance(candidate: PortfolioCandidate, portfolio:
   return calculateCandidateFinance(candidate, portfolio, input, { baseline, coefficients });
 }
 
+export function gasConsumptionIssue(savingM3: number, baselineM3?: number) {
+  if (savingM3 <= 0) return;
+  if (baselineM3 === undefined) return "组合申报节气量，缺少基准用气量";
+  if (baselineM3 === 0 || savingM3 > baselineM3 + 1e-6) return "组合节气量超过基准用气量";
+}
+
 export function baselineConsumptionIssues(candidate: PortfolioCandidate, baseline: OfficeDatabaseBaselineVersion) {
   const issues: string[] = [];
   for (const [id, actual] of [["electricityKwh", candidate.annualElectricitySavingKwh], ["waterM3", candidate.annualWaterSavingM3],
@@ -90,6 +96,8 @@ export function baselineConsumptionIssues(candidate: PortfolioCandidate, baselin
     const metric = baseline.metrics.find(m => m.id === id);
     if (metric?.value !== undefined && actual > metric.value + 1e-6) issues.push("组合节约量超过" + metric.label + "，请核对计量边界和重叠效益。");
   }
+  const gas = gasConsumptionIssue(candidate.annualGasSavingM3, baseline.metrics.find(m => m.id === "gasM3")?.value);
+  if (gas) issues.push(gas);
   return issues;
 }
 

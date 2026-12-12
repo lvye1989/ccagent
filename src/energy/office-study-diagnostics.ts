@@ -1,14 +1,13 @@
 import { officeEnergyDirections, type OfficeEnergyDirection } from "./office-database-baseline.js";
-import { outsideBoundary } from "./office-study-evaluation.js";
+import { reviewStudyTiers } from "./office-study-evaluation.js";
 import type { StudyInput } from "./office-study-input.js";
-import { reviewedTiers } from "./portfolio.js";
 
 export type StudyDiagnosis = {
   measureId: OfficeEnergyDirection | "ac-control" | "office-control" | "lighting-panel" | "lighting-tube"; label: string; status: "available" | "pending";
   problem: string; action: string; sourceIds: string[]; tierIds: string[];
 };
 
-type Tier = ReturnType<typeof reviewedTiers>["eligible"][number];
+type Tier = ReturnType<typeof reviewStudyTiers>["eligible"][number];
 type Quantity = "annualElectricitySavingKwh" | "annualWaterSavingM3" | "annualHeatSavingGj";
 
 // A metered site total alone cannot establish an equipment fault or its cause.
@@ -58,7 +57,11 @@ function siteContext(input: StudyInput, quantity?: Quantity) {
 }
 
 function savings(input: StudyInput, tiers: Tier[], quantity?: Quantity) {
-  if (!quantity) return tiers.every(tier => !tier.benefits.length) ? "平台未单列节能收益。" : "";
+  const gasAmounts = tiers.flatMap(tier => tier.benefits.some(b => b.annualGasSavingM3 !== undefined)
+    ? [tier.benefits.reduce((sum, b) => sum + (b.annualGasSavingM3 ?? 0), 0)] : []);
+  const gas = gasAmounts.length ? (input.gasM3 === undefined ? "基准用气量待补" : "基准用气量 " + display(input.gasM3) + " m³")
+    + "，预计年净节气量 " + range(gasAmounts) + " m³。" : "";
+  if (!quantity) return gas || (tiers.every(tier => !tier.benefits.length) ? "平台未单列节能收益。" : "");
   const { base, unit } = siteContext(input, quantity);
   // Alternatives for the same measure are mutually exclusive. Never add them together.
   const amounts = tiers.flatMap(tier => {
@@ -68,41 +71,24 @@ function savings(input: StudyInput, tiers: Tier[], quantity?: Quantity) {
   });
   const generation = tiers.flatMap(tier => tier.pv ? [tier.pv.generationKwh] : []);
   const pv = generation.length ? `预计年发电 ${range(generation)} kWh。` : "";
-  if (!amounts.length) return pv + "未提供可单列的节约量。";
+  if (!amounts.length) return pv + (gas || "未提供可单列的节约量。");
   const share = base && base > 0 ? `，占项目基准的 ${range(amounts.map(n => n / base * 100))}%` : "";
   const scope = amounts.length < tiers.length ? "已量化档位" : "";
   return pv + `${scope}预计年净节约 ${range(amounts)} ${unit}${share}。`
-    + (amounts.some(n => n < 0) ? "负值表示用量增加。" : "");
+    + (amounts.some(n => n < 0) ? "负值表示用量增加。" : "") + gas;
 }
 
 export function diagnoseStudy(input: StudyInput): StudyDiagnosis[] {
-  const { eligible, excluded } = reviewedTiers(input.portfolio);
+  const { eligible, excluded } = reviewStudyTiers(input);
   const sources = new Map(input.sources.map(source => [source.id, source.kind]));
   const baseline = input.baselineSourceId && sources.has(input.baselineSourceId) ? input.baselineSourceId : undefined;
-  const costs = new Map(input.financialReview.costs.map(cost => [cost.tierId, cost]));
   return officeEnergyDirections.map(({ id: measureId, label }) => {
     const { quantity, focus, action } = directions[measureId];
     const { base, unit, label: usage } = siteContext(input, quantity);
     const context = base === undefined ? "基准" + usage + "待补。"
       : `${input.year} 年项目${usage} ${display(base)} ${unit}${baseline ? "" : "（来源待补）"}。`;
     const missing = new Set(excluded.filter(t => t.measureId === measureId).flatMap(t => t.missing));
-    const tiers = eligible.filter(tier => {
-      if (tier.measureId !== measureId) return false;
-      if (!tier.sourceIds.every(id => sources.has(id))) { missing.add("已登记的档位依据"); return false; }
-      const cost = costs.get(tier.id);
-      if (!cost || !tier.sourceIds.includes(cost.sourceId) || cost.construction > tier.investment) {
-        missing.add("同版报价及建安费拆分");
-        return false;
-      }
-      const sum = (key: Quantity) => tier.benefits.reduce((total, item) => total + (item[key] ?? 0), 0);
-      const issue = outsideBoundary(input, {
-        annualElectricitySavingKwh: sum("annualElectricitySavingKwh"),
-        annualWaterSavingM3: sum("annualWaterSavingM3"),
-        annualHeatSavingGj: sum("annualHeatSavingGj"),
-      });
-      if (issue) { missing.add(issue.replace(/^组合/u, "单档")); return false; }
-      return true;
-    });
+    const tiers = eligible.filter(tier => tier.measureId === measureId);
     const sourceIds = [...new Set([...(baseline && base !== undefined ? [baseline] : []), ...tiers.flatMap(t => t.sourceIds)])];
     const tierIds = tiers.map(tier => tier.id);
     const provisional = sourceIds.some(id => sources.get(id) === "estimate" || sources.get(id) === "assumption");

@@ -43,6 +43,8 @@ export function reviewedTiers(input: PortfolioInput) {
     if (investment == null) missing.push("投资");
     if (annualOperatingCost == null) missing.push("年运维");
     if (benefits === undefined) missing.push("分项年收益和物理节约量");
+    if (benefits?.some(b => b.driver === "gas" && (b.annualRevenue > 0 || b.annualCarbonReductionTons > 0)
+      && (b.annualGasSavingM3 ?? 0) <= 0)) missing.push("燃气节费或减碳对应的正年节气量");
     if (!sourceIds?.length) missing.push("项目来源编号");
     if (tier.pv || /(?:^pv$|^solar(?:[-_ ]?pv)?$|光伏)/iu.test(tier.measureId) || benefits?.some(benefit => benefit.driver === "pv_electricity")) {
       if (!tier.pv) missing.push("光伏发电量");

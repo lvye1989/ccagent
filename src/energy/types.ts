@@ -1,7 +1,7 @@
 import type { EnergyFinance } from "./finance.js";
 import type { RainwaterInputs, RainwaterResult } from "./rainwater.js";
 import type { WaterSavingDraftInputs, WaterSavingInputs, WaterSavingPreview, WaterSavingResult } from "./water-saving.js";
-import type { LightingOptimizationInputs, LightingOptimizationResult, previewLightingOptimization } from "./lighting-optimization.js";
+import type { LightingCandidate, LightingGroup, LightingOptimizationInputs, LightingOptimizationResult, previewLightingOptimization } from "./lighting-optimization.js";
 import type { MonitoringPlatformInputs, MonitoringPlatformResult } from "./monitoring-platform.js";
 import type { SolarPvInputs, SolarPvResult } from "./solar-pv.js";
 import type { TransformerEfficiencyInputs, TransformerEfficiencyResult } from "./transformer-efficiency.js";
@@ -131,8 +131,11 @@ export type ReviewedEnergyMeasurement<Draft, Result, Preview> = {
   result?: Result;
   previousResult?: CompletedEnergyMeasurement<Result>;
 };
+type LightingCandidateDraft = Pick<LightingCandidate, "id" | "name"> & Partial<LightingCandidate>;
+type LightingGroupDraft = Pick<LightingGroup, "id" | "name"> & Partial<Omit<LightingGroup, "candidates">>
+  & { candidates: LightingCandidateDraft[] };
 export type EnergyLightingOptimizationOperation = ReviewedEnergyMeasurement<
-  Partial<LightingOptimizationInputs> & Pick<LightingOptimizationInputs, "groups" | "installationUnitCost">,
+  Partial<Omit<LightingOptimizationInputs, "groups">> & { groups: LightingGroupDraft[] },
   LightingOptimizationResult, ReturnType<typeof previewLightingOptimization>
 >;
 export type EnergyMonitoringPlatformOperation = ReviewedEnergyMeasurement<

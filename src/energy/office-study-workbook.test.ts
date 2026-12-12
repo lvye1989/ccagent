@@ -1,5 +1,10 @@
 import { strict as assert } from "node:assert";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
+import { sampleAuditPages } from "./office-audit-fixture.js";
+import { OfficeStudy } from "./office-study.js";
 import { fixture } from "./office-study-workbook-fixture.js";
 import { readStudyWorkbook } from "./office-study-workbook.js";
 import { evaluateStudy } from "./office-study-evaluation.js";
@@ -63,4 +68,66 @@ test("differences in historical averages and fee assumptions are visible without
   assert.match(notes, /G32:G33.*14133\.33.*C39:D39.*14100\.00/);
   assert.equal(input.electricityKwh, 136451);
   assert.equal(input.waterM3, 4025);
+});
+
+// Interleave two independent clients after source loading and before the first client's commit.
+// No wall-clock delay or assumption about the speed of PDF parsing or the solver is needed.
+function whileCalculating(write: () => Promise<void>) {
+  let checks = 0;
+  return { actor: "first", async assertCurrent() { if (++checks === 2) await write(); } };
+}
+
+test("concurrent workbook calculations protect the first commit and share identical results", async t => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "ccagent-compare-race-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const first = new OfficeStudy(folder), second = new OfficeStudy(folder);
+  const source = { name: "测算.xlsx", data: Buffer.from(fixture()).toString("base64") };
+  const ctx = { actor: "second" };
+  const inspected = await first.execute({ operation: "inspect", ...source }, ctx);
+  assert.ok("digest" in inspected);
+  const request = { operation: "compare", ...source, digest: inspected.digest, budget: 419958, minElectricitySavingKwh: 6822.55 };
+  const commit = async (budget: number) => {
+    const response = await second.execute({ ...request, budget }, ctx);
+    assert.ok("run" in response);
+    return response.run.fingerprint;
+  };
+  let published = "";
+  await assert.rejects(first.execute(request, whileCalculating(async () => { published = await commit(300000); })),
+    { code: "ENERGY_STUDY_STALE", status: 409 });
+  assert.equal((await first.read())?.fingerprint, published);
+  const repeat = await first.execute(request, whileCalculating(async () => { published = await commit(request.budget); }));
+  assert.ok("run" in repeat && repeat.run.fingerprint === published);
+  assert.equal((await second.read())?.fingerprint, published);
+});
+
+test("audit import and reassessment reject competing changes but accept exact retries", async t => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), "ccagent-audit-race-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const audit = { operation: "audit", name: "样本.pdf", data: Buffer.from("%PDF-1.7\nSynthetic\n%%EOF").toString("base64") };
+  const client = () => new OfficeStudy(folder, undefined, async () => sampleAuditPages());
+  const first = client(), second = client(), ctx = { actor: "second" };
+  const initial = await first.execute(audit, ctx);
+  assert.ok("run" in initial && initial.run.audit);
+  const retry = await second.execute(audit, ctx);
+  assert.ok("run" in retry && retry.run.fingerprint === initial.run.fingerprint);
+  const reassess = { operation: "reassess", fingerprint: initial.run.fingerprint, budget: 100000, minElectricitySavingKwh: 100 };
+  let published = "";
+  const commit = async () => {
+    const response = await second.execute(reassess, ctx);
+    assert.ok("run" in response);
+    published = response.run.fingerprint;
+  };
+  await assert.rejects(first.execute(audit, whileCalculating(commit)), { code: "ENERGY_STUDY_STALE", status: 409 });
+  assert.equal((await first.read())?.fingerprint, published);
+  const repeated = await first.execute(reassess, ctx);
+  assert.ok("run" in repeated && repeated.run.fingerprint === published);
+  await assert.rejects(first.execute({ ...reassess, budget: 50000 }, ctx), { code: "ENERGY_STUDY_STALE" });
+  reassess.fingerprint = published;
+  reassess.budget = 60000;
+  await assert.rejects(first.execute({ ...reassess, budget: 50000 }, whileCalculating(commit)), { code: "ENERGY_STUDY_STALE" });
+  assert.equal((await second.read())?.fingerprint, published);
+  reassess.fingerprint = published;
+  reassess.budget = 40000;
+  const duplicate = await first.execute(reassess, whileCalculating(commit));
+  assert.ok("run" in duplicate && duplicate.run.fingerprint === published);
 });

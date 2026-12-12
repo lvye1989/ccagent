@@ -196,8 +196,8 @@ export function createStudyPanel(options, record) {
   reportsList.hidden = true;
   const cancel = button("取消", () => stop("已取消"));
   const bundle = button("下载综合包", () => download("all"));
-  const compose = button("生成模板报告", () => {
-    if (!run?.audit || changed) return;
+  const compose = button("生成综合模板报告", () => {
+    if (!run?.audit || selected !== "balanced" || changed) return;
     const fingerprint = run.fingerprint;
     void execute("合同能源报告编排工具正在生成 Word…", async signal => {
       const result = await options.request(record, resource + "/compose", {}, { fingerprint }, signal);
@@ -232,8 +232,11 @@ export function createStudyPanel(options, record) {
     if (single) single.disabled = busy || changed;
     bundle.hidden = !run?.candidates.length || changed;
     bundle.disabled = busy;
-    compose.hidden = !run?.audit || changed || !run.objectives.some(g => g.code === "balanced" && g.candidateId);
+    compose.hidden = !run?.audit || changed || selected !== "balanced" || !run.objectives.some(g => g.code === "balanced" && g.candidateId);
     compose.disabled = busy;
+    for (const radio of content.querySelectorAll('input[name="study-objective"]')) {
+      radio.disabled = busy || !run?.objectives.some(g => g.code === radio.value && g.candidateId);
+    }
   }
   function finishTask() {
     content.hidden = false;
@@ -276,30 +279,38 @@ export function createStudyPanel(options, record) {
   }
   function download(code) {
     if (!run || changed || !code) return;
-    return execute("正在生成报告…", async () => {
-      await options.downloadStudy(record, run.fingerprint, code);
-    }, false);
+    const fingerprint = run.fingerprint;
+    return execute(code === "all" ? "正在生成各目标报告和测算复核表…" : "正在生成所选报告…", async signal => {
+      await options.downloadStudy(record, fingerprint, code, signal);
+      return () => notify("已发起下载。");
+    });
   }
-  function runAudit(file, path) {
+  async function attachmentFile(path, signal, pdf) {
+    if (!path || !(pdf ? /\.pdf$/iu : /\.xlsx$/iu).test(path) || options.getWorkspace() !== record.workspace) {
+      throw new Error("请重新选择当前工作区的附件。");
+    }
+    const query = new URLSearchParams({ workspace: record.workspace, path });
+    const response = await fetch("/api/files/content?" + query, { signal, cache: "no-store" });
+    if (!response.ok || Number(response.headers.get("content-length")) > (pdf ? AUDIT_PDF_BYTES : 6 * 1024 * 1024)) {
+      await response.body?.cancel();
+      throw new Error("无法读取附件，请确认文件可用且不超过 " + (pdf ? AUDIT_PDF_MB : 6) + " MB。");
+    }
+    const bytes = await response.blob();
+    signal.throwIfAborted();
+    if (options.getWorkspace() !== record.workspace) throw new Error("工作区已变更，请重新选择附件。");
+    return new document.defaultView.File([bytes], path.split(/[\\/]/u).pop());
+  }
+  function runAudit(file, path, objective = "all") {
     reportsList.hidden = true;
     return execute("正在上传审计报告，提取账单并测算改造方案…", async signal => {
       content.hidden = true;
-      if (!file) {
-        if (!path || !/\.pdf$/iu.test(path)) throw new Error("请选择工作区中的审计 PDF。");
-        const query = new URLSearchParams({ workspace: record.workspace, path });
-        const response = await fetch("/api/files/content?" + query, { signal, cache: "no-store" });
-        if (!response.ok || Number(response.headers.get("content-length")) > AUDIT_PDF_BYTES) {
-          await response.body?.cancel();
-          throw new Error("无法读取所选 PDF，请确认文件可用且不超过 " + AUDIT_PDF_MB + " MB。");
-        }
-        file = new document.defaultView.File([await response.blob()], path.split(/[\\/]/u).pop(), { type: "application/pdf" });
-      }
+      if (!file) file = await attachmentFile(path, signal, true);
       signal.throwIfAborted();
       const data = await readFile(file, signal);
       if (options.getWorkspace() !== record.workspace) throw new Error("工作区已变更，请重新选择报告。");
       notify("正在核对月度账单、分项用电与改造措施…");
       const result = await request({ operation: "audit", name: file.name, data }, signal);
-      return () => { prepared = undefined; run = result.run; selected = "npv"; render(); };
+      return () => { prepared = undefined; run = result.run; selected = objective; render(); };
     });
   }
   function browseReports() {
@@ -320,14 +331,17 @@ export function createStudyPanel(options, record) {
       };
     });
   }
-  function inspect(file, fromWorkspace = false) {
+  function inspect(file, fromWorkspace = false, attachment) {
     reportsList.hidden = true;
     if (file && /\.pdf$/iu.test(file.name)) return runAudit(file);
-    if (!file && !fromWorkspace) return;
+    if (!file && !fromWorkspace && !attachment) return;
     return execute("正在核对项目资料…", async signal => {
+      if (attachment) file = await attachmentFile(attachment.path, signal, false);
       const source = fromWorkspace ? { workspaceWorkbook: true } : { name: file.name, data: await readFile(file, signal) };
+      if (options.getWorkspace() !== record.workspace) throw new Error("工作区已变更，请重新选择资料。");
       const { input, digest } = await request({ operation: "inspect", ...source }, signal);
       return () => {
+        if (attachment) selected = attachment.objective ?? "all";
         prepared = { source: { ...source, digest }, input };
         run = undefined;
         render();
@@ -371,15 +385,17 @@ export function createStudyPanel(options, record) {
     bar.append(node("h3", "目标对照 · 待审草案"), single);
     area.append(bar, comparison, detail);
     selectGoal = code => {
-      const goal = goals.find(item => item.code === code && item.candidateId) ?? goals.find(item => item.candidateId);
-      single.hidden = !goal;
-      if (!goal) return;
-      selected = goal.code;
+      const goal = code === "all" ? goals.find(item => item.code === "balanced" && item.candidateId) ?? goals.find(item => item.candidateId)
+        : goals.find(item => item.code === code);
+      single.hidden = !goal?.candidateId;
+      selected = goal?.code ?? code;
       for (const [key, radio] of choices) {
-        radio.checked = key === selected;
+        radio.checked = Boolean(goal?.candidateId) && key === selected;
         radio.closest("tr").classList.toggle("is-selected", radio.checked);
       }
-      detail.replaceChildren(showCandidate(candidates.get(goal.candidateId), goal, result));
+      detail.replaceChildren(goal?.candidateId ? showCandidate(candidates.get(goal.candidateId), goal, result)
+        : node("p", (goal?.label ?? "当前目标") + "暂不可比。" + (goal?.reason ?? "请核实测算资料。"), "study-summary"));
+      controls();
     };
     selectGoal(selected);
     return area;
@@ -395,8 +411,7 @@ export function createStudyPanel(options, record) {
     choose.hidden = !input;
     if (input) {
       tools.insertBefore(reports, choose);
-      if (!run?.audit) tools.insertBefore(local, choose);
-      else local.remove();
+      tools.insertBefore(local, choose);
     }
     if (!input) {
       const empty = node("div", null, "study-empty");
@@ -416,7 +431,8 @@ export function createStudyPanel(options, record) {
     heading.append(node("h3", input.projectName), node("span", input.year + " 年基准 · " + portfolio.finance.analysisYears + " 年测算", "study-muted"));
     content.append(heading, node("p", input.boundary, "study-muted"),
       stats([["年购电量", format(input.electricityKwh, " kWh", count)], ["年用水量", format(input.waterM3," m³",count)],
-        ["年供热量", format(input.heatGj, " GJ",count)], ["折现率", format(portfolio.finance.discountRatePct, "%", count)]]));
+        ["年供热量", format(input.heatGj, " GJ",count)], ...(input.gasM3 !== undefined ? [["年用气量", format(input.gasM3, " m³", count)]] : []),
+        ["折现率", format(portfolio.finance.discountRatePct, "%", count)]]));
     if (run?.audit) {
       const { fileName, pages: totalPages, evidence: e, analysis } = run.audit;
       const ledger = node("div");
@@ -491,10 +507,11 @@ export function createStudyPanel(options, record) {
   }
   const opened = new WeakSet();
   return { panel, refresh, close: () => { reportsList.hidden = true; stop(""); }, update(code) {
-    if (code?.audit && !opened.has(code)) {
+    if ((code?.audit || code?.workbook) && !opened.has(code)) {
       opened.add(code);
       stop("");
-      if (code.file || code.path) void runAudit(code.file, code.path);
+      if (code.workbook) void inspect(null, false, code);
+      else if (code.file || code.path) void runAudit(code.file, code.path, code.objective);
       else void browseReports();
       return;
     }

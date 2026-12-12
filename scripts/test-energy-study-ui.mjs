@@ -131,6 +131,23 @@ try {
   click("下载综合包");
   await delay(1);
   assert.deepEqual(downloads, [...codes, "all"]);
+  const originalDownload = options.downloadStudy;
+  let pendingSignal;
+  options.downloadStudy = (_, __, ___, signal) => new Promise((_, reject) => {
+    pendingSignal = signal;
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  click("下载综合包");
+  assert.equal(root.getAttribute("aria-busy"), "true");
+  assert.ok(find("input[value=carbon]").disabled);
+  click("取消");
+  assert.equal(pendingSignal.aborted, true);
+  assert.equal(find("input[value=carbon]").disabled, false);
+  options.downloadStudy = async () => { throw new Error("比选版本已变更"); };
+  click("下载综合包");
+  await waitFor(() => root.getAttribute("aria-busy") === "false");
+  assert.match(find("[role=status]").textContent, /比选版本已变更/);
+  options.downloadStudy = originalDownload;
   const newBudget = find("input[type=number]");
   newBudget.value = "300000";
   newBudget.dispatchEvent(new window.Event("input", { bubbles: true }));
@@ -157,6 +174,16 @@ try {
   assert.deepEqual(body, { operation: "audit", name: "审计报告.pdf", data: Buffer.from("data").toString("base64") });
   assert.equal(find(".energy-database-scroll").hidden, false);
   assert.equal(find("[role=status]").textContent, "");
+  saved = { ...run, objectives: run.objectives.map(goal => goal.code === "equity_irr"
+    ? { ...goal, candidateId: null, value: null, reason: "IRR 多解" } : goal) };
+  const unavailable = createStudyPanel(options, record);
+  unavailable.update("equity_irr");
+  await unavailable.refresh();
+  assert.equal(unavailable.panel.querySelector("input[type=radio]:checked"), null);
+  assert.match(unavailable.panel.textContent, /IRR 多解/);
+  assert.ok([...unavailable.panel.querySelectorAll("button")].find(item => item.textContent === "生成所选报告").hidden);
+  unavailable.update("all");
+  assert.equal(unavailable.panel.querySelector("input[type=radio]:checked").value, "balanced");
   console.log("Study UI passed import, progress, cancellation, nine objectives, reports, stale constraints, saved runs and large-list pagination.");
 } finally {
   globalThis.document = original;

@@ -10,6 +10,8 @@ import type { DecisionBackend } from "./decision-layer.js";
 import { approveOfficeDatabaseBaseline } from "./office-database-baseline.js";
 import { exportOfficePortfolioBundle, type OfficePortfolioSettlementFeedback } from "./office-portfolio-export.js";
 import { OfficePortfolioReview } from "./office-portfolio-review.js";
+import { baselineConsumptionIssues } from "./office-portfolio-finance.js";
+import { enumeratePortfolioCandidates } from "./portfolio.js";
 import { buildEnergyTierCoefficientTable } from "./tier-coefficients.js";
 
 const finance = { analysisYears: 10, discountRatePct: 6 };
@@ -46,6 +48,22 @@ async function setup(secondTierWatts = 28) {
   assert.ok(coefficientTable.rows.every(item => item.status === "confirmed"), JSON.stringify(coefficientTable.rows));
   return { service, baseline, coefficientTable, portfolio, dispose: () => rm(workspace, { recursive: true, force: true }) };
 }
+
+test("signed review checks positive gas savings against the approved gas meter", async () => {
+  const { baseline, portfolio, dispose } = await setup();
+  try {
+    const gasBaseline = (gasM3: number) => approveOfficeDatabaseBaseline(
+      { ...source, values: { ...source.values, gasM3: String(gasM3) } },
+      { ...lock, evidence: { ...lock.evidence, gasM3: actual("GAS-METER") } }, "2026-02-01T00:00:00.000Z");
+    const [candidate] = (await enumeratePortfolioCandidates(portfolio)).candidates;
+    assert.ok(candidate);
+    const claim = { ...candidate, annualGasSavingM3: 40 };
+    assert.match(baselineConsumptionIssues(claim, baseline).join(" "), /缺少基准用气量/);
+    for (const limit of [0, 39]) assert.match(baselineConsumptionIssues(claim, gasBaseline(limit)).join(" "), /节气量超过/);
+    assert.deepEqual(baselineConsumptionIssues(claim, gasBaseline(40)), []);
+    assert.deepEqual(baselineConsumptionIssues({ ...claim, annualGasSavingM3: -1 }, baseline), []);
+  } finally { await dispose(); }
+});
 
 test("persists the advisory decision and preserves an engineer's independent choice", async () => {
   // The second tier saves more electricity, while the first is cheaper.

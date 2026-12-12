@@ -6,11 +6,13 @@ import test from "node:test";
 import { strFromU8, unzipSync } from "fflate";
 import { read } from "xlsx";
 import { OfficeStudy } from "./office-study.js";
-import { exportStudy } from "./office-study-export.js";
+import { exportStudy, exportStudyForWeb } from "./office-study-export.js";
+import { evaluateStudy } from "./office-study-evaluation.js";
+import { studyFundingSections } from "./office-study-funding.js";
 import { fixture } from "./office-study-workbook-fixture.js";
 import { readStudyWorkbook } from "./office-study-workbook.js";
 
-async function study(budget = 419_958, reduced = false) {
+async function study(budget = 419_958, reduced = false, gasM3?: number) {
   const folder = await mkdtemp(path.join(os.tmpdir(), "ccagent-study-export-"));
   try {
     const app = new OfficeStudy(folder);
@@ -24,7 +26,14 @@ async function study(budget = 419_958, reduced = false) {
       input.financialReview.contract = { type: "shared", companySharePct: 0, sourceId: "运营" };
       delete input.reference;
     }
-    const upload = reduced ? { name: "sample.json", data: Buffer.from(JSON.stringify(input)).toString("base64") }
+    if (gasM3 !== undefined) {
+      input.gasM3 = gasM3;
+      const heating = input.portfolio.tiers.find(t => t.id === "heating-climate-compensation")!;
+      heating.benefits = [{ driver: "gas", annualRevenue: 300, annualGasSavingM3: 100, annualCarbonReductionTons: 0.2 }];
+      input.portfolio.constraints.requiredMeasures = [heating.measureId];
+      delete input.reference;
+    }
+    const upload = reduced || gasM3 !== undefined ? { name: "sample.json", data: Buffer.from(JSON.stringify(input)).toString("base64") }
       : { name: "source.xlsx", data: Buffer.from(bytes).toString("base64") };
     const inspected = await app.execute({ operation: "inspect", ...upload }, ctx);
     assert.ok("digest" in inspected);
@@ -61,7 +70,7 @@ test("the signed snapshot hash gates standalone and bundled draft exports", asyn
   const xlsx = Object.keys(files).find(name => name.endsWith(".xlsx"))!;
   const book = read(files[xlsx]!, { type: "array", cellFormula: true });
   const sheets = book.Sheets;
-  for (const title of ["目标比选", "全部候选", "决策依据", "候选现金流", "原表逐年核对", "用能诊断", "证据与假设", "财务参数"]) {
+  for (const title of ["目标比选", "全部候选", "决策依据", "候选现金流", "现金流勾稽", "原表逐年核对", "用能诊断", "证据与假设", "财务参数"]) {
     assert.ok(book.SheetNames.includes(title));
   }
   assert.equal(sheets["目标比选"]!.C6.v, run.objectives[0]?.candidateId);
@@ -69,6 +78,13 @@ test("the signed snapshot hash gates standalone and bundled draft exports", asyn
   for (const [index, c] of run.candidates.entries()) {
     assert.equal(sheets["全部候选"]!["B" + (index + 6)].v, c.id);
     assert.equal(sheets["全部候选"]!["E" + (index + 6)].v, c.financialReview.totalInvestment);
+    for (const row of [6 + 2 * index, 7 + 2 * index]) {
+      const check = sheets["现金流勾稽"]!;
+      assert.equal(check["B" + row].v, c.id);
+      assert.match(check["F" + row].f, /^NPV\(/);
+      assert.match(check["I" + row].f, /^IRR\(/);
+      assert.ok(Math.abs(check["G" + row].v) < 0.005 && Math.abs(check["J" + row].v) < 1e-6);
+    }
     for (let year = 0; year <= 10; year++) {
       const row = 6 + index * 11 + year;
       assert.equal(sheets["候选现金流"]!["D" + row].v, c.financialReview.projectFlows[year]);
@@ -91,6 +107,29 @@ test("the signed snapshot hash gates standalone and bundled draft exports", asyn
   assert.throws(() => exportStudy(run, "all"), { code: "ENERGY_STUDY_INTEGRITY" });
 });
 
+test("a web bundle can be stopped between reports without exposing a partial archive", async () => {
+  const run = await study();
+  const controller = new AbortController();
+  const exporting = exportStudyForWeb(run, "all", controller.signal);
+  setImmediate(() => controller.abort());
+  await assert.rejects(exporting, { name: "AbortError" });
+  const single = await exportStudyForWeb(run, "balanced", new AbortController().signal);
+  assert.match(single.name, /综合评分最高\.docx$/);
+});
+
+test("gas meter and savings are visible in both study exports", async () => {
+  const run = await study(419_958, false, 1250);
+  const files = unzipSync(exportStudy(run, "all").bytes);
+  const xml = unzipSync(files[Object.keys(files).find(name => name.endsWith(".docx"))!]!);
+  const text = strFromU8(xml["word/document.xml"]!).replace(/<[^>]+>/gu, " ");
+  assert.match(text, /燃气\s+1,?250\s+100\s+m³/u);
+  const book = read(files[Object.keys(files).find(name => name.endsWith(".xlsx"))!]!, { type: "array" });
+  const sheet = book.Sheets["项目约束"]!;
+  const address = Object.keys(sheet).find(key => sheet[key]?.v === "年用气量");
+  assert.ok(address);
+  assert.equal(sheet["C" + address.slice(1)].v, 1250);
+});
+
 test("unavailable objectives cannot be downloaded and unsolved cases never issue a report", async () => {
   const pending = await study(0);
   assert.throws(() => exportStudy(pending, "all"), { code: "ENERGY_STUDY_PENDING" });
@@ -102,4 +141,89 @@ test("unavailable objectives cannot be downloaded and unsolved cases never issue
   const paths = Object.keys(unzipSync(bundle.bytes));
   assert.ok(paths.every(name => !/[\\/]/u.test(name) && !name.includes("IRR")));
   assert.ok(paths.some(name => name.includes("总投资最低")));
+});
+
+test("each Huixian objective reports the selected investment and matching equity funding", async () => {
+  const run = await study();
+  const files = unzipSync(exportStudy(run, "all").bytes);
+  assert.equal(run.objectives.length, 9);
+  for (const goal of run.objectives) {
+    const chosen = run.candidates.find(c => c.id === goal.candidateId)!;
+    const name = Object.keys(files).find(path => path.endsWith(goal.label + ".docx"))!;
+    const xml = strFromU8(unzipSync(files[name]!)["word/document.xml"]!);
+    const section = xml.split("3.1  投资构成与资金来源")[1]?.split("4  方案比选")[0];
+    assert.ok(section, name);
+    assert.ok(section.includes(chosen.id + " 的投资分项合计"));
+    assert.ok(section.includes("无银行或股东借款") && section.includes("逐年税后现金流一致"));
+    const values = new Map([...section.matchAll(/<w:tr>(.*?)<\/w:tr>/gu)].map(row => {
+      const cells = [...row[1]!.matchAll(/<w:t [^>]*>([^<]*)<\/w:t>/gu)].map(m => m[1]!);
+      return [cells[1], Number(cells[2]!.replaceAll(",", ""))] as const;
+    }));
+    const engineering = chosen.metrics.investment;
+    assert.equal(values.get("设备购置费"), engineering);
+    assert.equal(values.get("建安工程费"), 0);
+    assert.ok(Math.abs(values.get("工程建设其他费用")! - engineering * 0.1) < 0.005);
+    assert.ok(Math.abs(values.get("基本预备费")! - engineering * 0.055) < 0.005);
+    for (const item of ["项目总投资", "筹资合计", "资本金投入"]) {
+      assert.ok(Math.abs(values.get(item)! - chosen.financialReview.totalInvestment) < 0.005, item);
+    }
+    for (const item of ["建设期利息", "流动资金", "股东借款", "银行借款"]) assert.equal(values.get(item), 0);
+  }
+});
+
+test("funding distinguishes debt and interest from project cash flow and skips inconsistent totals", async () => {
+  const input = readStudyWorkbook(fixture());
+  delete input.reference;
+  Object.assign(input.financialReview.values, { financeEquityPct: "60", financeBankTerm: "5", financeBankMethod: "annuity",
+    financeShareholderDebt: "4000", financeShareholderTerm: "3", financeShareholderRatePct: "3" });
+  const [chosen] = (await evaluateStudy(input)).candidates;
+  assert.ok(chosen);
+  const [section] = studyFundingSections({ input }, chosen);
+  assert.ok(section);
+  const amount = (key: string) => Number(section.tables[0]!.rows.find(row => row[1] === key)?.[2]);
+  const f = chosen.financialReview;
+  assert.ok(amount("建设期利息") > 0);
+  assert.ok(Math.abs(amount("项目总投资") + f.projectFlows[0]! - amount("建设期利息")) < 0.005);
+  assert.ok(Math.abs(amount("资本金投入") - f.totalInvestment * 0.6) < 0.005);
+  assert.equal(amount("股东借款"), 4000);
+  assert.ok(Math.abs(amount("银行借款") + 4000 + amount("资本金投入") - f.totalInvestment) < 0.005);
+  assert.ok(!section.paragraphs.join("").includes("逐年税后现金流一致"));
+  assert.deepEqual(studyFundingSections({ input }, { ...chosen, financialReview: { ...f, totalInvestment: f.totalInvestment + 1 } }), []);
+});
+
+test("each goal compares every unselected tier with its best ranked combination, including ties", async () => {
+  const run = await study();
+  const files = unzipSync(exportStudy(run, "all").bytes);
+  const rainwater = {
+    npv: "C5 · 177,216.75 元净现值低 5,068.30 元",
+    equity_npv: "C5 · 177,216.75 元净现值低 5,068.30 元",
+    project_irr: "C5 · 15.3726%IRR 低 0.7343 个百分点",
+    equity_irr: "C5 · 15.3726%IRR 低 0.7343 个百分点",
+    fast_payback: "C5 · 4.9338 年回收期长 0.1356 年",
+    discounted_payback: "C5 · 5.6488 年回收期长 0.1736 年",
+    economy: "C11 · 131,670.00 元总投资高 11,550.00 元",
+    carbon: "C19 · 51.3403 tCO₂e/年目标并列，差额 0 tCO₂e/年。全投资净现值低 5,082.26 元",
+    balanced: "C5 · 84.6083 分综合评分低 2.7537 分",
+  };
+  for (const goal of run.objectives) {
+    const winner = run.candidates.find(c => c.id === goal.candidateId)!;
+    const name = Object.keys(files).find(path => path.endsWith(goal.label + ".docx"))!;
+    const xml = strFromU8(unzipSync(files[name]!)["word/document.xml"]!);
+    const table = xml.split("未选档位")[1]?.split("</w:tbl>")[0];
+    assert.ok(table, goal.label);
+    const text = table.replace(/<[^>]+>/gu, "");
+    assert.ok(text.includes("与 " + winner.id + " 的组合差异"));
+    assert.ok(text.includes("雨水回收节水" + rainwater[goal.code]), goal.label);
+    for (const tier of run.input.portfolio.tiers) {
+      assert.equal(text.split(tier.name!).length - 1, winner.metrics.tierIds.includes(tier.id) ? 0 : 1);
+    }
+  }
+});
+
+test("unranked options distinguish documented review issues from unknown constraint failures", async () => {
+  const run = await study(120120);
+  const doc = unzipSync(exportStudy(run, "economy").bytes);
+  const table = strFromU8(doc["word/document.xml"]!).split("未选档位")[1]!.split("</w:tbl>")[0]!.replace(/<[^>]+>/gu, "");
+  assert.match(table, /屋顶分布式光伏—现有约束下无可比组合雨水回收节水/u);
+  assert.match(table, /雨水回收节水—现有约束下无可比组合.*超过预算/u);
 });

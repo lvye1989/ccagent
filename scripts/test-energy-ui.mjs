@@ -413,7 +413,8 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         current.monitoringPlatform = { id: "menu-monitoring", revision: 0, status: "choose",
           inputs: { meterRows: [{ id: "meter1", target: 8, installed: 6 }], existingMeters: {}, connectedMeters: {},
             investment: { mode: "itemized", items: [{ id: "monitorGatewayCount", quantity: 2, unitCost: 450 }] } },
-          sources: { meterRows: "当前项目计量台账", investment: "当前项目配置及报价" } };
+          sources: { meterRows: "当前项目计量台账", investment: "当前项目配置及报价",
+            "meterRows.meter1.target": "计量点位清单第 2 页", "investment.items.monitorGatewayCount.unitCost": "网关报价 2025-12" } };
       } else {
         const card = current.monitoringPlatform;
         assert.equal(body.id, card.id);
@@ -714,9 +715,12 @@ await wait(1);
 const input = root.querySelector(".energy-prompt");
 const suggestionHint = root.querySelector(".energy-prompt-hint");
 input.focus();
-assert.equal(tab(input), true);
-assert.equal(input.value, "");
+assert.equal(suggestionHint.hidden, false);
+assert.match(input.placeholder, /多目标方案比选/);
+assert.equal(tab(input), false);
+assert.match(input.value, /全投资和资本金 NPV、IRR/);
 assert.equal(suggestionHint.hidden, true);
+setInput(input, "");
 assert.equal(button("合同能源 Agent"), undefined);
 button("编辑方案").click();
 await wait(1);
@@ -2119,6 +2123,22 @@ await wait(1);
 assert.equal(rainCard().dataset.rainwaterStatus, "cancelled");
 assert.deepEqual(rainwaterCalls().map(call => call.body.op),
   ["start", "review", "confirm", "start", "review", "edit", "review", "confirm", "start", "review", "edit", "review", "edit", "cancel"]);
+const projectRain = createEnergyRainwaterCard({ status: "choose", revision: 0, projectInputsRequired: true,
+  inputs: { mode: "simulated", city: "郑州市", baselineM3: 5000, targetRatePct: 3, unitCost: 3250, maxUnits: 12,
+    roofProjectedM2: 360, runoffCoefficient: 0.8, tankM3: 2.5, dailyDemandM3: 1 },
+  sources: { baselineM3: "基准年账单", connectedRoofM2: "资料冲突 · 请核对实际接入面积" },
+}, () => assert.fail("A project card must not submit on opening"));
+assert.equal(projectRain.element.querySelector("form").hidden, false);
+assert.equal(projectRain.element.querySelector("select").value, "simulated");
+assert.equal(projectRain.element.querySelector('[name="baselineM3"]').value, "5000");
+assert.equal(projectRain.element.querySelector('[name="connectedRoofM2"]').value, "");
+assert.match(projectRain.element.textContent, /基准年账单.*资料冲突/u);
+assert.doesNotMatch(projectRain.element.textContent, /采用已有参数和默认值/u);
+const areaInput = projectRain.element.querySelector('[name="connectedRoofM2"]');
+setInput(areaInput, "95");
+assert.match(areaInput.parentElement.textContent, /本次录入/u);
+setInput(areaInput, "");
+assert.equal(areaInput.value, "", "A conflicting surveyed area stays blank when a revised value is cleared.");
 const simulatedResult = createEnergyRainwaterCard({ status: "done", inputs: { connectedRoofM2: 190, equipmentName: "调蓄罐 A2" },
   sources: { connectedRoofM2: "本次输入" }, result: { status: "unattainable", mode: "simulated", city: "辉县", baselineM3: 4025,
     targetRatePct: 3, targetM3: 120.75, maxAnnualReuseM3: 110, shortfallM3: 10.75 } });
@@ -2307,6 +2327,12 @@ const monitorAction = label => [...monitorCard().querySelectorAll("button")].fin
 assert.equal(monitorCard().dataset.monitoringPlatformStatus, "choose");
 assert.equal(monitorField("meter1Target").value, "8");
 assert.match(monitorCard().textContent, /当前项目计量台账/u);
+assert.match(monitorField("meter1Target").parentElement.textContent, /计量点位清单第 2 页/u);
+assert.match(monitorField("monitorGatewayCountUnitCost").parentElement.textContent, /网关报价 2025-12/u);
+setInput(monitorField("meter1Target"), "9");
+assert.match(monitorField("meter1Target").parentElement.textContent, /本次录入/u);
+setInput(monitorField("meter1Target"), "8");
+assert.match(monitorField("meter1Target").parentElement.textContent, /计量点位清单第 2 页/u);
 setInput(monitorField("meter8Installed"), "1");
 monitorField("meter8TargetNa").click();
 assert.equal(monitorField("meter8Target").disabled, true);
@@ -2343,6 +2369,7 @@ assert.equal(solarMode.value, "explicit");
 solarMode.value = "estimate";
 solarMode.dispatchEvent(new Event("change", { bubbles: true }));
 const selectedMount = solarCard().querySelector('[name="solarMountType"]');
+assert.equal(selectedMount.value, "", "An unavailable project placement stays blank until selected.");
 selectedMount.value = "建筑墙面";
 selectedMount.dispatchEvent(new Event("change", { bubbles: true }));
 assert(solarCard().querySelector('[name="solarRoofCapacityKw"]').disabled);

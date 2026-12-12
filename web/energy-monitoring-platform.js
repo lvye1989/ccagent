@@ -38,7 +38,20 @@ function field(name, label, value, decimal = false) {
   return control;
 }
 
-function meteringField(name, label, value) {
+function inputProvenance(container, control, source, read = () => control.value.trim()) {
+  if (!source) return;
+  const original = read();
+  const note = node("small", "energy-water-saving-note", source);
+  const update = () => {
+    const value = read();
+    note.textContent = value === original ? source : value == null || value === "" ? "待填写" : "本次录入";
+  };
+  container.addEventListener("input", update);
+  container.addEventListener("change", update);
+  container.append(note);
+}
+
+function meteringField(name, label, value, source) {
   const element = node("div", "energy-monitoring-control");
   const count = field(name, label, value);
   const choice = node("input");
@@ -52,7 +65,9 @@ function meteringField(name, label, value) {
   sync();
   choice.addEventListener("change", sync);
   element.append(count, choiceLabel);
-  return { element, value: () => choice.checked ? "na" : readNumber(count) };
+  const read = () => choice.checked ? "na" : readNumber(count);
+  inputProvenance(element, count, source, read);
+  return { element, value: read };
 }
 
 function readNumber(control) {
@@ -60,9 +75,10 @@ function readNumber(control) {
   return Number.isFinite(value) && value >= 0 && (control.step !== "1" || Number.isInteger(value)) ? value : undefined;
 }
 
-function labelled(label, control) {
+function labelled(label, control, source) {
   const wrapper = node("label");
   wrapper.append(node("span", "", label), control);
+  inputProvenance(wrapper, control, source);
   return wrapper;
 }
 
@@ -110,14 +126,14 @@ function editor(inputs, sources, send) {
   const rows = meters.map((label, index) => {
     const id = `meter${index + 1}`;
     const current = meterInputs.get(id);
-    return { id, label, target: meteringField(`${id}Target`, `${label}应装数量`, current?.target),
-      installed: meteringField(`${id}Installed`, `${label}已装数量`, current?.installed) };
+    return { id, label, target: meteringField(`${id}Target`, `${label}应装数量`, current?.target, sources[`meterRows.${id}.target`]),
+      installed: meteringField(`${id}Installed`, `${label}已装数量`, current?.installed, sources[`meterRows.${id}.installed`]) };
   });
   metering.append(table(["点位类型", "应装数量", "已装数量"], rows.map(row => [row.label, row.target.element, row.installed.element])),
     node("p", "energy-water-saving-note", "未填写的计量数量按 0 计算。选择不适用时，该项配备率与缺口显示为「—」。"));
   const present = section("核定的现有表计总量", sources.existingMeters);
   const presentFields = existing.map(([key, label]) => ({
-    key, label, ...meteringField(`existing${key}`, `现有${label}总量`, inputs.existingMeters?.[key]),
+    key, label, ...meteringField(`existing${key}`, `现有${label}总量`, inputs.existingMeters?.[key], sources[`existingMeters.${key}`]),
   }));
   const presentGrid = node("div", "energy-water-saving-grid");
   for (const item of presentFields) {
@@ -130,7 +146,8 @@ function editor(inputs, sources, send) {
   const connectionGrid = node("div", "energy-water-saving-grid");
   const electric = field("connectedElectric", "拟接入电表（块）", inputs.connectedMeters?.electric);
   const water = field("connectedWater", "拟接入水表（块）", inputs.connectedMeters?.water);
-  connectionGrid.append(labelled("电表（块）", electric), labelled("水表（块）", water));
+  connectionGrid.append(labelled("电表（块）", electric, sources["connectedMeters.electric"]),
+    labelled("水表（块）", water, sources["connectedMeters.water"]));
   connection.append(connectionGrid);
 
   const investment = section("监测平台投资", sources.investment);
@@ -143,7 +160,7 @@ function editor(inputs, sources, send) {
   }
   mode.value = inputs.investment?.mode ?? "itemized";
   const amountField = field("investmentTotal", "核定投资总额（元）", inputs.investment?.total, true);
-  const direct = labelled("核定投资总额（元）", amountField);
+  const direct = labelled("核定投资总额（元）", amountField, sources["investment.total"]);
   const savedItems = new Map((inputs.investment?.items ?? []).map(item => [item.id, item]));
   const quoteFields = costItems.map(([id, label, unit]) => {
     const current = savedItems.get(id);
@@ -151,7 +168,8 @@ function editor(inputs, sources, send) {
       unitCost: field(`${id}UnitCost`, `${label}含税单价（元/${unit}）`, current?.unitCost, true) };
   });
   const itemized = table(["配置项", "数量", "含税单价"], quoteFields.map(item =>
-    [item.label, labelled(item.unit, item.quantity), labelled(`元/${item.unit}`, item.unitCost)]));
+    [item.label, labelled(item.unit, item.quantity, sources[`investment.items.${item.id}.quantity`]),
+      labelled(`元/${item.unit}`, item.unitCost, sources[`investment.items.${item.id}.unitCost`])]));
   const quoteNote = node("p", "energy-water-saving-note", "按现场清单填写配置数量。无需配置的项目填 0，数量或所需报价缺失时投资显示待核。");
   function syncMode() {
     const isDirect = mode.value === "direct";
@@ -161,7 +179,7 @@ function editor(inputs, sources, send) {
   }
   syncMode();
   mode.addEventListener("change", syncMode);
-  investment.append(labelled("投资计取方式", mode), itemized, quoteNote, direct);
+  investment.append(labelled("投资计取方式", mode, sources["investment.mode"]), itemized, quoteNote, direct);
   const submit = button("复核参数", undefined, true);
   submit.type = "submit";
   const actions = node("div", "energy-water-saving-actions");

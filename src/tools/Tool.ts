@@ -82,6 +82,8 @@ export interface ToolContext {
     request: import("./transformerEfficiencyTool.js").TransformerEfficiencyToolRequest,
     signal?: AbortSignal,
   ) => Promise<import("./transformerEfficiencyTool.js").TransformerEfficiencyToolResponse>;
+  /** The chat belongs to a contract-energy task that requires human review of project calculations. */
+  hasEnergyTask?: () => boolean;
   readEnergyProject?: (request: import("./energyProjectContextTool.js").EnergyProjectContextRequest, signal?: AbortSignal) => Promise<unknown>;
   readProjectWeather?: (
     request: import("./energyWeatherDataTool.js").ProjectWeatherRequest,

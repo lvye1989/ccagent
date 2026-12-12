@@ -16,64 +16,118 @@ import { calculateMonitoringPlatform, monitoringMeterRows, reviewMonitoringPlatf
 import { calculateSolarPv, reviewSolarPvInputs, solarPvInputFields, type SolarPvInputs, type SolarPvResult } from "./solar-pv.js";
 import { calculateTransformerEfficiency, reviewTransformerEfficiencyInputs, transformerEfficiencyInputFields, type TransformerEfficiencyInputs, type TransformerEfficiencyResult } from "./transformer-efficiency.js";
 import type { EnergyLightingOptimizationOperation, EnergyMonitoringPlatformOperation, EnergyRainwaterOperation, EnergySnapshot, EnergySolarPvOperation, EnergyState, EnergyTransformerEfficiencyOperation, EnergyWaterSavingOperation, ReviewedEnergyMeasurement } from "./types.js";
-import { fieldById, surveyValues, type Body } from "./office-workbench-input.js";
-import { evaluateSurvey } from "./office-proposal-evaluation.js";
+import { fieldById, type Body } from "./office-workbench-input.js";
 
 const connectedRoofDefaultSource = "暂估：屋面投影面积的三分之一";
+const connectedRoofConflict = "资料冲突 · 请核对实际接入面积";
+
+export type OfficeMeasurementData = Pick<EnergySnapshot, "state" | "surveySources" | "projectDefaults" | "calculations" | "linkedValues">
+  & { excludedInputIds?: ReadonlySet<string>; projectOnly?: boolean };
+
+function inputNumber(data: OfficeMeasurementData, id: string, max = Infinity) {
+  const value = parseFinanceNumber(data.state.values[id], fieldById.get(id)?.unit);
+  return Number.isFinite(value) && value >= 0 && value <= max ? value : undefined;
+}
+
+function inputSource(data: OfficeMeasurementData, id: string, label = fieldById.get(id)?.label ?? "调研参数") {
+  const source = data.surveySources[id];
+  return source ? `当前项目 · ${label}（${source}）` : `当前项目 · ${label}`;
+}
+
+function referenceSource(data: OfficeMeasurementData, id: string) {
+  const reference = data.projectDefaults[id];
+  return reference ? `${reference.sources?.[0]?.label ?? "方案默认值"} · ${reference.description}` : "工具默认 · 请核对";
+}
+
+function calculatedSource(data: OfficeMeasurementData, calculationId: string, fallback: string, inputId?: string) {
+  const source = data.surveySources[calculationId] ?? (inputId ? data.surveySources[inputId] : undefined);
+  return source ? `${fallback}（${source}）` : fallback;
+}
 
 export function previousEnergyMeasurement<Result>(operation?: { id: string; result?: Result; previousResult?: { operationId: string; result: Result } }) {
   return operation?.result ? { operationId: operation.id, result: operation.result } : operation?.previousResult;
 }
 
-function lightingOptimizationStart(snapshot: EnergySnapshot): EnergyLightingOptimizationOperation {
+function lightingOptimizationStart(snapshot: OfficeMeasurementData): EnergyLightingOptimizationOperation {
   const { values } = snapshot.state;
   const sources: Record<string, string> = {};
-  const lightingHours = (id: string): number | undefined => {
-    const hours = parseFinanceNumber(values[id], "h");
-    return hours >= 0 && hours <= 366 * 24 ? hours : undefined;
-  };
-  const groups = lightingRows.flatMap((defaultName, index) => {
+  const groups: EnergyLightingOptimizationOperation["inputs"]["groups"] = lightingRows.flatMap((defaultName, index) => {
     const id = `lamp${index + 1}`;
-    const count = parseFinanceNumber(values[`${id}Count`], "盏/支");
-    const beforeW = parseFinanceNumber(values[`${id}BeforeW`], "W");
-    if (!Number.isSafeInteger(count) || count <= 0 || !Number.isFinite(beforeW) || beforeW <= 0) return [];
-    const afterW = parseFinanceNumber(values[`${id}AfterW`], "W");
-    const unitCost = parseFinanceNumber(values[`${id}UnitCost`], "元");
-    const candidates = Number.isFinite(afterW) && afterW > 0 && Number.isFinite(unitCost) && unitCost >= 0
-      ? [{ id: `${id}-proposal`, name: "方案拟选灯具", afterW, unitCost, quantity: count }] : [];
-    const annualHours = lightingHours(`${id}Hours`);
-    if (annualHours !== undefined) sources[`groups.${id}.annualHours`] = "当前项目 · 该灯型年运行时长";
-    return [{ id, name: values[`${id}Name`]?.trim() || defaultName, count, beforeW, candidates,
-      ...(annualHours !== undefined && { annualHours }) }];
+    const count = inputNumber(snapshot, `${id}Count`, 1_000_000_000);
+    if (count === 0 || !["Name", "Count", "BeforeW", "AfterW", "UnitCost", "Hours"].some(key => values[id + key]?.trim())) return [];
+    const name = values[`${id}Name`]?.trim();
+    const group: EnergyLightingOptimizationOperation["inputs"]["groups"][number] = { id, name: name || defaultName, candidates: [] };
+    const groupSource = `groups.${id}`;
+    sources[`${groupSource}.name`] = name ? inputSource(snapshot, `${id}Name`) : "方案灯型目录 · 请核对";
+    if (count !== undefined && Number.isSafeInteger(count)) {
+      group.count = count;
+      sources[`${groupSource}.count`] = inputSource(snapshot, `${id}Count`);
+    }
+    for (const [key, suffix] of [["beforeW", "BeforeW"], ["annualHours", "Hours"]] as const) {
+      const field = id + suffix;
+      const amount = inputNumber(snapshot, field, key === "annualHours" ? 366 * 24 : Infinity);
+      if (amount === undefined || (key === "beforeW" && amount === 0)) continue;
+      group[key] = amount;
+      sources[`${groupSource}.${key}`] = inputSource(snapshot, field);
+    }
+    const afterW = inputNumber(snapshot, `${id}AfterW`);
+    const unitCost = inputNumber(snapshot, `${id}UnitCost`);
+    if ((afterW !== undefined && afterW > 0) || unitCost !== undefined) {
+      const candidateId = `${id}-proposal`;
+      const candidateSource = `candidates.${candidateId}`;
+      const candidate: typeof group.candidates[number] = { id: candidateId, name: "方案拟选灯具" };
+      if (afterW !== undefined && afterW > 0) {
+        candidate.afterW = afterW;
+        sources[`${candidateSource}.afterW`] = inputSource(snapshot, `${id}AfterW`);
+      }
+      if (unitCost !== undefined) {
+        candidate.unitCost = unitCost;
+        sources[`${candidateSource}.unitCost`] = inputSource(snapshot, `${id}UnitCost`);
+      }
+      if (group.count !== undefined) {
+        candidate.quantity = group.count;
+        sources[`${candidateSource}.quantity`] = inputSource(snapshot, `${id}Count`);
+      }
+      group.candidates.push(candidate);
+    }
+    return [group];
   });
   const baseline = snapshot.calculations.lightingRetrofitElectricityKwh?.value;
   const electricityPrice = snapshot.calculations.basisElectricityPrice?.value;
-  const projectInstallation = parseFinanceNumber(values.lightingInstallationUnitCost, "元/盏");
-  const hasInstallation = Number.isFinite(projectInstallation) && projectInstallation >= 0;
-  const inputs: EnergyLightingOptimizationOperation["inputs"] = {
-    groups, installationUnitCost: hasInstallation ? projectInstallation : defaultLightingInstallationUnitCost,
-  };
-  sources.installationUnitCost = hasInstallation ? "当前项目 · 安装及配套费用" : "工具默认";
-  const fallbackHours = lightingHours("lightingHours");
+  const projectInstallation = inputNumber(snapshot, "lightingInstallationUnitCost");
+  const inputs: EnergyLightingOptimizationOperation["inputs"] = { groups };
+  if (projectInstallation !== undefined) {
+    inputs.installationUnitCost = projectInstallation;
+    sources.installationUnitCost = inputSource(snapshot, "lightingInstallationUnitCost");
+  } else if (!snapshot.excludedInputIds?.has("lightingInstallationUnitCost") && !values.lightingInstallationUnitCost?.trim()) {
+    inputs.installationUnitCost = defaultLightingInstallationUnitCost;
+    sources.installationUnitCost = referenceSource(snapshot, "lightingInstallationUnitCost");
+  }
+  const fallbackHours = inputNumber(snapshot, "lightingHours", 366 * 24);
   if (fallbackHours !== undefined) {
     inputs.fallbackHours = fallbackHours;
-    sources.fallbackHours = "当前项目 · 改造范围确认的年等效运行时长";
+    sources.fallbackHours = inputSource(snapshot, "lightingHours");
   }
   if (groups.length) sources.groups = "当前项目 · 方案灯具清单，请核对计量范围和照明条件";
-  if (groups.length && typeof baseline === "number" && baseline >= 0) {
+  if (typeof baseline === "number" && baseline >= 0) {
     inputs.baselineKwh = baseline;
-    sources.baselineKwh = "当前项目 · 改造范围照明基准电量，请核对计量范围";
+    sources.baselineKwh = calculatedSource(snapshot, "lightingRetrofitElectricityKwh", "当前项目 · 改造范围照明基准电量，请核对计量范围",
+      values.lightingRetrofitBaselineKwh?.trim() ? "lightingRetrofitBaselineKwh" : "lightingKwh");
   }
   if (typeof electricityPrice === "number" && electricityPrice >= 0) {
     inputs.electricityPrice = electricityPrice;
-    sources.electricityPrice = "当前项目 · 测算电价";
+    sources.electricityPrice = calculatedSource(snapshot, "basisElectricityPrice", "当前项目 · 测算电价", "electricityPrice");
   }
-  const previousResult = previousEnergyMeasurement(snapshot.lightingOptimization);
+  const previousResult = previousEnergyMeasurement(snapshot.state.lightingOptimization);
   return { id: randomUUID(), revision: 0, status: "choose", inputs, sources, ...(previousResult && { previousResult }) };
 }
 
-function monitoringPlatformStart(snapshot: EnergySnapshot): EnergyMonitoringPlatformOperation {
-  const value = (id: string) => snapshot.state.values[id]?.trim() || snapshot.linkedValues[id]?.trim() || "";
+function monitoringPlatformStart(snapshot: OfficeMeasurementData): EnergyMonitoringPlatformOperation {
+  const sources: Record<string, string> = {};
+  const value = (id: string) => snapshot.excludedInputIds?.has(id) ? "" :
+    snapshot.state.values[id]?.trim() || snapshot.linkedValues[id]?.trim() || "";
+  const source = (id: string) => snapshot.state.values[id]?.trim() ? inputSource(snapshot, id)
+    : snapshot.projectDefaults[id] ? referenceSource(snapshot, id) : calculatedSource(snapshot, id, "当前项目 · 测算联动");
   const amount = (id: string): number | undefined => {
     const number = parseFinanceNumber(value(id), fieldById.get(id)?.unit);
     return Number.isFinite(number) && number >= 0 ? number : undefined;
@@ -86,6 +140,8 @@ function monitoringPlatformStart(snapshot: EnergySnapshot): EnergyMonitoringPlat
   const meters = monitoringMeterRows.map(({ id }) => {
     const target = meterCount(`${id}Target`);
     const installed = meterCount(`${id}Installed`);
+    if (target !== undefined) sources[`meterRows.${id}.target`] = source(`${id}Target`);
+    if (installed !== undefined) sources[`meterRows.${id}.installed`] = source(`${id}Installed`);
     return { id, ...(target !== undefined && { target }), ...(installed !== undefined && { installed }) };
   });
   const existingElectric = meterCount("electricMeterCount");
@@ -110,43 +166,59 @@ function monitoringPlatformStart(snapshot: EnergySnapshot): EnergyMonitoringPlat
       items: monitorCostItems.map(([id, priceId]) => {
         const quantity = id === "monitorCable" ? amount(id) : count(id);
         const unitCost = amount(priceId);
+        if (quantity !== undefined) sources[`investment.items.${id}.quantity`] = source(id);
+        if (unitCost !== undefined) sources[`investment.items.${id}.unitCost`] = source(priceId);
         return { id, ...(quantity !== undefined && { quantity }), ...(unitCost !== undefined && { unitCost }) };
       }),
     },
   };
-  const sources: Record<string, string> = {};
+  for (const [key, field, provided] of [
+    ["existingMeters.electric", "electricMeterCount", existingElectric], ["existingMeters.water", "waterMeterCount", existingWater],
+    ["existingMeters.heat", "heatMeterCount", existingHeat], ["connectedMeters.electric", "monitorElectricMeters", connectedElectric],
+    ["connectedMeters.water", "monitorWaterMeters", connectedWater], ["investment.total", "monitorInvestment", investmentTotal],
+  ] as const) {
+    if (provided !== undefined) sources[key] = source(field);
+  }
   if (meters.some(row => row.target !== undefined || row.installed !== undefined)) sources.meterRows = "当前项目 · 计量点位表";
   if (Object.keys(inputs.existingMeters).length) sources.existingMeters = "当前项目 · 已核定的表计总数";
   if (Object.keys(inputs.connectedMeters).length) sources.connectedMeters = "当前项目 · 平台接入点位";
+  const hasItemizedInputs = inputs.investment.items.some(item => item.quantity !== undefined || item.unitCost !== undefined);
+  if (useDirect) sources["investment.mode"] = source("monitorInvestment");
+  else if (hasItemizedInputs) sources["investment.mode"] = "当前项目 · 工程量清单";
   if (monitorCostItems.some(([, priceId]) => value(priceId) && !snapshot.state.values[priceId]?.trim() && snapshot.projectDefaults[priceId])) {
     sources.investment = "当前项目 · 工程量与项目参考单价，请核对报价";
-  } else if (investmentTotal !== undefined || inputs.investment.items.some(item => item.quantity !== undefined || item.unitCost !== undefined)) {
+  } else if (investmentTotal !== undefined || hasItemizedInputs) {
     sources.investment = "当前项目 · 投资或工程量清单";
   }
-  const previousResult = previousEnergyMeasurement(snapshot.monitoringPlatform);
+  const previousResult = previousEnergyMeasurement(snapshot.state.monitoringPlatform);
   return { id: randomUUID(), revision: 0, status: "choose", inputs, sources, ...(previousResult && { previousResult }) };
 }
 
-function solarPvStart(snapshot: EnergySnapshot): EnergySolarPvOperation {
+function solarPvStart(snapshot: OfficeMeasurementData): EnergySolarPvOperation {
   const inputs: SolarPvInputs = {};
   const sources: Record<string, string> = {};
-  const survey = surveyValues(snapshot.state.values);
+  const survey = snapshot.state.values;
   for (const key of solarPvInputFields) {
+    if (snapshot.excludedInputIds?.has(key)) continue;
     const supplied = survey[key]?.trim();
     const fallback = snapshot.projectDefaults[key];
     const value = supplied || fallback?.value;
     if (!value) continue;
-    inputs[key] = value;
-    sources[key] = supplied ? "当前项目 · 调研参数" : "方案默认值 · 请复核";
-  }
-  if (!inputs.solarAnnualElectricityKwh) {
-    const annual = evaluateSurvey(survey).calculations.solarAnnualElectricityUsedKwh?.value;
-    if (typeof annual === "number") {
-      inputs.solarAnnualElectricityKwh = String(annual);
-      sources.solarAnnualElectricityKwh = "当前项目 · 三年平均年用电量";
+    try {
+      Object.assign(inputs, reviewSolarPvInputs({ [key]: value }));
+      sources[key] = supplied ? inputSource(snapshot, key) : referenceSource(snapshot, key);
+    } catch {
+      sources[key] = "调研值待核，请核对参数和单位。";
     }
   }
-  if (!inputs.solarMountType && !officePvPlacements.some(site => inputs[site.capacityField])) {
+  if (!survey.solarAnnualElectricityKwh?.trim() && !snapshot.excludedInputIds?.has("solarAnnualElectricityKwh")) {
+    const annual = snapshot.calculations.solarAnnualElectricityUsedKwh?.value;
+    if (typeof annual === "number") {
+      inputs.solarAnnualElectricityKwh = String(annual);
+      sources.solarAnnualElectricityKwh = calculatedSource(snapshot, "solarAnnualElectricityUsedKwh", "当前项目 · 三年平均年用电量");
+    }
+  }
+  if (!survey.solarMountType?.trim() && !snapshot.excludedInputIds?.has("solarMountType") && !officePvPlacements.some(site => inputs[site.capacityField])) {
     const description = [survey.solarMeasureName, survey.solarRoofSetup].filter(Boolean).join(" ");
     const inferred = description ? pvMountType(description) : undefined;
     if (inferred) {
@@ -154,26 +226,31 @@ function solarPvStart(snapshot: EnergySnapshot): EnergySolarPvOperation {
       sources.solarMountType = "当前项目 · 铺设场地说明，请复核";
     }
   }
-  const previousResult = previousEnergyMeasurement(snapshot.solarPv);
+  const previousResult = previousEnergyMeasurement(snapshot.state.solarPv);
   return { id: randomUUID(), revision: 0, status: "choose", inputs, sources, ...(previousResult && { previousResult }) };
 }
 
-function transformerEfficiencyStart(snapshot: EnergySnapshot): EnergyTransformerEfficiencyOperation {
+function transformerEfficiencyStart(snapshot: OfficeMeasurementData): EnergyTransformerEfficiencyOperation {
   const inputs: TransformerEfficiencyInputs = {};
   const sources: Record<string, string> = {};
-  const survey = surveyValues(snapshot.state.values);
+  const survey = snapshot.state.values;
   for (const key of transformerEfficiencyInputFields) {
+    if (snapshot.excludedInputIds?.has(key)) continue;
     const supplied = survey[key]?.trim();
     if (supplied) {
-      inputs[key] = supplied;
-      sources[key] = "当前项目 · 调研参数";
+      try {
+        Object.assign(inputs, reviewTransformerEfficiencyInputs({ [key]: supplied }));
+        sources[key] = inputSource(snapshot, key);
+      } catch {
+        sources[key] = "调研值待核，请核对参数和单位。";
+      }
       continue;
     }
     if (key === "electricityPrice") {
       const price = snapshot.calculations.basisElectricityPrice?.value;
       if (typeof price === "number" && price >= 0) {
         inputs[key] = String(price);
-        sources[key] = "当前项目 · 账单折算测算电价";
+        sources[key] = calculatedSource(snapshot, "basisElectricityPrice", "当前项目 · 账单折算测算电价");
         continue;
       }
     }
@@ -181,9 +258,9 @@ function transformerEfficiencyStart(snapshot: EnergySnapshot): EnergyTransformer
     if (!fallback || fallback.requiresVerification || key === "transformerActualKva" || key === "transformerLoadPct"
       || key === "transformerInvestment" || (key === "transformerInBaseline" && fallback.value !== "待核")) continue;
     inputs[key] = fallback.value;
-    sources[key] = "方案默认值 · 请复核";
+    sources[key] = referenceSource(snapshot, key);
   }
-  const previousResult = previousEnergyMeasurement(snapshot.transformerEfficiency);
+  const previousResult = previousEnergyMeasurement(snapshot.state.transformerEfficiency);
   return { id: randomUUID(), revision: 0, status: "choose", inputs, sources, ...(previousResult && { previousResult }) };
 }
 
@@ -195,7 +272,7 @@ export type ReviewedTool<Draft extends object, Input extends Draft, Result, Prev
   revisionField: string;
   get: (state: EnergyState) => ReviewedEnergyMeasurement<Draft, Result, Preview> | undefined;
   set: (state: EnergyState, operation: ReviewedEnergyMeasurement<Draft, Result, Preview>) => void;
-  start: (snapshot: EnergySnapshot) => ReviewedEnergyMeasurement<Draft, Result, Preview>;
+  start: (snapshot: OfficeMeasurementData) => ReviewedEnergyMeasurement<Draft, Result, Preview>;
   review: (value: unknown) => Input;
   preview: (inputs: Input) => Preview;
   calculate: (inputs: Input, signal: AbortSignal) => Result | Promise<Result>;
@@ -243,46 +320,52 @@ const rainwaterSurveyParameters = {
   unitCost: "rainUnitCost", maxUnits: "rainMaxUnits",
 } as const;
 
-export function rainwaterStart(snapshot: EnergySnapshot): EnergyRainwaterOperation {
+export function rainwaterStart(snapshot: OfficeMeasurementData): EnergyRainwaterOperation {
   const { values } = snapshot.state;
   const baseline = snapshot.calculations.baselineWater?.value;
-  const target = parseFinanceNumber(values.waterTargetPct || snapshot.linkedValues.waterTargetPct, "%");
+  const target = snapshot.excludedInputIds?.has("waterTargetPct") ? NaN
+    : parseFinanceNumber(values.waterTargetPct || snapshot.linkedValues.waterTargetPct, "%");
   const { projectAddress, projectName } = values;
-  const city = projectRainfallLocality(projectAddress, projectName) ?? projectAddress?.trim();
-  const projectInputsRequired = Boolean(projectName?.trim() || city || typeof baseline === "number" ||
+  const city = snapshot.excludedInputIds?.has("projectAddress") ? undefined
+    : projectRainfallLocality(projectAddress, projectName) ?? projectAddress?.trim();
+  const projectInputsRequired = Boolean(snapshot.projectOnly || projectName?.trim() || city || typeof baseline === "number" ||
     Number.isFinite(target) || values.rainCatchmentRoofType?.trim() ||
     rainwaterProjectAssumptionFields.some(([, id]) => values[id]?.trim()) ||
     Object.values(rainwaterSurveyParameters).some(id => values[id]?.trim()));
-  const knownPerUnit = parseFinanceNumber(values.rainUnitAnnualM3, "m³/年");
+  const knownPerUnit = inputNumber(snapshot, "rainUnitAnnualM3");
   const inputs: EnergyRainwaterOperation["inputs"] = projectInputsRequired
-    ? { mode: knownPerUnit >= 0 ? "known" : "simulated" } : { ...defaultRainwaterInputs };
+    ? { mode: knownPerUnit !== undefined ? "known" : "simulated" } : { ...defaultRainwaterInputs };
   const sources: Record<string, string> = Object.fromEntries(Object.keys(inputs)
     .map(key => [key, projectInputsRequired ? "当前项目参数" : "辉县示例"]));
   if (typeof baseline === "number" && baseline > 0) {
     inputs.baselineM3 = baseline;
-    sources.baselineM3 = "当前项目 · 基准年用水量";
+    sources.baselineM3 = calculatedSource(snapshot, "baselineWater", "当前项目 · 基准年用水量", "waterM3");
   }
   if (target >= 0 && target <= 100) {
     inputs.targetRatePct = target;
-    sources.targetRatePct = "当前项目 · 目标节水率";
+    sources.targetRatePct = values.waterTargetPct?.trim() ? inputSource(snapshot, "waterTargetPct") : referenceSource(snapshot, "waterTargetPct");
   }
   if (city) {
     inputs.city = city;
-    sources.city = "当前项目 · 项目地址";
+    sources.city = inputSource(snapshot, projectAddress?.trim() ? "projectAddress" : "projectName");
   }
   for (const [key, id] of Object.entries(rainwaterSurveyParameters) as
     Array<[keyof typeof rainwaterSurveyParameters, string]>) {
+    if (snapshot.excludedInputIds?.has(id)) continue;
     const source = snapshot.projectDefaults[id];
     const isDefault = !values[id]?.trim() && Boolean(source);
     const field = fieldById.get(id)!;
     const amount = parseFinanceNumber(isDefault ? source!.value : values[id], field.unit);
-    if (!Number.isFinite(amount)) continue;
+    if (!Number.isFinite(amount) || amount < 0 || key === "runoffCoefficient" && amount > 1
+      || key === "maxUnits" && !Number.isSafeInteger(amount)) continue;
     inputs[key] = amount;
     sources[key] = isDefault
       ? `${source!.sources?.[0]?.label ?? "初算依据"} · ${source!.description}`
       : snapshot.surveySources[id] || `项目调研 · ${field.label}`;
   }
-  if (inputs.roofProjectedM2 !== undefined && inputs.connectedRoofM2 === undefined) {
+  if (snapshot.excludedInputIds?.has("rainConnectedRoofM2")) {
+    sources.connectedRoofM2 = connectedRoofConflict;
+  } else if (inputs.roofProjectedM2 !== undefined && inputs.connectedRoofM2 === undefined) {
     sources.connectedRoofM2 = connectedRoofDefaultSource;
   }
   const waterPrice = snapshot.calculations.basisWaterPrice?.value;
@@ -291,15 +374,15 @@ export function rainwaterStart(snapshot: EnergySnapshot): EnergyRainwaterOperati
   const assumptions: NonNullable<RainwaterInputs["tierAssumptions"]> = {};
   if (typeof waterPrice === "number" && waterPrice >= 0) {
     assumptions.waterPrice = waterPrice;
-    sources["tierAssumptions.waterPrice"] = "当前项目 · 测算水价";
+    sources["tierAssumptions.waterPrice"] = calculatedSource(snapshot, "basisWaterPrice", "当前项目 · 测算水价", "waterPrice");
   }
   if (Number.isInteger(analysisYears) && analysisYears >= 1 && analysisYears <= 40) {
     assumptions.analysisYears = analysisYears;
-    sources["tierAssumptions.analysisYears"] = "当前项目 · 合同运营期";
+    sources["tierAssumptions.analysisYears"] = inputSource(snapshot, "contractYears");
   }
   if (Number.isFinite(discountRatePct) && discountRatePct >= -99.99) {
     assumptions.discountRatePct = discountRatePct;
-    sources["tierAssumptions.discountRatePct"] = "当前项目 · 指定折现率";
+    sources["tierAssumptions.discountRatePct"] = inputSource(snapshot, "discountPct");
   }
   for (const [key, id, allowsNegative] of rainwaterProjectAssumptionFields) {
     const field = fieldById.get(id)!;
@@ -310,19 +393,29 @@ export function rainwaterStart(snapshot: EnergySnapshot): EnergyRainwaterOperati
   }
   if (Object.keys(assumptions).length) inputs.tierAssumptions = assumptions;
   return { id: randomUUID(), revision: 0, status: "choose", inputs, sources, projectInputsRequired,
-    previousResult: previousEnergyMeasurement(snapshot.rainwater) };
+    previousResult: previousEnergyMeasurement(snapshot.state.rainwater) };
 }
 
-export function reviewRainwaterOperation(operation: EnergyRainwaterOperation, value: unknown, values: Record<string, string>): EnergyRainwaterOperation {
+export function reviewRainwaterOperation(operation: EnergyRainwaterOperation, value: unknown, values: Record<string, string>,
+  excludedInputIds?: ReadonlySet<string>): EnergyRainwaterOperation {
   if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
     throw new EnergyError("请填写有效的雨水回用参数。", 400, "ENERGY_RAINWATER_INPUT");
   }
   const supplied = value as Partial<RainwaterInputs> | undefined;
   const raw = { ...(supplied ?? operation.inputs) };
-  const surveyedConnectedRoof = parseFinanceNumber(values.rainConnectedRoofM2, "㎡");
-  const previousFirstFlush = rainwaterSurveyFirstFlushDefault(surveyedConnectedRoof, values.rainFirstFlushM3);
-  const usesDefaultFlush = raw.firstFlushM3 == null || operation.sources.firstFlushM3 !== "本次输入" &&
-    previousFirstFlush && String(raw.firstFlushM3) === previousFirstFlush.value;
+  const connectedRoofExcluded = excludedInputIds?.has("rainConnectedRoofM2") || operation.sources.connectedRoofM2 === connectedRoofConflict;
+  const firstFlushExcluded = excludedInputIds?.has("rainFirstFlushM3");
+  if (raw.mode === "simulated" && connectedRoofExcluded
+    && !String(raw.connectedRoofM2 ?? "").trim()) {
+    throw new EnergyError("实际接入面积的资料存在冲突，请核对并填写本次使用的面积。", 400, "ENERGY_RAINWATER_INPUT");
+  }
+  if (raw.mode === "simulated" && firstFlushExcluded && !String(raw.firstFlushM3 ?? "").trim()) {
+    throw new EnergyError("有雨日弃流量的资料存在冲突，请核对并填写本次使用的弃流量。", 400, "ENERGY_RAINWATER_INPUT");
+  }
+  const surveyedConnectedRoof = connectedRoofExcluded ? NaN : parseFinanceNumber(values.rainConnectedRoofM2, "㎡");
+  const previousFirstFlush = firstFlushExcluded ? undefined : rainwaterSurveyFirstFlushDefault(surveyedConnectedRoof, values.rainFirstFlushM3);
+  const usesDefaultFlush = !firstFlushExcluded && (raw.firstFlushM3 == null || operation.sources.firstFlushM3 !== "本次输入" &&
+    previousFirstFlush && String(raw.firstFlushM3) === previousFirstFlush.value);
   const firstFlush = raw.mode === "simulated" && operation.projectInputsRequired && usesDefaultFlush
     ? rainwaterSurveyFirstFlushDefault(Number(raw.connectedRoofM2)) : undefined;
   if (firstFlush) raw.firstFlushM3 = Number(firstFlush.value);
@@ -366,31 +459,21 @@ const waterSavingFaucetNumbers = {
   unitCost: "waterSavingFaucetUnitCost",
 } as const;
 
-function waterSavingSurveyNumber(snapshot: EnergySnapshot, field: string): number | undefined {
-  const value = parseFinanceNumber(snapshot.state.values[field], fieldById.get(field)?.unit);
-  if (Number.isFinite(value) && value >= 0) return value;
-}
-
-function waterSavingSurveySource(snapshot: EnergySnapshot, field: string): string {
-  const source = snapshot.surveySources[field];
-  return `当前项目 · ${fieldById.get(field)?.label ?? "调研值"}${source ? `（${source}）` : ""}`;
-}
-
-function prefillWaterSavingFaucet(snapshot: EnergySnapshot, sources: Record<string, string>): WaterSavingDraftInputs["faucets"][number] {
+function prefillWaterSavingFaucet(snapshot: OfficeMeasurementData, sources: Record<string, string>): WaterSavingDraftInputs["faucets"][number] {
   const specification = snapshot.state.values.waterSavingFaucetSpecification?.trim();
   const row: WaterSavingDraftInputs["faucets"][number] = { id: "survey-faucet", name: specification || "调研水嘴组" };
   const sourceKey = `faucets.${row.id}`;
   sources[sourceKey] = "当前项目 · 节水器具调研";
-  if (specification) sources[`${sourceKey}.name`] = waterSavingSurveySource(snapshot, "waterSavingFaucetSpecification");
+  if (specification) sources[`${sourceKey}.name`] = inputSource(snapshot, "waterSavingFaucetSpecification");
   for (const [key, field] of Object.entries(waterSavingFaucetNumbers) as [keyof typeof waterSavingFaucetNumbers, string][]) {
-    const value = waterSavingSurveyNumber(snapshot, field);
-    if (value === undefined) continue;
+    const value = inputNumber(snapshot, field, key === "minutesPerDay" ? 1440 : key === "daysPerYear" ? 366 : Infinity);
+    if (value === undefined || key === "maxUnits" && !Number.isSafeInteger(value)) continue;
     row[key] = value;
-    sources[`${sourceKey}.${key}`] = waterSavingSurveySource(snapshot, field);
+    sources[`${sourceKey}.${key}`] = inputSource(snapshot, field);
   }
 
   const reference = snapshot.projectDefaults.waterSavingFaucetAfterLpm;
-  if (row.afterLpm === undefined && reference) {
+  if (!snapshot.state.values.waterSavingFaucetAfterLpm?.trim() && !snapshot.excludedInputIds?.has("waterSavingFaucetAfterLpm") && reference) {
     const proposedFlow = Number(reference.value);
     const afterSource = `${sourceKey}.afterLpm`;
     if (row.beforeLpm === undefined || proposedFlow <= row.beforeLpm) {
@@ -403,7 +486,7 @@ function prefillWaterSavingFaucet(snapshot: EnergySnapshot, sources: Record<stri
   return row;
 }
 
-export function waterSavingStart(snapshot: EnergySnapshot): EnergyWaterSavingOperation {
+export function waterSavingStart(snapshot: OfficeMeasurementData): EnergyWaterSavingOperation {
   const defaults = reviewWaterSavingInputs(defaultWaterSavingInputs);
   const values = snapshot.state.values;
   const baseline = snapshot.calculations.baselineWater?.value;
@@ -411,7 +494,7 @@ export function waterSavingStart(snapshot: EnergySnapshot): EnergyWaterSavingOpe
   const scope = values.waterSavingMeterScope?.trim();
   const hasFaucetSurvey = Boolean(values.waterSavingFaucetSpecification?.trim()) ||
     Object.values(waterSavingFaucetNumbers).some(field => values[field]?.trim());
-  const hasProjectSurvey = Boolean(values.projectName?.trim() || values.baselineYear?.trim() || scope || hasFaucetSurvey) ||
+  const hasProjectSurvey = Boolean(snapshot.projectOnly || values.projectName?.trim() || values.projectAddress?.trim() || values.baselineYear?.trim() || scope || hasFaucetSurvey) ||
     baseline != null || year != null || Object.values(waterSavingProjectNumbers).some(field => values[field]?.trim());
   const sources: Record<string, string> = hasProjectSurvey
     ? {} : Object.fromEntries(Object.keys(defaults).map(key => [key, waterSavingDefaultSource]));
@@ -423,23 +506,24 @@ export function waterSavingStart(snapshot: EnergySnapshot): EnergyWaterSavingOpe
 
   if (typeof baseline === "number" && baseline > 0) {
     inputs.baselineM3 = baseline;
-    sources.baselineM3 = "当前项目 · 基准年用水量";
+    sources.baselineM3 = calculatedSource(snapshot, "baselineWater", "当前项目 · 基准年用水量", "waterM3");
   }
   if (scope) {
     inputs.meterScope = scope;
-    sources.meterScope = waterSavingSurveySource(snapshot, "waterSavingMeterScope");
+    sources.meterScope = inputSource(snapshot, "waterSavingMeterScope");
   }
   if (typeof year === "number" && Number.isInteger(year) && year >= 1000 && year <= 9999) {
     inputs.baselineYear = year;
-    sources.baselineYear = waterSavingSurveySource(snapshot, values.baselineYear?.trim() ? "baselineYear" : "historyYear3");
+    sources.baselineYear = calculatedSource(snapshot, "baselineYearUsed", "当前项目 · 基准年",
+      values.baselineYear?.trim() ? "baselineYear" : "historyYear3");
   }
   for (const [key, field] of Object.entries(waterSavingProjectNumbers) as [keyof typeof waterSavingProjectNumbers, string][]) {
-    const value = waterSavingSurveyNumber(snapshot, field);
+    const value = inputNumber(snapshot, field, key === "fixedCost" ? Infinity : 100);
     if (value === undefined) continue;
     inputs[key] = value;
-    sources[key] = waterSavingSurveySource(snapshot, field);
+    sources[key] = inputSource(snapshot, field);
   }
-  const previousResult = previousEnergyMeasurement(snapshot.waterSaving);
+  const previousResult = previousEnergyMeasurement(snapshot.state.waterSaving);
   return { id: randomUUID(), revision: 0, status: "choose", inputs, defaults, sources, ...(previousResult && { previousResult }) };
 }
 

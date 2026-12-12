@@ -93,3 +93,16 @@ test("diagnosis excludes individual tiers outside the same energy boundaries as 
   assert.ok(items.every(item => item.status === "pending" && !item.tierIds.length));
   assert.equal(items.filter(item => /单档.*基准/.test(item.problem)).length, 3);
 });
+
+test("gas diagnostics require both the metered quantity and a baseline for positive savings", () => {
+  const id = "heating-climate-compensation";
+  const gas = { driver: "gas" as const, annualRevenue: 100, annualCarbonReductionTons: 0.1 };
+  const check = (gasM3?: number, annualGasSavingM3?: number) => diagnoseStudy({
+    ...study(tier(id, { benefits: [{ ...gas, annualGasSavingM3 }] })), gasM3,
+  }).find(item => item.measureId === id)!;
+  assert.match(check(undefined, 10).problem, /缺少基准用气量/);
+  assert.match(check(9, 10).problem, /单档节气量超过/);
+  assert.match(check(50).problem, /正年节气量/);
+  assert.equal(check(50, 0).status, "pending");
+  assert.match(check(50, 10).problem, /基准用气量 50 m³.*净节气量 10 m³/);
+});

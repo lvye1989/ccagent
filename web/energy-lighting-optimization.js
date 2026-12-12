@@ -55,6 +55,7 @@ function field(spec, value, source) {
     control.step = spec.integer ? 1 : "any";
   }
   control.value = value ?? "";
+  if (control.required && value == null) control.placeholder = "待填写";
   label.append(node("span", "", spec.label), control);
   if (source) {
     const note = node("small", "energy-water-saving-note", source);
@@ -273,7 +274,7 @@ export function createEnergyLightingOptimizationCard(state, onAction) {
   }
 
   if (state.status === "choose") {
-    const { form, body } = inputForm({ installationUnitCost: 34.93, ...state.inputs }, state.sources || {}, send);
+    const { form, body } = inputForm(state.inputs || {}, state.sources || {}, send);
     controls.push(body);
     card.append(form);
   } else if (state.status === "review" && state.preview) {

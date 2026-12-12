@@ -150,10 +150,14 @@ test("rainwater chat and menu entry persist confirmation, calculation, and retry
       const selection = requested.rainwater!;
       assert.equal(selection.status, "choose");
       assert.equal(selection.result, undefined);
+      assert.equal(selection.inputs.mode, entry === "chat" ? "simulated" : "sample");
+      if (entry === "chat") assert.equal(selection.inputs.baselineM3, undefined);
       const command = (op: string, revision = selection.revision) => ({ op, id: selection.id, rainwaterRevision: revision });
       await assert.rejects(workbench.mutate("rainwater", command("confirm"), context), { code: "ENERGY_RAINWATER_CONFIRM" });
 
-      const reviewed = await workbench.mutate("rainwater", command("review"), context);
+      const reviewed = await workbench.mutate("rainwater", {
+        ...command("review"), ...(entry === "chat" ? { inputs: { mode: "sample" } } : {}),
+      }, context);
       assert.equal(reviewed.rainwater?.status, "review");
       assert.equal(reviewed.rainwater?.result, undefined);
       await assert.rejects(workbench.mutate("rainwater", command("confirm"), context), { code: "ENERGY_RAINWATER_REVISION" });

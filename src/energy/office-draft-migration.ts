@@ -169,6 +169,7 @@ type DraftArchive = {
 export type StoredEnergy = {
   agentSessions?: { standard?: string; project?: string };
   agentReview?: OfficeAgentReview;
+  measurementBases?: Partial<Record<import("./office-tool-routing.js").OfficeToolId, { operationId: string; fingerprint: string; projectOnly: boolean }>>;
   databaseBaselines?: OfficeDatabaseBaselineVersion[];
   project?: unknown;
   state: EnergyState;

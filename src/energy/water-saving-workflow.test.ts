@@ -41,8 +41,14 @@ test("water-saving chat and menu entry require a current confirmation and persis
       const choose = started.waterSaving!;
       assert.equal(started.state.messages.at(-1)?.text, request);
       assert.equal(choose.status, "choose");
-      assert.equal(choose.inputs.baselineM3, 4025);
-      assert.equal(choose.inputs.targetRatePct, 3);
+      // A new chat must not inherit the Huixian example until it is explicitly selected.
+      if (entry === "chat") {
+        assert.equal(choose.inputs.baselineM3, undefined);
+        await assert.rejects(workbench.mutate("water-saving", action("review", choose), context), { code: "ENERGY_WATER_SAVING_INPUT" });
+      } else {
+        assert.equal(choose.inputs.baselineM3, 4025);
+        assert.equal(choose.inputs.targetRatePct, 3);
+      }
       assert.equal(choose.inputs.leakEnabled, false);
       assert.deepEqual(choose.inputs.leaks, []);
       assert.equal(choose.result, undefined);
@@ -50,7 +56,10 @@ test("water-saving chat and menu entry require a current confirmation and persis
         code: "ENERGY_WATER_SAVING_CONFIRM",
       });
 
-      const reviewed = (await workbench.mutate("water-saving", action("review", choose), context)).waterSaving!;
+      const reviewed = (await workbench.mutate("water-saving", { ...action("review", choose), useDefaults: entry === "chat" }, context)).waterSaving!;
+      assert.equal(reviewed.inputs.baselineM3, 4025);
+      assert.equal(reviewed.inputs.targetRatePct, 3);
+      assert.match(reviewed.sources.baselineM3!, /辉县/u);
       assert.equal(reviewed.status, "review");
       assert.equal(reviewed.preview?.targetM3, 120.75);
       assert.deepEqual(reviewed.preview?.rows.map(row => [row.category, row.maxUnits, row.unitAnnualM3]).sort(), [
@@ -111,7 +120,7 @@ test("water-saving review validates input, preserves edits and task scope, and r
   await fixture(async (home, workspace) => {
     const workbench = new EnergyWorkbench(home, workspace, "", "e46dfa47-b328-442b-8c54-99258f776151");
     const other = new EnergyWorkbench(home, workspace, "", "3d458d79-0977-48ab-8ef6-b5957012cc0e");
-    const started = await workbench.mutate("chat", { message: request, revision: 0 }, context);
+    const started = await workbench.mutate("water-saving", { op: "start", revision: 0 }, context);
     const choose = started.waterSaving!;
     const review = action("review", choose);
     await assert.rejects(other.mutate("water-saving", review, context), { code: "ENERGY_WATER_SAVING_REVISION" });

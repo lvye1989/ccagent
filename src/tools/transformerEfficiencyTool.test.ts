@@ -6,6 +6,7 @@ import { withTestAccount } from "../scripts/helpers/accountFixture.js";
 import { prepareRequest } from "../services/api/providers/providerStream.js";
 import { toolResultText } from "./Tool.js";
 import { findEnabledToolByName, getToolsApiParams } from "./index.js";
+import { transformerEfficiencyTool } from "./transformerEfficiencyTool.js";
 
 const name = "TransformerEfficiency";
 
@@ -16,6 +17,14 @@ test("transformer commands open a card and leave general formula questions to th
   for (const text of ["变压器损耗计算公式是什么？", "别打开变压器能效提升测算工具", "读取变压器测算结果"]) {
     assert.equal(isTransformerEfficiencyToolRequest(text), false, text);
   }
+});
+
+test("a project conversation requires the user to review the transformer card before calculation", async () => {
+  const result = await transformerEfficiencyTool.call({
+    operation: "calculate", inputs: { transformerRetrofitCount: 1, transformerAuditSavingKwh: "2397 kWh" },
+  }, { cwd: ".", hasEnergyTask: () => true });
+  assert.equal(result.isError, true);
+  assert.match(toolResultText(result.content), /prepare.*核对并确认/u);
 });
 
 test("the transformer tool is discoverable and can calculate without a project session, including in Plan Mode", async () => {

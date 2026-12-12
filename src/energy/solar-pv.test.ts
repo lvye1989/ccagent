@@ -62,7 +62,7 @@ test("solar card prefills survey data and preserves the proposal through result 
     const opened = await workbench.mutate("chat", { revision: saved.state.revision, message: SOLAR_PV_TOOL_REQUEST }, context);
     const card = publicEnergySnapshot(opened).solarPv!;
     assert.equal(card.inputs.solarAnnualElectricityKwh, "88000");
-    assert.equal(card.sources.solarAnnualElectricityKwh, "当前项目 · 三年平均年用电量");
+    assert.equal(card.sources.solarAnnualElectricityKwh, "当前项目 · 三年平均年用电量（手动填写）");
     assert.equal(card.inputs.solarMountType, "建筑墙面");
     assert.equal(card.inputs.solarWallUnitCost, "3.5");
     const request = { id: card.id, solarPvRevision: card.revision };

@@ -10,7 +10,7 @@ const flows = z.array(z.number()).min(2).max(41);
 // This manifest is a scenario, never a signed baseline, even when a quote is described as actual.
 export const studyInputSchema = z.strictObject({
   projectName: label, boundary: description, year: z.number().int().min(1900).max(2200),
-  electricityKwh: quantity, waterM3: quantity, heatGj: quantity.optional(), baselineSourceId: label.optional(),
+  electricityKwh: quantity, waterM3: quantity, heatGj: quantity.optional(), gasM3: quantity.optional(), baselineSourceId: label.optional(),
   portfolio: energyPortfolioInputSchema, financialReview: portfolioFinanceReviewSchema,
   sources: z.array(z.strictObject({ id: label, title: description, kind: z.enum(["audit", "estimate", "design", "actual", "assumption"]) })).min(1).max(500),
   notes: z.array(description).max(80),

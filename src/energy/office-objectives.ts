@@ -47,18 +47,21 @@ export function evaluateObjectives(entries: ObjectiveEntry[], weights: Objective
     && e.metrics.checks.every(c => c.passed) && !e.risk.some(r => r.level === "blocking"));
   const contribution = eligible.map(() => 0);
   const missing = new Set<number>();
-  let total = 0;
-  for (const [key, weight] of Object.entries(weights) as [Criterion, number][]) {
-    if (!weight) continue;
+  // Make the comparison set identical for every active criterion. An option
+  // that cannot be scored must not stretch another criterion's range.
+  const columns = (Object.entries(weights) as [Criterion, number][]).filter(([, w]) => w > 0).map(([key, weight]) => {
     const values = eligible.map(e => {
       if (key === "risk") return e.metrics.tierIds.some(id => !e.risk.some(r => r.tierId === id)) ? null
         : Math.min(...e.risk.map(r => ({ low: 3, medium: 2, high: 1, blocking: 0 })[r.level]));
       return metric(e, key === "payback" ? "fast_payback" : key === "investment" ? "economy" : key);
     });
-    total += weight;
-    normalize(values, key === "payback" || key === "investment").forEach((value, i) => {
-      if (value === null) missing.add(i);
-      else contribution[i] += weight * value;
+    values.forEach((v,i) => { if (!Number.isFinite(v)) missing.add(i); });
+    return { values, lower: key === "payback" || key === "investment", weight };
+  });
+  const total = columns.reduce((sum, col) => sum + col.weight, 0);
+  for (const { values, lower, weight } of columns) {
+    normalize(values.map((v,i) => missing.has(i) ? null : v), lower).forEach((value, i) => {
+      if (value !== null) contribution[i] += weight * value;
     });
   }
   return objectiveCodes.map(code => {

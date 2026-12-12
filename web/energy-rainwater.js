@@ -72,11 +72,21 @@ function fieldGrid(fields, inputs, sources, controls) {
       if (!spec.signed) control.min = spec.min ?? 0;
       control.step = spec.step ?? "any";
       if (spec.max !== undefined) control.max = spec.max;
+      if (spec.required) control.placeholder = "待填写";
     }
     controls.set(spec.id, control);
     wrapper.append(control);
     if (spec.hint) wrapper.append(node("small", "energy-rainwater-note", spec.hint));
-    if (sources[spec.id]) wrapper.append(node("small", "energy-rainwater-note", sources[spec.id]));
+    if (sources[spec.id]) {
+      const original = inputValue(control);
+      const note = node("small", "energy-rainwater-note", sources[spec.id]);
+      note.dataset.inputProvenance = "";
+      control.addEventListener("input", () => {
+        const value = inputValue(control);
+        note.textContent = value === original ? sources[spec.id] : value ? "本次录入" : "待填写";
+      });
+      wrapper.append(note);
+    }
     grid.append(wrapper);
   }
   return grid;
@@ -123,7 +133,8 @@ function reviewCard(card, inputs, sources) {
       : typeof value === "number" ? decimal.format(value) : value;
     rows.push([field.label, display, sources[field.id]]);
   }
-  if (inputs.mode === "simulated" && inputs.roofProjectedM2 !== undefined && inputs.connectedRoofM2 === undefined) {
+  if (inputs.mode === "simulated" && inputs.roofProjectedM2 !== undefined && inputs.connectedRoofM2 === undefined
+    && !sources.connectedRoofM2?.includes("资料冲突")) {
     rows.push([simulationFields[1].label, decimal.format(inputs.roofProjectedM2 / 3), "暂按屋面投影面积的三分之一"]);
   }
   for (const { id, label } of tierAssumptionFields) {
@@ -253,7 +264,8 @@ export function createEnergyRainwaterCard(state, onAction) {
     const controls = new Map();
     const select = node("select");
     const modeLabel = node("label", "", "节水量来源");
-    form.hidden = state.revision === 0;
+    // Keep the legacy example opt-in while showing real project parameters on the first card.
+    form.hidden = state.revision === 0 && inputs.mode === "sample" && !state.projectInputsRequired;
     const editingSample = !form.hidden && inputs.mode === "sample";
     for (const key of inputs.mode === "sample" ? ["sample", "known", "simulated"] : ["known", "simulated"]) {
       const option = node("option", "", methodLabels[key]);
@@ -276,17 +288,21 @@ export function createEnergyRainwaterCard(state, onAction) {
     );
     const projection = controls.get("roofProjectedM2");
     const connected = controls.get("connectedRoofM2");
+    const connectedSource = connected.parentElement.querySelector("[data-input-provenance]");
     const roofNote = node("small", "energy-rainwater-note");
     connected.parentElement.append(roofNote);
     const roofSource = sources.connectedRoofM2 || "";
+    const roofNeedsVerification = roofSource.includes("资料冲突");
     let roofOverridden = inputs.connectedRoofM2 !== undefined && !roofSource.includes("三分之一");
 
     function updateRoof() {
       const projected = inputValue(projection);
-      if (!roofOverridden) connected.value = projected ? String(Number(projected) / 3) : "";
+      if (!roofOverridden && !roofNeedsVerification) connected.value = projected ? String(Number(projected) / 3) : "";
       if (projected) connected.max = projected;
       else connected.removeAttribute("max");
-      roofNote.textContent = roofOverridden ? "已采用手动填写的面积。" : "暂按屋面投影面积的三分之一自动填写，可改为现场值。";
+      if (connectedSource) connectedSource.hidden = !roofOverridden && !roofNeedsVerification;
+      roofNote.hidden = roofOverridden || roofNeedsVerification;
+      roofNote.textContent = "暂按屋面投影面积的三分之一自动填写，可改为现场值。";
     }
     projection.addEventListener("input", updateRoof);
     connected.addEventListener("input", () => { roofOverridden = Boolean(inputValue(connected)); updateRoof(); });
@@ -331,8 +347,10 @@ export function createEnergyRainwaterCard(state, onAction) {
       form.hidden = false;
       select.focus();
     }, true);
-    choices.append(edit, button("采用已有参数和默认值", () => void send("review", { useDefaults: true })),
-      button("取消", () => void send("cancel")));
+    const cancel = button("取消", () => void send("cancel"));
+    if (form.hidden) {
+      choices.append(edit, button("采用已有参数和默认值", () => void send("review", { useDefaults: true })), cancel);
+    } else formActions.append(cancel);
     card.append(choices, form);
   } else if (state.status === "review") {
     card.append(node("p", "", "确认后按目标节水量反推设备数量，再按确认的设备单价计算投资。"));

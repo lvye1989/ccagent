@@ -16,6 +16,8 @@ assert.equal(books.length, 1);
 const book = read(files[books[0]], { type: "array" });
 const table = name => utils.sheet_to_json(book.Sheets[name], { header: 1, range: 4, blankrows: false }).slice(1);
 const matrix = table("全部候选"), goals = table("目标比选"), flows = table("候选现金流"), ref = table("原表逐年核对");
+const audit = table("现金流勾稽");
+assert.equal(audit.length, 40);
 assert.equal(matrix.length, 20);
 assert.equal(goals.length, 9);
 assert.equal(ref.length, 11);
@@ -37,6 +39,12 @@ for (const row of matrix) {
   close(row[4], row[17] * 1.155);
   for (let j = 0; j < 2; j++) {
     const cash = series.map(f => f[3 + j]);
+    const matches = audit.filter(r => r[1] === row[1] && r[2] === (j ? "资本金" : "全投资"));
+    assert.equal(matches.length, 1);
+    close(matches[0][5], npv(cash, .042));
+    close(matches[0][6], 0);
+    close(npv(cash, matches[0][8] / 100), 0);
+    close(matches[0][9], 0, 1e-6);
     close(cash[0], -row[4]);
     close(npv(cash, .042), row[5 + j]);
     close(npv(cash, row[7 + j]/100), 0);
@@ -47,12 +55,16 @@ for (const row of matrix) {
     }
   }
 }
+const comparable = matrix.filter(r => [5,9,4,11].every(i => Number.isFinite(r[i])));
 const norm = (r,i,lower) => {
-  const values = matrix.map(m => m[i]).filter(Number.isFinite);
+  const values = comparable.map(m => m[i]);
   const max = Math.max(...values), min = Math.min(...values);
   return max === min ? 100 : (lower ? max - r[i] : r[i] - min) * 100 / (max - min);
 };
-for (const r of matrix) if (typeof r[9] === "number") close(r[12], .4*norm(r,5,false)+.2*norm(r,9,true)+.2*norm(r,4,true)+.2*norm(r,11,false),1e-6);
+for (const r of matrix) {
+  if (comparable.includes(r)) close(r[12], .4*norm(r,5,false)+.2*norm(r,9,true)+.2*norm(r,4,true)+.2*norm(r,11,false),1e-6);
+  else assert.ok(!Number.isFinite(r[12]));
+}
 const summary = [];
 for (const [index,col] of [5,6,7,8,9,10,4,11,12].entries()) {
   const [ ,title,id,value,unit] = goals[index], sign = [4,9,10].includes(col) ? 1 : -1;
@@ -64,7 +76,8 @@ for (const [index,col] of [5,6,7,8,9,10,4,11,12].entries()) {
   const matching = docs.filter(f => f.endsWith("-"+title+".docx"));
   assert.equal(matching.length, 1);
   const document = strFromU8(unzipSync(files[matching[0]])["word/document.xml"]).replace(/<[^>]+>/gu, "");
-  for (const text of ["辉县政府大院", title, "尚未签认", "优先复核 " + id, "方案比选与取舍", "逐年税后现金流", "9.1248%", "9.8672%"]) {
+  for (const text of ["辉县政府大院", title, "尚未签认", "优先复核 " + id, "方案比选与取舍", "逐年税后现金流", "9.1248%", "9.8672%",
+    "投资构成与资金来源", "九项目标横向对照", "计量与验收要点", "核验频次与留存记录", ...goals.map(g => g[1])]) {
     assert.ok(document.includes(text), title + " 缺少 " + text);
   }
   assert.doesNotMatch(document,/undefined|NaN|Infinity|\[object Object\]/);
@@ -77,4 +90,4 @@ for (const [i, r] of ref.entries()) {
   close(r[8], r[7]-r[6]);
 }
 console.log(JSON.stringify({ sha256: createHash("sha256").update(bytes).digest("hex"), documents:docs.length, worksheets:book.SheetNames.length,
-  candidates:matrix.length, periods:flows.length, goals:summary, referenceYears:ref.length, maxProjectDelta: Math.max(...ref.map(r=>Math.abs(r[5]))) }, null, 2));
+  candidates:matrix.length, periods:flows.length, reconciled:audit.length, goals:summary, referenceYears:ref.length, maxProjectDelta: Math.max(...ref.map(r=>Math.abs(r[5]))) }, null, 2));

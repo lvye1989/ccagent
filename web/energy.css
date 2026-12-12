@@ -93,6 +93,9 @@
 .energy-conversation { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .energy-agent-host { flex: 1; min-height: 0; }
 .energy-agent-host .thread-view { min-height: 0; }
+.energy-default-prompt { display: none; border: 0; background: transparent; width: fit-content; margin: 0 12px 4px; padding: 3px 5px; color: #29624d; font: inherit; font-size: 12px; cursor: pointer; border-radius: 6px; }
+.energy-agent-host .has-composer-suggestion + .energy-default-prompt:not([hidden]) { display: block; }
+.energy-default-prompt:hover { background: #e8f2ec; }
 .energy-agent-host .thread-head, .energy-agent-host .activity-panel { display: none; }
 .energy-workbench-activity { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .energy-workbench-activity.hidden { display: none; }
@@ -146,7 +149,7 @@
 .energy-rainwater-form label { display: grid; align-content: start; gap: 4px; min-width: 0; font-size: 12px; }
 .energy-rainwater-form input, .energy-rainwater-form select, .energy-rainwater-form textarea { width: 100%; min-width: 0; margin: 0; padding: 7px 8px; color: inherit; background: #fff; border: 1px solid #b8cecd; border-radius: 7px; font: inherit; }
 .energy-rainwater-form textarea { resize: vertical; }
-.energy-rainwater-note { display: block; color: #516464; font-size: 12px; line-height: 1.45; }
+.energy-rainwater-note:not([hidden]) { display: block; color: #516464; font-size: 12px; line-height: 1.45; }
 .energy-rainwater-summary { display: grid; gap: 6px; margin: 0; font-size: 13px; }
 .energy-rainwater-summary > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; padding-block: 3px; }
 .energy-rainwater-summary dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }

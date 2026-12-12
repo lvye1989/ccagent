@@ -29,7 +29,7 @@ const workspaceBody = z.discriminatedUnion("operation", [
 ]);
 const limit = 24 * 1024 * 1024;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-export type StudyRun = StudyEvaluation & { audit?: AuditRecord; fees?: ReturnType<typeof auditFees>; fingerprint: string; digest: string; createdAt: string; elapsedMs: number; diagnoses: StudyDiagnosis[];
+export type StudyRun = StudyEvaluation & { audit?: AuditRecord; fees?: ReturnType<typeof auditFees>; fingerprint: string; reassessedFrom?: string; digest: string; createdAt: string; elapsedMs: number; diagnoses: StudyDiagnosis[];
   timings: { parse: number; diagnosis: number; evaluation: number }; stages: string[]; status: "draft" | "pending" };
 
 function inspect(file: z.infer<typeof sourceSchema>) {
@@ -59,10 +59,19 @@ export function verifyStudy(run: StudyRun) {
   if (hash(record) !== fingerprint) throw new EnergyError("比选结果已变更，请重新计算。", 409, "ENERGY_STUDY_INTEGRITY");
 }
 
+// Replaying an identical calculation must preserve its published fingerprint and timestamps.
+function resultKey({ fingerprint, reassessedFrom, createdAt, elapsedMs, timings, ...result }: StudyRun) {
+  return hash(result);
+}
+
+const staleStudy = () => new EnergyError("比选方案已更新，请刷新后重试。", 409, "ENERGY_STUDY_STALE");
+
 // The calculation record is scoped to one task. It grants no baseline, approval or settlement authority.
 export class OfficeStudy {
   private readonly file: string;
-  constructor(folder: string, private readonly workspace?: string) { this.file = path.join(folder, "scenario", "latest.json"); }
+  constructor(folder: string, private readonly workspace?: string, private readonly auditPages?: Parameters<typeof readAuditStudy>[2]) {
+    this.file = path.join(folder, "scenario", "latest.json");
+  }
 
   async read(fingerprint?: string) {
     const info = await lstat(this.file).catch(error => {
@@ -77,9 +86,7 @@ export class OfficeStudy {
   }
 
   // Resolve a single project-local workbook. Never accept arbitrary paths from a browser.
-  private async workspaceSource(value: unknown, ctx: OfficePortfolioContext) {
-    const request = workspaceBody.safeParse(value);
-    if (!request.success) return value;
+  private async workspaceSource(request: z.infer<typeof workspaceBody>, ctx: OfficePortfolioContext) {
     if (!this.workspace) throw new EnergyError("请先打开项目工作区。", 409);
     await guard(ctx);
     const directory = path.join(await realpath(this.workspace), "合同能源资料");
@@ -89,15 +96,18 @@ export class OfficeStudy {
       || path.relative(filename, await realpath(filename)) !== "") {
       throw new EnergyError("请在当前工作区的「合同能源资料」文件夹放入测算.xlsx，或直接选择文件。", 422, "ENERGY_STUDY_WORKSPACE");
     }
-    const { workspaceWorkbook: _, ...rest } = request.data;
+    const { workspaceWorkbook: _, ...rest } = request;
     const bytes = await readFile(filename, { signal: ctx.signal });
     return { ...rest, name: "测算.xlsx", data: bytes.toString("base64") };
   }
 
-  private async loadSource(file: z.infer<typeof body>, ctx: OfficePortfolioContext) {
-    if (file.operation === "audit") return readAuditStudy(file, ctx.signal);
+  private async loadSource(file: z.infer<typeof body>, ctx: OfficePortfolioContext, prior: StudyRun | null) {
+    if (file.operation === "audit") return readAuditStudy(file, ctx.signal, this.auditPages);
     if (file.operation === "reassess") {
-      const prior = await this.read(file.fingerprint);
+      // Only the exact retry of the last reassessment may refer to a superseded version.
+      if (prior && prior.fingerprint !== file.fingerprint && !(prior.reassessedFrom === file.fingerprint &&
+        prior.input.portfolio.constraints.budget === file.budget &&
+        prior.input.portfolio.constraints.minElectricitySavingKwh === file.minElectricitySavingKwh)) throw staleStudy();
       if (!prior?.audit) throw new EnergyError("请重新上传审计报告。", 409);
       const { digest, input, audit } = prior;
       return { digest, input, audit };
@@ -106,7 +116,8 @@ export class OfficeStudy {
   }
 
   async execute(value: unknown, ctx: OfficePortfolioContext) {
-    const request = body.safeParse(await this.workspaceSource(value, ctx));
+    const local = workspaceBody.safeParse(value);
+    const request = local.success ? local : body.safeParse(value);
     if (!request.success) {
       if (request.error.issues.some(issue => issue.code === "too_big" && issue.path[0] === "data")) {
         throw new EnergyError("审计 PDF 不超过 " + AUDIT_PDF_MB + " MB，工作簿或 JSON 不超过 6 MB。", 413, "ENERGY_STUDY_TOO_LARGE");
@@ -115,8 +126,10 @@ export class OfficeStudy {
     }
     await guard(ctx);
     const start = performance.now();
-    const file = request.data;
-    const { input, digest, audit } = await this.loadSource(file, ctx);
+    // Snapshot before workbook I/O, PDF parsing or enumeration. Never hold the write lock during those operations.
+    const prior = request.data.operation === "inspect" ? null : await this.read();
+    const file = "workspaceWorkbook" in request.data ? await this.workspaceSource(request.data, ctx) : request.data;
+    const { input, digest, audit } = await this.loadSource(file, ctx, prior);
     if (file.operation === "inspect") return { input, digest };
     if (file.operation === "compare" && digest !== file.digest) throw new EnergyError("上传资料已变化，请重新核对。", 409);
     if (file.operation !== "audit") {
@@ -137,16 +150,16 @@ export class OfficeStudy {
     const timings = { parse: Math.round(parsedAt - start), diagnosis: Math.round(diagnosedAt - parsedAt),
       evaluation: Math.round(performance.now() - diagnosedAt) };
     const record = { ...evaluation, ...(audit && { audit, fees: auditFees(audit, input, evaluation.candidates) }), timings, createdAt: new Date().toISOString(), elapsedMs: Math.round(performance.now() - start), diagnoses, digest, status,
+      ...(file.operation === "reassess" && { reassessedFrom: file.fingerprint }),
       stages: [audit ? "审计提取" : "核对资料", "诊断用能", "测算档位", "约束比选", "逐年财务复核", status === "draft" ? "草案待审" : "待核对约束"] };
     const run: StudyRun = { ...record, fingerprint: hash(record) };
     if (Buffer.byteLength(JSON.stringify(run, null, 2)) + 1 > limit) throw new EnergyError("候选过多，请收紧约束后重算。", 413);
     return withFileTransaction(this.file, async () => {
       await guard(ctx);
       const existing = await this.read();
-      if (file.operation === "reassess" && existing?.fingerprint !== file.fingerprint) throw new EnergyError("方案已更新，请刷新后重试。", 409);
-      if (existing?.digest === digest && hash(existing.audit ?? null) === hash(audit ?? null) && hash(existing.fees ?? null) === hash(record.fees ?? null) && hash(existing.input) === hash(run.input)
-        && hash(existing.candidates) === hash(run.candidates) && hash(existing.objectives) === hash(run.objectives)
-        && hash(existing.diagnoses) === hash(run.diagnoses)) return { run: existing };
+      if (existing && resultKey(existing) === resultKey(run)) return { run: existing };
+      const expected = file.operation === "reassess" ? file.fingerprint : prior?.fingerprint;
+      if (existing?.fingerprint !== expected) throw staleStudy();
       await guard(ctx);
       await writeJsonAtomically(this.file, run);
       return { run };

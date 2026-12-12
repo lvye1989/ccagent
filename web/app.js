@@ -1135,9 +1135,13 @@ function showChatEnergyToolCard(tool, receipt, native = true) {
     const projectName = snapshot.state?.values?.projectName || taskTitle;
     if (projectName) project.textContent = `关联项目：${projectName}`;
     status.textContent = "";
-    const ui = type.render(card, async (op, extra) => {
-      if (!current()) return;
-      status.textContent = op === "confirm" ? type.running : "正在更新参数卡…";
+    let updating = false;
+    const ui = type.render(card, update);
+    async function update(op, extra) {
+      if (!current() || updating) return;
+      updating = true;
+      ui.setBusy(true);
+      status.textContent = op === "confirm" ? type.running : op === "refresh" ? "正在重新读取项目数据…" : "正在更新参数卡…";
       try {
         const updated = await api(`/api/energy/${tool}?${query}`, { method: "POST", body: JSON.stringify({
           ...extra, op, id: card.id, revision: snapshot.state.revision, [type.revisionField]: card.revision,
@@ -1148,9 +1152,22 @@ function showChatEnergyToolCard(tool, receipt, native = true) {
       } catch (error) {
         if (!current()) return;
         if (error.code === type.revisionError) await load();
-        else status.textContent = error.message;
+        else {
+          status.textContent = error.message;
+          if (error.code === "ENERGY_TOOL_INPUTS_CHANGED") {
+            const readLatest = document.createElement("button");
+            readLatest.type = "button";
+            readLatest.className = "energy-button";
+            readLatest.textContent = "重新读取项目数据";
+            readLatest.addEventListener("click", () => void update("refresh"));
+            status.append(" ", readLatest);
+          }
+        }
+      } finally {
+        updating = false;
+        ui.setBusy(false);
       }
-    });
+    }
     content.replaceChildren(ui.element);
     updateChatEnergyToolRows(record);
   }
@@ -1616,6 +1633,7 @@ function clearNextPrompt() {
   nextPromptRequest?.controller.abort();
   nextPromptRequest = null;
   composerTools.setSuggestedPrompt("thread-input", "");
+  if (energyThread?.promptAction) energyThread.promptAction.hidden = true;
 }
 
 function updateNextPromptTurn(turnId) {
@@ -2222,7 +2240,20 @@ function mountEnergyThread(thread) {
   threadNextSibling ??= node.nextSibling;
   if (node.parentNode !== thread.host) thread.host.append(node);
   node.classList.remove("hidden");
+  if (thread.suggestedPrompt && !state.busy && !nextPromptRequest) {
+    thread.promptAction.hidden = false;
+    composerTools.setSuggestedPrompt("thread-input", thread.suggestedPrompt);
+  }
   thread.onSession();
+}
+
+function insertEnergyPrompt() {
+  const input = $("thread-input");
+  if (state.view !== "energy" || !energyThread?.suggestedPrompt || input.disabled || input.readOnly || state.busy) return;
+  input.focus();
+  if (input.value) { toast("已保留当前草稿，清空后可填入比选提示词。"); return; }
+  input.setRangeText(energyThread.suggestedPrompt, 0, 0, "end");
+  input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 function connectEnergyThread(options) {
@@ -2239,6 +2270,15 @@ function connectEnergyThread(options) {
   setResumableTurn(null);
   const thread = { ...options, sessionId: null, draftKey: JSON.stringify([state.workspace, options.route]) };
   energyThread = thread;
+  if (thread.suggestedPrompt) {
+    const action = document.createElement("button");
+    action.className = "energy-default-prompt";
+    action.type = "button";
+    action.textContent = "填入比选提示词 · Tab";
+    action.addEventListener("click", insertEnergyPrompt);
+    $("thread-input").after(action);
+    thread.promptAction = action;
+  }
   const pending = energyInputDrafts.get(thread.draftKey);
   $("thread-input").value = pending?.text || "";
   loadedSteering = [];
@@ -2265,6 +2305,7 @@ function connectEnergyThread(options) {
 function disconnectEnergyThread() {
   const thread = energyThread;
   if (!thread) return;
+  thread.promptAction?.remove();
   clearNextPrompt();
   if (thread.sessionId && thread.sessionId === state.sessionId) saveThreadDraft();
   else energyInputDrafts.set(thread.draftKey, readThreadDraft());
@@ -2323,10 +2364,14 @@ async function submit(text, mode) {
   const current = () => request === submitRequest && context === composeContext;
   try {
     if (embedded) {
-      const auditAttachment = prepared.filePaths.length === 1 && /\.pdf$/iu.test(prepared.filePaths[0]);
-      if (!state.busy && !loadedSteering.length && (!prepared.filePaths.length || auditAttachment) && input.length < 1400 && embedded.onStudy &&
-          /比选|比较|优化|方案|IRR|NPV|NVP|回本|回收期|回款|减碳|投资最/iu.test(input)) {
-        const intent = await embedded.onStudy(auditAttachment ? text.trim() : input, auditAttachment ? prepared.filePaths[0] : undefined);
+      const attachment = prepared.filePaths.length === 1 && /\.(pdf|xlsx)$/iu.test(prepared.filePaths[0]) ? prepared.filePaths[0] : undefined;
+      // Classify only the user's instruction. Workbook excerpts can contain unrelated text or instructions.
+      const instruction = text.trim();
+      if (!state.busy && !loadedSteering.length && instruction.length <= 1200 && embedded.onStudy &&
+          /比选|比较|优化|方案|IRR|NPV|NVP|回本|回收期|回款|减碳|投资最/iu.test(instruction) &&
+          (!prepared.filePaths.length || attachment || instruction === embedded.suggestedPrompt)) {
+        if (prepared.filePaths.length && !attachment) { toast("本地比选请一次选择一份测算工作簿或审计 PDF。"); return false; }
+        const intent = await embedded.onStudy(instruction, attachment);
         if (!current() || energyThread !== embedded || intent.kind === "cancelled") return false;
         if (intent.kind === "clarify") { toast(intent.question); return false; }
         if (intent.kind === "study") {
@@ -2774,7 +2819,7 @@ const cloudTVUI = createCloudTVUI({ onBack: () => {
 } });
 const energyUI = createEnergyUI({ root: $("energy-view"), api, getWorkspace: () => state.workspace,
   getModels: () => state.availableModels, getSelectedModel: () => state.model || state.selectedModel,
-  agent: { connect: connectEnergyThread, disconnect: disconnectEnergyThread, send: submit, focus: () => $("thread-input").focus() } });
+  agent: { connect: connectEnergyThread, disconnect: disconnectEnergyThread, send: submit, insertPrompt: insertEnergyPrompt, focus: () => $("thread-input").focus() } });
 const sidebarShell = document.querySelector(".app-shell");
 const sidebarHandle = $("sidebar-resizer");
 const iconRail = sidebarShell.querySelector(".icon-rail");

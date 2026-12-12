@@ -29,8 +29,10 @@ const energyToolNames = [toolName, rainwaterToolName];
 const workbenchToolNames = [...energyToolNames, lightingToolName, monitoringToolName, solarToolName, transformerToolName];
 const lightingComplete = (phase: string) => `ENERGY_LIGHTING_${phase}_COMPLETE`;
 const monitoringComplete = (phase: string) => `ENERGY_MONITORING_${phase}_COMPLETE`;
+const solarProjectName = "分布式光伏联动回归测试项目";
 const solarTurns = {
   standalone: "我想估一下分布式光伏的装机和投资，帮我打开测算。",
+  named: `请给${solarProjectName}打开光伏参数卡。`,
   prepare: "请在这个合同能源项目里测算屋顶、地面和建筑墙面光伏的分项投资。",
   pending: "请读取刚才光伏测算的确认状态。",
   result: "请读取已确认的光伏投资和年发电量。",
@@ -41,6 +43,7 @@ type SolarTurn = keyof typeof solarTurns;
 const solarComplete = (turn: SolarTurn) => `ENERGY_SOLAR_PV_${turn}_COMPLETE`;
 const transformerTurns = {
   direct: "我已核对好这组变压器参数，请直接算改造前后损耗和节电量。",
+  directInProject: "请直接计算本项目的变压器节电量。",
   prepare: "请帮我打开这个项目的变压器能效提升测算，分别看审计值和复算值。",
   pending: "请读取这次变压器能效提升测算的确认状态。",
   result: "请读取已确认的变压器节电、折标煤和减碳结果。",
@@ -331,7 +334,7 @@ const model = createServer(async (req, res) => {
         sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
           name: solarToolName,
           arguments: JSON.stringify({
-            operation: solarTurn === "standalone" || solarTurn === "prepare" ? "prepare" : "read_result",
+            operation: solarTurn === "standalone" || solarTurn === "named" || solarTurn === "prepare" ? "prepare" : "read_result",
             ...(solarTurn === "foreign" && { taskId: foreignTaskId }),
           }),
         } }] }, true);
@@ -351,7 +354,7 @@ const model = createServer(async (req, res) => {
       const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
       if (!receipt) {
         assert(availableTools.has(transformerToolName), "The standard model must receive the transformer efficiency tool");
-        const args = transformerTurn === "direct" ? {
+        const args = transformerTurn === "direct" || transformerTurn === "directInProject" ? {
           operation: "calculate",
           inputs: { ...transformerInputs, transformerRetrofitCount: 2, transformerInvestment: 54321.25 },
         } : {
@@ -363,6 +366,7 @@ const model = createServer(async (req, res) => {
         } }] }, true);
       } else {
         if (transformerTurn === "direct") directTransformerResult = JSON.parse(receipt.content) as TransformerResult;
+        else if (transformerTurn === "directInProject") assert.match(receipt.content, /prepare.*核对并确认/u);
         else if (transformerTurn === "foreign") {
           assert.match(receipt.content, /请读取当前合同能源任务/u);
           assert.doesNotMatch(receipt.content, /"status"\s*:\s*"completed"/u);
@@ -671,6 +675,24 @@ async function waitForRainfallQuestion(sessionId: string, locality: string, stre
   throw new Error(`Web chat did not ask for permission to download rainfall.\n${logs}`);
 }
 
+async function chooseProject(sessionId: string, name: string) {
+  const route = `/api/sessions/${sessionId}`;
+  for (let attempt = 0; attempt < 160; attempt++) {
+    if (mockError) throw mockError;
+    const { pending } = await request<SessionState>(route);
+    if (pending) {
+      assert.equal(pending.kind, "question");
+      const question = pending.request.questions?.[0];
+      assert(question && /多个合同能源任务/u.test(question.question));
+      const selected = question.options.find(option => option.label === name || option.label.startsWith(`${name}（`));
+      assert(selected, `The project chooser should offer ${name}.`);
+      return request(route + "/respond", { id: pending.id, answers: { [question.question]: selected.label } });
+    }
+    await pause(75);
+  }
+  throw new Error(`The agent should wait for the user to select a task before prefilling the card.\n${logs}`);
+}
+
 async function readToolEvents(sessionId: string, expectedTools: number, expectedTurns = 1) {
   const response = await fetch(`${origin}/api/sessions/${sessionId}/events`, {
     headers: { "x-ccagent-web": "1", "x-ccagent-desktop-token": desktopToken },
@@ -784,7 +806,7 @@ try {
   await runTurn(catalogSession.sessionId, "ENERGY_DATABASE_TEST_products_by_category 查询光伏产品价格及来源。", "ENERGY_DATABASE_PRODUCTS_BY_CATEGORY_READ");
   console.log("PASS the agent retrieves catalog product specs, prices and source links through the category search.");
   const { sessionId } = await request<{ sessionId: string }>("/api/sessions", { model: "fixture", mode: "full", team: "off" }, 201);
-  await runTurn(sessionId, "调用节水改造投资比选工具，采用辉县默认值。", prepareComplete);
+  await runTurn(sessionId, "调用节水改造投资比选工具。", prepareComplete);
   assert.equal(handoff?.status, "awaiting_confirmation");
   assert.match(handoff?.taskId ?? "", /^[0-9a-f-]{36}$/u);
   assert.equal(handoff?.result, undefined);
@@ -792,7 +814,7 @@ try {
   const { waterSaving } = await request<EnergySnapshot>(`/api/energy${query}`);
   assert.equal(waterSaving?.status, "choose");
   assert.equal(handoff?.operationId, waterSaving?.id);
-  assert.equal(waterSaving?.inputs.baselineM3, 4025);
+  assert.equal(waterSaving?.inputs.baselineM3, undefined);
   assert.equal(waterSaving?.result, undefined);
   const genericEvents = await readToolEvents(sessionId, 1);
   assert.deepEqual(genericEvents.toolNames, [toolName]);
@@ -804,8 +826,11 @@ try {
   const initial = { id: waterSaving!.id, waterSavingRevision: waterSaving!.revision };
   const premature = await request<{ code: string }>(endpoint, { ...initial, op: "confirm" }, 400);
   assert.equal(premature.code, "ENERGY_WATER_SAVING_CONFIRM");
-  const reviewed = (await request<EnergySnapshot>(endpoint, { ...initial, op: "review" })).waterSaving;
+  const incomplete = await request<{ code: string }>(endpoint, { ...initial, op: "review" }, 400);
+  assert.equal(incomplete.code, "ENERGY_WATER_SAVING_INPUT");
+  const reviewed = (await request<EnergySnapshot>(endpoint, { ...initial, op: "review", useDefaults: true })).waterSaving;
   assert.equal(reviewed?.status, "review");
+  assert.equal(reviewed?.inputs.baselineM3, 4025);
   assert.equal(reviewed?.preview?.targetM3, 120.75);
   assert.equal(reviewed?.result, undefined);
   const confirmed = (await request<EnergySnapshot>(endpoint, {
@@ -1335,7 +1360,9 @@ try {
   const { sessionId: standaloneSolarSessionId } = await request<{ sessionId: string }>("/api/sessions", {
     model: "fixture", mode: "full", team: "off",
   }, 201);
-  await runTurn(standaloneSolarSessionId, solarTurns.standalone, solarComplete("standalone"));
+  await request(`/api/sessions/${standaloneSolarSessionId}/messages`, { text: solarTurns.standalone }, 202);
+  await chooseProject(standaloneSolarSessionId, "新建空白任务");
+  await waitForTurn(standaloneSolarSessionId, solarComplete("standalone"));
   const standaloneSolarReceipt = solarReceipts.get("standalone");
   assert(standaloneSolarReceipt?.taskId && standaloneSolarReceipt.operationId);
   assert.equal(standaloneSolarReceipt.status, "awaiting_confirmation");
@@ -1350,8 +1377,29 @@ try {
   const solarSnapshotRoute = `/api/energy${solarQuery}`;
   const solarBinding = `/api/energy/agent${solarQuery}`;
   const savedSolarSurvey = await request<EnergySnapshot>(`/api/energy/survey-save${solarQuery}`, {
-    revision: 0, values: { projectName: "分布式光伏联动回归测试项目", solarRoofCapacityKw: "10", solarRoofUnitCost: "2" },
+    revision: 0, values: { projectName: solarProjectName, solarRoofCapacityKw: "10", solarRoofUnitCost: "2" },
   });
+  const { sessionId: selectedSolarSessionId } = await request<{ sessionId: string }>("/api/sessions", {
+    model: "fixture", mode: "full", team: "off",
+  }, 201);
+  await request(`/api/sessions/${selectedSolarSessionId}/messages`, { text: solarTurns.standalone }, 202);
+  await chooseProject(selectedSolarSessionId, solarProjectName);
+  await waitForTurn(selectedSolarSessionId, solarComplete("standalone"));
+  assert.equal(solarReceipts.get("standalone")?.taskId, solarTaskId);
+  assert.equal((await request<EnergySnapshot>(solarSnapshotRoute)).solarPv?.inputs.solarRoofCapacityKw, "10");
+  const { sessionId: namedSolarSessionId } = await request<{ sessionId: string }>("/api/sessions", {
+    model: "fixture", mode: "full", team: "off",
+  }, 201);
+  const catalogBeforeNamedSolar = await request("/api/energy/tasks");
+  await runTurn(namedSolarSessionId, solarTurns.named, solarComplete("named"));
+  const namedSolar = (await request<EnergySnapshot>(solarSnapshotRoute)).solarPv;
+  assert.equal(solarReceipts.get("named")?.taskId, solarTaskId);
+  assert.equal(namedSolar?.status, "choose");
+  assert.equal(namedSolar.inputs.solarRoofCapacityKw, "10");
+  assert.equal(namedSolar.inputs.solarRoofUnitCost, "2");
+  assert.equal(namedSolar.result, undefined);
+  assert.deepEqual(await request("/api/energy/tasks"), catalogBeforeNamedSolar,
+    "Naming an existing task in an unbound session does not create a blank task.");
   const { sessionId: solarSessionId } = await request<{ sessionId: string }>(solarBinding, { model: "fixture" });
   const solarCatalog = await request("/api/energy/tasks");
   await runTurn(solarSessionId, solarTurns.prepare, solarComplete("prepare"));
@@ -1485,6 +1533,8 @@ try {
   assert.deepEqual(transformerEvents.toolNames, [transformerToolName]);
   assertWorkbenchCard(transformerEvents.cards, "transformer-efficiency", transformerTaskId, transformerStart.id);
 
+  await runTurn(transformerSessionId, transformerTurns.directInProject, transformerComplete("directInProject"));
+  assert.deepEqual((await request<EnergySnapshot>(transformerSnapshotRoute)).transformerEfficiency, transformerStart);
   await runTurn(transformerSessionId, transformerTurns.pending, transformerComplete("pending"));
   assert.equal(transformerReceipts.get("pending")?.status, "pending_confirmation");
   assert.equal(transformerReceipts.get("pending")?.result, undefined);

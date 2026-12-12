@@ -17,7 +17,7 @@ const inputProperties = Object.fromEntries(transformerEfficiencyInputFields.map(
 
 export const transformerEfficiencyTool: Tool = {
   name: "TransformerEfficiency",
-  description: "使用合同能源管理第3.6节公式测算变压器能效提升。用户要求打开或重开参数卡、需要复核参数时用 prepare。用户已提供参数并要求直接计算时用 calculate，将明确提供的值放在 inputs，允许缺项并返回待核。分别返回能源审计口径、参考负载复算及按核定负载和购电计量边界纳入汇总的损耗、节电、标煤和碳排放结果。各口径应分别报告。变压器投资只取核定总额。读取用户已确认的历史测算用 read_result。prepare 和 read_result 可省略 taskId 以使用关联任务。calculate 只处理显式输入，不保存项目。一般公式说明可直接回答。",
+  description: "使用合同能源管理第3.6节公式测算变压器能效提升。在合同能源任务对话中用 prepare 打开或重开已填项目数据的参数卡，由用户复核并确认测算。独立试算可用 calculate，将用户明确提供的值放在 inputs，允许缺项并返回待核。分别返回能源审计口径、参考负载复算及按核定负载和购电计量边界纳入汇总的损耗、节电、标煤和碳排放结果。各口径应分别报告。变压器投资只取核定总额。读取用户已确认的历史测算用 read_result。prepare 和 read_result 可省略 taskId 以使用关联任务。一般公式说明可直接回答。",
   inputSchema: {
     type: "object",
     properties: {
@@ -34,6 +34,9 @@ export const transformerEfficiencyTool: Tool = {
   async call(input, context) {
     context.abortSignal?.throwIfAborted();
     if (input.operation === "calculate") {
+      if (context.hasEnergyTask?.()) {
+        return { content: "请用 prepare 打开当前项目的变压器参数卡，用户核对并确认后执行测算。", isError: true };
+      }
       const values = input.inputs;
       if (Object.keys(input).some(key => key !== "operation" && key !== "inputs") ||
           !values || typeof values !== "object" || Array.isArray(values)) {

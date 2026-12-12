@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { recordToolOutcome, toolCards, validateOfficeToolResult } from "./office-tool-runtime.js";
 import { applyOfficeToolParameters, type OfficeToolId, RAINWATER_TOOL_REQUEST, WATER_SAVING_TOOL_REQUEST } from "./office-chat-intent.js";
@@ -9,11 +8,38 @@ import { projectRainfallRequest, type RainfallDatabase } from "./rainfall-databa
 import { calculateWaterSaving, reviewWaterSavingInputs } from "./water-saving.js";
 import type { EnergySnapshot } from "./types.js";
 import { type Body, type Context, checkRevision, appendMessage, checkedText } from "./office-workbench-input.js";
-import { rainwaterStart, reviewRainwaterOperation, waterSavingStart, previousEnergyMeasurement, reviewWaterSavingOperation, type ReviewedTool, lightingOptimizationTool, monitoringPlatformTool, solarPvTool, transformerEfficiencyTool } from "./office-measurement-inputs.js";
+import { rainwaterStart, reviewRainwaterOperation, waterSavingStart, previousEnergyMeasurement, reviewWaterSavingOperation, type OfficeMeasurementData, type ReviewedTool, lightingOptimizationTool, monitoringPlatformTool, solarPvTool, transformerEfficiencyTool } from "./office-measurement-inputs.js";
+import { measurementBasis, measurementData, reviewedMeasurementSources } from "./office-measurement-basis.js";
+
+type CardInputs = { id: string; revision: number; status: string; inputs: object; sources: Record<string, string> };
 
 export class OfficeMeasurementService {
   constructor(private readonly file: string, private readonly rainfall: RainfallDatabase,
     private readonly read: () => Promise<StoredEnergy>, private readonly snapshot: (stored: StoredEnergy) => Promise<EnergySnapshot>) {}
+
+  private prepare<T extends CardInputs>(stored: StoredEnergy, id: OfficeToolId, projectOnly: boolean,
+    start: (data: OfficeMeasurementData) => T, ctx: Context, previous?: CardInputs): T {
+    const draft = start(measurementData(stored, projectOnly));
+    const card = previous ? { ...draft, id: previous.id, revision: previous.revision + 1 } : draft;
+    (stored.measurementBases ??= {})[id] = { operationId: card.id, fingerprint: measurementBasis(card), projectOnly };
+    return applyOfficeToolParameters(card, ctx.officeToolRoute, id);
+  }
+
+  private refresh<T extends CardInputs>(stored: StoredEnergy, id: OfficeToolId, previous: CardInputs,
+    start: (data: OfficeMeasurementData) => T, ctx: Context): T {
+    return this.prepare(stored, id, stored.measurementBases?.[id]?.projectOnly ?? true, start, ctx, previous);
+  }
+
+  private projectInputs(stored: StoredEnergy, id: OfficeToolId, previous: CardInputs, start: (data: OfficeMeasurementData) => CardInputs) {
+    const basis = stored.measurementBases?.[id];
+    const data = measurementData(stored, basis?.projectOnly ?? false);
+    const changed = basis?.operationId === previous.id && basis.fingerprint !== measurementBasis(start(data));
+    return { data, changed };
+  }
+
+  private requireCurrentInputs(changed: boolean | undefined) {
+    if (changed) throw new EnergyError("项目数据库中的相关参数已更新，请重新读取项目数据并复核。", 409, "ENERGY_TOOL_INPUTS_CHANGED");
+  }
 
   // Compute against a private snapshot. Only the short compare-and-swap operation
   // takes the cross-process task lease and the file lock, in that order.
@@ -66,7 +92,6 @@ export class OfficeMeasurementService {
   private async rainwater(action: string, body: Body, ctx: Context): Promise<EnergySnapshot> {
     return this.update("rainwater", body, ctx, async stored => {
       const { state } = stored;
-      const snapshot = () => this.snapshot(stored);
       const previous = state.rainwater;
       if (action === "chat" || body.op === "start") {
         checkRevision(body.revision, state.revision);
@@ -77,7 +102,7 @@ export class OfficeMeasurementService {
             : `雨水回用测算结果：${result.city}，最高年回用 ${result.maxAnnualReuseM3.toFixed(2)} m³，距目标还差 ${result.shortfallM3.toFixed(2)} m³。`);
         }
         appendMessage(state, "user", action === "chat" ? checkedText(body.message, "对话内容", 8000) : RAINWATER_TOOL_REQUEST);
-        state.rainwater = applyOfficeToolParameters(rainwaterStart(await snapshot()), ctx.officeToolRoute, "rainwater");
+        state.rainwater = this.prepare(stored, "rainwater", action === "chat" || !!ctx.measurementProjectOnly, rainwaterStart, ctx);
       } else {
         const revision = body.rainwaterRevision ?? body.revision;
         if (previous?.status === "done" && body.op === "confirm" && body.inputs === undefined && body.id === previous.id && revision === previous.revision - 1) {
@@ -86,16 +111,23 @@ export class OfficeMeasurementService {
         if (!previous || body.id !== previous.id || revision !== previous.revision) {
           throw new EnergyError("雨水回用参数卡已更新，请打开当前任务中的最新卡片。", 409, "ENERGY_RAINWATER_REVISION");
         }
+        if (body.op === "refresh" && body.inputs === undefined) {
+          state.rainwater = this.refresh(stored, "rainwater", previous, rainwaterStart, ctx);
+          return true;
+        }
         if (previous.status !== "choose" && previous.status !== "review") {
           throw new EnergyError("该次雨水回用测算已结束，请重新发起。", 409, "ENERGY_RAINWATER_CLOSED");
         }
         if (body.op === "review") {
-          state.rainwater = reviewRainwaterOperation(previous, body.inputs, state.values);
+          const { data, changed } = this.projectInputs(stored, "rainwater", previous, rainwaterStart);
+          this.requireCurrentInputs(changed);
+          state.rainwater = reviewRainwaterOperation(previous, body.inputs, data.state.values, data.excludedInputIds);
         } else if (body.op === "edit" && previous.status === "review") {
           state.rainwater = { ...previous, status: "choose", revision: previous.revision + 1 };
         } else if (body.op === "cancel") {
           state.rainwater = { ...previous, status: "cancelled", revision: previous.revision + 1 };
         } else if (body.op === "confirm" && previous.status === "review" && body.inputs === undefined) {
+          this.requireCurrentInputs(this.projectInputs(stored, "rainwater", previous, rainwaterStart).changed);
           try {
             const inputs = reviewRainwaterInputs(previous.inputs, { requireProjectInputs: previous.projectInputsRequired });
             const rainfall = inputs.mode === "simulated" ? await this.rainfall.read(projectRainfallRequest(inputs), ctx.signal) : undefined;
@@ -115,7 +147,6 @@ export class OfficeMeasurementService {
   private async waterSaving(action: string, body: Body, ctx: Context): Promise<EnergySnapshot> {
     return this.update("water-saving", body, ctx, async stored => {
       const { state } = stored;
-      const snapshot = () => this.snapshot(stored);
       const previous = state.waterSaving;
       if (action === "chat" || body.op === "start") {
         checkRevision(body.revision, state.revision);
@@ -126,7 +157,7 @@ export class OfficeMeasurementService {
             : `节水改造比选完成，最高年节水 ${result.annualSavingM3.toFixed(2)} m³，距目标还差 ${result.shortfallM3.toFixed(2)} m³。`);
         }
         appendMessage(state, "user", action === "chat" ? checkedText(body.message, "对话内容", 8000) : WATER_SAVING_TOOL_REQUEST);
-        state.waterSaving = applyOfficeToolParameters(waterSavingStart(await snapshot()), ctx.officeToolRoute, "water-saving");
+        state.waterSaving = this.prepare(stored, "water-saving", action === "chat" || !!ctx.measurementProjectOnly, waterSavingStart, ctx);
       } else {
         const revision = body.waterSavingRevision;
         const confirmed = body.op === "confirm" && body.inputs === undefined && body.useDefaults === undefined;
@@ -137,18 +168,26 @@ export class OfficeMeasurementService {
           throw new EnergyError("节水改造参数卡已更新，请打开当前任务中的最新卡片。", 409, "ENERGY_WATER_SAVING_REVISION");
         }
         const { result: _result, preview: _preview, ...parameters } = previous;
-        if (body.op === "restart" && (previous.status === "done" || previous.status === "cancelled")) {
-          const previousResult = previousEnergyMeasurement(previous);
-          state.waterSaving = { ...parameters, status: "choose", revision: previous.revision + 1, ...(previousResult && { previousResult }) };
+        if (body.op === "refresh" && body.inputs === undefined) {
+          state.waterSaving = this.refresh(stored, "water-saving", previous, waterSavingStart, ctx);
+        } else if (body.op === "restart" && (previous.status === "done" || previous.status === "cancelled")) {
+          const { changed } = this.projectInputs(stored, "water-saving", previous, waterSavingStart);
+          if (changed) state.waterSaving = this.refresh(stored, "water-saving", previous, waterSavingStart, ctx);
+          else {
+            const previousResult = previousEnergyMeasurement(previous);
+            state.waterSaving = { ...parameters, status: "choose", revision: previous.revision + 1, ...(previousResult && { previousResult }) };
+          }
         } else if (previous.status !== "choose" && previous.status !== "review") {
           throw new EnergyError("该次节水改造比选已结束，请重新发起。", 409, "ENERGY_WATER_SAVING_CLOSED");
         } else if (body.op === "review") {
+          this.requireCurrentInputs(this.projectInputs(stored, "water-saving", previous, waterSavingStart).changed);
           state.waterSaving = reviewWaterSavingOperation(previous, body);
         } else if (body.op === "edit" && previous.status === "review") {
           state.waterSaving = { ...parameters, status: "choose", revision: previous.revision + 1 };
         } else if (body.op === "cancel") {
           state.waterSaving = { ...parameters, status: "cancelled", revision: previous.revision + 1 };
         } else if (confirmed && previous.status === "review") {
+          this.requireCurrentInputs(this.projectInputs(stored, "water-saving", previous, waterSavingStart).changed);
           try {
             const result = await calculateWaterSaving(reviewWaterSavingInputs(previous.inputs), ctx.signal);
             state.waterSaving = { ...previous, status: "done", revision: previous.revision + 1, result };
@@ -173,7 +212,7 @@ export class OfficeMeasurementService {
         checkRevision(body.revision, state.revision);
         const message = action === "chat" ? checkedText(body.message, "对话内容", 8000) : tool.command;
         appendMessage(state, "user", message);
-        tool.set(state, applyOfficeToolParameters(tool.start(await this.snapshot(stored)), ctx.officeToolRoute, tool.id));
+        tool.set(state, this.prepare(stored, tool.id, action === "chat" || !!ctx.measurementProjectOnly, tool.start, ctx));
       } else {
         const revision = body[tool.revisionField];
         const confirmed = body.op === "confirm" && body.inputs === undefined;
@@ -185,17 +224,27 @@ export class OfficeMeasurementService {
         }
         const { result: _result, preview: _preview, ...parameters } = previous;
         const next = { ...parameters, revision: previous.revision + 1 };
-        if (body.op === "restart" && (previous.status === "done" || previous.status === "cancelled")) {
-          const previousResult = previousEnergyMeasurement(previous);
-          tool.set(state, { ...next, status: "choose", ...(previousResult && { previousResult }) });
+        if (body.op === "refresh" && body.inputs === undefined) {
+          tool.set(state, this.refresh(stored, tool.id, previous, tool.start, ctx));
+        } else if (body.op === "restart" && (previous.status === "done" || previous.status === "cancelled")) {
+          const { changed } = this.projectInputs(stored, tool.id, previous, tool.start);
+          if (changed) tool.set(state, this.refresh(stored, tool.id, previous, tool.start, ctx));
+          else {
+            const previousResult = previousEnergyMeasurement(previous);
+            tool.set(state, { ...next, status: "choose", ...(previousResult && { previousResult }) });
+          }
         } else if (previous.status !== "choose" && previous.status !== "review") {
           throw new EnergyError(`该次${tool.title}已结束，请重新发起。`, 409, `${tool.errorPrefix}_CLOSED`);
         } else if (body.op === "review") {
+          const { data, changed } = this.projectInputs(stored, tool.id, previous, tool.start);
+          this.requireCurrentInputs(changed);
           try {
+            if (tool.id === "lighting-optimization" && data.excludedInputIds?.has("lightingInstallationUnitCost") &&
+                !String((body.inputs as Record<string, unknown> | undefined)?.installationUnitCost ?? "").trim()) {
+              throw new Error("请填写并确认本次照明单盏安装及配套费用。");
+            }
             const inputs = tool.review(body.inputs);
-            const sources = Object.fromEntries(Object.entries(inputs).map(([key, val]) => [
-              key, isDeepStrictEqual(val, previous.inputs[key as keyof Draft]) ? previous.sources[key] ?? "本次输入" : "本次输入",
-            ]));
+            const sources = reviewedMeasurementSources(inputs, previous);
             tool.set(state, { ...next, inputs, sources, status: "review", preview: tool.preview(inputs) });
           } catch (error) {
             throw new EnergyError(error instanceof Error ? error.message : `${tool.title}参数无效。`, 400, `${tool.errorPrefix}_INPUT`);
@@ -205,6 +254,7 @@ export class OfficeMeasurementService {
         } else if (body.op === "cancel") {
           tool.set(state, { ...next, status: "cancelled" });
         } else if (confirmed && previous.status === "review") {
+          this.requireCurrentInputs(this.projectInputs(stored, tool.id, previous, tool.start).changed);
           try {
             const inputs = tool.review(previous.inputs);
             const result = await tool.calculate(inputs, ctx.signal);

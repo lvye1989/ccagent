@@ -37,6 +37,7 @@ const ICONS = {
 };
 const DRAFT_TITLE = "办公楼合同能源管理";
 const REPORT_SUGGESTION = "请根据调研资料生成报告";
+const STUDY_PROMPT = "请根据项目资料分析用能现状和问题，提出改造措施。在相同约束下开展多目标方案比选，分别比较全投资和资本金 NPV、IRR、静态和动态回收期、总投资、年减碳量及综合评分。说明取舍和待核数据，生成改造报告。";
 const SURVEY_SEARCH_SUGGESTION = "请联网搜索补齐调研报告中的项目地点和区域";
 const PROMPT_PLACEHOLDER = `上传调研资料后，输入「${REPORT_SUGGESTION}」，或直接修改、查询指定内容`;
 const ADMIN_MESSAGES = { proposal: "仅管理员可以进入编辑方案", finance: "仅管理员可以进入投资运营测算" };
@@ -618,12 +619,25 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       link.download = "";
       link.click();
     },
-    downloadStudy(record, fingerprint, objective) {
-      if (!currentOffice(record)) return;
+    async downloadStudy(record, fingerprint, objective, signal) {
+      if (!currentOffice(record)) throw new Error("任务已切换，请重新选择方案。");
+      const response = await fetch(taskURL(record, "database/portfolio/study/export", { fingerprint, objective }, true),
+        { signal, cache: "no-store" });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        const message = body?.error?.message ?? body?.message ?? body?.error;
+        throw new Error(typeof message === "string" ? message : "报告生成失败，请刷新比选结果后重试。");
+      }
+      const blob = await response.blob();
+      signal.throwIfAborted();
+      if (!currentOffice(record)) throw new Error("任务已切换，请重新选择方案。");
+      const filename = response.headers.get("content-disposition")?.match(/filename\*=UTF-8''([^;]+)/iu)?.[1];
+      if (!blob.size || !filename) throw new Error("未收到有效的报告文件，请重新下载。");
       const link = element("a");
-      link.href = taskURL(record, "database/portfolio/study/export", { fingerprint, objective }, true);
-      link.download = "";
-      link.click();
+      link.download = decodeURIComponent(filename);
+      const url = URL.createObjectURL(blob);
+      link.href = url;
+      try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(url), 60000); }
     },
     downloadPortfolio(record, id) {
       if (!currentOffice(record)) return;
@@ -842,25 +856,27 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (!agent || agentRecord === record || !record?.snapshot || !currentOffice(record)) return;
     agentRecord = record;
     void agent.connect({
-      route: taskURL(record, "agent"), taskId: record.taskId, host: agentHost,
+      route: taskURL(record, "agent"), taskId: record.taskId, host: agentHost, suggestedPrompt: STUDY_PROMPT,
       onSession: () => {
         if (!currentOffice(record)) return;
         record.agentConnected = true;
         syncActivity();
       },
-      async onStudy(message, pdfPath) {
-        // A local study reads only the PDF explicitly selected by the user.
-        if ((pdfPath || /能源审计报告/u.test(message)) && /比选|比较方案/u.test(message)
+      async onStudy(message, attachment) {
+        const pdfPath = attachment && /\.pdf$/iu.test(attachment) ? attachment : undefined;
+        if (!attachment && /能源审计报告/u.test(message) && /比选|比较方案/u.test(message)
           && /测算|诊断|提取|改造报告/u.test(message)
           && !/暂停|取消|不要.{0,5}(?:分析|比选|生成|报告|测算)|不(?:用|必|需要|想)|如何|能否|是否|为什么|怎么|[?？]|[0-9]+(?:万|元|%|年)|修改|签署|签认|删除/u.test(message)) {
           if (!currentOffice(record)) return { kind: "cancelled" };
           setDatabase("study", { audit: true, path: pdfPath });
           return { kind: "study" };
         }
-        if (pdfPath) return { kind: "none" };
-        const result = await api(taskURL(record, "database/portfolio/intent"), { method: "POST", body: JSON.stringify({ message }) });
+        const result = await api(taskURL(record, "database/portfolio/intent"), { method: "POST",
+          body: JSON.stringify({ message, localStudy: Boolean(attachment || message === STUDY_PROMPT) }) });
         if (!currentOffice(record)) return { kind: "cancelled" };
-        if (result.kind === "study") setDatabase("study", result.objective);
+        if (result.kind === "study") setDatabase("study", attachment
+          ? { audit: Boolean(pdfPath), workbook: !pdfPath, path: attachment, objective: result.objective }
+          : result.objective);
         return result;
       },
       onSubmit: () => { if (currentOffice(record)) syncActivity(); },
@@ -1484,9 +1500,10 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     syncTaskControls(Boolean(taskReady));
     const active = Boolean(ready);
     const editable = active && Boolean(draft.adminSurface);
-    const suggest = active && !prompt.value && (draft.snapshot.state.sources?.some(source => source.status === "processed") ||
+    const suggest = !agent && active && !prompt.value;
+    const hasSurvey = suggest && (draft.snapshot.state.sources?.some(source => source.status === "processed") ||
       Object.values(draft.values).some(value => value.trim()));
-    prompt.placeholder = agent ? "向 CCAGENT 提问、安排任务或调用工具" : suggest ? REPORT_SUGGESTION : PROMPT_PLACEHOLDER;
+    prompt.placeholder = agent ? "向 CCAGENT 提问、安排任务或调用工具" : suggest ? (hasSurvey ? REPORT_SUGGESTION : STUDY_PROMPT) : PROMPT_PLACEHOLDER;
     promptHint.hidden = !suggest;
     if (suggest) prompt.setAttribute("aria-describedby", promptHint.id);
     else prompt.removeAttribute("aria-describedby");
@@ -1581,7 +1598,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       status.append(cancel);
     }
     if (draft?.calcError && !draft.pending && !draft.loading) status.append(button("重试计算", "energy-button energy-quiet", () => recalculate(draft, true)));
-    if (draft?.error && !draft.loading && (!draft.snapshot || draft.refreshNeeded)) status.append(button("重新载入", "energy-button energy-quiet", () => void load(draft, true)));
+    if (draft?.parameterRefresh && !draft.loading) {
+      const { action, input } = draft.parameterRefresh;
+      status.append(button("重新读取项目数据", "energy-button energy-quiet", () => void mutate(action, input, "正在重新读取项目数据…")));
+    } else if (draft?.error && !draft.loading && (!draft.snapshot || draft.refreshNeeded)) {
+      status.append(button("重新载入", "energy-button energy-quiet", () => void load(draft, true)));
+    }
   }
 
   function setProgress(record, job, progress) {
@@ -1619,6 +1641,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     record.pending = pending;
     record.progressJob = job;
     record.error = record.message = "";
+    record.parameterRefresh = undefined;
     if (["survey-save", "survey-clear", "import"].includes(action)) record.surveyTransferMessage = "";
     record.saveFailed = record.refreshNeeded = false;
     syncControls();
@@ -1702,6 +1725,10 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       record.error = adminAction ? adminErrorMessage(error, surface) : error.message;
       record.saveFailed = action === "save";
       record.refreshNeeded = error.status === 409;
+      if (parameterTool && error.code === "ENERGY_TOOL_INPUTS_CHANGED") {
+        const { inputs: _inputs, useDefaults: _useDefaults, ...cardRequest } = input;
+        record.parameterRefresh = { action, input: { ...cardRequest, op: "refresh" } };
+      }
       return false;
     } finally {
       if (job) {
@@ -3060,7 +3087,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.key === "Tab" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && !prompt.value && !promptHint.hidden) {
       event.preventDefault();
-      prompt.setRangeText(REPORT_SUGGESTION, 0, 0, "end");
+      prompt.setRangeText(prompt.placeholder, 0, 0, "end");
       prompt.dispatchEvent(new window.Event("input", { bubbles: true }));
     } else if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -3070,6 +3097,18 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   models.addEventListener("change", () => { draft.model = models.value; });
   async function submitEnergyChat(message) {
     const record = draft;
+    if (!agent && /多目标|比选/u.test(message)) {
+      try {
+        const intent = await api(taskURL(record, "database/portfolio/intent"), { method: "POST", body: JSON.stringify({ message, localStudy: true }) });
+        if (!currentOffice(record)) return;
+        if (intent.kind === "clarify") { record.message = intent.question; renderStatus(); return; }
+        if (intent.kind === "study") {
+          if (prompt.value.trim() === message) { prompt.value = record.prompt = ""; syncControls(); }
+          setDatabase("study", intent.objective);
+          return;
+        }
+      } catch (error) { if (currentOffice(record)) { record.error = error.message; renderStatus(); } return; }
+    }
     const publicChat = message === SURVEY_SEARCH_SUGGESTION;
     const job = { type: "chat", id: crypto.randomUUID(), controller: new AbortController(), progress: { phase: "preparing" } };
     const input = { chatId: job.id, message, model: models.value || undefined, ...(!publicChat && { after: lastAnchor }) };
@@ -3216,6 +3255,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     composerTools() {
       if (!agent || !draft?.snapshot || !currentOffice(draft)) return [];
       return [
+        { name: "填入比选提示词", description: "按九项目标比较方案，可编辑后发送。", run: () => agent.insertPrompt?.() },
         { ...ENERGY_REPORT_TOOL, run: () => void agent.send(ENERGY_REPORT_TOOL.command) },
         ...ENERGY_TOOLS.map(tool => ({ ...tool, run: () => {
           const current = draft?.snapshot?.[tool.field];

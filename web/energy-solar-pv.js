@@ -49,19 +49,14 @@ function formFor(inputs, sources, send) {
   const form = node("form", "energy-water-saving-form");
   const body = node("fieldset", "energy-water-saving-form-body");
   const mode = select("solarPvMode", [["explicit", "按铺设方式填写装机容量"], ["estimate", "按年均用电量估算单一方式"]]);
-  const mount = select("solarMountType", placements.map(([, name]) => [name, name]));
+  const mount = select("solarMountType", [["", "请选择一种铺设方式"], ...placements.map(([, name]) => [name, name])]);
   const storedMount = String(inputs.solarMountType ?? "");
-  if (storedMount && ![...mount.options].some(option => option.value === storedMount)) {
+  if (storedMount && [...mount.options].some(option => option.value === storedMount)) mount.value = storedMount;
+  else {
     const matches = placements.filter((_, index) => placementAliases[index].test(storedMount));
     mount.value = matches.length === 1 ? matches[0][1] : "";
-    if (!mount.value) {
-      const pending = node("option", "", "请选择一种铺设方式");
-      pending.value = "";
-      pending.disabled = true;
-      mount.prepend(pending);
-      mount.value = "";
-    }
-  } else mount.value = storedMount || "屋顶";
+  }
+  mount.options[0].disabled = true;
   mount.required = true;
 
   function parameter(name, label, placeholder) {
@@ -85,7 +80,14 @@ function formFor(inputs, sources, send) {
   const common = commonFields.map(([name, label]) => parameter(name, label, "留空沿用方案默认值"));
   const estimate = node("section", "energy-water-saving-section");
   const estimateGrid = node("div", "energy-water-saving-grid");
-  estimateGrid.append(labelled("单一铺设方式", mount), ...annual.map(item => item.group));
+  const location = labelled("单一铺设方式", mount);
+  if (sources.solarMountType) {
+    const originalMount = mount.value;
+    const note = node("small", "energy-water-saving-note", sources.solarMountType);
+    mount.addEventListener("change", () => { note.textContent = mount.value === originalMount ? sources.solarMountType : "本次录入"; });
+    location.append(note);
+  }
+  estimateGrid.append(location, ...annual.map(item => item.group));
   estimate.append(estimateGrid, node("p", "energy-water-saving-note",
     "采用账单用电量估算容量。屋顶、地面单价可留空沿用方案默认值，建筑墙面请填写同口径报价。"));
 

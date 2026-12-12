@@ -1,11 +1,14 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { setImmediate as yieldToIO } from "node:timers/promises";
 import { utils, write, type CellObject } from "xlsx";
 import { EnergyError } from "./energy-error.js";
+import { internalRateReview } from "./finance-math.js";
 import { calculateEnergyFinance } from "./finance.js";
 import { exportEnergySectionsWord } from "./finance-export.js";
 import { evaluateObjectives, irrReason, type Objective } from "./office-objectives.js";
 import { verifyStudy, type StudyRun } from "./office-study.js";
-import type { StudyCandidate } from "./office-study-evaluation.js";
+import { studyFundingSections } from "./office-study-funding.js";
+import { reviewStudyTiers, type StudyCandidate } from "./office-study-evaluation.js";
 import type { PortfolioTier } from "./portfolio-input.js";
 
 type Decision = ReturnType<typeof evaluateObjectives>[number];
@@ -80,14 +83,92 @@ function tradeoff(goal: Decision, picked: StudyCandidate, byId: Map<string, Stud
       difference(picked.metrics.annualCarbonReductionTons - other.metrics.annualCarbonReductionTons, "年减碳量", "tCO₂e")].join("，") + "。";
 }
 
-function report(run: StudyRun, goal: Decision, byId: Map<string, StudyCandidate>) {
+type RankedOption = Decision["ranking"][number];
+
+function objectiveGap(code: Objective, winner: RankedOption, alternative: RankedOption) {
+  const delta = (value: number, suffix: string) => {
+    const moneyValue = suffix === "元";
+    const number = value > 0 && value < (moneyValue ? 0.005 : 0.00005)
+      ? "不足 " + (moneyValue ? "0.01" : "0.0001") : (moneyValue ? money : format).format(value);
+    return number + " " + suffix;
+  };
+  const suffix = unit[code] === "%" ? "个百分点" : unit[code];
+  if (winner.value !== alternative.value) {
+    const difference = Math.abs(alternative.value - winner.value);
+    const direction = code === "economy" ? "总投资高 " : code.endsWith("payback") ? "回收期长 "
+      : code === "carbon" ? "年减碳量少 " : code === "balanced" ? "综合评分低 " : code.endsWith("_irr") ? "IRR 低 " : "净现值低 ";
+    return direction + delta(difference, suffix);
+  }
+  const tie = "目标并列，差额 0 " + suffix + "。";
+  if (winner.npv !== alternative.npv) return tie + "全投资净现值低 " + delta(winner.npv - alternative.npv, "元");
+  if (winner.cost !== alternative.cost) return tie + "全投资净现值相同，总投资高 " + delta(alternative.cost - winner.cost, "元");
+  return tie + "全投资净现值和总投资均相同，按编号优先选择 " + winner.id;
+}
+
+// Index the first ranked combination per tier. The table has at most one row
+// per unselected tier, regardless of how many combinations were evaluated.
+function unselectedTiers(run: StudyRun, goal: Decision, byId: Map<string, StudyCandidate>) {
+  const winner = goal.ranking[0]!;
+  const selected = new Set(byId.get(winner.id)!.metrics.tierIds);
+  const others = run.input.portfolio.tiers.filter(t => !selected.has(t.id));
+  if (!others.length) return [];
+  const best = new Map<string, RankedOption>();
+  for (const entry of goal.ranking) {
+    for (const id of byId.get(entry.id)!.metrics.tierIds) if (!best.has(id)) best.set(id, entry);
+  }
+  const reasons = new Map<string, string>();
+  for (const { id, missing } of reviewStudyTiers(run.input).excluded) reasons.set(id, "待核项目包括" + missing.join("、"));
+  for (const { tierIds, issues } of run.exclusions) {
+    if (!issues.length) continue;
+    for (const id of tierIds) {
+      if (!best.has(id) && !reasons.has(id)) reasons.set(id, "现有约束下无可比组合。相关复核意见包括“" + issues[0] + "”");
+    }
+  }
+  for (const candidate of run.candidates) {
+    for (const id of candidate.metrics.tierIds) {
+      if (best.has(id)) continue;
+      if (goal.code.endsWith("_irr")) reasons.set(id, "未得到可核定的唯一 IRR");
+      if (goal.code.endsWith("payback")) reasons.set(id, "测算期内未回收");
+      if (goal.code === "balanced") reasons.set(id, "综合评分所需指标不完整");
+    }
+  }
+  const counts = new Map<string, number>();
+  for (const { name, id } of run.input.portfolio.tiers) counts.set(name || id, (counts.get(name || id) ?? 0) + 1);
+  const rows = others.map(t => {
+    const label = t.name && (counts.get(t.name) ?? 0) > 1 ? t.name + "（" + t.id + "）" : t.name || t.id;
+    const entry = best.get(t.id);
+    return entry ? [label, entry.id + " · " + indicator(entry.value, goal.code), objectiveGap(goal.code, winner, entry)]
+      : [label, "—", reasons.get(t.id) ?? "现有约束下无可比组合"];
+  });
+  return [{ labelShare: 0.3, columns: ["未选档位", "含该档位的最优组合及目标值", "与 " + winner.id + " 的组合差异或未排名原因"], rows }];
+}
+
+function measurementPlan(tier: PortfolioTier) {
+  const checks: Record<string, [string, string]> = {
+    lighting: ["分区核对灯具数量、功率、照度和实际点灯时长", "试装前后记录照度与实测功率，按月复核运行时长"],
+    "lighting-panel": ["核对面板灯回路功率、照度与开关时段", "验收留存照度及功率记录，每月核实点灯时长"],
+    "lighting-tube": ["按区域核对灯管数量、功率、照度与时长", "验收留存照度及功率记录，每月核实点灯时长"],
+    "water-saving": ["区分器具流量与管网漏损，核实计量边界", "抽测末端流量，每月对照水表、人数和夜间漏损记录"],
+    rainwater: ["分表计量回用量与自来水补水量，剔除重复节水量", "调试时核验溢流和补水，每月留存降雨与分表读数"],
+    "solar-pv": ["分别计量发电、上网及自用电量，购电抵减以实际自用为准", "并网验收核对表计，按月对照逆变器记录及电网账单"],
+    "monitoring-platform": ["校验分项表、总表及采集时间，不重复计入节约量", "调试时复核采集与告警，按月归档缺数和补录记录"],
+    "transformer-efficiency": ["核验铭牌损耗和产权边界，按相同负载比较损耗", "投运前后记录负载曲线，按月复核电量及运行时数"],
+    "heating-climate-compensation": ["核实热表、收费方式、室温及供回水温度", "供暖季每日留存气温与热量，按月归一后对账"],
+    "ac-control": ["核对空调回路电量、设定温度与运行时段", "按月留存电表、室温和天气记录，校正运行工况"],
+    "office-control": ["按分项回路核实待机功率与运行时长", "调试时测试启停策略，每月留存分项用电记录"],
+  };
+  return [tier.name || tier.id, ...(checks[tier.measureId] ?? ["实施前确认分项表计与计量边界", "按月核对原始台账及运行时间"])];
+}
+
+function report(run: StudyRun, goal: Decision, byId: Map<string, StudyCandidate>, decisions: Decision[]) {
   const { input } = run;
   const chosen = byId.get(goal.candidateId!)!;
   const { id, metrics: m, financialReview: f } = chosen;
   const { analysisYears, discountRatePct } = input.portfolio.finance;
   const selected = input.portfolio.tiers.filter(t => m.tierIds.includes(t.id));
   const ref = run.reconciliation;
-  const sources = new Set([input.baselineSourceId, ...f.sourceIds, input.reference?.sourceId]);
+  const sources = new Set([input.baselineSourceId, ...f.sourceIds, input.reference?.sourceId,
+    ...run.diagnoses.flatMap(d => d.sourceIds), ...input.portfolio.tiers.flatMap(t => t.sourceIds ?? [])]);
   const rows: Value[][] = selected.map(t => {
     const cost = input.financialReview.costs.find(c => c.tierId === t.id)!;
     return [t.name || t.id, capacity(t), t.investment! - cost.construction, cost.construction, t.investment, t.sourceIds?.join("、")];
@@ -109,7 +190,7 @@ function report(run: StudyRun, goal: Decision, byId: Map<string, StudyCandidate>
       ], tables: [{ columns: ["能源品种", input.year + " 年基准用量", id + " 年预计节约量", "单位"], rows: [
         ["外购电力", input.electricityKwh, m.annualElectricitySavingKwh, "kWh"],
         ["自来水", input.waterM3, m.annualWaterSavingM3, "m³"], ["供热", input.heatGj ?? "待补", m.annualHeatSavingGj, "GJ"],
-        ...(m.annualGasSavingM3 ? [["燃气", "待补", m.annualGasSavingM3, "m³"]] : []),
+        ...(input.gasM3 !== undefined || m.annualGasSavingM3 ? [["燃气", input.gasM3 ?? "待补", m.annualGasSavingM3, "m³"]] : []),
       ] }] },
       ...(run.audit ? [{
         title: "1.1  年度账单与用能变化",
@@ -120,7 +201,8 @@ function report(run: StudyRun, goal: Decision, byId: Map<string, StudyCandidate>
       }, { title: "1.2  数据冲突与缺项", paragraphs: [...run.audit.evidence.issues, ...run.audit.evidence.missing] }] : []),
       { title: "2  用能分析与待核问题", paragraphs: ["按方向评估改造潜力。计量边界、现场条件和报价均须复核。"],
         tables: [{ columns: ["方向与处理意见", "现状分析与问题", "改造及现场核验措施"], rows: run.diagnoses.map(d =>
-          [d.label + "（" + (d.tierIds.some(t => m.tierIds.includes(t)) ? "入选" : d.status === "pending" ? "待核" : "备选") + "）", d.problem, d.action]) }] },
+          [d.label + "（" + (d.tierIds.some(t => m.tierIds.includes(t)) ? "入选" : d.status === "pending" ? "待核" : "备选") + "）" +
+            (d.sourceIds.length ? " 依据 " + d.sourceIds.join("、") : ""), d.problem, d.action]) }] },
       { title: "3  改造措施与投资", paragraphs: [
         "分项工程费 " + amount(m.investment) + "。计入其他建设费用、预备费、建设期利息及流动资金等 " +
           amount(f.totalInvestment - m.investment) + " 后，总投资为 " + amount(f.totalInvestment) + "。",
@@ -128,6 +210,7 @@ function report(run: StudyRun, goal: Decision, byId: Map<string, StudyCandidate>
           "，分项新增年运维费 " + amount(m.annualOperatingCost) + "。合同现金流按约定的收费方式另计。",
         ...m.overlaps.map(overlap => "计量范围 " + overlap.key + " 存在重合，仅计 " + overlap.countedTierId + " 的收益，保留相关档位全部投资及运维费。"),
       ], tables: [{ columns: ["项目", "数量或规模", "设备费（元）", "建安费（元）", "工程费（元）", "依据编号"], rows }] },
+      ...studyFundingSections(run, chosen),
       { title: "4  方案比选与取舍", paragraphs: [
         "共枚举 " + run.combinations + " 个非空组合。技术约束排除 " + run.constraintRejected + " 个，边界及财务复核排除 " +
           run.exclusions.length + " 个。通过复核 " + run.candidates.length + " 个，其中本目标可比较 " + goal.comparable + " 个。",
@@ -141,7 +224,11 @@ function report(run: StudyRun, goal: Decision, byId: Map<string, StudyCandidate>
         rows: goal.ranking.slice(0, run.audit ? 10 : 5).map(r => {
           const c = byId.get(r.id)!;
           return [r.id + " " + names(c), r.value, r.cost, r.npv, c.metrics.annualCarbonReductionTons];
-        }) }] },
+        }) }, ...unselectedTiers(run, goal, byId)] },
+      { title: "4.1  九项目标横向对照", paragraphs: [
+        "各目标采用同一批候选和约束，分别排序。缺少必要指标的候选不参加该项目标的排名及评分标准化。",
+      ], tables: [{ columns: ["优化目标", "优先复核", "目标值", "可比组合数", "同值组合数"], rows: decisions.map(d =>
+        [d.label, d.candidateId ?? "待核", d.candidateId ? indicator(d.value, d.code) : d.reason, d.comparable, d.ties.length]) }] },
       { title: run.audit ? "5  逐年税前现金流与回收" : "5  逐年税后现金流与回收", paragraphs: [
         "全投资净现值（NPV）为 " + amount(f.projectNpv) + "，内部收益率（IRR）为 " + indicator(f.projectIrr, "project_irr") +
           "。资本金 NPV 为 " + amount(f.equityNpv) + "，IRR 为 " + indicator(f.equityIrr, "equity_irr") + "。",
@@ -160,7 +247,8 @@ function report(run: StudyRun, goal: Decision, byId: Map<string, StudyCandidate>
         ...input.notes, ...f.assumptions,
         "实施前由业主与服务方复核计量范围、分项报价及合同条款，按复核结果重新比选，再由工程和财务人员签认。",
         "施工时分区试点，验收设备规格、运行效果与计量点位。运营期按月对照同口径表计和账单，记录使用强度、气候和运行时间变化，双方核定调整量后再结算。",
-      ] },
+        "下表为入选措施的建议核验计划，验收阈值以最终技术协议为准。减碳量应按核定节约量和当期适用排放因子复核，保存因子出处、适用地区及年度。",
+      ], tables: [{ columns: ["入选措施", "计量与验收要点", "核验频次与留存记录"], rows: selected.map(measurementPlan) }] },
       { title: "附录 A  主要测算依据", tables: [{ labelShare: 0.24, columns: ["编号与资料性质", "取数位置及依据"],
         rows: input.sources.filter(s => run.audit || sources.has(s.id)).map(s => [s.id + "（" + evidence[s.kind] + "）", s.title]) }] },
       ...(ref ? [{ title: "附录 B  全部档位组合 " + ref.id + " 与原表逐年对账",
@@ -216,6 +304,7 @@ function workbook(run: StudyRun, decisions: Decision[], byId: Map<string, StudyC
   add("项目约束", ["项目", "值或约定", "单位或说明"], [
     ["计量边界", input.boundary, input.baselineSourceId ?? "来源待补"], ["基准年", String(input.year), "年"],
     ["年购电量", input.electricityKwh, "kWh"], ["年用水量", input.waterM3, "m³"], ["年用热量", input.heatGj ?? "待补", "GJ"],
+    ["年用气量", input.gasM3 ?? "待补", "m³"],
     ["合同", contractSummary(run), finance.contract.sourceId], ["运营期", portfolio.finance.analysisYears, "年"],
     ["折现率", portfolio.finance.discountRatePct, "%"], ...boundaries(run), ["同一措施", "最多一档", "至少选择一项措施"],
     ["综合评分权重", weights(run), "极值归一，投资及回收期越低越优"], ["非空组合", run.combinations, "个"],
@@ -237,18 +326,25 @@ function workbook(run: StudyRun, decisions: Decision[], byId: Map<string, StudyC
   for (const { id, financialReview: f } of candidates) {
     let total = 0, equity = 0;
     const first = flows.length + 6;
-    if (run.audit) {
+    {
       const last = first + f.projectFlows.length - 1;
       for (const col of ["D", "E"]) {
         const project = col === "D", index = 6 + checks.length;
         const npv = project ? f.projectNpv : f.equityNpv, irr = project ? f.projectIrr : f.equityIrr;
         const series = "'候选现金流'!" + col;
+        const cash = project ? f.projectFlows : f.equityFlows;
+        const recomputed = cash.reduce((sum, value, i) => sum + value / (1 + portfolio.finance.discountRatePct / 100) ** i, 0);
+        const checked = irr === null ? null : internalRateReview(-cash[0]!, cash.slice(1)).value;
+        if (!Number.isFinite(recomputed) || Math.abs(recomputed - npv) >= 0.005 ||
+            (irr !== null && (checked === null || Math.abs(checked - irr) > 1e-6))) {
+          throw new EnergyError(id + " 的逐年现金流与指标不一致，请重新比选。", 409, "ENERGY_STUDY_INTEGRITY");
+        }
         // Percentages in the study tables are percentage points. Excel IRR uses a fractional rate.
         checks.push([id, project ? "全投资" : "资本金", portfolio.finance.discountRatePct, npv,
-          formula("NPV(D" + index + "/100," + series + (first + 1) + ":" + col + last + ")+" + series + first, npv),
-          formula("F" + index + "-E" + index, 0), irr ?? "无唯一值",
-          irr === null ? "待核" : formula("IRR(" + series + first + ":" + col + last + (irr < 0 ? ",-0.1" : "") + ")*100", irr),
-          irr === null ? "待核" : formula("I" + index + "-H" + index, 0)]);
+          formula("NPV(D" + index + "/100," + series + (first + 1) + ":" + col + last + ")+" + series + first, recomputed),
+          formula("F" + index + "-E" + index, recomputed - npv), rate(irr, cash),
+          checked === null ? "待核" : formula("IRR(" + series + first + ":" + col + last + ",H" + index + "/100)*100", checked),
+          checked === null || irr === null ? "待核" : formula("I" + index + "-H" + index, checked - irr)]);
       }
     }
     f.projectFlows.forEach((value,i) => {
@@ -271,9 +367,9 @@ function workbook(run: StudyRun, decisions: Decision[], byId: Map<string, StudyC
       const current = i ? full?.equityIrr : full?.projectIrr;
       return [ref?.id ?? "未入围", i ? "资本金" : "全投资", v, current, current == null ? "待核" : formula("E" + (6 + i) + "-D" + (6 + i), current - v), source.sourceId];
     }));
+  add("现金流勾稽", ["候选", "口径", "折现率 %", "系统 NPV 元", "复算 NPV 元", "差额 元", "系统 IRR %", "复算 IRR %", "差值 百分点"], checks);
   if (run.audit) {
     const { evidence: e, analysis, fileName, ledger } = run.audit;
-    add("现金流勾稽", ["候选", "口径", "折现率 %", "系统 NPV 元", "复算 NPV 元", "差额 元", "系统 IRR %", "复算 IRR %", "差值 百分点"], checks);
     add("审计月账单", ["年", "月", "资源", "用量", "单位", "单价（元）", "金额（元）", "PDF 页"], e.bills.map(b =>
       [String(b.year), b.month, b.resource === "electricity" ? "电" : "水", b.quantity, b.resource === "electricity" ? "kWh" : "m³", b.price, b.amount, b.page]));
     add("年度核算", ["年度", "购电量 kWh", "电费 元", "用水 m³", "水费 元", "人工 元", "维修 元"], e.annual.map((a,i) => {
@@ -350,24 +446,47 @@ function tableStyles(bytes: Uint8Array) {
   return zipSync(files, { level: 4 });
 }
 
-export function exportStudy(run: StudyRun, objective: Objective | "all"): { bytes: Uint8Array; mimeType: string; name: string } {
+type StudyFile = { bytes: Uint8Array; mimeType: string; name: string };
+
+function* studyFiles(run: StudyRun, objective: Objective | "all"): Generator<void, StudyFile> {
   verifyStudy(run);
   if (run.status !== "draft" || !run.candidates.length) {
     throw new EnergyError("未找到通过约束和财务复核的方案，请核对项目资料。", 409, "ENERGY_STUDY_PENDING");
   }
   const byId = new Map(run.candidates.map(c => [c.id, c]));
   const decisions = evaluateObjectives(run.candidates.map(c => ({ ...c, risk: [] })), run.weights);
+  if (decisions.some(({ ranking: _, ...summary }, index) => JSON.stringify(summary) !== JSON.stringify(run.objectives[index]))) {
+    throw new EnergyError("比选规则已更新，请重新比选后再生成报告。", 409, "ENERGY_STUDY_STALE");
+  }
   const selected = decisions.filter(g => g.candidateId && (objective === "all" || objective === g.code));
   if (!selected.length) throw new EnergyError("该目标暂无可比选的优胜方案。", 422, "ENERGY_STUDY_OBJECTIVE");
   const project = run.input.projectName.replace(/[\\/:*?"<>|\u0000-\u001f]/gu, "").replace(/^\.+/u, "").trim().slice(0, 48) || "合同能源管理";
   const base = project + "-比选草案";
   const files: Record<string, Uint8Array> = {};
   for (const goal of selected) {
+    yield;
     const name = base + "-" + goal.label + ".docx";
-    const bytes = report(run, goal, byId);
+    const bytes = report(run, goal, byId, decisions);
     if (objective !== "all") return { bytes, name, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" };
     files[name] = bytes;
   }
+  yield;
   files[base + "-测算与复核.xlsx"] = workbook(run, decisions, byId);
+  yield;
   return { bytes: zipSync(files, { level: 0 }), name: base + ".zip", mimeType: "application/zip" };
+}
+
+export function exportStudy(run: StudyRun, objective: Objective | "all"): StudyFile {
+  const steps = studyFiles(run, objective);
+  for (let step = steps.next(); ; step = steps.next()) if (step.done) return step.value;
+}
+
+export async function exportStudyForWeb(run: StudyRun, objective: Objective | "all", signal: AbortSignal): Promise<StudyFile> {
+  const steps = studyFiles(run, objective);
+  while (true) {
+    signal.throwIfAborted();
+    const step = steps.next();
+    if (step.done) return step.value;
+    await yieldToIO(undefined, { signal });
+  }
 }
