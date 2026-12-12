@@ -24,6 +24,7 @@ import type { CommandContext } from "./context.js";
 export async function* handleCopyCommand(
   ctx: CommandContext,
   args: string[],
+  clipboardWriter = writeTextToClipboard,
 ): AsyncGenerator<QueryEngineEvent, { handled: boolean }> {
   let n = 1;
   const raw = args[0]?.trim();
@@ -64,7 +65,7 @@ export async function* handleCopyCommand(
   }
 
   const text = assistantTexts[assistantTexts.length - n]!;
-  const result = await writeTextToClipboard(text);
+  const result = await clipboardWriter(text);
   if (result.ok) {
     const preview = text.replace(/\s+/g, " ").trim().slice(0, 60);
     yield {

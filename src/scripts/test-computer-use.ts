@@ -658,6 +658,8 @@ async function main(): Promise<void> {
   );
 
   const parentAbortController = new AbortController();
+  let signalFetchStarted!: () => void;
+  const fetchStarted = new Promise<void>(resolve => { signalFetchStarted = resolve; });
   let parentAbortAttempts = 0;
   let parentAbortError: unknown;
   const parentAbortRequest = callOpenRouterJev(jevRequest, {
@@ -668,6 +670,7 @@ async function main(): Promise<void> {
     signal: parentAbortController.signal,
     fetchImpl: ((_input: string | URL | Request, init?: RequestInit) => {
       parentAbortAttempts++;
+      signalFetchStarted();
       return new Promise<Response>((_resolve, reject) => {
         const signal = init?.signal;
         if (signal?.aborted) {
@@ -678,8 +681,9 @@ async function main(): Promise<void> {
       });
     }) as typeof fetch,
   });
-  parentAbortController.abort(new Error("parent request cancelled"));
   try {
+    await Promise.race([fetchStarted, parentAbortRequest]);
+    parentAbortController.abort(new Error("parent request cancelled"));
     await parentAbortRequest;
   } catch (error) {
     parentAbortError = error;

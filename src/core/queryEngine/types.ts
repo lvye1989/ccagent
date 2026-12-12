@@ -22,6 +22,7 @@ import type { FileHistorySnapshotRecord } from "../../session/storage.js";
 import type { SettingSource } from "../../config/sources.js";
 import type { PluginScope } from "../../plugins/schemas.js";
 import type { ToolContext } from "../../tools/Tool.js";
+import type { writeTextToClipboard } from "../../utils/clipboard.js";
 
 /**
  * One selectable session in the `/resume` picker. Carries just enough metadata
@@ -209,6 +210,7 @@ export interface QueryEngineOptions {
   permissionSettings?: PermissionSettings;
   sessionPermissionRules?: PermissionRuleSet;
   onPermissionRequest?: (request: PermissionRequest) => Promise<PermissionDecision>;
+  clipboardWriter?: typeof writeTextToClipboard;
   /** Optional hard limit on model rounds. Without a limit, tool continuations stay in the same turn. */
   maxTurns?: number;
 }

@@ -331,13 +331,22 @@ async function buildRecording(): Promise<string> {
   // copy ----------------------------------------------------------------------
   await section("copy", async () => {
     const empty = makeEngine(isolatedCwd);
-    const seeded = makeEngine(isolatedCwd, { initialMessages: SEED_MESSAGES });
-    return [
+    const clipboard: string[] = [];
+    const seeded = makeEngine(isolatedCwd, {
+      initialMessages: SEED_MESSAGES,
+      clipboardWriter: async text => {
+        clipboard.push(text);
+        return { ok: true, tool: "fixture" };
+      },
+    });
+    const events = [
       await record(empty, "/copy"),
       await record(seeded, "/copy"),
       await record(seeded, "/copy 99"),
       await record(seeded, "/copy abc"),
     ];
+    assert.deepEqual(clipboard, ["2 + 2 = 4."]);
+    return events;
   });
 
   // export --------------------------------------------------------------------

@@ -185,6 +185,7 @@ export class QueryEngine {
   private permissionSettings?: PermissionSettings;
   private readonly sessionPermissionRules: PermissionRuleSet;
   private readonly onPermissionRequest?: (request: PermissionRequest) => Promise<PermissionDecision>;
+  private readonly clipboardWriter?: QueryEngineOptions["clipboardWriter"];
   private readonly maxTurns?: number;
   private abortController: AbortController | null = null;
   private usageAnchorIndex: number = -1;
@@ -223,6 +224,7 @@ export class QueryEngine {
     this.permissionSettings = options.permissionSettings;
     this.sessionPermissionRules = options.sessionPermissionRules ?? { allow: [], deny: [] };
     this.onPermissionRequest = options.onPermissionRequest;
+    this.clipboardWriter = options.clipboardWriter;
     if (options.maxTurns !== undefined && (!Number.isInteger(options.maxTurns) || options.maxTurns < 1 || options.maxTurns > 100)) throw new Error("maxTurns must be an integer from 1 to 100");
     this.maxTurns = options.maxTurns;
   }
@@ -1462,7 +1464,7 @@ export class QueryEngine {
       case "doctor":
         return yield* handleDoctorCommand(this.commandContext());
       case "copy":
-        return yield* handleCopyCommand(this.commandContext(), args);
+        return yield* handleCopyCommand(this.commandContext(), args, this.clipboardWriter);
       case "export":
         return yield* handleExportCommand(this.commandContext(), args);
       case "resume":
