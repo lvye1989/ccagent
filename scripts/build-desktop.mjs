@@ -74,7 +74,25 @@ if (!await fs.stat(path.join(nodeFolder, 'node.exe')).catch(() => null)) {
 }
 await resetStage(stage); await resetStage(backend);
 // Use the npm package's explicit resource list, never recursively copy the repo.
-const payload = ['plugin-api.mjs', 'dist/ccagent.js', 'dist/charts.js', 'dist/gis-ol.js', 'dist/gis-ol.css', 'dist/parking-worker.js', ...pkg.files.filter(name => /^(?:web|rhino|depthmapx|src\/cad\/parking_mode)\//.test(name)), 'LICENSE', '.env.example'];
+const resourceRoot = /^(?:web|rhino|depthmapx|src\/cad\/parking_mode)\//;
+const resources = new Set();
+for (const pattern of pkg.files.filter(name => resourceRoot.test(name))) {
+  if (!pattern.includes('*')) {
+    resources.add(pattern);
+    continue;
+  }
+  const matches = [];
+  for await (const match of fs.glob(pattern, { cwd: root })) {
+    const relative = match.split(path.sep).join('/');
+    if (!resourceRoot.test(relative) || !(await fs.lstat(path.join(root, relative))).isFile()) {
+      throw new Error(`Invalid desktop release resource: ${relative}`);
+    }
+    matches.push(relative);
+  }
+  if (!matches.length) throw new Error(`Desktop release resource pattern matched no files: ${pattern}`);
+  for (const relative of matches.sort()) resources.add(relative);
+}
+const payload = ['plugin-api.mjs', 'dist/ccagent.js', 'dist/charts.js', 'dist/gis-ol.js', 'dist/gis-ol.css', 'dist/parking-worker.js', ...resources, 'LICENSE', '.env.example'];
 for (const relative of payload) await copy(relative);
 await fs.cp(path.join(root, 'dist', 'whiteboard'), path.join(backend, 'dist', 'whiteboard'), { recursive: true });
 await fs.access(path.join(root, 'dist', 'cadcraft', 'native', architecture, 'cadcraft-cli.exe'));
