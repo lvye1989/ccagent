@@ -166,6 +166,7 @@ export async function connectOfficialServices(input: { automaticAuxiliary?: unkn
         || (await requirePlatformScope(0)).user.id !== session.user.id) throw new AccountError("当前账户或服务地址已改变，请重新连接官方服务。", "account_changed", 401);
       await keySession.assertCurrent();
     };
+    // Concurrent callers wait through catalog I/O and Windows credential storage.
     return await withFileTransaction(connectionFile, async () => {
       await assertCurrent();
       const binding = await readServiceBinding();
@@ -210,7 +211,7 @@ export async function connectOfficialServices(input: { automaticAuxiliary?: unkn
       }
       await writeJsonAtomically(connectionFile, attempt("complete"));
       const view = await officialServicesView(); await assertCurrent(); return view;
-    });
+    }, { lockRetries: 70 });
   } catch (error) {
     if (error instanceof AccountError || error instanceof PlatformServiceError) throw error;
     throw new PlatformServiceError("官方服务关联暂未完成，请稍后重试或在用户中心手动管理 Key。", "APPLICATION_KEY_CONNECT_FAILED", 503);

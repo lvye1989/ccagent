@@ -4,14 +4,18 @@ import { randomUUID } from "node:crypto";
 import lockfile from "proper-lockfile";
 
 /** Short filesystem transaction shared by every local process using this data file. */
-export async function withFileTransaction<T>(file: string, action: () => Promise<T>): Promise<T> {
+export async function withFileTransaction<T>(
+  file: string,
+  action: () => Promise<T>,
+  { lockRetries = 30 }: { lockRetries?: number } = {},
+): Promise<T> {
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const sentinel = `${file}.transaction`;
   const handle = await open(sentinel, "a", 0o600);
   await handle.close();
   if (!(await lstat(sentinel)).isFile()) throw new Error("Transaction target must be a regular file");
   const release = await lockfile.lock(sentinel, {
-    retries: { retries: 30, factor: 1.2, minTimeout: 10, maxTimeout: 150 },
+    retries: { retries: lockRetries, factor: 1.2, minTimeout: 10, maxTimeout: 150 },
     stale: 60_000,
     update: 10_000,
   });
