@@ -13,6 +13,10 @@ type Mode = "default" | "auto" | "plan" | "full";
 type ApiTool = { type: string; function: { name: string; description?: string; parameters: unknown } };
 type ModelCapture = { caseId: string; tools: ApiTool[]; results: string[] };
 type Policy = { name: string; decision_policy: string };
+const webWorkbenchTools = new Set([
+  "DistributedPhotovoltaic", "EnergyReportCompose", "EnergySurveyReview", "LightingOptimization",
+  "MonitoringPlatform", "RainwaterReuse", "WaterSavingRetrofit",
+]);
 const repository = path.resolve(import.meta.dirname, "../..");
 const tempParent = await fs.realpath(os.tmpdir());
 const temporary = await fs.realpath(await fs.mkdtemp(path.join(tempParent, "ccagent-cli-web-parity-")));
@@ -27,6 +31,7 @@ const fixtureErrors: string[] = [];
 let mcpCalls = 0;
 const fixture = createServer(async (request, response) => {
   try {
+    request.setEncoding("utf8");
     let raw = ""; for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw) as any;
     if (request.url === "/jev") {
@@ -123,6 +128,11 @@ async function stop(child: ChildProcess) {
   await exited; clearTimeout(deadline);
 }
 function sortedTools(tools: ApiTool[]) { return [...tools].sort((a, b) => a.function.name.localeCompare(b.function.name)); }
+function sharedWebTools<T>(tools: T[], nameOf: (tool: T) => string): T[] {
+  const workbenchNames = tools.map(nameOf).filter(name => webWorkbenchTools.has(name));
+  assert.deepEqual(workbenchNames.sort(), [...webWorkbenchTools].sort(), "Web exposes the workbench tool set exactly once");
+  return tools.filter(tool => !webWorkbenchTools.has(nameOf(tool)));
+}
 function caseCaptures(caseId: string) { return captures.filter(capture => capture.caseId === caseId); }
 async function cliCase(mode: Mode) {
   const caseId = "cli-" + mode;
@@ -196,7 +206,8 @@ try {
     assert.equal(names.includes("EnterPlanMode"), mode !== "plan"); assert.equal(names.includes("ExitPlanMode"), mode === "plan");
     assert.deepEqual([...announced].sort(), [...names].sort(), "CLI init metadata matches its actual provider tools");
     for (let step = 0; step < cli.length; step++) {
-      assert.deepEqual(sortedTools(cli[step]!.tools), sortedTools(webRequests[step]!.tools), "Model menus match across entrypoints");
+      const shared = sharedWebTools(webRequests[step]!.tools, tool => tool.function.name);
+      assert.deepEqual(sortedTools(cli[step]!.tools), sortedTools(shared), "Shared model tools match across entrypoints");
       const mcp = cli[step]!.tools.filter(tool => tool.function.name.startsWith("mcp__"));
       assert.deepEqual(mcp.map(tool => tool.function.name), step < 2 ? [] : ["mcp__parity-local__echo"]);
       if (mcp.length) assert.deepEqual(mcp[0]!.function.parameters, {
@@ -216,13 +227,13 @@ try {
       if (mode === "plan") assert.equal(await fs.stat(output).then(() => true, () => false), false);
       else assert.equal(await fs.readFile(output, "utf8"), "SHARED_WRITE_EVIDENCE");
     }
-    pass(`${mode}: matching entrypoint menus, selective MCP discovery, dispatch and permission outcomes`);
+    pass(`${mode}: shared model tools, Web workbench tools, selective MCP discovery, dispatch and permission outcomes`);
   }
   const normalizePolicies = (tools: Policy[]) => [...tools].sort((a, b) => a.name.localeCompare(b.name));
   const cliPolicy = policyCaptures.find(capture => capture.caseId === "cli-auto");
   const webPolicy = policyCaptures.find(capture => capture.caseId === "web-auto");
   assert.ok(cliPolicy && webPolicy, "Auto Mode must actually invoke the shared Jev tool gate in both consumers");
-  assert.deepEqual(normalizePolicies(webPolicy.tools), normalizePolicies(cliPolicy.tools));
+  assert.deepEqual(normalizePolicies(sharedWebTools(webPolicy.tools, tool => tool.name)), normalizePolicies(cliPolicy.tools));
   assert.equal(cliPolicy.tools.find(tool => tool.name === "Write")?.decision_policy, "generic_jev");
   assert.equal(cliPolicy.tools.find(tool => tool.name === "BrowserSearch")?.decision_policy, "specialized_jev");
   assert.equal(cliPolicy.tools.find(tool => tool.name === "EnterPlanMode")?.decision_policy, "permission_only");
@@ -230,7 +241,7 @@ try {
   assert.deepEqual(fixtureErrors, []);
   mcpCalls = (await fs.readFile(mcpReceipt, "utf8")).trim().split(/\r?\n/).length;
   assert.equal(mcpCalls, 6, "Both entrypoints execute MCP identically in default/auto/full and deny it identically in plan mode");
-  pass("Auto Mode central execution manifest carries identical decision policies for every builtin and MCP tool");
+  pass("Auto Mode execution manifests share decision policies for every common builtin and MCP tool");
   console.log(`CLI/Web tool parity: ${checks} checks passed; actual source entrypoints, account, QueryEngine, local stdio MCP and filesystem; zero external providers or charges.`);
 } finally {
   await Promise.allSettled(children.map(stop));
