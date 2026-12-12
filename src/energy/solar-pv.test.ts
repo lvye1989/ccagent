@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { SOLAR_PV_TOOL_REQUEST } from "./office-chat-intent.js";
 import { calculateOfficeFields } from "./office-formulas.js";
+import { pvInvestmentByArea } from "./office-pv.js";
 import { calculateSolarPv, reviewSolarPvInputs } from "./solar-pv.js";
 import { EnergyWorkbench, publicEnergySnapshot } from "./workbench.js";
 
@@ -77,4 +78,30 @@ test("solar card prefills survey data and preserves the proposal through result 
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test("pv investment by area: roof and ground defaults", () => {
+  const roof = pvInvestmentByArea({ areaM2: 1000 });
+  assert.equal(roof.mountType, "屋顶");
+  assert.equal(roof.usableAreaM2, 650);
+  assert.equal(roof.panelCount, 251);
+  assert.equal(roof.capacityKw, 138.05);
+  assert.equal(roof.investmentYuan, 262_295);
+
+  const ground = pvInvestmentByArea({ areaM2: 1000, mountType: "地面" });
+  assert.equal(ground.panelCount, 193);
+  assert.equal(ground.capacityKw, 106.15);
+  assert.equal(ground.investmentYuan, 286_605);
+});
+
+test("pv investment by area: wall needs explicit unit cost, invalid input is NaN", () => {
+  assert.ok(Number.isNaN(pvInvestmentByArea({ areaM2: 500, mountType: "建筑墙面" }).investmentYuan));
+  const wall = pvInvestmentByArea({ areaM2: 500, mountType: "建筑墙面", unitCostYuanPerW: 3.5 });
+  assert.equal(wall.panelCount, 164);
+  assert.equal(wall.investmentYuan, 164 * 550 * 3.5);
+
+  const custom = pvInvestmentByArea({ areaM2: 2000, usableRatio: 0.8, unitCostYuanPerW: 2 });
+  assert.equal(custom.panelCount, Math.floor(1600 / 2.58));
+  assert.ok(Number.isNaN(pvInvestmentByArea({ areaM2: 0 }).investmentYuan));
+  assert.ok(Number.isNaN(pvInvestmentByArea({ areaM2: 100, usableRatio: 1.5 }).panelCount));
 });
