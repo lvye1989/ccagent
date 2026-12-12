@@ -5,6 +5,7 @@ import { officePvDefaults, officePvPlacements, pvAcCapacityKw, pvDcAcRatio, pvDc
 import { cashPayback, internalRate, netPresentValue, parseCashFlowSeries, parseFinanceNumber as parseOfficeNumber } from "./finance-math.js";
 import { meterCoveragePct, meterShortfall, monitorCostItems, workItemSubtotal } from "./monitoring-platform-formulas.js";
 import { calculateHeatingClimateCompensation, heatingClimateCompensationSchema } from "./heating-climate-compensation.js";
+import { isHuixianOfficeProject } from "./finance-workbook-defaults.js";
 
 export { monitorCostItems } from "./monitoring-platform-formulas.js";
 
@@ -22,6 +23,7 @@ export const heatingCostItems = [
   ["heatControlCable", "heatingCableUnitCost"],
   ["heatAdjustedBuildings", "heatingBalanceUnitCost"],
 ] as const;
+export const huixianHeatingWorkbookBasis = "按辉县原表复核";
 const budgetInvestmentInputs = new Map<string, string[]>([
   ["lightingInvestment", ["lightingInstallationUnitCost", ...lampIds.map(id => `${id}Count`)]],
   ["monitorInvestment", [...monitorCostItems.map(([, price]) => price), "monitorInvestmentBasis"]],
@@ -78,7 +80,6 @@ export function isOfficeCalculatedField(id: string) {
 const sum = (numbers: number[]) => numbers.reduce((total, value) => total + value, 0);
 const fraction = (numerator: number, denominator: number) => denominator > 0 ? numerator / denominator : NaN;
 const pct = (value: number) => value >= 0 && value <= 100 ? value / 100 : NaN;
-const allocatableBudget = (r: NumberReader) => r("solarBudgetTotal") / (1 + pct(r("contingencyPct"))) - r("monitorInvestmentUsed");
 const optional = (value: number, fallback = 0) => Number.isFinite(value) ? value : fallback;
 const inputOrDefault = (read: NumberReader, hasInput: InputPresence, field: string, fallback = 0) => hasInput(field) ? read(field) : fallback;
 const average = (numbers: number[]) => sum(numbers) / numbers.length;
@@ -93,10 +94,6 @@ const atMost = (value: number, ceiling: number) => {
 
 function scaled(id: string, label: string, unit: string, input: string, scale: number, expression: string) {
   rule(id, label, unit, expression, read => read(input) * scale);
-}
-function budgetAllocatedCost(read: NumberReader, base: number, otherBase: number): number {
-  const available = allocatableBudget(read);
-  return available >= 0 ? Math.round(fraction(available * base, base + otherBase) / 100) * 100 : NaN;
 }
 function pricedWorks(read: NumberReader, items: readonly (readonly [string, string])[]): number {
   return sum(items.map(([quantityField, price]) => workItemSubtotal(read(quantityField), () => read(price))));
@@ -758,12 +755,28 @@ rule("heatingSavingCost", "气候补偿年节约热费", "元", "取合同核定
 rule("heatingBaseInvestment", "供暖气候补偿基础投资", "元",
   "主控柜、阀门、热量表、测点、控制线缆及分栋平衡调试的工程量分别乘含税基础单价，再加安装、局部保温及培训等未含配套费用。",
   r => pricedWorks(r, heatingCostItems) + r("heatingIntegrationCost"));
-const heatingInvestmentMethod = "按明细估算时，以工程量乘含税基础单价加配套费用得到基础投资，计列投资＝（项目总预算÷（1＋基本预备费率）－单列能源监测平台投资）×基础投资÷（基础投资＋其他参与分摊措施的基础成本），按百元取整。按总额计列时取填写的项目总投资。";
+const heatingInvestmentMethod = "按明细估算时，汇总各项工程量乘含税单价的金额，再加配套费用。按总额计列时取核定的供暖改造投资。";
 rule("heatingInvestmentUsed", "供暖气候补偿投资", "元", heatingInvestmentMethod,
   (r, _, text, hasInput) => {
-    if (text("heatingInvestmentBasis") === "按总额计列") return r("heatingInvestment");
+    const basis = hasInput("heatingInvestmentBasis") ? text("heatingInvestmentBasis") : "";
+    if (basis === "按总额计列") return r("heatingInvestment");
+    // Isolate the historical M13 worksheet calculation. Neither the project
+    // name nor a stale budget from an earlier draft may enable it on its own.
+    if (basis === huixianHeatingWorkbookBasis) {
+      if (!isHuixianOfficeProject(text("projectName"))) return { issue: {
+        message: "仅辉县政府大院原表可用此方式。请核对项目名称，或改用按明细估算、按总额计列。",
+        fields: ["projectName", "heatingInvestmentBasis"],
+      } };
+      const base = r("heatingBaseInvestment");
+      const available = r("solarBudgetTotal") / (1 + pct(r("contingencyPct"))) - r("monitorInvestmentUsed");
+      const allocated = fraction(available * base, base + r("heatingOtherMeasuresBaseCost"));
+      return available >= 0 ? Math.round(allocated / 100) * 100 : NaN;
+    }
+    if (basis && basis !== "按明细估算") return { issue: {
+      message: "请核对供暖改造投资计列方式，选择按明细估算或按总额计列。", fields: ["heatingInvestmentBasis"],
+    } };
     if (!usesBudgetInvestmentEstimate("heatingInvestment", hasInput) && hasInput("heatingInvestment")) return r("heatingInvestment");
-    return budgetAllocatedCost(r, r("heatingBaseInvestment"), r("heatingOtherMeasuresBaseCost"));
+    return r("heatingBaseInvestment");
   });
 scaled("heatingInvestmentUsedWan", "供热气候补偿改造投资", "万元", "heatingInvestmentUsed", .0001,
   heatingInvestmentMethod + "计列金额（元）÷ 10,000 换算为万元。");
@@ -1254,6 +1267,11 @@ export function calculateOfficeFields(values: Record<string, string>, dependenci
     return result;
   }
   for (const id of rules.keys()) compute(id);
+  if (getText("heatingInvestmentBasis") === huixianHeatingWorkbookBasis && isHuixianOfficeProject(getText("projectName"))) {
+    const historicalMethod = "辉县《测算.xlsx》测算前置条件 M13 复核金额＝（项目总预算÷（1＋基本预备费率）－单列能源监测平台投资）×供暖基础投资÷（供暖基础投资＋其他参与分摊措施的基础成本），按百元取整。";
+    calculated.get("heatingInvestmentUsed")!.expression = historicalMethod;
+    calculated.get("heatingInvestmentUsedWan")!.expression = historicalMethod + "复核金额（元）÷ 10,000 换算为万元。";
+  }
   // Keep accounting and cash-flow formulas on the verified graph. Only report fields
   // expose a separate estimate, using the same equations with explicit design assumptions.
   for (const id of proposalEstimateFields) {

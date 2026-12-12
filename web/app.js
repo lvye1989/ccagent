@@ -41,6 +41,8 @@ let threadNextSibling = null;
 let modeChange = null;
 let modelChange = null;
 let composerSubmission = null;
+let eligibleNextPromptTurn = null;
+let nextPromptRequest = null;
 let loadedSteering = [];
 let answeringInteraction = null;
 let parkingInteraction = null;
@@ -548,7 +550,7 @@ async function setView(view, energyTask = null) {
     if (cadGisOpen) showCadGis(false);
     cadcraftUI.show(false);
   }
-  if (view !== state.view) { composeContext++; clearTaskConflict(); }
+  if (view !== state.view) { composeContext++; clearTaskConflict(); clearNextPrompt(); }
   if (view !== state.view) voiceUI.stopDictation();
   state.view = view;
   workspaceFiles.setView(cadcraftUI.visible() ? "cadcraft" : view);
@@ -619,6 +621,7 @@ async function setView(view, energyTask = null) {
     catch (error) { if (request === viewRequest) toast(error.message); }
   }
   if (view === "whiteboard") { $("header-title").textContent = "画布 · Excalidraw"; void whiteboardUI.open(); }
+  if (!openingSession) requestNextPrompt();
   return true;
 }
 
@@ -627,7 +630,7 @@ function setComposeMode(mode) {
   if (mode === "chat") $("home-mode").value = "default";
   $("home-view").dataset.composeMode = mode;
   $("home-greeting").textContent = mode === "chat" ? "今天想聊点什么？" : "我们要做什么？";
-  $("home-input").placeholder = mode === "chat" ? "询问 CCAGENT" : "和 CCAGENT 一起工作";
+  composerTools.setPlaceholder("home-input", mode === "chat" ? "询问 CCAGENT" : "和 CCAGENT 一起工作");
   for (const value of ["chat", "work"]) {
     const button = $(value === "chat" ? "surface-chat" : "surface-work");
     button.classList.toggle("selected", value === mode);
@@ -1609,16 +1612,53 @@ function syncThreadProgress() {
   else syncToolGroup();
 }
 
+function clearNextPrompt() {
+  nextPromptRequest?.controller.abort();
+  nextPromptRequest = null;
+  composerTools.setSuggestedPrompt("thread-input", "");
+}
+
+function updateNextPromptTurn(turnId) {
+  const eligible = typeof turnId === "string" && turnId ? turnId : null;
+  if (eligibleNextPromptTurn !== eligible) {
+    eligibleNextPromptTurn = eligible;
+    clearNextPrompt();
+  }
+  requestNextPrompt();
+}
+
+function requestNextPrompt() {
+  const sessionId = state.sessionId;
+  const turnId = eligibleNextPromptTurn;
+  if (!turnId || !sessionId || !usesThreadComposer() || state.switchingWorkspace ||
+      state.busy || state.pending || state.lastTurnReason !== "completed") return;
+  if (nextPromptRequest?.sessionId === sessionId && nextPromptRequest.turnId === turnId) return;
+  clearNextPrompt();
+  const request = { sessionId, turnId, controller: new AbortController() };
+  nextPromptRequest = request;
+  void api(`/api/sessions/${encodeURIComponent(sessionId)}/next-prompt`, {
+    method: "POST", body: JSON.stringify({ turnId }), signal: request.controller.signal,
+  }).then(({ suggestion }) => {
+    if (nextPromptRequest === request && state.sessionId === sessionId && usesThreadComposer() &&
+        !state.switchingWorkspace && !state.busy && !state.pending && state.lastTurnReason === "completed" &&
+        eligibleNextPromptTurn === turnId) {
+      composerTools.setSuggestedPrompt("thread-input", typeof suggestion === "string" ? suggestion : "");
+    }
+  }).catch(() => {
+    if (nextPromptRequest === request) nextPromptRequest = null;
+  });
+}
+
 function setBusy(busy) {
   if (busy) voiceUI.stopDictation();
   state.busy = busy;
   customizationUI.syncBusy(busy);
-  if (busy) { state.lastTurnReason = null; state.lastTurnFailure = null; setResumableTurn(null); }
+  if (busy) { updateNextPromptTurn(null); state.lastTurnReason = null; state.lastTurnFailure = null; setResumableTurn(null); }
   syncThreadProgress();
   if (busy) scrollTimeline();
   $("stop-button").classList.toggle("hidden", !busy);
   $("thread-send").setAttribute("aria-label", busy ? "追加消息" : "发送消息");
-  $("thread-input").placeholder = busy ? "追加问题或补充要求…" : "继续提问或补充要求…";
+  composerTools.setPlaceholder("thread-input", busy ? "追加问题或补充要求…" : "继续提问或补充要求…");
   for (const id of ["home-effort", "thread-effort", "thread-dictate"]) $(id).disabled = busy;
   composerTools.sync();
   renderActivity();
@@ -2025,6 +2065,7 @@ function handleEvent(event) {
         }
         setBusy(false);
       }
+      if ("nextPromptTurnId" in event) updateNextPromptTurn(event.nextPromptTurnId);
       break;
     case "turn_complete":
       state.lastTurnReason = event.reason;
@@ -2052,6 +2093,7 @@ function handleEvent(event) {
       }
       syncToolGroup(true);
       if (energyThread?.sessionId === state.sessionId) energyThread.onComplete();
+      updateNextPromptTurn(event.reason === "completed" ? event.nextPromptTurnId : null);
       if (event.reason && event.reason !== "completed") toast({ model_error: "模型回复中断，已完成的操作已保留", delivery_review_failed: "交付前全稿核查未通过，工作稿已保留", output_limit: "模型连续达到单次输出上限", aborted: "已停止", max_turns: "已达执行轮数上限" }[event.reason] || "本轮执行中断，请查看执行记录");
       break;
   }
@@ -2068,7 +2110,7 @@ function saveThreadDraft() {
 async function openSession(id, initialSnapshot, recovery = false, embeddedEnergy = null) {
   if (deletingSessions.has(id)) return false;
   if (!recovery && !embeddedEnergy && state.view === "energy") disconnectEnergyThread();
-  if (!recovery) { composeContext++; clearTaskConflict(); }
+  if (!recovery) { composeContext++; clearTaskConflict(); clearNextPrompt(); }
   const request = { id, recovery, embeddedEnergy };
   const current = () => openingSession === request && !deletingSessions.has(id) &&
     (!embeddedEnergy || (energyThread === embeddedEnergy && state.view === "energy"));
@@ -2137,6 +2179,7 @@ async function openSession(id, initialSnapshot, recovery = false, embeddedEnergy
     };
     source.onerror = () => { if (state.source === source && !state.switchingWorkspace) toast("连接中断，正在重新连接…"); };
     if (!recovery && !embeddedEnergy) $("thread-input").focus();
+    updateNextPromptTurn(data.nextPromptTurnId);
     return true;
   } catch (error) {
     if (openingSession !== request) return false;
@@ -2184,6 +2227,7 @@ function mountEnergyThread(thread) {
 
 function connectEnergyThread(options) {
   disconnectEnergyThread();
+  updateNextPromptTurn(null);
   saveThreadDraft();
   state.source?.close();
   state.source = null;
@@ -2221,6 +2265,7 @@ function connectEnergyThread(options) {
 function disconnectEnergyThread() {
   const thread = energyThread;
   if (!thread) return;
+  clearNextPrompt();
   if (thread.sessionId && thread.sessionId === state.sessionId) saveThreadDraft();
   else energyInputDrafts.set(thread.draftKey, readThreadDraft());
   composerTools.close();
@@ -2271,6 +2316,7 @@ async function submit(text, mode) {
   if (input.length > 50000) { toast("单条消息不能超过 50000 字符。"); return false; }
   const submission = {};
   composerSubmission = submission;
+  if (inputId === "thread-input") clearNextPrompt();
   composerTools.sync();
   const request = ++submitRequest;
   let context = composeContext;
@@ -2422,6 +2468,7 @@ async function refreshChanges() {
 
 function clearOpenSession() {
   saveThreadDraft();
+  updateNextPromptTurn(null);
   cadcraftUI.cancelTurn();
   openingSession = null;
   clearTimeout(sessionRecoveryTimer);
@@ -2472,6 +2519,7 @@ async function newTask() {
 async function selectWorkspace(folder, sessionId) {
   if (state.switchingWorkspace) return;
   state.switchingWorkspace = true;
+  clearNextPrompt();
   try {
     if (!await whiteboardUI.beforeLeave()) throw new Error("画布尚未保存，请先重试保存或导出备份。");
     if (!await cadcraftUI.beforeWorkspaceChange()) return;
@@ -2508,7 +2556,10 @@ async function selectWorkspace(folder, sessionId) {
     } else if (sessionId) await openSession(sessionId);
     await workspaceFiles.workspaceChanged(result.workspace, true);
     toast(result.warning || `已在 ${shortWorkspace()} 中工作；其他项目中的任务会继续执行`);
-  } finally { state.switchingWorkspace = false; }
+  } finally {
+    state.switchingWorkspace = false;
+    requestNextPrompt();
+  }
 }
 
 async function openCadWorkbench() {
@@ -2620,7 +2671,10 @@ function installHandlers() {
   for (const select of [threadMode, interactionMode]) select.addEventListener("change", changeSessionMode);
   for (const input of [$("home-input"), $("thread-input")]) {
     input.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); input.closest("form").requestSubmit(); }
+      if (!event.defaultPrevented && event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        input.closest("form").requestSubmit();
+      }
     });
   }
   document.addEventListener("keydown", (event) => {

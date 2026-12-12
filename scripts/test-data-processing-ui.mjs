@@ -62,8 +62,19 @@ async function api(path, options = {}) {
   return { runs: run && workspace === firstWorkspace ? [{ ...run, fields: undefined }] : [] };
 }
 
-const db = createEnergyDatabasePanels({ api, getWorkspace: () => workspace });
-const record = {};
+const record = { workspace: firstWorkspace, taskId: "default", title: "任务 A" };
+const sent = [], transfers = [];
+let sendError, sendPending;
+const db = createEnergyDatabasePanels({ api, getWorkspace: () => workspace,
+  canInteract: current => current.workspace === workspace,
+  getTaskTitle: current => current.title,
+  async request(current, route, query, body) {
+    transfers.push({ current, route, query, body });
+    if (sendError) throw sendError;
+    return sendPending ?? { revision: 11, applied: 2, alreadyPresent: 0, skippedExisting: 0, skippedUnverified: 0, skippedConflict: 0 };
+  },
+  afterProcessingSend: (current, result) => sent.push({ current, result }),
+});
 db.show("processing", host, record);
 const root = host.firstElementChild;
 assert.equal(root?.getAttribute("aria-label"), "数据处理");
@@ -88,6 +99,10 @@ function selectFile(contents, name) {
 try {
   await open();
   assert.match(root.textContent, /暂无处理记录/);
+  assert.match(root.textContent, /按调研报告所需字段.*能源审计报告/);
+  const footer = root.querySelector("footer");
+  const send = byText("发送至调研报告", footer);
+  assert(send.disabled);
   assert(byText("开始提取").disabled);
   selectFile("a,b", "work.csv");
   assert.match(root.querySelector('[role="alert"]').textContent, /PDF 或 Markdown/);
@@ -101,7 +116,7 @@ try {
   assert(!byText("开始提取").disabled);
   byText("开始提取").click();
   await waitFor(() => root.textContent.includes("等待处理"));
-  await waitFor(() => root.textContent.includes("处理完成"));
+  await waitFor(() => root.querySelector('.dp-detail [data-status="completed"]'));
   assert.match(root.textContent, /已定位 1 个片段/);
   assert.match(root.textContent, /已入库（1）/);
   assert.match(root.textContent, /第 2 页 · 解析文本第 7–9 行/);
@@ -122,6 +137,33 @@ try {
   byText("不采纳").click();
   await waitFor(() => root.textContent.includes("未采纳（1）"));
 
+  assert.match(footer.textContent, /已确认 2 项.*「任务 A」.*只补填空白字段/);
+  sendError = Object.assign(new Error("处理结果已更新，请重新核对。"), { status: 409 });
+  send.click();
+  await waitFor(() => footer.textContent.includes(sendError.message));
+  await waitFor(() => !send.disabled);
+  assert.equal(sent.length, 0);
+  sendError = undefined;
+  send.click();
+  await waitFor(() => sent.length === 1);
+  assert.deepEqual(transfers.at(-1), { current: record, route: "database/processing/send",
+    query: { workspace: firstWorkspace, task: "default" }, body: { runId: run.id, revision: run.revision } });
+  assert.equal(sent[0].result.applied, 2);
+  await waitFor(() => !send.disabled);
+
+  let releaseSend;
+  sendPending = new Promise(resolve => { releaseSend = resolve; });
+  send.click();
+  assert(byText("正在发送…", footer).disabled);
+  const otherTask = { ...record, taskId: "other", title: "任务 B" };
+  db.close("processing");
+  db.show("processing", host, otherTask);
+  await db.refresh("processing", otherTask);
+  releaseSend({ revision: 12, applied: 1 });
+  await waitFor(() => !send.disabled);
+  assert.equal(sent.length, 1, "A response for the previous task must not open the current task's survey");
+  assert.match(footer.textContent, /「任务 B」/);
+
   let releaseOld;
   oldWorkspaceRequest = new Promise((resolve) => { releaseOld = resolve; });
   const oldOpen = open();
@@ -132,9 +174,10 @@ try {
   await oldOpen;
   assert.match(root.textContent, /暂无处理记录/);
   assert(!root.textContent.includes("办公楼报告.md"));
+  assert(send.disabled);
   assert.equal(history.filter(({ method }) => method === "POST").length, 1);
   assert.equal(history.filter(({ method }) => method === "PUT").length, 2);
-  console.log("Data processing UI passed: upload, polling, review, source evidence and workspace isolation.");
+  console.log("Data processing UI passed: upload, polling, review, source evidence, survey transfer and task/workspace isolation.");
 } finally {
   db.close("processing");
   window.happyDOM.abort();

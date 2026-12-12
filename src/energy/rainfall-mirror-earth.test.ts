@@ -72,6 +72,24 @@ test("leaves unqualified same-name districts unresolved and keeps street address
   assert.deepEqual(calls.map(call => call.url.pathname), ["/api/geo/v1/search"]);
 });
 
+test("a transient archive failure retries a single year and keeps each daily observation once", async () => {
+  const calls: number[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(input as URL);
+    const year = Number(url.searchParams.get("start_date")!.slice(0, 4));
+    assert.equal(init?.method, "GET");
+    assert.equal(url.searchParams.get("apikey"), key);
+    const failOnce = year === 2024 && !calls.includes(year);
+    calls.push(year);
+    if (failOnce) return new Response("", { status: 502 });
+    return Response.json(archive(year));
+  };
+  const result = await downloadMirrorEarthRainfall("朝阳区", signal, fetcher, now, key, place);
+  assert.deepEqual(calls.sort(), [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2024, 2025]);
+  assert.equal(parseRainfallRows(result.csv).length, 3653);
+  assert(!JSON.stringify(result).includes(key));
+});
+
 test("rejects wrong dates, missing values, wrong units or time zone, and inconsistent grids", async () => {
   for (const damage of [
     (data: ReturnType<typeof archive>) => { data.daily.precipitation_sum[4] = -999; },

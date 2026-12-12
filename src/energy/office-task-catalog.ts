@@ -1,0 +1,227 @@
+import { randomUUID } from "node:crypto";
+import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
+import path from "node:path";
+import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { EnergyError } from "./energy-error.js";
+import { progressId, energyWorkspaceFolder } from "./office-workbench-input.js";
+import { EnergyWorkbench } from "./workbench.js";
+
+
+type OfficeEnergyTask = { id: string; title: string };
+type OfficeEnergyCatalog = { tasks: OfficeEnergyTask[]; deleting: string[] };
+
+const legacyOfficeTask = { id: "default", title: "原有任务" };
+
+function officeTaskId(value: unknown): value is string {
+  return typeof value === "string" && (value === legacyOfficeTask.id || progressId.test(value));
+}
+
+function taskNotFound() {
+  return new EnergyError("未找到该合同能源任务。", 404, "ENERGY_TASK_NOT_FOUND");
+}
+
+function taskBusy() {
+  return new EnergyError("请等待该合同能源任务处理完成后再试。", 409, "ENERGY_BUSY");
+}
+
+export function isMissing(error: unknown) {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+async function officeDataPath(directory: string, name: string) {
+  const target = path.join(directory, name);
+  const info = await lstat(target).catch(error => {
+    if (!isMissing(error)) throw error;
+  });
+  if (!info) return;
+  const resolved = await realpath(target);
+  if (info.isSymbolicLink() || path.relative(await realpath(directory), resolved) !== name) {
+    throw new EnergyError("合同能源数据目录无效。", 500, "ENERGY_STORAGE");
+  }
+  return resolved;
+}
+
+async function removeOfficePath(directory: string, name: string, recursive: boolean) {
+  const target = await officeDataPath(directory, name);
+  if (target) await rm(target, { recursive, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
+export class OfficeEnergyTasks {
+  private readonly catalog: string;
+  private readonly workbenches = new Map<string, EnergyWorkbench>();
+  private readonly inUse = new Map<string, number>();
+  private readonly deleting = new Set<string>();
+
+  constructor(private readonly accountHome: string, private readonly workspace: string, private readonly webRoot: string) {
+    this.catalog = path.join(energyWorkspaceFolder(accountHome, workspace), "tasks.json");
+  }
+
+  private async read(): Promise<OfficeEnergyCatalog> {
+    try {
+      const data = JSON.parse(await readFile(this.catalog, "utf8")) as Partial<OfficeEnergyCatalog> | OfficeEnergyTask[];
+      const tasks = Array.isArray(data) ? [legacyOfficeTask, ...data] : data?.tasks;
+      const deleting = Array.isArray(data) ? [] : data?.deleting;
+      if (!Array.isArray(tasks) || !Array.isArray(deleting)
+        || tasks.some(task => !task || !officeTaskId(task.id) || typeof task.title !== "string")
+        || deleting.some(id => !officeTaskId(id))
+        || new Set([...tasks.map(task => task.id), ...deleting]).size !== tasks.length + deleting.length) {
+        throw new Error("Invalid project task catalog");
+      }
+      return { tasks, deleting };
+    } catch (error) {
+      if (isMissing(error)) return { tasks: [legacyOfficeTask], deleting: [] };
+      throw new EnergyError("无法读取合同能源任务列表。", 500, "ENERGY_STORAGE");
+    }
+  }
+
+  async list() {
+    const { tasks, deleting } = await this.read();
+    // A previous process may have stopped after committing a deletion but before removing its files.
+    for (const id of deleting) {
+      if (this.deleting.has(id)) continue;
+      await this.taskTransaction(id, async () => {
+        if ((await this.read()).deleting.includes(id)) await this.finishDeletion(id);
+      }).catch(() => { /* Keep the deletion pending for a later retry. */ });
+    }
+    return { tasks: deleting.length ? (await this.read()).tasks : tasks };
+  }
+
+  async create(assertCurrent: () => Promise<void>, signal: AbortSignal, setup?: {
+    title: string;
+    initialize: (workbench: EnergyWorkbench) => Promise<void>;
+  }) {
+    return withFileTransaction(this.catalog, async () => {
+      const catalog = await this.read();
+      await assertCurrent();
+      signal.throwIfAborted();
+      const titles = new Set(catalog.tasks.map(task => task.title));
+      const title = setup?.title ?? "任务";
+      let number = 1;
+      while (titles.has(`${title} ${number}`)) number++;
+      const task = { id: randomUUID(), title: `${title} ${number}` };
+      if (setup) {
+        await setup.initialize(new EnergyWorkbench(this.accountHome, this.workspace, this.webRoot, task.id));
+        await assertCurrent();
+        signal.throwIfAborted();
+      }
+      catalog.tasks.push(task);
+      await writeJsonAtomically(this.catalog, catalog);
+      return { taskId: task.id, tasks: catalog.tasks };
+    });
+  }
+
+  async rename(id: string, value: unknown, assertCurrent: () => Promise<void>, signal: AbortSignal) {
+    if (!officeTaskId(id)) throw new EnergyError("合同能源任务编号无效。");
+    if (typeof value !== "string" || !value.trim() || value.trim().length > 80 || /[\u0000-\u001f\u007f]/u.test(value)) {
+      throw new EnergyError("请输入 1 至 80 个字符的任务名称。");
+    }
+    return withFileTransaction(this.catalog, async () => {
+      const catalog = await this.read();
+      const task = catalog.tasks.find(item => item.id === id);
+      if (!task) throw taskNotFound();
+      await assertCurrent();
+      signal.throwIfAborted();
+      task.title = value.trim();
+      await writeJsonAtomically(this.catalog, catalog);
+      return { tasks: catalog.tasks };
+    });
+  }
+
+  async delete(id: string, assertCurrent: () => Promise<void>, signal: AbortSignal, authorizeProtected?: () => Promise<void>) {
+    if (!officeTaskId(id)) throw new EnergyError("合同能源任务编号无效。");
+    if (this.inUse.has(id) || this.deleting.has(id)) throw taskBusy();
+    this.deleting.add(id);
+    try {
+      const before = await this.read();
+      if (!before.tasks.some(task => task.id === id) && !before.deleting.includes(id)) throw taskNotFound();
+      return await this.taskTransaction(id, async () => {
+        await withFileTransaction(this.catalog, async () => {
+          const catalog = await this.read();
+          await assertCurrent();
+          signal.throwIfAborted();
+          if (catalog.deleting.includes(id)) return;
+          const index = catalog.tasks.findIndex(task => task.id === id);
+          if (index < 0) throw taskNotFound();
+          if (authorizeProtected && await new EnergyWorkbench(this.accountHome, this.workspace, this.webRoot,
+            id === legacyOfficeTask.id ? undefined : id).hasProtectedContent()) {
+            await authorizeProtected();
+            signal.throwIfAborted();
+          }
+          catalog.tasks.splice(index, 1);
+          catalog.deleting.push(id);
+          await writeJsonAtomically(this.catalog, catalog);
+        });
+        return { tasks: await this.finishDeletion(id) };
+      });
+    } finally {
+      this.deleting.delete(id);
+    }
+  }
+
+  private async finishDeletion(id: string) {
+    this.workbenches.delete(id);
+    const folder = energyWorkspaceFolder(this.accountHome, this.workspace, id === legacyOfficeTask.id ? undefined : id);
+    try {
+      const root = await officeDataPath(this.accountHome, "energy-proposals");
+      if (root && id === legacyOfficeTask.id) {
+        // The legacy draft shares its directory with the current task catalog.
+        const owned = await officeDataPath(root, path.basename(folder));
+        const draftFiles = /^office\.json(?:\.transaction(?:\.lock)?|\.[a-f0-9-]{36}\.tmp)?$/u;
+        const directories = new Set(["images", "survey-staging", "project-library", "report-composition", "schemes", "mv", "office.json.transaction.lock"]);
+        if (owned) for (const name of await readdir(owned)) {
+          if (draftFiles.test(name) || directories.has(name)) await removeOfficePath(owned, name, directories.has(name));
+        }
+      } else if (root) {
+        await removeOfficePath(root, path.basename(folder), true);
+      }
+    } catch (error) {
+      console.warn("合同能源任务文件未能全部清理。", error);
+      throw new EnergyError("任务文件暂未全部清理，请重试。", 500, "ENERGY_STORAGE");
+    }
+    return withFileTransaction(this.catalog, async () => {
+      const catalog = await this.read();
+      catalog.deleting = catalog.deleting.filter(taskId => taskId !== id);
+      await writeJsonAtomically(this.catalog, catalog);
+      return catalog.tasks;
+    });
+  }
+
+  // A task's request lease sits outside its data directory so another worker cannot recreate it during deletion.
+  private async taskTransaction<T>(id: string, run: () => Promise<T>): Promise<T> {
+    const directory = path.dirname(this.catalog);
+    const root = await officeDataPath(this.accountHome, "energy-proposals");
+    if (root) await officeDataPath(root, path.basename(directory));
+    try {
+      return await withFileTransaction(path.join(directory, `task-${id}`), run);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ELOCKED") throw taskBusy();
+      throw error;
+    }
+  }
+
+  async use<T>(taskId: string | null, write: boolean, run: (workbench: EnergyWorkbench) => Promise<T>): Promise<T> {
+    const id = taskId ?? legacyOfficeTask.id;
+    if (!officeTaskId(id)) throw new EnergyError("合同能源任务编号无效。");
+    if (this.deleting.has(id)) throw taskBusy();
+    this.inUse.set(id, (this.inUse.get(id) ?? 0) + 1);
+    try {
+      const assertExists = async () => {
+        if (!(await this.read()).tasks.some(task => task.id === id)) throw taskNotFound();
+      };
+      const access = async () => {
+        await assertExists();
+        const workbench = this.workbenches.get(id) ?? new EnergyWorkbench(this.accountHome, this.workspace, this.webRoot, id === legacyOfficeTask.id ? undefined : id);
+        this.workbenches.set(id, workbench);
+        return run(workbench);
+      };
+      if (!write) return await access();
+      // Check again after the lease is acquired in case another process deleted the task.
+      await assertExists();
+      return await this.taskTransaction(id, access);
+    } finally {
+      const remaining = this.inUse.get(id)! - 1;
+      if (remaining) this.inUse.set(id, remaining);
+      else this.inUse.delete(id);
+    }
+  }
+}

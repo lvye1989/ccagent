@@ -1,0 +1,241 @@
+import { isDeepStrictEqual } from "node:util";
+import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { recordToolOutcome, toolCards, validateOfficeToolResult } from "./office-tool-runtime.js";
+import { applyOfficeToolParameters, type OfficeToolId, RAINWATER_TOOL_REQUEST, WATER_SAVING_TOOL_REQUEST } from "./office-chat-intent.js";
+import { EnergyError } from "./energy-error.js";
+import { type StoredEnergy } from "./office-draft-migration.js";
+import { calculateRainwater, reviewRainwaterInputs } from "./rainwater.js";
+import { RainfallDatabase } from "./rainfall-database.js";
+import { projectRainfallLocality } from "./rainfall-locality.js";
+import { calculateWaterSaving, reviewWaterSavingInputs } from "./water-saving.js";
+import type { EnergySnapshot } from "./types.js";
+import { type Body, type Context, checkRevision, appendMessage, checkedText } from "./office-workbench-input.js";
+import { rainwaterStart, reviewRainwaterOperation, waterSavingStart, previousEnergyMeasurement, reviewWaterSavingOperation, type ReviewedTool, lightingOptimizationTool, monitoringPlatformTool, solarPvTool, transformerEfficiencyTool } from "./office-measurement-inputs.js";
+
+export class OfficeMeasurementService {
+  constructor(private readonly file: string, private readonly rainfall: RainfallDatabase,
+    private readonly read: () => Promise<StoredEnergy>, private readonly snapshot: (stored: StoredEnergy) => Promise<EnergySnapshot>) {}
+
+  // Compute against a private snapshot. Only the short compare-and-swap operation
+  // takes the cross-process task lease and the file lock, in that order.
+  private async update(id: OfficeToolId, body: Body, ctx: Context,
+    prepare: (stored: StoredEnergy) => Promise<boolean>): Promise<EnergySnapshot> {
+    const start = performance.now();
+    const confirm = body.op === "confirm";
+    const ensureActive = async () => {
+      ctx.signal.throwIfAborted();
+      await ctx.assertCurrent();
+      ctx.signal.throwIfAborted();
+    };
+    try {
+      await ensureActive();
+      const stored = await this.read();
+      const revision = stored.state.revision;
+      const changed = await prepare(stored);
+      await ensureActive();
+      let duplicate = !changed;
+      if (confirm && changed) validateOfficeToolResult(id, stored.state);
+      const commit = () => withFileTransaction(this.file, async () => {
+        const latest = await this.read();
+        await ensureActive();
+        if (latest.state.revision !== revision) {
+          const previous = latest.state[toolCards[id]];
+          const next = stored.state[toolCards[id]];
+          if (confirm && previous?.status === "done" && next?.status === "done" &&
+              previous.id === next.id && previous.revision === next.revision) {
+            duplicate = true;
+            return latest;
+          }
+          checkRevision(revision, latest.state.revision);
+        }
+        stored.state.revision++;
+        await writeJsonAtomically(this.file, stored);
+        return stored;
+      });
+      const final = !changed ? stored : await (ctx.commitMeasurement ? ctx.commitMeasurement(commit) : commit());
+      const snapshot = await this.snapshot(final);
+      if (confirm) recordToolOutcome(id, start, duplicate ? "duplicate" : "completed");
+      return { ...snapshot, chatMode: "query" };
+    } catch (error) {
+      const failure = error instanceof EnergyError ? error : undefined;
+      if (confirm) recordToolOutcome(id, start, ctx.signal.aborted ? "cancelled" :
+        failure && failure.status < 500 ? "rejected" : "failed", failure?.code);
+      throw error;
+    }
+  }
+
+  private async rainwater(action: string, body: Body, ctx: Context): Promise<EnergySnapshot> {
+    return this.update("rainwater", body, ctx, async stored => {
+      const { state } = stored;
+      const snapshot = () => this.snapshot(stored);
+      const previous = state.rainwater;
+      if (action === "chat" || body.op === "start") {
+        checkRevision(body.revision, state.revision);
+        if (previous?.result) {
+          const result = previous.result;
+          appendMessage(state, "assistant", result.status === "feasible"
+            ? `雨水回用测算结果：${result.city}，预计年回用 ${result.annualReuseM3.toFixed(2)} m³，设备 ${result.units} 套，投资 ${result.investment.toFixed(2)} 元。`
+            : `雨水回用测算结果：${result.city}，最高年回用 ${result.maxAnnualReuseM3.toFixed(2)} m³，距目标还差 ${result.shortfallM3.toFixed(2)} m³。`);
+        }
+        appendMessage(state, "user", action === "chat" ? checkedText(body.message, "对话内容", 8000) : RAINWATER_TOOL_REQUEST);
+        state.rainwater = applyOfficeToolParameters(rainwaterStart(await snapshot()), ctx.officeToolRoute, "rainwater");
+      } else {
+        const revision = body.rainwaterRevision ?? body.revision;
+        if (previous?.status === "done" && body.op === "confirm" && body.inputs === undefined && body.id === previous.id && revision === previous.revision - 1) {
+          return false;
+        }
+        if (!previous || body.id !== previous.id || revision !== previous.revision) {
+          throw new EnergyError("雨水回用参数卡已更新，请打开当前任务中的最新卡片。", 409, "ENERGY_RAINWATER_REVISION");
+        }
+        if (previous.status !== "choose" && previous.status !== "review") {
+          throw new EnergyError("该次雨水回用测算已结束，请重新发起。", 409, "ENERGY_RAINWATER_CLOSED");
+        }
+        if (body.op === "review") {
+          state.rainwater = reviewRainwaterOperation(previous, body.inputs, state.values);
+        } else if (body.op === "edit" && previous.status === "review") {
+          state.rainwater = { ...previous, status: "choose", revision: previous.revision + 1 };
+        } else if (body.op === "cancel") {
+          state.rainwater = { ...previous, status: "cancelled", revision: previous.revision + 1 };
+        } else if (body.op === "confirm" && previous.status === "review" && body.inputs === undefined) {
+          try {
+            const inputs = reviewRainwaterInputs(previous.inputs, { requireProjectInputs: previous.projectInputsRequired });
+            const locality = projectRainfallLocality(inputs.city);
+            const rainfall = inputs.mode === "simulated" ? await this.rainfall.read({ ...inputs,
+              ...(locality && { city: locality, exactLocation: true }) }, ctx.signal) : undefined;
+            const result = calculateRainwater(inputs, rainfall);
+            state.rainwater = { ...previous, status: "done", revision: previous.revision + 1, result };
+          } catch (error) {
+            ctx.signal.throwIfAborted();
+            if (error instanceof EnergyError) throw error;
+            throw new EnergyError(error instanceof Error ? error.message : "雨水回用测算失败。", 400, "ENERGY_RAINWATER_CALCULATION");
+          }
+        } else throw new EnergyError("请先在卡片中复核参数，再确认执行测算。", 400, "ENERGY_RAINWATER_CONFIRM");
+      }
+      return true;
+    });
+  }
+
+  private async waterSaving(action: string, body: Body, ctx: Context): Promise<EnergySnapshot> {
+    return this.update("water-saving", body, ctx, async stored => {
+      const { state } = stored;
+      const snapshot = () => this.snapshot(stored);
+      const previous = state.waterSaving;
+      if (action === "chat" || body.op === "start") {
+        checkRevision(body.revision, state.revision);
+        if (previous?.result) {
+          const result = previous.result;
+          appendMessage(state, "assistant", result.status === "optimal"
+            ? `节水改造比选完成，预计年节水 ${result.annualSavingM3.toFixed(2)} m³，最低投资 ${result.investment.toFixed(2)} 元。`
+            : `节水改造比选完成，最高年节水 ${result.annualSavingM3.toFixed(2)} m³，距目标还差 ${result.shortfallM3.toFixed(2)} m³。`);
+        }
+        appendMessage(state, "user", action === "chat" ? checkedText(body.message, "对话内容", 8000) : WATER_SAVING_TOOL_REQUEST);
+        state.waterSaving = applyOfficeToolParameters(waterSavingStart(await snapshot()), ctx.officeToolRoute, "water-saving");
+      } else {
+        const revision = body.waterSavingRevision;
+        const confirmed = body.op === "confirm" && body.inputs === undefined && body.useDefaults === undefined;
+        if (previous?.status === "done" && confirmed && body.id === previous.id && revision === previous.revision - 1) {
+          return false;
+        }
+        if (!previous || body.id !== previous.id || revision !== previous.revision) {
+          throw new EnergyError("节水改造参数卡已更新，请打开当前任务中的最新卡片。", 409, "ENERGY_WATER_SAVING_REVISION");
+        }
+        const { result: _result, preview: _preview, ...parameters } = previous;
+        if (body.op === "restart" && (previous.status === "done" || previous.status === "cancelled")) {
+          const previousResult = previousEnergyMeasurement(previous);
+          state.waterSaving = { ...parameters, status: "choose", revision: previous.revision + 1, ...(previousResult && { previousResult }) };
+        } else if (previous.status !== "choose" && previous.status !== "review") {
+          throw new EnergyError("该次节水改造比选已结束，请重新发起。", 409, "ENERGY_WATER_SAVING_CLOSED");
+        } else if (body.op === "review") {
+          state.waterSaving = reviewWaterSavingOperation(previous, body);
+        } else if (body.op === "edit" && previous.status === "review") {
+          state.waterSaving = { ...parameters, status: "choose", revision: previous.revision + 1 };
+        } else if (body.op === "cancel") {
+          state.waterSaving = { ...parameters, status: "cancelled", revision: previous.revision + 1 };
+        } else if (confirmed && previous.status === "review") {
+          try {
+            const result = await calculateWaterSaving(reviewWaterSavingInputs(previous.inputs), ctx.signal);
+            state.waterSaving = { ...previous, status: "done", revision: previous.revision + 1, result };
+          } catch (error) {
+            ctx.signal.throwIfAborted();
+            if (error instanceof EnergyError) throw error;
+            throw new EnergyError(error instanceof Error ? error.message : "节水改造比选失败。", 500, "ENERGY_WATER_SAVING_CALCULATION");
+          }
+        } else throw new EnergyError("请先在卡片中复核参数，再点击确认并求解。", 400, "ENERGY_WATER_SAVING_CONFIRM");
+      }
+      return true;
+    });
+  }
+
+  private async runReviewedMeasurement<Draft extends object, Input extends Draft, Result, Preview>(
+    action: string, body: Body, ctx: Context, tool: ReviewedTool<Draft, Input, Result, Preview>,
+  ): Promise<EnergySnapshot> {
+    return this.update(tool.id, body, ctx, async stored => {
+      const { state } = stored;
+      const previous = tool.get(state);
+      if (action === "chat" || body.op === "start") {
+        checkRevision(body.revision, state.revision);
+        const message = action === "chat" ? checkedText(body.message, "对话内容", 8000) : tool.command;
+        appendMessage(state, "user", message);
+        tool.set(state, applyOfficeToolParameters(tool.start(await this.snapshot(stored)), ctx.officeToolRoute, tool.id));
+      } else {
+        const revision = body[tool.revisionField];
+        const confirmed = body.op === "confirm" && body.inputs === undefined;
+        if (previous?.status === "done" && confirmed && body.id === previous.id && revision === previous.revision - 1) {
+          return false;
+        }
+        if (!previous || previous.id !== body.id || previous.revision !== revision) {
+          throw new EnergyError(`${tool.title}参数卡已更新，请打开当前任务中的最新卡片。`, 409, `${tool.errorPrefix}_REVISION`);
+        }
+        const { result: _result, preview: _preview, ...parameters } = previous;
+        const next = { ...parameters, revision: previous.revision + 1 };
+        if (body.op === "restart" && (previous.status === "done" || previous.status === "cancelled")) {
+          const previousResult = previousEnergyMeasurement(previous);
+          tool.set(state, { ...next, status: "choose", ...(previousResult && { previousResult }) });
+        } else if (previous.status !== "choose" && previous.status !== "review") {
+          throw new EnergyError(`该次${tool.title}已结束，请重新发起。`, 409, `${tool.errorPrefix}_CLOSED`);
+        } else if (body.op === "review") {
+          try {
+            const inputs = tool.review(body.inputs);
+            const sources = Object.fromEntries(Object.entries(inputs).map(([key, val]) => [
+              key, isDeepStrictEqual(val, previous.inputs[key as keyof Draft]) ? previous.sources[key] ?? "本次输入" : "本次输入",
+            ]));
+            tool.set(state, { ...next, inputs, sources, status: "review", preview: tool.preview(inputs) });
+          } catch (error) {
+            throw new EnergyError(error instanceof Error ? error.message : `${tool.title}参数无效。`, 400, `${tool.errorPrefix}_INPUT`);
+          }
+        } else if (body.op === "edit" && previous.status === "review") {
+          tool.set(state, { ...next, status: "choose" });
+        } else if (body.op === "cancel") {
+          tool.set(state, { ...next, status: "cancelled" });
+        } else if (confirmed && previous.status === "review") {
+          try {
+            const inputs = tool.review(previous.inputs);
+            const result = await tool.calculate(inputs, ctx.signal);
+            tool.set(state, { ...next, inputs, status: "done", result });
+          } catch (error) {
+            ctx.signal.throwIfAborted();
+            if (error instanceof EnergyError) throw error;
+            throw new EnergyError(error instanceof Error ? error.message : `${tool.title}测算失败。`, 500, `${tool.errorPrefix}_CALCULATION`);
+          }
+        } else throw new EnergyError(`请先复核${tool.title}参数，再确认测算。`, 400, `${tool.errorPrefix}_CONFIRM`);
+      }
+      return true;
+    });
+  }
+
+  async dispatch(action: string, body: Body, ctx: Context): Promise<EnergySnapshot | undefined> {
+    const route = ctx.officeToolRoute;
+    if (action === "chat" && (route?.kind === "multiple" || route?.kind === "clarify")) {
+      throw new EnergyError(route.question, 400, "ENERGY_TOOL_CLARIFICATION");
+    }
+    const target = action === "chat" && route?.kind === "open" ? route.tool : action;
+    switch (target) {
+      case "water-saving": return this.waterSaving(action, body, ctx);
+      case "rainwater": return this.rainwater(action, body, ctx);
+      case "lighting-optimization": return this.runReviewedMeasurement(action, body, ctx, lightingOptimizationTool);
+      case "monitoring-platform": return this.runReviewedMeasurement(action, body, ctx, monitoringPlatformTool);
+      case "solar-pv": return this.runReviewedMeasurement(action, body, ctx, solarPvTool);
+      case "transformer-efficiency": return this.runReviewedMeasurement(action, body, ctx, transformerEfficiencyTool);
+    }
+  }
+}

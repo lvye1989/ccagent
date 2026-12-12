@@ -1,14 +1,14 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { strFromU8, unzipSync } from "fflate";
-import { stringify } from "yaml";
+import { LocalMineruError, prepareLocalMineru, runLocalMineru, type RunLocalMineru } from "../../energy/local-mineru.js";
 import { decodeEnergyText, extractEnergySource, rasterizeEnergyPdfPages, readEnergyPdfPages } from "../../energy/sourceDocuments.js";
-import { terminateProcessTree } from "../../utils/subprocess.js";
+import { matchAuditSurveyFields } from "./audit-report-fields.js";
 
-export type AuditReportTopic = "overview" | "consumption" | "power" | "water" | "lighting" | "hvac" | "potential";
+export type AuditReportTopic = "overview" | "consumption" | "power" | "water" | "lighting" | "hvac" | "solar" | "metering" | "finance" | "policy" | "potential" | "unclassified";
 
 export type AuditReportSection = {
   id: string;
@@ -35,17 +35,22 @@ const maxUpload = 24 * 1024 * 1024;
 const maxLocalOcrPages = 8;
 const maxChunk = 4800;
 const maxChunkLines = 90;
-const maxTopic = 14_000;
-const maxSelection = 66_000;
-const maxTopicChunks = 12;
+const maxTopicBackground = 14_000;
+const maxTopic = 38_000;
+const maxSelection = 160_000;
+const maxSelectionChunks = 72;
 
 const topics: ReadonlyArray<readonly [AuditReportTopic, RegExp]> = [
+  ["solar", /光伏|太阳能发电|新能源发电/u],
+  ["finance", /合同能源管理|合同模式|托管|结算|工资福利|维修费用/u],
+  ["policy", /能耗定额|折标煤系数|标准煤系数|排放因子|碳排放因子|能效对标/u],
+  ["metering", /计量(?:器具|表计|点位|设备|系统|配置|台账)|能耗监测|能源监测/u],
   ["lighting", /照明|灯具/u],
   ["water", /给排水|供排水|给水|排水|供水|用水|耗水|水耗|水资源|节水|雨水|卫生洁具|自来水/u],
   ["hvac", /暖通|空调|制冷|供热|供暖|采暖|热力|锅炉|换热|生活热水|冷源|热源|气候补偿/u],
   ["power", /供配电|输配电|变配电|配电|供电|变压器|变电|电力系统|电气(?:系统|设备)|电能质量/u],
-  ["potential", /节能潜力|节能改造|节能措施|节能建议|节能分析|能效改进|改造(?:方案|措施)|光伏|新能源/u],
-  ["consumption", /能源(?:消费|消耗|消?费量|利用|计量|管理|统计|结构)|能耗|能效|污染物排放|碳排放|用能|用电|耗电|节电/u],
+  ["potential", /节能潜力|节能改造|节能措施|节能建议|节能分析|能效改进|改造(?:方案|措施)|实施计划|实施进度/u],
+  ["consumption", /能源(?:消费|消耗|消?费量|利用|计量|管理|统计|结构)|能耗|能效|污染物排放|碳排放|用能|用电|耗电|节电|账单|账期|监测数据/u],
   ["overview", /概况|概述|简介|总论|基本情况|建筑信息|建筑面积|主要建筑|建筑围护结构|建筑使用情况|功能分区/u],
 ];
 
@@ -57,6 +62,8 @@ const listPrefix = /^(?:第[零〇一二三四五六七八九十百\d]+[章节�
 const tocPageNumber = /(?:[.．·…⋯]{2,}|\t+| {2,})\s*[0-9一二三四五六七八九十]+\s*$/u;
 const isContentsTitle = /^(?:[目]\s*[录]|总目录|表格索引|插图索引|图片目录|表目录|图目录|content[s]?)$/iu;
 const looksLikeTable = /^(?:\|[^\n]*\||<\/?(?:table|thead|tbody|tfoot|tr|th|td)\b)|\S(?:\t+| {3,})\S/imu;
+const caption = /^(?:表\s*[一二三四五六七八九十\d]+(?:[-－—.．]\d+)*\s*[:：]?\s*\S.{0,110})$/u;
+const unrelatedSection = /^(?:参考文献|签章|声明|.*(?:人员名单|资质证书|签字表|机构资质))/u;
 
 function headingOf(line: string, indexEntries: ReadonlySet<string>) {
   const trimmed = line.trim();
@@ -70,7 +77,7 @@ function headingOf(line: string, indexEntries: ReadonlySet<string>) {
   const indexed = indexEntries.has(title.replace(/\s+/gu, ""));
   const commonTitle = /^(?:概况|概述|项目概况|建筑概况|基本情况|能源消费(?:情况|统计|分析)?|能耗(?:情况|统计|分析)?|供配电(?:系统)?|用水(?:情况|系统|分析)?|照明(?:系统|现状)?|供热(?:系统|现状)?|暖通空调(?:系统)?|节能潜力(?:分析)?|节能改造(?:方案)?)$/u.test(title);
   const topic = topicFor(title);
-  if (!markdown && !indexed && !commonTitle && !isContentsTitle.test(title)
+  if (!markdown && !indexed && !commonTitle && !isContentsTitle.test(title) && !caption.test(title)
     && (!prefix || /^\d+\s*$/u.test(prefix) && !topic)) return undefined;
   const numbered = prefix?.match(/\d+(?:[.．]\d+)+/u)?.[0];
   const level = markdown?.[1]?.length ?? (numbered ? numbered.split(/[.．]/u).length : 1);
@@ -98,11 +105,11 @@ function trimLines(lines: SourceLine[]) {
 }
 
 function sectionSelection(parts: readonly SourcePart[]) {
-  const candidates: Array<AuditReportSection & { score: number }> = [];
+  const candidates: Array<AuditReportSection & { score: number; fieldIds: Set<string> }> = [];
   const indexEntries = new Set<string>();
   let selectedTitle: { topic: AuditReportTopic; heading: string; level: number } | undefined;
   let pending: SourceLine[] = [];
-  let pendingSize = 0, clipped = false;
+  let pendingSize = 0, clipped = false, excluded = false;
   let readingContents = false;
   let sectionAnchor: number | undefined;
 
@@ -110,14 +117,16 @@ function sectionSelection(parts: readonly SourcePart[]) {
     const lines = trimLines(pending);
     pending = [];
     pendingSize = 0;
-    if (!selectedTitle || !lines.length || lines.every(line => line.number === sectionAnchor)) return;
-    const { topic, heading } = selectedTitle;
+    if (!lines.length || lines.every(line => line.number === sectionAnchor)) return;
+    const { topic, heading } = selectedTitle ?? { topic: "unclassified" as const, heading: "未分节正文" };
     const start = lines[0]!;
     const end = lines.at(-1)!;
     const text = lines.map(line => line.text).join("\n");
+    const fieldIds = matchAuditSurveyFields(text);
+    if (topic === "unclassified" && !fieldIds.size) return;
     const score = Number(looksLikeTable.test(text)) * 4 + Number(sectionAnchor === start.number) * 2;
-    candidates.push({ id: `audit-${start.number}`, topic, heading, text, startLine: start.number, endLine: end.number,
-      ...(start.page ? { page: start.page } : {}), score });
+    candidates.push({ id: `audit-${start.number}-${candidates.length + 1}`, topic, heading, text, startLine: start.number, endLine: end.number,
+      ...(start.page ? { page: start.page } : {}), score, fieldIds });
   }
 
   const physicalLines = numberedLines(parts);
@@ -126,6 +135,7 @@ function sectionSelection(parts: readonly SourcePart[]) {
     if (isContentsTitle.test(normalized)) {
       flush();
       selectedTitle = undefined;
+      excluded = false;
       readingContents = true;
       continue;
     }
@@ -140,42 +150,48 @@ function sectionSelection(parts: readonly SourcePart[]) {
     if (/[.·…⋯]{2,}\s*\d+$/u.test(normalized)) continue;
     const heading = headingOf(line.text.normalize("NFKC"), indexEntries);
     if (readingContents) {
-      if (!heading?.topic) continue;
+      if (!heading || isContentsTitle.test(heading.title)) continue;
       readingContents = false;
     }
     if (heading) {
       flush();
       sectionAnchor = line.number;
+      excluded = unrelatedSection.test(heading.title);
       if (heading.topic) selectedTitle = { topic: heading.topic, heading: heading.title, level: heading.level };
       else if (selectedTitle && heading.level > selectedTitle.level && !/附录|参考文献|签章|声明|法律|资质/u.test(heading.title)) {
         selectedTitle = { ...selectedTitle, heading: heading.title };
-      } else selectedTitle = undefined;
+      } else selectedTitle = { topic: "unclassified", heading: heading.title, level: heading.level };
     }
-    if (!selectedTitle) continue;
-    if (pending.length && (line.page !== pending[0]!.page || pending.length >= maxChunkLines || pendingSize + line.text.length + 1 > maxChunk)) flush();
-    if (line.text.length > maxChunk) clipped = true;
-    const text = line.text.slice(0, maxChunk);
-    pending.push({ ...line, text });
-    pendingSize += text.length + 1;
+    if (excluded) continue;
+    for (let offset = 0; offset < Math.max(1, line.text.length); offset += maxChunk) {
+      const text = line.text.slice(offset, offset + maxChunk);
+      if (pending.length && (line.page !== pending[0]!.page || pending.length >= maxChunkLines || pendingSize + text.length > maxChunk)) flush();
+      pending.push({ ...line, text });
+      pendingSize += text.length + 1;
+    }
   }
   flush();
 
   const selected: AuditReportSection[] = [];
-  const perTopic = new Map<AuditReportTopic, { length: number; count: number }>();
+  const perTopic = new Map<AuditReportTopic, number>();
+  const seenFields = new Set<string>();
   let total = 0;
-  candidates.sort((left, right) => right.score - left.score || left.startLine - right.startLine);
+  const score = (item: (typeof candidates)[number]) => item.score + Math.min(12, item.fieldIds.size);
+  candidates.sort((left, right) => score(right) - score(left) || left.startLine - right.startLine);
   const bestByTopic = new Map<AuditReportTopic, (typeof candidates)[number]>();
   for (const candidate of candidates) if (!bestByTopic.has(candidate.topic)) bestByTopic.set(candidate.topic, candidate);
-  const ranked = [...bestByTopic.values(), ...candidates.filter(candidate => bestByTopic.get(candidate.topic) !== candidate)];
-  for (const { score: _score, ...candidate } of ranked) {
-    const limit = perTopic.get(candidate.topic) ?? { length: 0, count: 0 };
-    if (limit.count >= maxTopicChunks || limit.length + candidate.text.length > maxTopic || total + candidate.text.length > maxSelection) {
+  const first = [...bestByTopic.values()];
+  const ranked = [...first, ...candidates.filter(candidate => bestByTopic.get(candidate.topic) !== candidate)];
+  for (const { score: _score, fieldIds, ...candidate } of ranked) {
+    const topicLength = (perTopic.get(candidate.topic) ?? 0) + candidate.text.length;
+    const hasNewField = [...fieldIds].some(fieldId => !seenFields.has(fieldId));
+    const topicLimit = hasNewField || fieldIds.size >= 5 ? maxTopic : maxTopicBackground;
+    if (selected.length >= maxSelectionChunks || topicLength > topicLimit || total + candidate.text.length > maxSelection) {
       clipped = true;
       continue;
     }
-    limit.length += candidate.text.length;
-    limit.count++;
-    perTopic.set(candidate.topic, limit);
+    for (const fieldId of fieldIds) seenFields.add(fieldId);
+    perTopic.set(candidate.topic, topicLength);
     total += candidate.text.length;
     selected.push(candidate);
   }
@@ -273,47 +289,14 @@ export function readMineruReportArchive(zip: Uint8Array): SourcePart[] {
   return markdown.trim() ? [{ text: markdown }] : ordered;
 }
 
-async function parseWithMineru(bytes: Uint8Array, signal?: AbortSignal) {
-  const converter = process.env.CCAGENT_MINERU?.trim() || "mineru-kit";
+async function parseWithMineru(bytes: Uint8Array, signal: AbortSignal | undefined, runMineru: RunLocalMineru) {
   return inTempDirectory("ccagent-audit-mineru-", async directory => {
     const input = path.join(directory, "report.pdf");
     const output = path.join(directory, "parsed.zip");
     await writeFile(input, bytes, { mode: 0o600, signal });
-    const config = path.join(directory, "config.yaml");
-    const modelHome = process.env.MINERU_HOME?.trim() || path.join(os.homedir(), ".mineru");
-    const modelDir = path.resolve(process.env.CCAGENT_MINERU_MODELS?.trim() || path.join(modelHome, "models"));
-    // Use a per-process configuration so remote VLM or document-level LLM services are never inherited from MinerU's user config.
-    await writeFile(config, stringify({
-      model: { source: "local", base_dir: modelDir },
-      llm_aided: { features: { title_leveling: false, cross_page_table_cell_merge: false } },
-    }), { mode: 0o600, signal });
-    const env: NodeJS.ProcessEnv = {
-      ...process.env, MINERU_CONFIG: config, MINERU_MODEL_SOURCE: "local", MINERU_TELEMETRY_DISABLED: "1", HF_HUB_OFFLINE: "1",
-    };
-    for (const key of Object.keys(env)) {
-      if (/^MINERU_(?:API_(?:URL|KEY)|(?:MODEL_)?(?:VLM|VL)_(?:SERVER_URL|BASE_URL|API_KEY|MODEL(?:_NAME)?)|LLM_API_KEY)$/iu.test(key)) delete env[key];
-    }
-    const deadline = AbortSignal.timeout(180_000);
-    const cancellation = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    cancellation.throwIfAborted();
-    const processGroup = process.platform !== "win32";
-    const child = spawn(converter, ["parse", input, "-o", output, "--format", "zip", "--tier", "standard"], {
-      cwd: directory, windowsHide: true, detached: processGroup, stdio: "ignore", env,
-    });
-    let termination: Promise<void> | undefined;
-    const cancel = () => { termination ??= terminateProcessTree(child, { processGroup }); };
-    cancellation.addEventListener("abort", cancel, { once: true });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        child.once("error", reject);
-        child.once("close", code => code === 0 ? resolve() : reject(new Error("本地 MinerU 转换失败。")));
-        if (cancellation.aborted) cancel();
-      });
-      cancellation.throwIfAborted();
-    } finally {
-      cancellation.removeEventListener("abort", cancel);
-      await termination;
-    }
+    const { command, tier, options } = await prepareLocalMineru(directory, signal);
+    await runMineru(command, ["parse", input, "-o", output, "--format", "zip", "--tier", tier, "--pages", "all"], options);
+    signal?.throwIfAborted();
     const info = await stat(output);
     if (!info.isFile() || info.size > 160 * 1024 * 1024) throw new Error("无法读取 MinerU 解析包。");
     const result = readMineruReportArchive(await readFile(output, { signal }));
@@ -374,7 +357,7 @@ async function fallbackPdf(input: AuditReportSource, warnings: string[]) {
   }
 }
 
-export async function parseAuditReport(input: AuditReportSource): Promise<ParsedAuditReport> {
+export async function parseAuditReport(input: AuditReportSource, runMineru = runLocalMineru): Promise<ParsedAuditReport> {
   const { bytes, filename, signal } = input;
   signal?.throwIfAborted();
   if (!bytes.length || bytes.length > maxUpload) throw new Error("报告文件为空或超过 24 MB。");
@@ -389,20 +372,22 @@ export async function parseAuditReport(input: AuditReportSource): Promise<Parsed
   } else if (ext === ".pdf") {
     if (Buffer.from(bytes.subarray(0, 1024)).indexOf("%PDF-") < 0) throw new Error("无法读取该 PDF 文件。");
     try {
-      parts = await parseWithMineru(bytes, signal);
+      parts = await parseWithMineru(bytes, signal, runMineru);
       parser = "mineru";
       if (!parts.some(part => part.page !== undefined)) warnings.push("MinerU 输出没有稳定页码，证据按解析后的行号定位。");
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted();
       parser = "pdf-text";
-      warnings.push("本地 MinerU 不可用，已改用本地 PDF 文本解析。复杂表格的行列结构可能需要复核。");
+      const reason = error instanceof LocalMineruError ? error.reason : "failed";
+      const detail = reason === "missing" ? "未找到本地 MinerU 命令" : reason === "timeout" ? "本地 MinerU 解析超时" : "本地 MinerU 转换文件失败，请检查本地模型和 PDF";
+      warnings.push(`${detail}，已改用本地 PDF 文本解析。复杂表格的行列结构可能需要复核。`);
       parts = await fallbackPdf(input, warnings);
     }
   } else throw new Error("请上传 PDF 或 Markdown 审计报告。");
 
   signal?.throwIfAborted();
   const { sections, clipped } = sectionSelection(parts);
-  if (!sections.length) warnings.push("未定位到相关报告章节。请检查目录、章节标题或上传包含相关章节的 Markdown。");
+  if (!sections.length) warnings.push("未定位到调研报告所需的字段或相关章节。请检查文件是否含可读正文和表格。");
   if (clipped) warnings.push("部分相关章节超过本次摘录限额。可将剩余章节另行上传处理。");
   return { parser, sections, warnings };
 }

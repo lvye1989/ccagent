@@ -340,7 +340,7 @@ function createPanel(callbacks) {
     edit.disabled = busy || editing || !record.snapshot;
     generate.textContent = callbacks.generateLabel || "生成报告";
     generate.disabled = busy || !record.snapshot;
-    status.textContent = record.error || callbacks.progress || record.pending || (editing ? "正在编辑" : record.snapshot?.state?.surveySavedAt ? "已保存" :
+    status.textContent = record.error || callbacks.progress || record.pending || record.surveyTransferMessage || (editing ? "正在编辑" : record.snapshot?.state?.surveySavedAt ? "已保存" :
       record.snapshot && record.surveyClearedRevision === record.snapshot.state.revision ? "调研数据已清除" : "");
     updateSources(callbacks.sourceItems, callbacks.sourceError);
     for (const [id, { input, defaultButton, defaultHint, source }] of rows) {

@@ -47,12 +47,14 @@ test("runs isolated local MinerU over every page and cleans temporary files", as
   const markdown = await readAuditPdfMarkdown(bytes, signal, async (command, args, options) => {
     directory = String(options.cwd);
     assert.ok(command);
-    assert.deepEqual(args, ["parse", path.join(directory, "report.pdf"), "-o", path.join(directory, "report.md"), "--tier", "basic", "--pages", "all"]);
+    assert.deepEqual(args, ["parse", path.join(directory, "report.pdf"), "-o", path.join(directory, "report.md"), "--tier",
+      process.env.CCAGENT_MINERU_TIER?.trim().toLowerCase() === "standard" ? "standard" : "basic", "--pages", "all"]);
     assert.equal(options.signal, signal);
-    assert.equal(options.timeout, 180_000);
+    assert.equal(options.timeout, 600_000);
     assert.equal(options.env?.MINERU_API_URL, undefined);
     assert.equal(options.env?.MINERU_MODEL_SOURCE, "local");
     assert.equal(options.env?.MINERU_TELEMETRY_DISABLED, "1");
+    assert.equal(options.env?.HF_HUB_OFFLINE, "1");
     assert.equal(JSON.parse(await readFile(options.env!.MINERU_CONFIG!, "utf8")).model.source, "local");
     assert.deepEqual(await readFile(args[1]!), bytes);
     await writeFile(args[3]!, "\n## 用水统计\n\n<table><tr><td>350</td></tr></table>\n");

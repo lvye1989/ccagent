@@ -1,3 +1,5 @@
+import { routeOfficeToolRequest } from "./office-tool-routing.js";
+export { routeOfficeToolRequest, officeToolPreparationQuestion, applyOfficeToolParameters, type OfficeToolRoute, type OfficeToolId } from "./office-tool-routing.js";
 import { energyHeadingText, energyOutlineEntries } from "../../web/energy-outline.js";
 import type { EnergyParagraph, EnergyState, EnergyTemplate, OfficeChatMode } from "./types.js";
 
@@ -9,64 +11,37 @@ export const SOLAR_PV_TOOL_REQUEST = "请使用分布式光伏测算工具";
 export const TRANSFORMER_EFFICIENCY_TOOL_REQUEST = "请使用变压器能效提升测算工具";
 
 export function isTransformerEfficiencyToolRequest(request: unknown): request is string {
-  if (typeof request !== "string") return false;
-  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
-  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
-  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
-  return /^(?:采用|使用|用|调用|启动|(?:重新)?打开|重开|运行|执行|启用|切换到)?变压器(?:能效提升|能效改造|能效|改造|节电)?(?:测算工具|测算|工具|计算器|测算参数卡|参数卡)(?:测算一下|算一下|吧)?$/u.test(clause)
-    || /^(?:测算|计算|估算|算一下)(?:(?:本|该|这个|当前)项目的?)?变压器(?:改造|能效提升)?(?:损耗|节电量|减碳量|折标煤量|投资|能效)(?:一下|吧)?$/u.test(clause);
+  const route = routeOfficeToolRequest(request);
+  return route.kind === "open" && route.tool === "transformer-efficiency";
 }
 
 export function isSolarPvToolRequest(request: unknown): request is string {
-  if (typeof request !== "string") return false;
-  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
-  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
-  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
-  return /^(?:采用|使用|用|调用|启动|(?:重新)?打开|重开|运行|执行|启用|切换到)?(?:分布式)?光伏(?:发电)?(?:测算工具|测算|工具|计算器|测算参数卡|参数卡)(?:测算一下|算一下|吧)?$/u.test(clause)
-    || /^(?:测算|计算|估算|算一下)(?:(?:本|该|这个|当前)项目的?)?(?:分布式|屋顶|屋面|地面|建筑墙面|墙面)?光伏(?:发电量|投资|装机容量|自用电量|方案)(?:一下|吧)?$/u.test(clause);
+  const route = routeOfficeToolRequest(request);
+  return route.kind === "open" && route.tool === "solar-pv";
 }
 
 export function isMonitoringPlatformToolRequest(request: unknown): request is string {
-  if (typeof request !== "string") return false;
-  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
-  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
-  if (/^能源监测平台(?:系统)?(?:工具|测算工具|计算器)$/u.test(command)) return true;
-  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
-  if (/^(?:采用|使用|用|调用|启动|(?:重新)?打开|重开|运行|执行|启用|切换到)能源监测平台(?:系统)?(?:工具|测算工具|计算器|参数卡)(?:进行测算|测算一下|测算|算一下|吧)?$/u.test(clause)) return true;
-  return /^(?:测算|计算|估算)(?:(?:本|该|这个|当前)项目的?)?能源监测平台(?:系统)?(?:投资|计量配备率|点位缺口|工程量)(?:一下|吧)?$/u.test(clause);
+  const route = routeOfficeToolRequest(request);
+  return route.kind === "open" && route.tool === "monitoring-platform";
 }
 
 export function isLightingOptimizationToolRequest(request: unknown): request is string {
-  if (typeof request !== "string") return false;
-  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
-  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
-  if (/^照明(?:系统)?(?:优化|改造)(?:工具|比选工具|测算工具|计算器)$/u.test(command)) return true;
-  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
-  if (/^(?:采用|使用|用|调用|启动|打开|重开|运行|执行|启用|切换到)照明(?:系统)?(?:优化|改造)(?:工具|比选工具|测算工具|计算器)(?:进行测算|测算一下|测算|算一下|吧)?$/u.test(clause)) return true;
-  return /^(?:测算|计算|估算|比选)(?:(?:本|该|这个|当前)项目的?)?照明(?:系统)?(?:改造|优化)(?:节电量|投资|组合|方案|效果)?(?:一下|吧)?$/u.test(clause);
+  const route = routeOfficeToolRequest(request);
+  return route.kind === "open" && route.tool === "lighting-optimization";
 }
 
 export function isWaterSavingToolRequest(request: unknown): boolean {
-  if (typeof request !== "string") return false;
-  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
-  if (/(?:雨水回用|雨水回收)(?:测算|计算|工具)/u.test(text) && !/(?:取消|排除|不考虑|不做)雨水/u.test(text)) return false;
-  const firstClause = text.split(/[,;:，；：。]/u, 1)[0]!;
-  return /^(?:请|帮我|帮忙|麻烦|直接|现在|开始)*(?:(?:采用|使用|用|调用|启动|打开|运行|执行|启用|进行)(?:一下)?)?(?:节水改造(?:投资比选|投资优化|组合比选|测算)?(?:工具|计算器)|节水改造(?:投资比选|投资优化|组合比选)|节水测算(?:工具|计算器))(?:进行测算|测算一下|测算|算一下|吧)?$/u.test(firstClause);
+  const route = routeOfficeToolRequest(request);
+  return route.kind === "open" && route.tool === "water-saving";
 }
 
 export function isRainwaterToolRequest(request: unknown): request is string {
-  if (typeof request !== "string" || isWaterSavingToolRequest(request)) return false;
-  const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!！]+$/u, "");
-  const command = text.replace(/^(?:请|帮我|帮忙|麻烦|直接|现在|开始)+/u, "");
-  const clause = command.split(/[,;:，；：。]/u, 1)[0]!;
-  if (/^(?:测算|计算|估算)(?:(?:本|该|这个|当前)?项目的?)?雨水(?:回用|回收)(?:量|率|节水量|方案|投资|设备数量)?(?:一下|吧)?$/u.test(clause)) return true;
-  if (/^(?:进行)?雨水(?:回用|回收)(?:测算|计算)(?:一下|吧)?$/u.test(clause)) return true;
-  const namedTool = /^(?:(?:采用|使用|用|调用|启动|打开|运行|执行|启用)(?:一下)?)?(?:独立)?(雨水(?:回用|回收)(?:测算|计算|节水)?|节水(?:改造(?:测算)?|测算))(?:工具|计算器)(?:接口)?(?:进行测算|测算一下|测算|进行计算|计算一下|计算|算一下|帮我测算|帮我算一下|吧)?$/u.exec(clause);
-  if (!namedTool) return false;
-  return !namedTool[1]!.startsWith("节水") || !/(水嘴|水龙头|冲厕|便器|检漏|漏点|四类|全组合)/u.test(command);
+  const route = routeOfficeToolRequest(request);
+  return route.kind === "open" && route.tool === "rainwater";
 }
 
 export function officeChatMode(request: string): OfficeChatMode {
+  if (routeOfficeToolRequest(request).kind === "query") return "query";
   const text = request.normalize("NFKC").trim();
   const command = text.replace(/^(?:请\s*)?(?:(?:帮我|麻烦)\s*)?/u, "");
   const requestBody = command

@@ -12,7 +12,7 @@ import {
  * Choice 在候选中选一、Score 给每个候选打分排序、Noul 判断用户接受概率，
  * 置信度闸门决定自动推荐还是转人工。决策后端可插拔：
  * - rule：本地确定性规则打分（零依赖、立即可用，概率未经真实数据校准）；
- * - jev：调用仓库既有的 Jev Decisions 客户端（概率经模型校准）。
+ * - jev：调用仓库既有的 Jev Decisions 客户端，合同能源场景需要单独校准。
  * 本层只消费测算层给出的数字，不改写任何测算结果。
  */
 
@@ -253,7 +253,8 @@ export function createRuleDecisionBackend(preferencesInput?: SchemePreferences):
 export function createJevDecisionBackend(options: OpenRouterJevOptions): DecisionBackend {
   return {
     kind: "jev",
-    calibrated: true,
+    // Provider confidence alone does not establish accuracy on office projects.
+    calibrated: false,
     decide: (request, signal) => callOpenRouterJev(request, { ...options, signal }),
   };
 }

@@ -1,7 +1,7 @@
 import { EnergyError } from "./energy-error.js";
 import { downloadMirrorEarthRainfall } from "./rainfall-mirror-earth.js";
 import {
-  exactRainfallLocality, matchesRainfallLocality, normalRainfallLocality,
+  exactRainfallLocality, fetchRainfallJson, matchesRainfallLocality, normalRainfallLocality,
   rainfallLocalityAmbiguous, rainfallLocalityUnavailable, stripRainfallAdminSuffix,
   type RainfallLocality, type RainfallPoint,
 } from "./rainfall-provider-utils.js";
@@ -34,35 +34,9 @@ function endpoint(origin: string, parameters: Record<string, string>) {
 }
 
 async function fetchObject(fetcher: typeof fetch, url: URL, signal: AbortSignal, service: string, maxBytes: number) {
-  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(16_000)]);
-  try {
-    const response = await fetcher(url, { signal: requestSignal, redirect: "error", headers: { "User-Agent": userAgent, Accept: "application/json" } });
-    if (!response.ok || !response.body) throw new Error("Invalid HTTP response");
-    const body = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      for (;;) {
-        const { done, value } = await body.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > maxBytes) {
-          await body.cancel();
-          throw new Error("Oversized response");
-        }
-        chunks.push(value);
-      }
-    } finally {
-      body.releaseLock();
-    }
-    requestSignal.throwIfAborted();
-    const result = object(JSON.parse(Buffer.concat(chunks, size).toString("utf8")));
-    if (!result || result.error) throw new Error("Invalid JSON response");
-    return result;
-  } catch {
-    signal.throwIfAborted();
-    throw new EnergyError(`${service}暂未返回可用数据，请稍后重试或上传逐日降水 CSV。`, 502, "ENERGY_RAINFALL_PROVIDER");
-  }
+  return fetchRainfallJson(fetcher, url, signal, {
+    service, maxBytes, timeoutMs: 16_000, headers: { "User-Agent": userAgent },
+  });
 }
 
 function claimValues(claims: JsonObject, property: string) {

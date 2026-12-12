@@ -989,6 +989,7 @@ test("transformer investment uses only the confirmed total in the proposal, tabl
 
 test("heating compensation investment and returns wait for verified engineering prices", () => {
   const input = {
+    projectName: "辉县市市委政府大院", heatingInvestmentBasis: "按辉县原表复核",
     heatControlCount: "1", heatValveCount: "2", heatUltrasonicCount: "2", heatOutdoorSensors: "1",
     heatIndoorSensors: "12", heatIoTemperature: "4", heatPressurePoints: "4", heatControlCable: "600", heatAdjustedBuildings: "11",
     heatingControlUnitCost: "1800", heatingValveUnitCost: "800", heatingUltrasonicUnitCost: "1200",
@@ -1013,6 +1014,7 @@ test("heating compensation investment and returns wait for verified engineering 
 
   const verifiedInput = { ...input, heatingCableUnitCost: "2" };
   const verified = calculateOfficeFields(verifiedInput);
+  assert.match(verified.heatingInvestmentUsed.expression, /M13/u);
   near(verified.heatingInvestmentUsed, 18500);
   near(verified.proposalInvestmentSubtotal, 762000);
   near(verified.proposalContingencyCost, 38100);
@@ -1025,6 +1027,28 @@ test("heating compensation investment and returns wait for verified engineering 
   near(revised.proposalTotalInvestment, 800415);
   near(revised.heatingPayback, 18.8);
   near(calculateOfficeFields({ ...verifiedInput, heatAdjustedBuildings: "13" }).heatingInvestmentUsed, 18800);
+  const otherProject = { ...verifiedInput, projectName: "市机关办公楼" };
+  const rejected = calculateOfficeFields(otherProject);
+  assert.equal(rejected.heatingInvestmentUsed.value, null);
+  assert.deepEqual(rejected.heatingInvestmentUsed.issues?.[0]?.fields, ["projectName", "heatingInvestmentBasis"]);
+  const directPlan = { ...otherProject, heatingInvestmentBasis: "按明细估算" };
+  for (const solarBudgetTotal of ["", "800000", "880000"]) {
+    const dependencies = new Map<string, Set<string>>();
+    const direct = calculateOfficeFields({ ...directPlan, solarBudgetTotal }, dependencies);
+    near(direct.heatingInvestmentUsed, 12000);
+    near(direct.proposalTotalInvestment, 793275);
+    near(direct.heatingPayback, 12);
+    assert.doesNotMatch(direct.heatingInvestmentUsed.expression, /预算|分摊/u);
+    assert(!dependencies.get("heatingInvestmentUsed")?.has("solarBudgetTotal"));
+    assert(!dependencies.get("heatingInvestmentUsed")?.has("heatingOtherMeasuresBaseCost"));
+    assert(dependencies.get("heatingBaseInvestment")?.has("heatingCableUnitCost"));
+  }
+  near(calculateOfficeFields({ ...directPlan, heatingValveUnitCost: "901" }).heatingInvestmentUsed, 12202);
+  near(calculateOfficeFields({ ...directPlan, heatingInvestmentBasis: "按总额计列", heatingInvestment: "10123" }).heatingInvestmentUsed, 10123);
+  near(calculateOfficeFields({ ...verifiedInput, heatingInvestmentBasis: "" }).heatingInvestmentUsed, 12000);
+  const noQuote = calculateOfficeFields({ ...directPlan, heatingCableUnitCost: "" });
+  assert.equal(noQuote.heatingInvestmentUsed.value, null);
+  assert.deepEqual(noQuote.heatingInvestmentUsed.missing, ["heatingCableUnitCost"]);
 });
 
 test("the investment and effects summary distinguishes estimated heat from the metered baseline", () => {

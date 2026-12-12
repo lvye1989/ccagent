@@ -6,8 +6,15 @@ import { defineConfig } from "tsup";
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf-8")) as {
   version: string;
 };
-const highsRuntime = createRequire(import.meta.url).resolve("highs/runtime");
+const buildRequire = createRequire(import.meta.url);
+const highsRuntime = buildRequire.resolve("highs/runtime");
 const highsLicense = readFileSync(resolve(dirname(highsRuntime), "../LICENSE"), "utf8").trim();
+// Ship the worker and its CommonJS loader in the CLI. Only data crosses the
+// worker boundary at runtime, even in a desktop installation without npm.
+const highsWorker = [
+  readFileSync(buildRequire.resolve("highs"), "utf8"),
+  readFileSync(new URL("./src/energy/highs-worker.cjs", import.meta.url), "utf8"),
+].join("\n");
 
 /**
  * Ship one self-contained ESM file.
@@ -33,7 +40,6 @@ export default defineConfig({
   platform: "node",
   target: "node22",
   bundle: true,
-  noExternal: ["highs"],
   splitting: false,
   sourcemap: true,
   minify: false,
@@ -98,6 +104,7 @@ export default defineConfig({
   },
   define: {
     __CCAGENT_VERSION__: JSON.stringify(pkg.version),
+    __CCAGENT_HIGHS_WORKER__: JSON.stringify(highsWorker),
     __CCAGENT_HIGHS_WASM__: JSON.stringify(readFileSync(highsRuntime).toString("base64")),
   },
 });

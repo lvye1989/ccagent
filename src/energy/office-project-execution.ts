@@ -7,6 +7,7 @@ import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransacti
 import { EnergyError } from "./energy-error.js";
 import type { OfficeDatabaseBaselineVersion } from "./office-database-baseline.js";
 import { OfficePortfolioReview, type OfficePortfolioContext } from "./office-portfolio-review.js";
+import { portfolioFinanceReviewSchema } from "./office-portfolio-finance.js";
 import { calculateMvSettlement, MAX_MV_METER_BYTES, parseMvMeterFile, type MvSettlementResult } from "./mv-settlement.js";
 import { energyPortfolioInputSchema } from "./portfolio-input.js";
 import { buildEnergyTierCoefficientTable, energyTierCoefficientTableSchema } from "./tier-coefficients.js";
@@ -20,6 +21,7 @@ export const officePortfolioPreparationSchema = z.strictObject({
   baselineVersion: version,
   baselineFingerprint: fingerprint,
   finance: portfolioOptions.finance,
+  financialReview: portfolioFinanceReviewSchema.optional(),
   constraints: portfolioOptions.constraints,
   tiers: coefficientFields.tiers,
   assumptions: coefficientFields.assumptions,
@@ -105,7 +107,7 @@ export class OfficeProjectExecution {
   }
 
   async prepare(value: unknown, context: OfficePortfolioContext) {
-    const { baselineVersion, baselineFingerprint, finance, tiers, assumptions, risks, preference, ...options } = parse(officePortfolioPreparationSchema, value);
+    const { baselineVersion, baselineFingerprint, finance, financialReview, tiers, assumptions, risks, preference, ...options } = parse(officePortfolioPreparationSchema, value);
     await guard(context);
     const baseline = await this.activeBaseline();
     if (baseline.version !== baselineVersion || baseline.fingerprint !== baselineFingerprint) {
@@ -115,7 +117,7 @@ export class OfficeProjectExecution {
     if (disabled.length) throw new EnergyError(`以下档位的措施方向未经启用：${disabled.map(tier => tier.id).join("、")}。`, 409, "ENERGY_EXECUTION_DIRECTION");
     const coefficientTable = await buildEnergyTierCoefficientTable({ baseline, finance, tiers, assumptions }, { workspace: this.workspace, signal: context.signal });
     const portfolio = parse(energyPortfolioInputSchema, { ...options, finance, tiers: coefficientTable.portfolioTiers });
-    return this.review.create({ portfolio, risks, preference }, baseline, this.forBaseline(baseline, context), coefficientTable);
+    return this.review.create({ portfolio, financialReview, risks, preference }, baseline, this.forBaseline(baseline, context), coefficientTable);
   }
 
   async approve(value: unknown, context: OfficePortfolioContext) {
@@ -208,7 +210,8 @@ export class OfficeProjectExecution {
     const result = calculateMvSettlement({ ...input.settlement, baselineVersion: baseline.version, baselineFingerprint: baseline.fingerprint,
       boundary: baseline.boundary, ...(imported && { readings: imported.readings }) }, baseline, { readingSource: imported?.source });
     const record = seal({ id: randomUUID(), revision: 1, schemeId: scheme.id, schemeFingerprint: scheme.fingerprint, candidateId: candidate.id,
-      createdBy: context.actor, createdAt: new Date().toISOString(), plannedInvestment: candidate.metrics.investment,
+      createdBy: context.actor, createdAt: new Date().toISOString(), plannedInvestment: candidate.financialReview?.status === "verified"
+        ? candidate.financialReview.totalInvestment : candidate.metrics.investment,
       plannedAnnualNetBenefit: candidate.metrics.annualNetBenefit,
       plannedAnnualSavings: { electricityKwh: candidate.metrics.annualElectricitySavingKwh, waterM3: candidate.metrics.annualWaterSavingM3,
         heatGj: candidate.metrics.annualHeatSavingGj, gasM3: candidate.metrics.annualGasSavingM3, carbonTons: candidate.metrics.annualCarbonReductionTons }, result });

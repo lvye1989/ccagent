@@ -3,7 +3,7 @@ import { emptyEnergyOutline, energyHeadingText, energyHeadingTitle, energyImageC
 import { createEnergyFinanceUI } from "./energy-finance.js";
 import { renderEnergySurvey } from "./energy-survey.js";
 import { renderEnergyLibrary } from "./energy-library.js";
-import { createEnergyDatabasePanels } from "./energy-database.js";
+import { createEnergyDatabasePanels, measureEnergyResponse } from "./energy-database.js";
 import { createEnergyRainwaterCard } from "./energy-rainwater.js";
 import { createEnergyWaterSavingCard } from "./energy-water-saving.js";
 import { createEnergyLightingOptimizationCard } from "./energy-lighting-optimization.js";
@@ -566,6 +566,21 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     openModal,
     closeModal: form => { if (modalBody.contains(form)) modal.close(); },
     canInteract: record => currentOffice(record) && !record.pending && !record.loading,
+    getTaskTitle: record => tasksFor(record.workspace).entries.find(task => task.id === record.taskId)?.title,
+    async afterProcessingSend(record, result) {
+      const stillProcessing = () => currentOffice(record) && databasePage === "processing";
+      const refreshed = () => !record.error && record.snapshot?.state.revision >= result.revision;
+      if (!stillProcessing()) return;
+      await load(record, true);
+      if (stillProcessing() && !refreshed()) await load(record, true);
+      if (!stillProcessing()) return;
+      if (!refreshed()) throw new Error("数据已保存，但调研报告暂未刷新。请再次点击「发送至调研报告」重试。");
+      const kept = result.alreadyPresent + result.skippedExisting;
+      const pendingReview = result.skippedUnverified + result.skippedConflict;
+      record.surveyTransferMessage = [`已补填 ${result.applied} 项。`, kept ? `已保留 ${kept} 项现有值。` : "",
+        pendingReview ? `${pendingReview} 项待核对。` : "", record.dirty ? "当前未保存的编辑仍在。" : ""].join("");
+      setDatabase("survey", true);
+    },
     afterBaseline: async record => { if (currentOffice(record)) await load(record, true); },
     launchPortfolio(record) {
       if (!agent || !currentOffice(record)) return;
@@ -610,6 +625,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const anchors = new Map();
   const fieldNodes = new Map();
   const formulaNodes = new Map();
+  let editorsEnabled;
   function showCategory() {
     disconnectAgent();
     dismissContext();
@@ -1028,7 +1044,11 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   async function openAdminPanel(surface) {
     const record = draft;
     if (!record || record.taskId === null || record.pending || record.loading) return;
-    const request = {};
+    const control = surface === "finance" ? openFinance : openDrawer;
+    if (lastAdminRequest?.control === control && control.getAttribute("aria-busy") === "true") return;
+    const ready = measureEnergyResponse(control);
+    control.setAttribute("aria-busy", "true");
+    const request = { control };
     lastAdminRequest = request;
     record.error = "";
     try {
@@ -1042,10 +1062,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         renderDocument();
         setDrawer(true);
       }
+      ready();
     } catch (error) {
       if (!currentOffice(record) || lastAdminRequest !== request) return;
       record.error = error.message;
     } finally {
+      if (lastAdminRequest === request || lastAdminRequest?.control !== control) control.removeAttribute("aria-busy");
       if (currentOffice(record) && lastAdminRequest === request) syncControls();
     }
   }
@@ -1171,6 +1193,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   function setDatabase(page, after) {
     if (page && (!databaseItems.has(page) || !draft?.snapshot || !currentOffice(draft))) return;
+    if (page) lastAdminRequest = undefined;
     if (page && financeOpen) setFinance(false);
     const wasOpen = Boolean(databasePage);
     if (databasePage !== page) databasePanels.close(databasePage, draft);
@@ -1215,7 +1238,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       progress: record.progressJob?.type === "import" ? importProgressLabel(record.progressJob.progress) : "",
       onUpload: (files, archive) => void importSurveyFiles(files, archive),
       onArchiveChange(value) { record.archiveUploads = archiveChoice.checked = value; },
-      onEdit() { record.surveyEditing = true; syncSurvey(); },
+      onEdit() { record.surveyEditing = true; record.surveyTransferMessage = ""; syncSurvey(); },
       onValue(id, value) {
         rememberEdit(`survey:${id}`, record);
         if (value.trim()) record.values[id] = value;
@@ -1441,15 +1464,17 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         anchor.setAttribute("aria-disabled", "true");
       }
     }
-    for (const editor of paragraphEditors.values()) {
-      const value = editable ? "plaintext-only" : "false";
-      if (editor.getAttribute("contenteditable") !== value) editor.setAttribute("contenteditable", value);
-    }
-    for (const fields of fieldNodes.values()) for (const field of fields) {
-      const value = editable && field.dataset.calculated !== "true" ? "plaintext-only" : "false";
-      if (field.getAttribute("contenteditable") !== value) field.setAttribute("contenteditable", value);
-      field.tabIndex = value === "false" ? -1 : 0;
-      field.setAttribute("aria-readonly", String(value === "false"));
+    // Typing changes the save state but not the editability of every paragraph.
+    if (editable !== editorsEnabled) {
+      editorsEnabled = editable;
+      const mode = editable ? "plaintext-only" : "false";
+      for (const editor of paragraphEditors.values()) editor.setAttribute("contenteditable", mode);
+      for (const fields of fieldNodes.values()) for (const field of fields) {
+        const enabled = editable && field.dataset.calculated !== "true";
+        field.setAttribute("contenteditable", enabled ? "plaintext-only" : "false");
+        field.tabIndex = enabled ? 0 : -1;
+        field.setAttribute("aria-readonly", String(!enabled));
+      }
     }
     for (const choice of timeline.querySelectorAll(".energy-conflict-option")) choice.disabled = !active;
     const generateFromUpload = timeline.querySelector(".energy-chat-generate");
@@ -1487,6 +1512,15 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       status.append(document.createTextNode(draft.error || draft.pending || draft.calcError ||
         (draft.calculating ? "正在重新计算公式…" : draft.message || "正在载入方案…")));
     }
+    if (job && !job.finished && !job.controller.signal.aborted) {
+      const cancel = button("取消任务", "energy-button energy-quiet", () => {
+        if (draft?.progressJob !== job || job.finished) return;
+        job.controller.abort();
+        cancel.disabled = true;
+        cancel.textContent = "正在取消…";
+      });
+      status.append(cancel);
+    }
     if (draft?.calcError && !draft.pending && !draft.loading) status.append(button("重试计算", "energy-button energy-quiet", () => recalculate(draft, true)));
     if (draft?.error && !draft.loading && (!draft.snapshot || draft.refreshNeeded)) status.append(button("重新载入", "energy-button energy-quiet", () => void load(draft, true)));
   }
@@ -1518,16 +1552,27 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (!record?.snapshot || record.pending || record.loading) return false;
     const clearingSurvey = action === "survey-clear";
     const parameterTool = ENERGY_TOOLS.some(tool => tool.action === action);
+    if (parameterTool && input.op === "confirm") job = { type: "measurement", controller: new AbortController() };
+    const startedAt = performance.now();
     const adminAction = !publicChat && ["save", "chat", "media", "visualize", "product", "remove-exhibit"].includes(action);
     const surface = financeOpen ? "finance" : "proposal";
     if (parameterTool || ["import", "chat"].includes(action)) revealActivity();
     record.pending = pending;
     record.progressJob = job;
     record.error = record.message = "";
+    if (["survey-save", "survey-clear", "import"].includes(action)) record.surveyTransferMessage = "";
     record.saveFailed = record.refreshNeeded = false;
     syncControls();
+    if (typeof requestAnimationFrame === "function" && typeof performance.measure === "function") {
+      requestAnimationFrame(() => {
+        const name = "energy.feedback." + action;
+        performance.clearMeasures(name);
+        performance.measure(name, { start: startedAt });
+      });
+    }
     try {
       const extra = prepare ? await prepare(record) : {};
+      job?.controller.signal.throwIfAborted();
       if ((getWorkspace() || "") !== record.workspace) return false;
       if (adminAction && !record.adminSurface) {
         const privileged = await readAdminSnapshot(record, surface);
@@ -1544,9 +1589,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       };
       const operation = { import: "database/surveys/import", "survey-save": "database/surveys/save",
         "survey-clear": "database/surveys/clear", resolve: "database/surveys/resolve" }[action] || action;
-      const request = api(taskURL(record, operation, adminAction ? { surface } : {}), { method: "POST", body: JSON.stringify(body) });
-      if (job) void pollProgress(record, job);
+      const request = api(taskURL(record, operation, adminAction ? { surface } : {}), {
+        method: "POST", body: JSON.stringify(body), ...(job && { signal: job.controller.signal }),
+      });
+      if (job?.id) void pollProgress(record, job);
       let snapshot = await request;
+      if (job) job.finished = true;
       const chatMode = snapshot.chatMode;
       if (clearingSurvey) {
         const cleared = snapshot.surveyFields?.map(field => field.id) || [];
@@ -1584,6 +1632,13 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (clearingSurvey) record.message = "调研数据已清除。";
       return true;
     } catch (error) {
+      if (job?.controller.signal.aborted) {
+        // The final write may already have committed before the browser disconnected.
+        // Read back that revision without discarding unsaved local input.
+        if (currentOffice(record)) await load(record, true);
+        if (!record.error) record.message = "已停止等待，已同步当前任务。";
+        return false;
+      }
       if (adminAction && adminDenied(error)) await discardAdminData(record);
       record.error = adminAction ? adminErrorMessage(error, surface) : error.message;
       record.saveFailed = action === "save";
@@ -1791,6 +1846,24 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       const field = conflict.proposalField || conflict.id;
       return fields.has(field) ? [[field, conflict]] : [];
     }));
+    const audit = draft.snapshot?.audit;
+    const sourceNotes = id => {
+      if (!audit) return [];
+      const visited = new Set(), notes = new Map();
+      const visit = key => {
+        if (visited.has(key)) return;
+        visited.add(key);
+        const origin = audit.origins[key];
+        if (origin) {
+          const group = notes.get(origin.label) ?? [];
+          group.push(fields.get(key)?.label || key);
+          notes.set(origin.label, group);
+        }
+        for (const input of audit.inputs[key] || []) visit(input);
+      };
+      visit(id);
+      return Array.from(notes, ([source, labels]) => labels.join("、") + " · " + source);
+    };
     for (const [id, displays] of formulaNodes) {
       const formula = calculations[id];
       for (const { wrapper, summary, detail } of displays) {
@@ -1802,6 +1875,21 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         summary.textContent = `${formula.label} ${answer}`;
         detail.replaceChildren(element("p", "", formula.expression));
         if (formula.estimateBasis) detail.append(element("p", "", formula.estimateBasis));
+        const notes = sourceNotes(id);
+        if (notes.length) {
+          const details = element("details");
+          const pending = notes.some(note => /默认值|来源待核/u.test(note));
+          details.append(element("summary", "", pending ? "参数依据 · 含待核值" : "参数依据"));
+          details.addEventListener("toggle", () => {
+            if (details.open && details.childElementCount === 1) {
+              for (const note of notes) details.append(element("p", "", note));
+            }
+          });
+          detail.append(details);
+        }
+        if (audit?.checks.some(check => check.field === id && check.status === "failed")) {
+          detail.append(element("p", "energy-error", "与分项合计不一致，请核对。"));
+        }
         const directInput = formula.directInput;
         const inputField = fields.get(directInput?.field);
         if (inputField && !isCalculated(inputField)) {
@@ -1884,6 +1972,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         record.snapshot.finance = result.finance;
         record.snapshot.linkedValues = result.linkedValues;
         if (result.projectDefaults) record.snapshot.projectDefaults = result.projectDefaults;
+        record.snapshot.audit = result.audit;
       } catch (error) {
         if (record.calcSequence === sequence) record.calcError = `公式计算失败。${error.message || "请重试。"}`;
       } finally {
@@ -2037,6 +2126,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (partLength(parts) > max) {
         const old = previous ?? original;
         renderParts(host, typeof old === "string" ? [old] : old, fields, block.inputFallbacks);
+        editorsEnabled = undefined;
+        syncControls();
         window.getSelection()?.collapse(host, host.childNodes.length);
         return;
       }
@@ -2115,8 +2206,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       else paragraphEdit(block, content, fields);
     }
     container.append(content);
+    if (!block.formulas?.length) {
+      if (removed) container.hidden = true;
+      return container;
+    }
     const list = element("div", "energy-formula-list");
-    for (const id of block.formulas || []) {
+    for (const id of block.formulas) {
       const wrapper = element("details", "energy-formula");
       const summary = element("summary");
       const detail = element("div", "energy-formula-detail");
@@ -2125,8 +2220,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       formulaNodes.get(id).push({ wrapper, summary, detail });
       list.append(wrapper);
     }
-    if (list.childNodes.length) container.append(list);
-    if (removed && !list.childNodes.length) container.hidden = true;
+    container.append(list);
     return container;
   }
 
@@ -2214,18 +2308,40 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   }
 
   function renderDocument() {
+    editorsEnabled = undefined;
+    const registries = [paragraphs, paragraphEditors, headings, fieldNodes, formulaNodes, anchors];
+    const saved = registries.map(map => [...map]);
     const caret = editorCaret();
-    paragraphs.clear();
-    paragraphEditors.clear();
-    headings.clear();
-    fieldNodes.clear();
-    formulaNodes.clear();
-    anchors.clear();
-    paper.replaceChildren();
+    for (const map of registries) map.clear();
     const jump = element("option", "", "章节");
     jump.value = "";
-    outline.replaceChildren(jump);
-    if (!draft.adminSurface || !draft.snapshot) return;
+    if (!draft.adminSurface || !draft.snapshot) {
+      paper.replaceChildren();
+      outline.replaceChildren(jump);
+      return;
+    }
+    try {
+      const options = document.createDocumentFragment();
+      options.append(jump);
+      const fragment = buildDocument(options);
+      refreshFormulas();
+      paper.replaceChildren(fragment);
+      outline.replaceChildren(options);
+    } catch (error) {
+      registries.forEach((map, index) => {
+        map.clear();
+        for (const [key, value] of saved[index]) map.set(key, value);
+      });
+      editorsEnabled = undefined;
+      draft.error = "方案显示失败，请重新载入。";
+      draft.refreshNeeded = true;
+      renderStatus();
+      return;
+    }
+    restoreEditorCaret(caret);
+  }
+
+  function buildDocument(options) {
     const { template, state } = draft.snapshot;
     const fieldMap = new Map(template.fields.map(field => [field.id, field]));
     const entries = energyOutlineEntries(template.blocks, draft.outline, draft.edits);
@@ -2252,7 +2368,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
           headings.set(block.id, { ...heading, custom });
           const option = element("option", "", "　".repeat(heading.level - 1) + energyHeadingText(heading));
           option.value = block.id;
-          outline.append(option);
+          options.append(option);
         }
       } else {
         const wrapper = element("div", "energy-table-scroll energy-template-table");
@@ -2277,9 +2393,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       appendExhibits(fragment, block.id);
     }
     for (const after of byAnchor.keys()) appendExhibits(fragment, after);
-    paper.append(fragment);
-    refreshFormulas();
-    restoreEditorCaret(caret);
+    return fragment;
   }
 
   function render() {
@@ -2851,7 +2965,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     const model = agent ? getSelectedModel() : models.value;
     const imported = await mutate("import", { importId: job.id, model: model || undefined, archiveToLibrary }, "正在提取调研资料…", async (record) => {
       const packed = await uploadFiles(files, false, (file, fileIndex) =>
-        setProgress(record, job, { phase: "preparing", totalFiles, fileIndex, fileName: file.name }));
+        { job.controller.signal.throwIfAborted(); setProgress(record, job, { phase: "preparing", totalFiles, fileIndex, fileName: file.name }); });
       setProgress(record, job, { phase: "uploading", totalFiles });
       return { files: packed };
     }, job);

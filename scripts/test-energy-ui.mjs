@@ -56,6 +56,12 @@ const addedTask = "4e614d31-d03f-425b-ba4c-87428edc54ea";
 const freshTask = "a018069f-48b5-4d69-98fe-1abd591d2a98";
 const calls = [];
 let workspace = "C:\\项目 A";
+const processingWorkspace = "C:\\数据处理验收";
+const auditEvidence = { section: "用电统计", page: 20, quote: "单位面积耗电量为 17.2 kWh/㎡。" };
+const auditRun = { id: "test-audit-run", name: "能源审计报告.pdf", status: "completed", revision: 3,
+  fields: [{ fieldId: "area", label: "建筑面积", value: 900, status: "accepted", evidence: auditEvidence },
+    { fieldId: "factor", label: "单位面积耗电量", value: 17.2, status: "accepted", evidence: auditEvidence }] };
+let failAuditRefresh = false;
 let formulaVersion = 1;
 let isAdmin = true;
 let cloudLoginExpired = false;
@@ -164,6 +170,7 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       assert.equal(url.searchParams.get("workspace"), workspace);
       assert.equal(url.searchParams.has("task"), false);
       assert.equal(method, "GET");
+      if (workspace === processingWorkspace) return url.searchParams.get("id") === auditRun.id ? { run: auditRun } : { runs: [auditRun] };
       return { runs: [] };
     }
     if (pathname === "/api/energy/tasks") {
@@ -188,12 +195,29 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       }
       return { tasks: structuredClone(tasks) };
     }
-    if (pathname === "/api/energy") assert(taskCatalogs.get(workspace)?.some(task => task.id === taskId),
-      "The workbench should only load an existing task.");
+    if (pathname === "/api/energy") {
+      assert(taskCatalogs.get(workspace)?.some(task => task.id === taskId), "The workbench should only load an existing task.");
+      if (workspace === processingWorkspace && failAuditRefresh) {
+        failAuditRefresh = false;
+        throw new Error("调研报告读取暂时失败。");
+      }
+    }
     const current = snapshot(taskId), state = current.state;
     const privateSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults) });
     const publicSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults), products: undefined, template: { ...current.template, blocks: [] },
       state: { ...state, edits: {}, exhibits: [], outline: undefined, financeValues: undefined } });
+    if (pathname === "/api/energy/database/processing/send") {
+      assert.equal(method, "POST");
+      assert.equal(url.searchParams.get("workspace"), processingWorkspace);
+      assert.equal(url.searchParams.get("task"), "default");
+      assert.deepEqual(body, { runId: auditRun.id, revision: auditRun.revision });
+      assert.equal(state.values.area, "800");
+      state.revision++;
+      state.values.factor = "17.2";
+      current.surveySources.factor = `${auditRun.name} · 第 ${auditEvidence.page} 页`;
+      failAuditRefresh = true;
+      return { revision: state.revision, applied: 1, alreadyPresent: 0, skippedExisting: 1, skippedUnverified: 0, skippedConflict: 0 };
+    }
     if (pathname === "/api/energy/database/surveys/sources") {
       return { items: state.sources.map(source => ({ ...source,
         facts: source.status === "processed" ? [{ field: "area", label: "建筑面积", value: "800", unit: "㎡", reference: "第 1 页" }] : [], notes: [] })) };
@@ -784,6 +808,13 @@ assert.match(root.querySelector(".energy-outline").textContent, /1 能耗复核/
 const archiveChoice = root.querySelector(".energy-archive-choice input");
 assert.equal(archiveChoice.checked, false);
 archiveChoice.click();
+const countSurveyUploads = () => calls.filter(call => call.route.startsWith("/api/energy/database/surveys/import") && call.method === "POST").length;
+const previousUploadCount = countSurveyUploads();
+addFile("#energy-survey-input", new File(["cancel before POST"], "取消调研.docx"));
+root.querySelector(".energy-status button").click();
+await wait(15);
+assert.equal(countSurveyUploads(), previousUploadCount, "cancelled input must not be posted");
+assert.equal(headingTexts()[0], "1 能耗复核", "cancelling does not discard unsaved work");
 addFile("#energy-survey-input", new File(["synthetic"], "调研.docx"));
 assert.match(root.querySelector(".energy-status").textContent, /正在准备上传.+第 1\/1 份.+调研\.docx/u);
 await importRead.promise;
@@ -2236,8 +2267,42 @@ await wait(6);
 const rainfallPanel = root.querySelector("#energy-database-rainfall");
 assert.match(rainfallPanel.textContent, /办公楼站点.*气象站台账.*2025-08-01/u);
 assert.equal(calls.findLast(call => call.route === "/api/energy/database/rainfall" && call.method === "POST").body.city, "辉县");
+for (let i = 0; i < 50; i++) rainfallCatalog.push({ ...rainfallCatalog[0], id: "test-" + i, city: "分页城市" + i });
+const rainSearch = rainfallPanel.querySelector('input[type="search"]');
+rainSearch.value = "分页城市";
+rainSearch.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+await wait(5);
+const rainList = () => rainfallPanel.querySelectorAll(".energy-database-rain-item");
+const nextRain = () => [...rainfallPanel.querySelectorAll("button")].find(item => item.textContent === "下一页");
+assert.equal(rainList().length, 24);
+nextRain().click();
+assert.match(rainList()[0].textContent, /分页城市24/u);
+nextRain().click();
+assert.equal(rainList().length, 2);
+assert.equal(nextRain().disabled, true);
 closeDatabase();
+
+workspace = processingWorkspace;
+snapshot().state.values.area = "800";
+await energy.open("default");
+openDatabasePage("调研报告");
+byText("#energy-survey button", "编辑").click();
+setInput(root.querySelector("#energy-survey-field-area"), "805");
+openDatabasePage("数据处理");
+await wait(1);
+const transfer = byText(".dp-transfer button", "发送至调研报告");
+assert(transfer && !transfer.disabled);
+const beforeTransfer = calls.length;
+transfer.click();
+await wait(1);
+assert.equal(calls.slice(beforeTransfer).filter(call => call.route === "/api/energy" && call.method === "GET").length, 2);
+assert.equal(databaseTab("调研报告").getAttribute("aria-current"), "page");
+assert.equal(document.activeElement, databaseTab("调研报告"));
+assert.equal(root.querySelector("#energy-survey-field-area").value, "805");
+assert.equal(root.querySelector("#energy-survey-field-factor").value, "17.2");
+assert.match(root.querySelector("#energy-survey").textContent, /能源审计报告\.pdf · 第 20 页/);
+assert.match(root.querySelector(".energy-survey-status").textContent, /已补填 1 项。已保留 1 项现有值。当前未保存的编辑仍在。/);
 
 energy.close();
 await window.happyDOM.close();
-console.log("Energy UI passed: office tasks and proposal editing, database navigation, survey field alignment, project archives, product CRUD, baseline approval, rainfall upload and lookup, permissions, and lighting, monitoring and photovoltaic card reviews.");
+console.log("Energy UI passed: office tasks and proposal editing, database navigation, survey field alignment and audit transfer, project archives, product CRUD, baseline approval, rainfall upload and lookup, permissions, and lighting, monitoring and photovoltaic card reviews.");

@@ -68,6 +68,12 @@ const storedAttachmentTrailer = [
 let sessionMode = "default", failUpload = false, failSubmit = false, effortLevel = "", useCreationSnapshot = true;
 let pendingModeSave;
 let pendingPrompt;
+const nextPromptReplies = new Map();
+function holdNextPrompt(turnId) {
+  let respond;
+  nextPromptReplies.set(turnId, new Promise(resolve => { respond = resolve; }));
+  return respond;
+}
 let recoveredSessionSnapshot = null;
 let expiredApprovalId;
 let failSessionSnapshotReads = 0;
@@ -156,6 +162,11 @@ globalThis.fetch = async (route, options = {}) => {
     if (payload?.resumeTurnId === "already-resumed") return { status: 409, ok: false, json: async () => ({ code: "STALE_RESUME", error: "任务状态已更新" }) };
     if (pendingPrompt) await pendingPrompt;
     data = { accepted: true, steering: payload?.steering === true };
+  }
+  else if (/^\/api\/sessions\/[^/]+\/next-prompt$/.test(route)) {
+    assert.equal(options.method, "POST");
+    assert.deepEqual(Object.keys(payload), ["turnId"], "Suggestion requests identify a stored turn without sending browser-side transcript text");
+    data = { suggestion: await nextPromptReplies.get(payload.turnId) ?? null };
   }
   else if (route === `/api/sessions/${sessionId}/respond`) {
     if (payload.id === expiredApprovalId) return { status: 409, ok: false, json: async () => ({ code: "APPROVAL_EXPIRED", error: "Web 服务已重启，上次工具审批已失效。请在原对话继续任务。" }) };
@@ -434,37 +445,12 @@ try {
   }
   assert.equal($("thread-insert-tool").textContent, "＋"); assert.equal($("thread-insert-tool").getAttribute("aria-label"), "添加内容与工具");
   assert($("home-send").classList.contains("hidden")); assert(!$("home-voice").classList.contains("hidden"));
-  const homeDraft = $("home-input"), homeCompletion = $("home-input-completion");
+  const homeDraft = $("home-input"), threadDraft = $("thread-input");
   homeDraft.focus();
-  assert(!homeCompletion.hidden, "The empty composer shows a concrete prompt");
-  const beforeCompletion = calls.length;
-  setDraft(homeDraft, "请帮我总");
-  assert.match(homeCompletion.textContent, /请帮我总结当前工作区/);
-  assert(!draftKey(homeDraft, "Tab", { shiftKey: true }), "Shift+Tab can leave the composer");
-  homeDraft.dispatchEvent(new window.Event("compositionstart"));
-  assert(homeCompletion.hidden);
-  assert(!draftKey(homeDraft, "Tab", { isComposing: true }), "A composing IME owns Tab");
-  homeDraft.dispatchEvent(new window.Event("compositionend"));
-  homeDraft.setSelectionRange(0, 1);
-  assert(!draftKey(homeDraft, "Tab"), "A selection is preserved");
-  homeDraft.setSelectionRange(homeDraft.value.length, homeDraft.value.length);
-  homeDraft.dispatchEvent(new window.Event("select"));
-  const suggested = homeCompletion.querySelector("span").textContent;
-  assert(draftKey(homeDraft, "Tab"));
-  assert.equal(homeDraft.value, suggested);
-  assert.equal(homeDraft.selectionStart, suggested.length);
-  assert(!($("home-send").classList.contains("hidden")));
-  assert(homeCompletion.hidden);
-  assert(!draftKey(homeDraft, "Tab"), "Tab moves normally after accepting a suggestion");
-  setDraft(homeDraft, "一段没有提示的草稿");
-  assert(homeCompletion.hidden);
-  assert(!draftKey(homeDraft, "Tab"), "An unmatched draft preserves native Tab navigation");
-  assert.equal(homeDraft.value, "一段没有提示的草稿");
-  setDraft(homeDraft, "");
-  draftKey(homeDraft, "Escape");
-  assert(homeCompletion.hidden);
-  assert(!draftKey(homeDraft, "Tab"), "Escape dismisses the current suggestion");
-  assert.equal(calls.length, beforeCompletion, "Completion neither requests a model nor submits the draft");
+  assert.equal(document.querySelector(".composer-completion"), null, "The fixed suggestion chip is removed");
+  assert.equal(homeDraft.placeholder, "和 CCAGENT 一起工作");
+  assert(!draftKey(homeDraft, "Tab"), "A conversation without any previous turns keeps native Tab navigation");
+  assert.equal(homeDraft.value, "");
   const beforeDictationCalls = calls.length;
   await click("#home-dictate"); const speech = recognizers.at(-1); assert(speech.started);
   assert.equal($("home-dictate").getAttribute("aria-pressed"), "true");
@@ -505,7 +491,7 @@ try {
   await click(fileRow("book.xlsx")); await click($("files-preview").querySelector("button"));
   await click(fileRow("image.png")); await click($("files-preview").querySelector("button"));
   assert.match($("home-input-attachments").textContent, /code.ts/);
-  assert.match(homeCompletion.textContent, /总结附件中的要点/);
+  assert.equal(homeDraft.placeholder, "和 CCAGENT 一起工作", "Selecting an attachment does not invent a follow-up before any reply");
   const tool = (label) => [...$("composer-tools").querySelectorAll("button")].find((node) => node.querySelector("strong")?.textContent === label);
   await click("#insert-command"); assert(!$("composer-tools").classList.contains("hidden")); assert.equal($("composer-tools").querySelectorAll("button").length, 7);
   document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
@@ -600,7 +586,9 @@ try {
   assert.match(liveSlot.textContent, /ReadImage/);
   firstHistory.open = true;
   const completedAt = new Date(Date.parse(startedAt) + 125000).toISOString();
-  emit({ type: "turn_complete", reason: "model_error", completedAt }); await settle();
+  const suggestionsRequestedBeforeError = calls.filter(call => call.route.endsWith("/next-prompt")).length;
+  emit({ type: "turn_complete", reason: "model_error", completedAt, nextPromptTurnId: null }); await settle();
+  assert.equal(calls.filter(call => call.route.endsWith("/next-prompt")).length, suggestionsRequestedBeforeError, "An interrupted model turn does not ask for a follow-up");
   assert.equal(liveSlot.hidden, true, "The live slot disappears when the turn ends");
   assert.equal(firstHistory.open, false, "Even an expanded history closes for the final reply");
   assert.equal(firstHistory.querySelectorAll(".tool-card").length, 2);
@@ -629,7 +617,50 @@ try {
   assert.equal(calls.at(-1).route, modelFile.openUrl);
   emit({ type: "model_file", file: { ...modelFile, id: "55555555-5555-4555-8555-555555555555", openUrl: "javascript:alert(1)" } });
   assert.equal(document.querySelectorAll(".model-file-card").length, 1, "Only the current session's exact open route can be rendered");
-  emit({ type: "turn_complete", reason: "completed" });
+  const nextTask = "请按刚才的 Rhino 导出结果，逐项核对构件尺寸。";
+  const resolveHandoffSuggestion = holdNextPrompt("handoff-state");
+  emit({ type: "assistant", message: { role: "assistant", content: "已导出 Rhino 模型，可以继续核对构件尺寸。" } });
+  assert.equal(calls.filter(call => call.route.endsWith("/next-prompt")).length, suggestionsRequestedBeforeError, "An assistant message before turn completion does not request an early suggestion");
+  emit({ type: "turn_complete", reason: "completed", turnId: "handoff-state", nextPromptTurnId: "handoff-state" });
+  await settle();
+  assert.equal(calls.findLast(call => call.route.endsWith("/next-prompt"))?.route, `/api/sessions/${sessionId}/next-prompt`);
+  assert.equal(calls.findLast(call => call.route.endsWith("/next-prompt"))?.payload.turnId, "handoff-state");
+  assert.equal(threadDraft.value, "", "Waiting for a suggestion does not populate the draft");
+  setDraft(threadDraft, "我的手写指令");
+  resolveHandoffSuggestion(nextTask);
+  await settle();
+  assert.equal(threadDraft.value, "我的手写指令", "A late suggestion never overwrites manually typed text");
+  threadDraft.focus();
+  assert(!draftKey(threadDraft, "Tab"), "A nonempty manual draft preserves Tab navigation");
+  setDraft(threadDraft, "");
+  assert.equal(threadDraft.placeholder, nextTask, "The next action is shown inside the empty textbox");
+  assert(threadDraft.classList.contains("has-composer-suggestion"));
+  assert.equal(threadDraft.getAttribute("aria-keyshortcuts"), "Tab");
+  assert($("thread-send").classList.contains("hidden"), "A grey suggestion alone is not eligible to send");
+  const messageCount = () => calls.filter(call => call.route === `/api/sessions/${sessionId}/messages`).length;
+  const beforeAccept = messageCount();
+  threadDraft.blur();
+  assert(!draftKey(threadDraft, "Tab"), "Tab does not consume the suggestion without focus");
+  threadDraft.focus();
+  assert(!draftKey(threadDraft, "Tab", { shiftKey: true }), "Shift+Tab keeps its native navigation");
+  threadDraft.dispatchEvent(new window.Event("compositionstart"));
+  assert(!draftKey(threadDraft, "Tab", { isComposing: true }), "A composing IME owns Tab");
+  threadDraft.dispatchEvent(new window.Event("compositionend"));
+  draftKey(threadDraft, "Enter");
+  await settle();
+  assert.equal(messageCount(), beforeAccept, "Enter alone does not send a grey suggestion");
+  assert(draftKey(threadDraft, "Tab"));
+  assert.equal(threadDraft.value, nextTask);
+  assert.equal(threadDraft.selectionStart, nextTask.length);
+  assert(!threadDraft.classList.contains("has-composer-suggestion"), "The accepted text uses the editor's usual text style");
+  assert(!$("thread-send").classList.contains("hidden"));
+  assert(!draftKey(threadDraft, "Tab"), "A second Tab moves focus normally");
+  assert.equal(messageCount(), beforeAccept, "Tab accepts the text without sending it");
+  const editedNextTask = nextTask + "仅检查柱构件。";
+  setDraft(threadDraft, editedNextTask);
+  await click("#thread-send");
+  assert.equal(messageCount(), beforeAccept + 1);
+  assert.equal(calls.findLast(call => call.route.endsWith("/messages")).payload.text, editedNextTask, "A separate send uses the accepted and editable draft");
   emit({ type: "steering_cancelled", prompts: ["中断前尚未处理的补充"] });
   await click("#thread-steering-drafts");
   assert.equal($("thread-input").value, "中断前尚未处理的补充");
@@ -666,17 +697,8 @@ try {
   emit({ type: "tool_start", id: "lost-tool", name: "Read" });
   emit({ type: "execution_state", execution: null, serverTime: new Date().toISOString() });
   assert.equal($("thread-input").disabled, false, "An empty recovery snapshot releases stale busy controls");
-  const threadDraft = $("thread-input"), threadCompletion = $("thread-input-completion");
-  setDraft(threadDraft, "继续上一");
-  assert.match(threadCompletion.textContent, /继续上一项任务/);
-  const beforeThreadCompletion = calls.length;
-  assert(draftKey(threadDraft, "Tab"));
-  assert.equal(threadDraft.value, "继续上一项任务，并说明还有哪些步骤待完成。");
-  setDraft(threadDraft, "解释上面");
-  threadCompletion.click();
-  assert.equal(threadDraft.value, "解释上面提到的关键概念，并举例说明。");
-  assert.equal(calls.length, beforeThreadCompletion, "Clicking a continuation hint only fills the existing conversation");
-  setDraft(threadDraft, "");
+  assert.equal(threadDraft.value, "");
+  assert(!threadDraft.classList.contains("has-composer-suggestion"), "Aborted and incomplete turns have no follow-up preview");
   assert.equal(document.querySelectorAll(".turn-active").length, 0);
   assert.equal([...document.querySelectorAll(".turn-outcome")].at(-1).textContent, "未完成", "Worker recovery does not invent a completed execution");
   assert.match($("thread-status-label").textContent, /上次执行未完成/);
@@ -757,7 +779,10 @@ try {
   emit({ type: "tool_done", id: waterSavingReceipt.tool_use_id, name: "WaterSavingRetrofit" });
   const waterSavingResult = { type: "tool_result", message: { role: "user", content: [waterSavingReceipt] } };
   emit(waterSavingResult); emit(waterSavingResult);
-  emit({ type: "turn_complete", reason: "completed" });
+  const suggestionsBeforeToolOnly = calls.filter(call => call.route.endsWith("/next-prompt")).length;
+  emit({ type: "turn_complete", reason: "completed", turnId: "water-saving-handoff", nextPromptTurnId: null });
+  await settle();
+  assert.equal(calls.filter(call => call.route.endsWith("/next-prompt")).length, suggestionsBeforeToolOnly, "A completed tool-only turn does not ask for a follow-up");
   const handoff = document.querySelector(".water-saving-handoff");
   const handoffUrl = new URL(handoff.href);
   assert.equal(document.querySelectorAll(".water-saving-handoff").length, 1, "Tool event replay preserves one handoff link");
@@ -877,9 +902,19 @@ try {
   await click("#new-task");
   await new Promise(resolve => setTimeout(resolve, 45));
   assert.equal(streamingBody(), null, "Leaving a session cancels its pending stream flush");
+  const reopenedPromptTurn = "d7dfab24-ea2c-4386-bead-6a5372efdf57";
+  const reopenedSuggestion = "请把恢复的对话内容整理成核对清单。";
+  nextPromptReplies.set(reopenedPromptTurn, reopenedSuggestion);
+  recoveredSessionSnapshot = {
+    sessionId, mode: sessionMode, model: "fixture", team: "off", busy: false, execution: null,
+    lastTurnReason: "completed", nextPromptTurnId: reopenedPromptTurn,
+    messages: [{ role: "user", content: "总结项目核对材料" }, { role: "assistant", content: "项目核对材料已经汇总。" }],
+  };
   const beforeHistoryOpen = calls.length;
   await click("#recent-list .recent-item");
   assert.equal(calls.slice(beforeHistoryOpen).filter(call => call.route === `/api/sessions/${sessionId}`).length, 1, "Opening history still reloads the authoritative session state");
+  assert.equal(threadDraft.placeholder, reopenedSuggestion, "Reopening a saved conversation can restore the follow-up without a live execution");
+  assert.equal(calls.findLast(call => call.route.endsWith("/next-prompt"))?.payload.turnId, reopenedPromptTurn);
   const staleSource = lastEventSource;
   recoveredSessionSnapshot = {
     sessionId, mode: sessionMode, model: "fixture", team: "off", busy: true, lastEventId: 901,
@@ -1487,7 +1522,14 @@ try {
   };
   await click("#new-task");
   await click("#recent-list .recent-item");
-  lastEventSource.onmessage({ data: JSON.stringify({ type: "turn_started" }) });
+  const projectATurn = "4319d037-dfc3-4b03-aa03-8120c619e31e";
+  const releaseProjectSuggestion = holdNextPrompt(projectATurn);
+  emit({ type: "turn_started", turnId: projectATurn });
+  emit({ type: "assistant", message: { role: "assistant", content: "项目 A 的数据已汇总。" } });
+  emit({ type: "turn_complete", reason: "completed", turnId: projectATurn, nextPromptTurnId: projectATurn });
+  await settle();
+  const pendingProjectSuggestion = calls.findLast(call => call.payload?.turnId === projectATurn && call.route.endsWith("/next-prompt"));
+  assert.equal(pendingProjectSuggestion?.headers?.["x-ccagent-workspace"], encodeURIComponent(projectA), "The suggestion request is scoped to its workspace");
   const projectASource = lastEventSource;
   recoveredSessionSnapshot = { sessionId, mode: "plan", model: "fixture", messages: [], team: "off", busy: true };
   $("thread-input").value = "A project draft";
@@ -1511,6 +1553,10 @@ try {
   assert(!$("home-view").classList.contains("hidden"));
   assert.equal($("thread-input").value, "", "Project A's draft is not shown in project B");
   assert.equal($("home-effort").disabled, false, "A task in project A does not lock project B's composer");
+  const staleProjectSuggestion = "请核对项目 A 的私有汇总。";
+  releaseProjectSuggestion(staleProjectSuggestion); await settle();
+  assert.notEqual(homeDraft.placeholder, staleProjectSuggestion);
+  assert.notEqual(threadDraft.placeholder, staleProjectSuggestion, "A slow follow-up from project A never appears after switching workspaces");
   releaseOldChanges({ ok: true, json: async () => ({ files: [{ path: "stale-project-a.txt", status: "M" }] }) }); await settle();
   assert(!$("changes-list").textContent.includes("stale-project-a.txt"), "A late response cannot replace project B's changes");
   projectASource.onmessage({ data: JSON.stringify({ type: "assistant", message: { role: "assistant", content: "stale A event" } }) });
@@ -1816,8 +1862,18 @@ try {
   assert.match(resultSection("购电计量边界核定").textContent, /原损耗已计入.*纳入购电基线的年节电量2,366\.514 kWh/u);
   assert.match(resultSection("改造投资").textContent, /核定投资总额46,400\.00 元/u);
   assert(energyActivity().classList.contains("hidden"));
-  emit({ type: "turn_complete", reason: "completed" });
+  const transformerNextTask = "请按刚才核定的年节电量，计算变压器改造的投资回收期。";
+  nextPromptReplies.set("energy-agent-turn", transformerNextTask);
+  emit({ type: "assistant", message: { role: "assistant", content: "变压器的年节电量与改造投资已核定。" } });
+  emit({ type: "turn_complete", reason: "completed", turnId: "energy-agent-turn", nextPromptTurnId: "energy-agent-turn" });
   await settle();
+  assert.equal(calls.findLast(call => call.route.endsWith("/next-prompt"))?.route, `/api/sessions/${energyAgentId}/next-prompt`);
+  assert.equal(energyPrompt.placeholder, transformerNextTask, "The Energy task forecasts a follow-up in the same composer");
+  assert.equal(energyPrompt.value, "");
+  energyPrompt.focus();
+  draftKey(energyPrompt, "Escape");
+  assert.notEqual(energyPrompt.placeholder, transformerNextTask);
+  assert(!draftKey(energyPrompt, "Tab"), "Escape dismisses the suggestion and restores ordinary Tab navigation");
   const surveyReviewPrompt = (id, stale = false) => ({
     type: "interaction", kind: "question", id, request: { questions: [], energySurveyReview: {
       status: stale ? "stale" : "ready", revision: 18, conflicts: [],
@@ -1890,18 +1946,29 @@ try {
   const reportResult = { type: "tool_result", tool_use_id: reportUse.id, content: JSON.stringify({
     status: "completed", taskId: "default", reportId, downloadUrl: "https://invalid.test/ignored",
   }) };
+  const reportTurn = "bea76ecf-8175-40d9-9389-f7d52e6eb81a";
+  const releaseEnergySuggestion = holdNextPrompt(reportTurn);
+  emit({ type: "turn_started", turnId: reportTurn });
   energyAgentMessages.push({ role: "assistant", content: [reportUse] }, { role: "user", content: [reportResult] });
   emit({ type: "tool_start", id: reportUse.id, name: reportUse.name });
   emit({ type: "tool_result", message: { role: "user", content: [reportResult] } });
   const reportLink = () => $("timeline").querySelector(".energy-report-handoff");
   assert.equal(new URL(reportLink().href).pathname, "/api/energy/database/projects/report-output");
   assert.equal(new URL(reportLink().href).searchParams.get("id"), reportId);
+  emit({ type: "assistant", message: { role: "assistant", content: "当前任务的合同能源报告已经生成。" } });
+  emit({ type: "turn_complete", reason: "completed", turnId: reportTurn, nextPromptTurnId: reportTurn });
+  await settle();
+  assert.equal(calls.findLast(call => call.route.endsWith("/next-prompt"))?.payload.turnId, reportTurn);
   $("energy-view").querySelector(".energy-task-select").click();
   energyButton("独立能源任务").click();
   await settle();
   assert($("thread-view").closest(".energy-agent-host"), "A fresh task has the same generic composer before its first message");
   assert.equal(reportLink(), null, "The prior task report stays with the prior conversation");
   assert(calls.some(({ route }) => route === `/api/energy/agent?task=${secondEnergyTaskId}`));
+  const staleEnergySuggestion = "请按原有任务的报告生成汇报材料。";
+  releaseEnergySuggestion(staleEnergySuggestion); await settle();
+  assert.notEqual(energyPrompt.placeholder, staleEnergySuggestion, "A pending suggestion from the old Energy task does not appear in the new task");
+  assert.equal(energyPrompt.value, "");
   $("energy-view").querySelector(".energy-task-select").click();
   energyButton("原有任务").click();
   await settle();

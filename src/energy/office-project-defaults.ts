@@ -74,7 +74,7 @@ const huixianHeatingDefaults: Record<string, EnergyProjectInputDefault> = {
   ...Object.fromEntries(huixianHeatingPriceLines.map(([id, value, item]) => [id, { value,
     description: `按《总技术方案》第 3.5 节工程量和《测算.xlsx》「测算前置条件」D13 的 12,000 元基础概算，暂估${item}含税费用。` }])),
   heatingInvestment: { value: "18500", description: "本项目第 3.5.4 节原列 18,500 元。选择按总额计列时可采用该金额。" },
-  heatingInvestmentBasis: { value: "按明细估算", description: "采用设备工程量、预算拆分单价和配套费用计算基础投资，按《测算.xlsx》「测算前置条件」M13 的项目预算分摊方法计列。" },
+  heatingInvestmentBasis: { value: "按明细估算", description: "按工程量、含税单价与配套费用汇总，底稿估价须核对报价。如需复核《测算.xlsx》测算前置条件 M13，填‘按辉县原表复核’。" },
   heatingOtherMeasuresBaseCost: { value: "351600", description: "《测算.xlsx》「测算前置条件」D9:D11、D14 的原分摊基数，含照明 74,000 元、光伏 237,600 元、雨水 10,000 元和箱变 30,000 元。" },
   heatingTargetPct: { value: "10", description: "按本项目第 3.5.4 节采用的初步目标节热率，实施后以同口径热量计量和修正结果核验。" },
   heatControlCount: { value: "1", description: "按本项目改造初设配置 1 套气候补偿主控柜。" },

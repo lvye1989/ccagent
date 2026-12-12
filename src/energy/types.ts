@@ -186,6 +186,7 @@ export type EnergyProjectInputDefault = {
   requiresVerification?: true;
 };
 export type EnergySnapshot = {
+  audit?: import("./office-proposal-audit.js").ProposalAudit;
   template: EnergyTemplate;
   state: EnergyState;
   calculations: EnergyCalculations;

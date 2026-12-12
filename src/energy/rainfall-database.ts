@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { EnergyError } from "./energy-error.js";
 import {
@@ -81,7 +81,7 @@ function rainfallAnnual(observations: RainfallDay[]): RainfallYear[] {
 
 function rainfallItem({ identity, observations, annual }: RainfallRecord): RainfallItem {
   return {
-    ...identity,
+    ...identity, aliases: [...identity.aliases],
     startDate: observations[0]!.date,
     endDate: observations.at(-1)!.date,
     days: observations.length,
@@ -132,13 +132,31 @@ function newestCompleteYears(records: RainfallYear[]) {
 /** The national data pack is the read-only catalog seed. Uploads are stored per account and workspace. */
 export class MissingRainfallCoverageError extends Error {}
 
+// The project worker can have several open tasks sharing one account database.
+// Keep one immutable read snapshot per process. Atomic replacements change the fingerprint.
+let recentCatalog: { file: string; fingerprint: string; reading: Promise<RainfallStorage> } | undefined;
+
+async function readCatalog(file: string): Promise<RainfallStorage> {
+  const stored = JSON.parse(await readFile(file, "utf8")) as RainfallStorage;
+  if (stored.version !== 1 || !Array.isArray(stored.records)) throw new Error("Invalid rainfall catalog");
+  return stored;
+}
+
 export class RainfallDatabase {
   constructor(private readonly file: string, private readonly workspace: string) {}
 
   private async storage(signal?: AbortSignal): Promise<RainfallStorage> {
     try {
-      const stored = JSON.parse(await readFile(this.file, { encoding: "utf8", signal })) as RainfallStorage;
-      if (stored.version !== 1 || !Array.isArray(stored.records)) throw new Error("Invalid rainfall catalog");
+      signal?.throwIfAborted();
+      const info = await stat(this.file, { bigint: true });
+      const fingerprint = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
+      if (recentCatalog?.file !== this.file || recentCatalog.fingerprint !== fingerprint) {
+        const reading = readCatalog(this.file);
+        recentCatalog = { file: this.file, fingerprint, reading };
+        reading.catch(() => { if (recentCatalog?.reading === reading) recentCatalog = undefined; });
+      }
+      const stored = await recentCatalog.reading;
+      signal?.throwIfAborted();
       return stored;
     } catch (error) {
       signal?.throwIfAborted();
@@ -167,7 +185,7 @@ export class RainfallDatabase {
     if (!record) throw new EnergyError("降水数据不存在。", 404, "ENERGY_RAINFALL_NOT_FOUND");
     const observations = year === undefined ? record.observations
       : record.observations.filter(({ date }) => date.startsWith(String(year)));
-    return { item: rainfallItem(record), days: observations.slice(offset, offset + limit), annual: record.annual,
+    return { item: rainfallItem(record), days: structuredClone(observations.slice(offset, offset + limit)), annual: structuredClone(record.annual),
       offset, totalDays: observations.length };
   }
 
@@ -205,8 +223,8 @@ export class RainfallDatabase {
       if (existing) return { item: rainfallItem(existing) };
       const record: RainfallRecord = { identity: { ...descriptor, id, kind: "uploaded", uploadedAt: new Date().toISOString() },
         observations, annual };
-      stored.records.push(record);
-      await writeJsonAtomically(this.file, stored);
+      await writeJsonAtomically(this.file, { version: 1, records: [...stored.records, record] });
+      if (recentCatalog?.file === this.file) recentCatalog = undefined;
       return { item: rainfallItem(record) };
     });
   }
@@ -232,7 +250,7 @@ export class RainfallDatabase {
       const { id: datasetId, label, location, sourceUrl } = record.identity;
       const first = `${years[0]}-01-01`;
       const last = `${years.at(-1)}-12-31`;
-      return { label, location, sourceUrl, datasetId, years, days: record.observations.filter(({ date }) => date >= first && date <= last) };
+      return { label, location, sourceUrl, datasetId, years, days: record.observations.filter(({ date }) => date >= first && date <= last).map(day => ({ ...day })) };
     }
     if (builtIn) return { ...await builtIn.source.read(signal), datasetId: builtInId(builtIn.source) };
     if (stored.records.some(({ identity }) => match(identity) > 0)) {

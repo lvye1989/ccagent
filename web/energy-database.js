@@ -2,6 +2,35 @@ import { createDataProcessingUI } from "./data-processing.js";
 import { createPortfolioPanel } from "./energy-portfolio-review.js";
 import { createMvPanel } from "./energy-mv-records.js";
 
+// Keep one short window per control. No project values or user text are recorded.
+// Queue a task after the frame callback. A second rAF can cost a full extra second
+// in an occluded Chrome window. This estimates presentation, not compositor timing.
+const controlTimings = new WeakMap();
+function afterFrame() {
+  return new Promise(resolve => requestAnimationFrame(() => setTimeout(() => resolve(performance.now()), 0)));
+}
+
+export function measureEnergyResponse(control) {
+  if (typeof requestAnimationFrame !== "function" || document.hidden) return () => {};
+  const start = performance.now();
+  const feedback = afterFrame();
+  const foreground = document.hasFocus();
+  return () => {
+    const updated = performance.now();
+    void Promise.all([feedback, afterFrame()]).then(([first, ready]) => {
+      if (document.hidden || !control.isConnected) return;
+      const recent = controlTimings.get(control) || [];
+      recent.push({ feedback: first - start, updated: updated - start, total: ready - start, foreground });
+      if (recent.length > 100) recent.shift();
+      controlTimings.set(control, recent);
+      const p95 = key => Math.ceil(recent.map(row => row[key]).sort((a, b) => a - b)[Math.ceil(recent.length * 0.95) - 1]);
+      const unfocused = recent.filter(row => !row.foreground).length;
+      const scope = unfocused ? `（含 ${unfocused} 次非焦点窗口）` : "";
+      control.title = `最近 ${recent.length} 次${scope} · 首次反馈 P95 ${p95("feedback")} ms · 数据就绪 P95 ${p95("updated")} ms · 结果显示 P95 ${p95("total")} ms`;
+    });
+  };
+}
+
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -547,28 +576,54 @@ function createRainfallPanel(options, record) {
   const pageSize = 31;
   let requestId = 0, detailId = 0;
 
+  function closeDetail() {
+    detailId++;
+    detail.hidden = true;
+    detail.replaceChildren();
+  }
+
   async function refresh() {
     const id = ++requestId;
+    const ready = measureEnergyResponse(submit);
+    closeDetail();
     submit.disabled = true;
     notify("正在读取降水数据…");
     try {
       const { items } = await options.request(record, resource, query.value.trim() ? { query: query.value.trim() } : {});
       if (id !== requestId) return;
       notify();
-      list.replaceChildren();
-      if (!items.length) list.append(element("p", "energy-database-muted", "没有匹配的降水资料。"));
-      for (const item of items) {
-        const row = element("article", "energy-database-rain-item");
-        const meta = element("div");
-        const metaText = [rainfallKinds[item.kind], item.startDate && `${item.startDate} 至 ${item.endDate}`,
-          item.days !== undefined && `${item.days} 条日记录`].filter(Boolean).join(" · ");
-        meta.append(element("h3", "", [item.city, item.location].filter(Boolean).join(" / ")),
-          element("p", "energy-database-muted", metaText), element("p", "", item.label));
-        row.append(meta, button("查看", () => void read(item.id)));
-        list.append(row);
-      }
+      showPage(items, 0);
+      ready();
     } catch (error) { if (id === requestId) notify(error.message, true); }
     finally { if (id === requestId) submit.disabled = false; }
+  }
+
+  function showPage(items, start) {
+    const size = 24;
+    const fragment = document.createDocumentFragment();
+    if (!items.length) fragment.append(element("p", "energy-database-muted", "没有匹配的降水资料。"));
+    if (items.length > size) {
+      const pages = element("div", "energy-database-actions");
+      const move = offset => { closeDetail(); showPage(items, offset); };
+      const previous = button("上一页", () => move(start - size));
+      const next = button("下一页", () => move(start + size));
+      previous.disabled = start === 0;
+      next.disabled = start + size >= items.length;
+      pages.append(previous, element("span", "energy-database-muted",
+        `${start + 1}–${Math.min(start + size, items.length)} / ${items.length}`), next);
+      fragment.append(pages);
+    }
+    for (const item of items.slice(start, start + size)) {
+      const row = element("article", "energy-database-rain-item");
+      const meta = element("div");
+      const metaText = [rainfallKinds[item.kind], item.startDate && `${item.startDate} 至 ${item.endDate}`,
+        item.days !== undefined && `${item.days} 条日记录`].filter(Boolean).join(" · ");
+      meta.append(element("h3", "", [item.city, item.location].filter(Boolean).join(" / ")),
+        element("p", "energy-database-muted", metaText), element("p", "", item.label));
+      row.append(meta, button("查看", () => void read(item.id)));
+      fragment.append(row);
+    }
+    list.replaceChildren(fragment);
   }
 
   async function read(id, year = "", offset = 0) {
@@ -589,7 +644,7 @@ function createRainfallPanel(options, record) {
       }
       filter.value = String(year);
       filter.addEventListener("change", () => void read(id, filter.value));
-      header.append(element("h3", "", `${item.location}日降水量`), filter, button("关闭详情", () => { detailId++; detail.hidden = true; }));
+      header.append(element("h3", "", `${item.location}日降水量`), filter, button("关闭详情", closeDetail));
       detail.replaceChildren(header);
       const source = element("p", "energy-database-muted", item.label);
       const url = item.sourceUrl && URL.parse(item.sourceUrl);
@@ -673,11 +728,18 @@ function createRainfallPanel(options, record) {
   };
 }
 
-function createProcessingPanel({ api, getWorkspace }) {
+function createProcessingPanel({ api, getWorkspace, request, canInteract, getTaskTitle, afterProcessingSend }) {
   const panel = element("section", "data-processing-page");
   panel.setAttribute("aria-label", "数据处理");
-  const { open, close, workspaceChanged } = createDataProcessingUI({ root: panel, api, getWorkspace });
-  return { panel, refresh: open, close, workspaceChanged };
+  let record;
+  const { open, close, workspaceChanged, updateControls } = createDataProcessingUI({ root: panel, api, getWorkspace,
+    getRecord: () => record, getTaskTitle,
+    canSend: current => Boolean(current?.taskId && request && canInteract?.(current)),
+    sendToSurvey: (current, run) => request(current, "database/processing/send", { workspace: current.workspace, task: current.taskId },
+      { runId: run.id, revision: run.revision }),
+    onSurveySent: (current, result) => afterProcessingSend?.(current, result),
+  });
+  return { panel, refresh: open, close, workspaceChanged, updateTask(current) { record = current; updateControls(); } };
 }
 
 export function createEnergyDatabasePanels(options) {
@@ -695,6 +757,7 @@ export function createEnergyDatabasePanels(options) {
   return {
     show(page, host, record, placement) {
       const view = pageFor(page, record);
+      view.updateTask?.(record);
       view.update?.(placement);
       if (host.firstChild !== view.panel) host.replaceChildren(view.panel);
     },

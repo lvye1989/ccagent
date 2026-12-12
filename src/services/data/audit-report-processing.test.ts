@@ -47,6 +47,8 @@ test("persists imported evidence and review decisions in the submitting account 
     await assert.rejects(service.start(scope, report, () => async () => ({}), async () => {}), /已.*报告正在处理/u);
     await assert.rejects(service.get({ ...scope, accountId: "account-b" }, run.id), { status: 404 });
     await assert.rejects(service.source({ ...scope, workspace: other }, run.id), { status: 404 });
+    const pending = await service.get(scope, run.id);
+    await assert.rejects(service.withCompletedRun(scope, run.id, pending.revision, async () => assert.fail("pending transfer")), { status: 409 });
     assert.deepEqual((await service.source(scope, run.id)).bytes, source);
     release();
 
@@ -70,6 +72,9 @@ test("persists imported evidence and review decisions in the submitting account 
 
     const reopened = new AuditReportProcessing({ home });
     const persistent = await reopened.get(scope, run.id);
+    await assert.rejects(reopened.withCompletedRun(scope, run.id, result.revision, async () => assert.fail("stale transfer")), { status: 409 });
+    assert.deepEqual(await reopened.withCompletedRun(scope, run.id, persistent.revision,
+      async latest => latest.fields.filter(row => row.status === "accepted").map(row => row.fieldId)), ["buildingArea", "occupants"]);
     const approved = persistent.fields.find(row => row.fieldId === "occupants");
     assert.equal(approved?.status, "accepted");
     assert.equal(approved?.candidates?.length, 2);

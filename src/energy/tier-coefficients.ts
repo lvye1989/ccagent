@@ -344,7 +344,8 @@ export async function buildEnergyTierCoefficientTable(valueToReview: unknown, co
       annualElectricitySavingKwh: aggregate(calculated.benefits, quantities[0]!), annualWaterSavingM3: aggregate(calculated.benefits, quantities[1]!),
       annualGasSavingM3: aggregate(calculated.benefits, quantities[2]!), annualHeatSavingGj: aggregate(calculated.benefits, quantities[3]!),
       associatedEnergySavingKwh: calculated.associatedEnergySavingKwh ?? null,
-      annualCarbonReductionTons, npv, paybackYears, paybackStatus, sourceIds, missing: [...new Set(missing)] });
+      annualCarbonReductionTons, npv, paybackYears, paybackStatus, sourceIds,
+      ...(tier.sourceIds?.length && { tierSourceIds: [...new Set(tier.sourceIds)] }), missing: [...new Set(missing)] });
   }
   const data = { schemaVersion: 1 as const, baseline: baseline ?? null, finance: request.finance ?? null, rows, portfolioTiers, sourceCatalog };
   return { ...data, fingerprint: createHash("sha256").update(JSON.stringify(data)).digest("hex") };

@@ -178,9 +178,9 @@ async function preloadRainfallFixture() {
       }
       if (url.hostname === "power.larc.nasa.gov") {
         appendFileSync(log, url.href + "\\n");
-        const place = Object.values(scenarios).find(item => String(item.longitude) === url.searchParams.get("longitude"));
+        const place = Object.values(scenarios).find(item => item.longitude.toFixed(5) === url.searchParams.get("longitude"));
         assert.ok(place);
-        assert.equal(url.searchParams.get("latitude"), String(place.latitude));
+        assert.equal(url.searchParams.get("latitude"), place.latitude.toFixed(5));
         assert.equal(url.searchParams.get("parameters"), "PRECTOTCORR");
         if (place === scenarios.fallback) return Response.json({ error: "unavailable" }, { status: 503 });
         const from = Number(url.searchParams.get("start").slice(0, 4));
@@ -956,7 +956,11 @@ try {
   };
   const rainPremature = await request<{ code: string }>(taskRain, { ...rainParameters, op: "confirm" }, 400);
   assert.equal(rainPremature.code, "ENERGY_RAINWATER_CONFIRM");
-  const rainReview = await request<EnergySnapshot>(taskRain, { ...rainParameters, op: "review", useDefaults: true });
+  const incompleteRain = await request<{ code: string }>(taskRain, { ...rainParameters, op: "review", useDefaults: true }, 400);
+  assert.equal(incompleteRain.code, "ENERGY_RAINWATER_INPUT", "A named project must not silently inherit the Hui County rainfall example");
+  const rainReview = await request<EnergySnapshot>(taskRain, { ...rainParameters, op: "review", inputs: { mode: "sample" } });
+  assert.equal(rainReview.rainwater?.inputs.city, "辉县市");
+  assert.equal(rainReview.rainwater?.sources.city, "辉县示例");
   assert.equal(rainReview.rainwater?.status, "review");
   assert.equal(rainReview.rainwater?.result, undefined);
   const rainDone = await request<EnergySnapshot>(taskRain, { ...rainParameters, op: "confirm", rainwaterRevision: rainReview.rainwater!.revision });
@@ -1153,7 +1157,11 @@ try {
     assert.equal(dataset.city, locality);
     assert.equal(dataset.completeYears.length, 10);
     if (provider === "fallback") {
-      const archiveRequests = providerRequests.slice(3);
+      const primaryAttempts = providerRequests.slice(2, 5);
+      assert.equal(primaryAttempts.length, 3);
+      assert.deepEqual(primaryAttempts.map(url => url.hostname), Array(3).fill("power.larc.nasa.gov"));
+      assert.equal(new Set(primaryAttempts.map(url => url.href)).size, 1, "Retries must preserve the NASA location and date range");
+      const archiveRequests = providerRequests.slice(5);
       assert(archiveRequests.every(url => url.hostname === "api.mirror-earth.com"));
       assert.deepEqual(archiveRequests.map(url => Number(url.searchParams.get("start_date")?.slice(0, 4))).sort(), dataset.completeYears);
       assert.match(dataset.label, /镜像地球 ERA5/u);

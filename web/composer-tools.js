@@ -5,79 +5,72 @@ const FILE_REFERENCES_END = "[/用户引用的工作区文件]";
 const OFFICE_EXCERPT_END = "[/Office 正文摘录]";
 const SEARCH_REQUEST = "请使用 WebSearch 检索最新资料，基于检索结果回答并附来源链接。";
 
-const STARTER_PROMPTS = [
-  "列一份项目启动清单。",
-  "总结当前工作区的资料，并列出待办事项。",
-  "整理我提供的资料，并标出需要补充的内容。",
-  "分析我提供的数据，并总结主要发现。",
-  "写一份简短的工作计划，包含目标和执行步骤。",
-];
-const FOLLOW_UP_PROMPTS = [
-  "总结上面的讨论，并列出下一步。",
-  "继续上一项任务，并说明还有哪些步骤待完成。",
-  "整理上面的内容，并给出一份可执行的清单。",
-  "解释上面提到的关键概念，并举例说明。",
-];
-const ATTACHMENT_PROMPTS = [
-  "总结附件中的要点，并列出需要核实的信息。",
-  "分析附件中的内容，并标出关键结论。",
-];
+function createPromptSuggestion(input, hasAttachments) {
+  const description = document.createElement("span");
+  description.id = `${input.id}-suggestion-description`;
+  description.className = "sr-only";
+  description.hidden = true;
+  input.after(description);
 
-function createPromptCompletion(input, getPrompts) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.id = `${input.id}-completion`;
-  button.className = "composer-completion";
-  button.setAttribute("aria-keyshortcuts", "Tab");
-  button.title = "按 Tab 补全提示";
-  const text = document.createElement("span");
-  const shortcut = document.createElement("kbd");
-  shortcut.textContent = "Tab";
-  button.append(text, shortcut);
-  input.after(button);
-
+  let placeholder = input.placeholder;
+  let suggestion = "";
   let composing = false;
-  let dismissed;
-  function suggest() {
-    const value = input.value;
-    if (input.disabled || input.readOnly || composing || dismissed === value ||
-        input.selectionStart !== value.length || input.selectionEnd !== value.length) return "";
-    const prefix = value.match(/^(?:请帮我|帮我|请)/)?.[0] ?? "";
-    const query = value.slice(prefix.length);
-    const match = getPrompts().find(prompt => prompt.length > query.length && prompt.startsWith(query));
-    return match ? (value ? prefix : "请") + match : "";
+  let dismissed = false;
+
+  function visibleSuggestion() {
+    return input.disabled || input.readOnly || input.value || hasAttachments() || composing || dismissed ? "" : suggestion;
   }
   function refresh() {
-    const suggestion = suggest();
-    if (text.textContent !== suggestion) text.textContent = suggestion;
-    button.hidden = !suggestion;
-    if (suggestion) input.setAttribute("aria-describedby", button.id);
+    const preview = visibleSuggestion();
+    const placeholderText = preview || placeholder;
+    if (input.placeholder !== placeholderText) input.placeholder = placeholderText;
+    input.classList.toggle("has-composer-suggestion", Boolean(preview));
+    description.hidden = !preview;
+    const descriptionText = preview ? `建议的下一条消息：${preview} 按 Tab 填入，按 Esc 隐藏。` : "";
+    if (description.textContent !== descriptionText) description.textContent = descriptionText;
+    const describedBy = new Set(input.getAttribute("aria-describedby")?.split(/\s+/).filter(Boolean));
+    if (preview) {
+      describedBy.add(description.id);
+      input.setAttribute("aria-keyshortcuts", "Tab");
+    } else {
+      describedBy.delete(description.id);
+      input.removeAttribute("aria-keyshortcuts");
+    }
+    if (describedBy.size) input.setAttribute("aria-describedby", [...describedBy].join(" "));
     else input.removeAttribute("aria-describedby");
   }
-  function accept() {
-    const suggestion = suggest();
-    if (button.hidden || !suggestion || suggestion !== text.textContent) return false;
-    const end = input.value.length;
-    input.setRangeText(suggestion.slice(end), end, end, "end");
-    input.focus({ preventScroll: true });
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    return true;
-  }
-  for (const event of ["input", "focus"]) input.addEventListener(event, () => { dismissed = undefined; });
-  for (const event of ["select", "click", "keyup"]) input.addEventListener(event, refresh);
+
   input.addEventListener("compositionstart", () => { composing = true; refresh(); });
   input.addEventListener("compositionend", () => { composing = false; refresh(); });
   input.addEventListener("keydown", event => {
-    if (event.defaultPrevented || composing || event.isComposing || event.keyCode === 229) return;
-    if (event.key === "Escape" && !button.hidden) {
-      dismissed = input.value;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || document.activeElement !== input) return;
+    const preview = visibleSuggestion();
+    if (!preview) return;
+    if (event.key === "Escape") {
+      dismissed = true;
       refresh();
-    } else if (event.key === "Tab" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && accept()) {
+    } else if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
+    } else if (event.key === "Tab" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      dismissed = true;
+      input.setRangeText(preview, 0, 0, "end");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
     }
   });
-  button.addEventListener("click", accept);
-  return refresh;
+  return {
+    refresh,
+    setSuggestion(text) {
+      const next = typeof text === "string" ? text.trim() : "";
+      if (next !== suggestion) dismissed = false;
+      suggestion = next;
+      refresh();
+    },
+    setPlaceholder(text) {
+      placeholder = text;
+      refresh();
+    },
+  };
 }
 
 function officeExcerptHeader(path) {
@@ -194,7 +187,7 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
     $(`${prefix}-send`).classList.toggle("hidden", !content || input.disabled);
     $(`${prefix}-send`).disabled = input.disabled || draft.uploading > 0 || !canSend(id);
     $(`${prefix}-voice`).classList.toggle("hidden", content || input.disabled || !canUseVoice());
-    editors.get(id).refreshCompletion();
+    editors.get(id).promptSuggestion.refresh();
     resizeInput(id);
   }
 
@@ -206,10 +199,11 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
     const chips = document.createElement("div"); chips.id = `${id}-attachments`; chips.className = "composer-attachments hidden";
     input.before(toggle);
     input.after(chips);
-    const basePrompts = id === "home-input" ? STARTER_PROMPTS : FOLLOW_UP_PROMPTS;
-    const refreshCompletion = createPromptCompletion(input, () =>
-      drafts.get(id).files.length ? [...ATTACHMENT_PROMPTS, ...basePrompts] : basePrompts);
-    const editor = { toggle, expanded: false, refreshCompletion }; editors.set(id, editor);
+    const promptSuggestion = createPromptSuggestion(input, () => {
+      const draft = drafts.get(id);
+      return draft.files.length > 0 || draft.uploading > 0;
+    });
+    const editor = { toggle, expanded: false, promptSuggestion }; editors.set(id, editor);
     toggle.addEventListener("click", () => { editor.expanded = !editor.expanded; resizeInput(id); input.focus({ preventScroll: true }); });
     for (const event of ["input", "focus"]) input.addEventListener(event, () => syncInput(id));
     const showDropTarget = (event) => {
@@ -377,6 +371,13 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
   window.addEventListener("resize", () => close());
   return {
     reference, close, sync: () => { for (const id of drafts.keys()) syncInput(id); },
+    setSuggestedPrompt(id, text) {
+      editors.get(id).promptSuggestion.setSuggestion(text);
+      resizeInput(id);
+    },
+    setPlaceholder(id, text) {
+      editors.get(id).promptSuggestion.setPlaceholder(text);
+    },
     getDraft(id) {
       const { files, search } = drafts.get(id);
       return { files: [...files], search };
@@ -409,6 +410,13 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
       for (const file of source.files) if (!target.files.some((item) => item.path === file.path)) target.files.push(file);
       target.search ||= source.search; source.files = []; source.search = false; render(from); render(to);
     },
-    workspaceChanged: () => { generation++; close(); for (const [id, draft] of drafts) { draft.files = []; draft.search = false; draft.uploading = 0; render(id); } },
+    workspaceChanged: () => {
+      generation++; close();
+      for (const [id, draft] of drafts) {
+        draft.files = []; draft.search = false; draft.uploading = 0;
+        editors.get(id).promptSuggestion.setSuggestion("");
+        render(id);
+      }
+    },
   };
 }

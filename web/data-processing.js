@@ -111,12 +111,12 @@ function resultTable(fields) {
   return wrapper;
 }
 
-export function createDataProcessingUI({ root, api, getWorkspace }) {
+export function createDataProcessingUI({ root, api, getWorkspace, getRecord, getTaskTitle, canSend, sendToSurvey, onSurveySent }) {
   const state = { workspace: "", epoch: 0, visible: false, runs: [], run: null, runId: "", file: null,
     mutation: "", listRequest: 0, runRequest: 0, listPending: false, poll: null };
 
   const title = element("header", "dp-heading");
-  title.append(element("h1", "", "数据处理"), element("p", "dp-muted", "从办公楼方案和调研报告中提取字段，查看来源并处理需复核的数据。"));
+  title.append(element("h1", "", "数据处理"), element("p", "dp-muted", "按调研报告所需字段，从能源审计报告等资料中提取数据并核对来源。"));
   const upload = element("section", "dp-panel dp-upload");
   upload.append(element("h2", "", "导入办公楼资料"));
   const fileInput = element("input");
@@ -145,7 +145,7 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
   });
   const uploadControls = element("div", "dp-upload-controls");
   const start = button("开始提取", () => void startRun(), "dp-button dp-primary");
-  const consent = element("p", "dp-muted", "定位到的报告片段将发送给当前配置的主模型。结果归属当前工作区。");
+  const consent = element("p", "dp-muted", "当前配置的主模型会读取与调研字段相关的报告片段。提取记录保存在当前工作区。");
   consent.id = "data-processing-consent";
   start.setAttribute("aria-describedby", consent.id);
   uploadControls.append(consent, start);
@@ -164,7 +164,18 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
   const detail = element("section", "dp-panel dp-detail");
   detail.setAttribute("aria-label", "处理结果");
   layout.append(history, detail);
-  root.replaceChildren(title, upload, notice, layout);
+  const transfer = element("footer", "dp-panel dp-transfer");
+  const transferInfo = element("div");
+  const transferHint = element("p", "dp-muted");
+  transferHint.id = "data-processing-survey-hint";
+  const transferNotice = element("p", "dp-notice error");
+  transferNotice.setAttribute("role", "alert");
+  transferNotice.hidden = true;
+  transferInfo.append(transferHint, transferNotice);
+  const send = button("发送至调研报告", () => void sendRun(), "dp-button dp-primary");
+  send.setAttribute("aria-describedby", transferHint.id);
+  transfer.append(transferInfo, send);
+  root.replaceChildren(title, upload, notice, layout, transfer);
 
   function url(id, source = false) {
     const query = new URLSearchParams({ workspace: state.workspace });
@@ -192,6 +203,19 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
     for (const control of detail.querySelectorAll("[data-dp-review]")) {
       control.disabled = !!state.mutation || control.dataset.dpReview === "blocked";
     }
+    const record = getRecord();
+    const confirmed = state.run?.status === "completed" ? fieldCounts(state.run.fields).acceptedCount : 0;
+    const task = record && getTaskTitle?.(record);
+    send.disabled = !confirmed || !!state.mutation || !canSend(record);
+    send.textContent = state.mutation === "send" ? "正在发送…" : "发送至调研报告";
+    transferHint.textContent = confirmed
+      ? `已确认 ${confirmed} 项。发送至${task ? `「${task}」` : "当前任务"}的调研报告，只补填空白字段。`
+      : "处理完成并确认字段后，即可补填当前任务的调研报告。";
+  }
+
+  function showTransferError(message = "") {
+    transferNotice.textContent = message;
+    transferNotice.hidden = !message;
   }
 
   function selectFile(file) {
@@ -254,6 +278,7 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
     const run = state.run;
     if (!run) {
       showDetailMessage("处理结果", state.runId ? "正在读取处理结果…" : "上传文件后，可在此查看提取结果和复核项。");
+      updateControls();
       return;
     }
     const head = element("header", "dp-section-head dp-detail-head"), heading = element("div");
@@ -290,7 +315,7 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
     const queue = fields.filter(({ status }) => status === "review");
     const accepted = fields.filter(({ status }) => status === "accepted");
     const rejected = fields.filter(({ status }) => status === "rejected");
-    if (!fields.length) detail.append(element("p", "dp-muted dp-empty-detail", "本次处理未找到可核验的办公楼字段。"));
+    if (!fields.length) detail.append(element("p", "dp-muted dp-empty-detail", "本次处理未找到可核验的调研字段。"));
     if (queue.length) {
       const section = detailSection("待复核", queue.length);
       for (const row of queue) section.append(reviewCard(run, row));
@@ -404,6 +429,7 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
       renderDetail();
     }
     showNotice("");
+    showTransferError();
     await fetchRun(id);
   }
 
@@ -444,6 +470,7 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
     ++state.runRequest;
     clearTimeout(state.poll);
     showNotice("");
+    showTransferError();
     updateControls();
     try {
       const data = await encodeFile(file);
@@ -470,6 +497,7 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
     state.mutation = "review";
     updateControls();
     showNotice("");
+    showTransferError();
     try {
       const result = await api(url(run.id), { method: "PUT", body: JSON.stringify({ revision: run.revision, fieldId: row.fieldId, decision, candidateId }) });
       if (!sameWorkspace(epoch)) return;
@@ -488,12 +516,35 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
     }
   }
 
+  async function sendRun() {
+    const record = getRecord(), run = state.run, epoch = state.epoch;
+    if (send.disabled || !canSend(record) || run?.status !== "completed") return;
+    const current = () => sameWorkspace(epoch) && state.visible && state.runId === run.id && getRecord() === record;
+    state.mutation = "send";
+    showTransferError();
+    updateControls();
+    try {
+      const result = await sendToSurvey(record, run);
+      if (current()) await onSurveySent(record, result);
+    } catch (error) {
+      if (!current()) return;
+      if (error.status === 409) await fetchRun(run.id);
+      if (current()) showTransferError(error.message || "暂时无法发送至调研报告，请重试。");
+    } finally {
+      if (sameWorkspace(epoch)) {
+        state.mutation = "";
+        updateControls();
+      }
+    }
+  }
+
   function workspaceChanged(workspace) {
     if (state.workspace === workspace) return false;
     clearTimeout(state.poll);
     Object.assign(state, { workspace, epoch: state.epoch + 1, runs: [], run: null, runId: "", mutation: "", listPending: false });
     resetFile();
     showNotice("");
+    showTransferError();
     historyList.removeAttribute("aria-busy");
     renderHistory();
     renderDetail();
@@ -511,10 +562,11 @@ export function createDataProcessingUI({ root, api, getWorkspace }) {
   function close() {
     state.visible = false;
     clearTimeout(state.poll);
+    showTransferError();
   }
 
   renderHistory();
   renderDetail();
   updateControls();
-  return { open, close, workspaceChanged };
+  return { open, close, workspaceChanged, updateControls };
 }

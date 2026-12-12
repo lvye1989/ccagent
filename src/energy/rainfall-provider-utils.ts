@@ -1,9 +1,79 @@
 import { EnergyError } from "./energy-error.js";
+import { getRetryDelay, sleep } from "../services/api/withRetry.js";
 
 const adminSuffix = /(?:特别行政区|自治区|自治州|自治县|自治旗|新区|地区|林区|特区|[省市区县盟旗])$/u;
 
 export type RainfallLocality = { name: string; qualifiers: string[] };
 export type RainfallPoint = { id: string; name: string; latitude: number; longitude: number };
+
+const transientStatuses = new Set([408, 429, 500, 502, 503, 504]);
+const transientNetworkCodes = new Set([
+  "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "EPIPE", "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+]);
+
+function transientNetworkError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const cause = error.cause instanceof Error ? error.cause : error;
+  return error.name === "TimeoutError" || transientNetworkCodes.has((cause as NodeJS.ErrnoException).code ?? "");
+}
+
+async function readRainfallResponse(response: Response, maxBytes: number): Promise<Record<string, unknown>> {
+  if (!response.body) throw new Error("Missing rainfall response");
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel();
+        throw new Error("Oversized rainfall response");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const data = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+  if (!data || typeof data !== "object" || Array.isArray(data) || data.error) throw new Error("Invalid rainfall response");
+  return data;
+}
+
+/** Retry individual GETs within their original deadline. Never repeat an import or approval. */
+export async function fetchRainfallJson(fetcher: typeof fetch, url: URL, signal: AbortSignal, settings: {
+  service: string; timeoutMs: number; maxBytes: number; headers?: Record<string, string>;
+}) {
+  const deadline = Date.now() + settings.timeoutMs;
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(settings.timeoutMs)]);
+  const headers = { Accept: "application/json", ...settings.headers };
+  for (let attempt = 1; attempt <= 3 && !requestSignal.aborted; attempt++) {
+    let retryAfterMs: number | undefined;
+    try {
+      const response = await fetcher(url, { method: "GET", signal: requestSignal, redirect: "error", headers });
+      if (response.ok) {
+        const result = await readRainfallResponse(response, settings.maxBytes);
+        requestSignal.throwIfAborted();
+        return result;
+      }
+      await response.body?.cancel().catch(() => {});
+      if (!transientStatuses.has(response.status)) break;
+      const directive = response.headers.get("Retry-After");
+      if (directive) retryAfterMs = /^\d+$/u.test(directive) ? Number(directive) * 1000 : Date.parse(directive) - Date.now();
+    } catch (error) {
+      if (requestSignal.aborted || !transientNetworkError(error)) break;
+    }
+    if (attempt === 3) break;
+    const delayMs = getRetryDelay(attempt, retryAfterMs);
+    if (Date.now() + delayMs >= deadline) break;
+    await sleep(delayMs, requestSignal);
+  }
+  signal.throwIfAborted();
+  // Provider URLs can carry a key. Keep fetch exceptions and raw URLs out of diagnostics.
+  throw new EnergyError(`${settings.service}暂未返回可用数据，请稍后重试或上传逐日降水 CSV。`, 502, "ENERGY_RAINFALL_PROVIDER");
+}
 
 export function normalRainfallLocality(value: unknown): string {
   return typeof value === "string" ? value.normalize("NFKC").replace(/\s+/gu, "").toLowerCase() : "";

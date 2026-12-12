@@ -41,7 +41,8 @@ const mock = createServer(async (req, res) => {
   const calls = (body.messages || []).flatMap((m: any) => m.tool_calls || []);
   const has = (name: string) => calls.some((c: any) => c.function.name === name);
   let output = deepseek ? "DEEPSEEK_ALTERNATE_FINISHED" : "OK", tool: { name: string; args: object } | undefined;
-  if (history.includes("VISION_TOOL_CHECK") && !body.tools?.length) output = "VISION_SHARED_EVIDENCE";
+  if (system.includes("Predict one concrete next request")) output = "请核对附件中的待补资料。";
+  else if (history.includes("VISION_TOOL_CHECK") && !body.tools?.length) output = "VISION_SHARED_EVIDENCE";
   else if (system.includes("You read local images and perform OCR")) {
     if (!has("ReadImage")) tool = { name: "ReadImage", args: { file_path: "image fixture.png", prompt: "VISION_TOOL_CHECK" } };
     else output = "IMAGE_AGENT_FINISHED VISION_SHARED_EVIDENCE";
@@ -239,6 +240,26 @@ try {
   const attachmentSession = await post("/api/sessions", { mode: "full" }, 201);
   const attachmentTurn = await turn(attachmentSession.sessionId, `RUN_ATTACHMENT_CASE\n[用户引用的工作区文件，请使用文件工具读取]\n- ${JSON.stringify(menuAttachment)}\n[/用户引用的工作区文件]`, "ATTACHMENT_VERIFIED");
   assert.match(JSON.stringify(attachmentTurn.messages), /ATTACHMENT_READ_EVIDENCE/, "Uploaded attachment is readable through the actual tool dispatcher");
+  const nextPromptUrl = `/api/sessions/${attachmentSession.sessionId}/next-prompt`;
+  assert.equal(attachmentTurn.nextPromptTurnId, attachmentTurn.execution.id);
+  assert.deepEqual(await post(nextPromptUrl, { turnId: "00000000-0000-0000-0000-000000000000" }), { suggestion: null });
+  assert.equal((await webFetch(base + nextPromptUrl, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ turnId: attachmentTurn.nextPromptTurnId }),
+  })).status, 403, "The background model call uses the same Web request authorization");
+  const beforeSuggestion = requests.length;
+  const nextSuggestion = await Promise.all([0, 1].map(() => post(nextPromptUrl, { turnId: attachmentTurn.nextPromptTurnId })));
+  assert.deepEqual(nextSuggestion, Array(2).fill({ suggestion: "请核对附件中的待补资料。" }));
+  assert.equal(requests.length, beforeSuggestion + 1, "Requests for the same turn share one suggestion");
+  const request = requests.at(-1)!;
+  assert.equal(request.model, "fixture");
+  assert.ok(!request.tools?.length);
+  assert.deepEqual(JSON.parse(request.messages.find((item: any) => item.role === "user").content),
+    { user: "RUN_ATTACHMENT_CASE", reply: "ATTACHMENT_VERIFIED" }, "Only the latest visible pair reaches the model");
+  assert.deepEqual((await get(`/api/sessions/${attachmentSession.sessionId}`)).messages, attachmentTurn.messages,
+    "A draft suggestion does not append to the conversation");
+  const localCommand = await turn(attachmentSession.sessionId, "/help");
+  assert.equal(localCommand.nextPromptTurnId, null);
+  assert.deepEqual(await post(nextPromptUrl, { turnId: attachmentTurn.nextPromptTurnId }), { suggestion: null });
   await post("/api/skills/state", { name: "package-skill", state: "close" });
   menuCommands = (await get("/api/composer-tools")).commands;
   assert(!menuCommands.some((item: any) => item.name === "package-skill"), "Closed skills disappear from the tool menu");
@@ -347,12 +368,19 @@ try {
   assert(!JSON.stringify(await get("/api/customize/rag")).includes(secret));
   assert.match((await post("/api/customize/rag", { op: "search", id: "local-rag", query: "question" })).documents[0].text, /SOURCE_EVIDENCE/);
   const ragSession = await post("/api/sessions", { mode: "full" }, 201);
-  assert.match(JSON.stringify((await turn(ragSession.sessionId, "RUN_RAG_CASE", "RAG_FINISHED")).messages), /local-fixture/);
+  const ragTurn = await turn(ragSession.sessionId, "RUN_RAG_CASE", "RAG_FINISHED");
+  assert.match(JSON.stringify(ragTurn.messages), /local-fixture/);
   await post("/api/customize/rag", { op: "state", id: "local-rag", enabled: false });
   await post("/api/customize/rag", { op: "search", id: "local-rag", query: "question" }, 400);
 
   await stop(); await start();
   assert((await get("/api/models")).models.find((m: any) => m.id === "new-model").available, "Env-backed model credential loads on restart");
+  const restoredRag = await get(`/api/sessions/${ragSession.sessionId}`);
+  assert.equal(restoredRag.nextPromptTurnId, ragTurn.execution.id, "A restarted worker restores the exact completed turn");
+  assert.deepEqual(await post(`/api/sessions/${ragSession.sessionId}/next-prompt`, { turnId: restoredRag.nextPromptTurnId }),
+    { suggestion: "请核对附件中的待补资料。" });
+  assert.deepEqual(await post(nextPromptUrl, { turnId: attachmentTurn.nextPromptTurnId }), { suggestion: null },
+    "A later local command invalidates an older suggestion even after restart");
   const settingsBeforeSwitch = JSON.parse(await fs.readFile(path.join(home, "settings.json"), "utf8")); delete settingsBeforeSwitch.effortLevel; delete settingsBeforeSwitch.alwaysThinkingEnabled;
   await fs.writeFile(path.join(home, "settings.json"), JSON.stringify(settingsBeforeSwitch));
   await turn(one.sessionId, "/effort high"); await turn(one.sessionId, "/think 1024");

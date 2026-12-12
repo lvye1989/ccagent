@@ -1,57 +1,24 @@
-import { spawn, type SpawnOptions } from "node:child_process";
-import { once } from "node:events";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { terminateProcessTree } from "../utils/subprocess.js";
+import { prepareLocalMineru, runLocalMineru, type RunLocalMineru } from "./local-mineru.js";
 
 const maxPdfBytes = 24 * 1024 * 1024;
 const maxMarkdownBytes = 8 * 1024 * 1024;
 
-type RunOptions = Pick<SpawnOptions, "cwd" | "env"> & { signal: AbortSignal; timeout: number };
-type RunMinerU = (file: string, args: string[], options: RunOptions) => Promise<unknown>;
-
-async function runMinerU(file: string, args: string[], { signal, timeout, ...options }: RunOptions) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
-  deadline.throwIfAborted();
-  const processGroup = process.platform !== "win32";
-  const child = spawn(file, args, { ...options, detached: processGroup, stdio: "ignore", windowsHide: true });
-  let terminating: Promise<void> | undefined;
-  const cancel = () => { terminating = terminateProcessTree(child, { processGroup }); };
-  deadline.addEventListener("abort", cancel, { once: true });
-  try {
-    const [code] = await once(child, "close", { signal: deadline });
-    deadline.throwIfAborted();
-    if (code !== 0) throw new Error(`MinerU exited with code ${code}`);
-  } finally {
-    deadline.removeEventListener("abort", cancel);
-    await terminating;
-  }
-}
-
-/** Use the stateless MinerU 4.x parser with locally prepared Basic models. */
+/** Use the same offline MinerU runtime as the workbench. */
 export async function readAuditPdfMarkdown(
-  bytes: Uint8Array, signal: AbortSignal, run: RunMinerU = runMinerU,
+  bytes: Uint8Array, signal: AbortSignal, run: RunLocalMineru = runLocalMineru,
 ): Promise<string | undefined> {
   signal.throwIfAborted();
   if (bytes.length > maxPdfBytes || !Buffer.from(bytes.subarray(0, 1024)).includes("%PDF-")) return;
-  const configured = process.env.CCAGENT_MINERU?.trim();
-  const command = configured && /[\\/]/u.test(configured) ? path.resolve(configured) : configured || "mineru-kit";
   const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-mineru-"));
   const input = path.join(dir, "report.pdf");
   const output = path.join(dir, "report.md");
-  const config = path.join(dir, "config.yaml");
-  const env: NodeJS.ProcessEnv = { ...process.env, MINERU_CONFIG: config, MINERU_MODEL_SOURCE: "local", MINERU_TELEMETRY_DISABLED: "1" };
-  for (const key of Object.keys(env)) {
-    if (/^MINERU_API_(?:URL|KEY)$/iu.test(key)) delete env[key];
-  }
   try {
-    const modelDir = process.env.CCAGENT_MINERU_MODELS?.trim();
-    await writeFile(config, JSON.stringify({ model: { source: "local", ...(modelDir ? { base_dir: path.resolve(modelDir) } : {}) } }));
-    await writeFile(input, bytes, { signal });
-    await run(command, ["parse", input, "-o", output, "--tier", "basic", "--pages", "all"], {
-      cwd: dir, env, signal, timeout: 180_000,
-    });
+    const { command, tier, options } = await prepareLocalMineru(dir, signal);
+    await writeFile(input, bytes, { mode: 0o600, signal });
+    await run(command, ["parse", input, "-o", output, "--tier", tier, "--pages", "all"], options);
     signal.throwIfAborted();
     const info = await stat(output);
     if (!info.isFile() || info.size > maxMarkdownBytes) return;

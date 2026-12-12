@@ -1,6 +1,6 @@
 import { EnergyError } from "./energy-error.js";
 import {
-  exactRainfallLocality, matchesRainfallLocality, normalRainfallLocality,
+  exactRainfallLocality, fetchRainfallJson, matchesRainfallLocality, normalRainfallLocality,
   rainfallLocalityAmbiguous, rainfallLocalityUnavailable,
   type RainfallLocality, type RainfallPoint,
 } from "./rainfall-provider-utils.js";
@@ -34,38 +34,10 @@ function validLongitude(value: unknown): value is number {
 }
 
 async function fetchJson(fetcher: typeof fetch, url: URL, signal: AbortSignal, service: string, apiKey?: string) {
-  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
-  try {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (apiKey) headers["X-API-Key"] = apiKey;
-    const response = await fetcher(url, { signal: requestSignal, redirect: "error", headers });
-    if (!response.ok || !response.body) throw new Error("Invalid HTTP response");
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > 512 * 1024) {
-          await reader.cancel();
-          throw new Error("Oversized response");
-        }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    requestSignal.throwIfAborted();
-    const data = object(JSON.parse(Buffer.concat(chunks, size).toString("utf8")));
-    if (!data || data.error) throw new Error("Invalid JSON response");
-    return data;
-  } catch {
-    signal.throwIfAborted();
-    // The upstream API requires a query parameter key, so avoid exposing URLs or upstream errors.
-    throw new EnergyError(`镜像地球${service}暂未返回可用数据，请稍后重试或上传逐日降水 CSV。`, 502, "ENERGY_RAINFALL_PROVIDER");
-  }
+  return fetchRainfallJson(fetcher, url, signal, {
+    service: `镜像地球${service}`, maxBytes: 512 * 1024, timeoutMs: 12_000,
+    headers: apiKey ? { "X-API-Key": apiKey } : undefined,
+  });
 }
 
 function qualifiersMatch(fullPath: string, name: string, qualifiers: string[]): boolean {

@@ -1,6 +1,5 @@
 import { readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
-import bundledData from './chm-pre-rainfall.json' with { type: 'json' }
 
 export interface RainfallDay {
   date: string
@@ -225,11 +224,19 @@ async function fromPackFile(pack: Pack, location: PackLocation & { file: string 
   }
 }
 
-const bundledPack = readManifest(bundledData)
+let bundledPack: Pack | undefined
+async function getBundledPack() {
+  if (!bundledPack) {
+    const data = await import('./chm-pre-rainfall.json', { with: { type: 'json' } })
+    bundledPack = readManifest(data.default)
+  }
+  return bundledPack
+}
 
 export async function rainfallDataSources(workspace: string, signal?: AbortSignal): Promise<RainfallDataSource[]> {
   signal?.throwIfAborted()
-  const installed = await readInstalledPack(workspace, signal)
+  const [installed, bundled] = await Promise.all([readInstalledPack(workspace, signal), getBundledPack()])
+  signal?.throwIfAborted()
   const sources = (pack: Pack, kind: RainfallDataSource['kind'], directory?: string) =>
     pack.locations.map((site): RainfallDataSource => ({
       city: site.city,
@@ -247,7 +254,7 @@ export async function rainfallDataSources(workspace: string, signal?: AbortSigna
     }))
   return [
     ...(installed ? sources(installed.pack, 'installed', installed.directory) : []),
-    ...sources(bundledPack, 'bundled'),
+    ...sources(bundled, 'bundled'),
   ]
 }
 

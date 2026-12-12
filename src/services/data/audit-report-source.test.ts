@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { strToU8, zipSync } from "fflate";
+import { LocalMineruError, prepareLocalMineru, runLocalMineru } from "../../energy/local-mineru.js";
 import { parseAuditReport, readMineruReportArchive } from "./audit-report-source.js";
 
 async function markdown(lines: string[]) {
@@ -43,6 +47,17 @@ test("bounds long topic excerpts and retains another topic with useful text", as
   assert.match(result.warnings.join(" "), /限额/u);
 });
 
+test("prioritizes survey values late in long reports and keeps page anchors in an untitled attachment", async () => {
+  const lines = ["# 审计报告", "# 照明系统",
+    ...Array.from({ length: 2000 }, (_, index) => `设备编号 ${index + 1}，经现场检查运行正常，定期保养记录完整，无其它说明。`),
+    "<!-- Page 218 -->", "照明灯具总数 820 盏", "# 附录 C", "<!-- Page 260 -->", "| 数据项 | 填写值 | 单位 |", "| --- | --- | --- |", "| 电网二氧化碳排放因子 | 0.5306 | kgCO₂/kWh |",
+    "# 人员名单", "建筑面积 2000 m²", "与正文无关的名单数据"];
+  const result = await markdown(lines);
+  assert.equal(result.sections.find(section => section.text.includes("照明灯具总数 820 盏"))?.page, 218);
+  assert.equal(result.sections.find(section => section.text.includes("电网二氧化碳排放因子"))?.page, 260);
+  assert.ok(result.sections.every(section => !section.text.includes("名单")));
+});
+
 test("uses MinerU structured page numbering and tolerates Markdown-only output", () => {
   const structured = {
     pages: [{ page_idx: 10, blocks: [
@@ -62,6 +77,63 @@ test("uses MinerU structured page numbering and tolerates Markdown-only output",
   assert.doesNotMatch(pages[0]!.text, /某公司内部/u);
   const text = "## 用水\n|类型|水量|\n|---|---|\n|全年|700 m³|";
   assert.deepEqual(readMineruReportArchive(zipSync({ "markdown.md": strToU8(text) })), [{ text }]);
+});
+
+test("runs MinerU offline over every audit page and uses the returned ZIP", async () => {
+  const bytes = Buffer.from("%PDF-1.7\nsource bytes");
+  let temporary = "";
+  const result = await parseAuditReport({ filename: "能源审计报告.pdf", bytes }, async (command, args, options) => {
+    temporary = String(options.cwd);
+    assert.ok(command);
+    const tier = process.env.CCAGENT_MINERU_TIER?.trim().toLowerCase() === "standard" ? "standard" : "basic";
+    assert.deepEqual(args, ["parse", path.join(temporary, "report.pdf"), "-o", path.join(temporary, "parsed.zip"), "--format", "zip", "--tier", tier, "--pages", "all"]);
+    assert.equal(options.timeout, 600_000);
+    assert.equal(options.env?.HF_HUB_OFFLINE, "1");
+    assert.equal(options.env?.MINERU_API_URL, undefined);
+    assert.deepEqual(await readFile(args[1]!), bytes);
+    const structured = { pages: [{ page_idx: 10, blocks: [
+      { type: "paragraph_title", level: 2, content: "用水统计" },
+      { type: "table", html: "<table><tr><td>基准年用水量</td><td>900 m³</td></tr></table>" },
+    ] }] };
+    await writeFile(args[3]!, zipSync({ "structured_content.json": strToU8(JSON.stringify(structured)) }));
+  });
+  assert.equal(result.parser, "mineru");
+  assert.equal(result.sections[0]?.page, 11);
+  assert.match(result.sections[0]?.text ?? "", /<td>900 m³<\/td>/u);
+  await assert.rejects(access(temporary), { code: "ENOENT" });
+});
+
+test("uses the managed MinerU installation on Windows and honors explicit runtime and model paths", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "ccagent-mineru-test-"));
+  try {
+    const managed = path.join(directory, "CCAGENT", "mineru");
+    const binary = path.join(managed, "venv", "Scripts", "mineru-kit.exe");
+    const environment = { LOCALAPPDATA: directory, MINERU_HOME: path.join(directory, "fallback"), MINERU_API_URL: "example.invalid" };
+    const fallback = await prepareLocalMineru(directory, undefined, environment);
+    assert.equal(fallback.command, "mineru-kit");
+    await mkdir(path.dirname(binary), { recursive: true });
+    await writeFile(binary, "fixture");
+    const managedLaunch = await prepareLocalMineru(directory, undefined, environment);
+    if (process.platform === "win32") {
+      assert.equal(managedLaunch.command, binary);
+      assert.deepEqual(JSON.parse(await readFile(managedLaunch.options.env.MINERU_CONFIG!, "utf8")).model,
+        { source: "local", base_dir: path.join(managed, "models"), small_backend: "onnx", onnx_device: "cpu" });
+    }
+    const explicitBinary = path.join(directory, "custom", "mineru-kit.exe");
+    const explicitModels = path.join(directory, "custom", "models");
+    const explicit = await prepareLocalMineru(directory, undefined, { ...environment,
+      CCAGENT_MINERU: explicitBinary, CCAGENT_MINERU_MODELS: explicitModels, CCAGENT_MINERU_TIER: "standard" });
+    assert.equal(explicit.command, explicitBinary);
+    assert.equal(explicit.tier, "standard");
+    assert.equal(explicit.options.env.MINERU_API_URL, undefined);
+    assert.equal(JSON.parse(await readFile(explicit.options.env.MINERU_CONFIG!, "utf8")).model.base_dir, explicitModels);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("classifies local launch failures, process errors and timeouts separately", async () => {
+  await assert.rejects(runLocalMineru("ccagent-missing-mineru-test-executable", [], { timeout: 3000 }), error => error instanceof LocalMineruError && error.reason === "missing");
+  await assert.rejects(runLocalMineru(process.execPath, ["-e", "process.exit(2)"], { timeout: 3000 }), error => error instanceof LocalMineruError && error.reason === "failed");
+  await assert.rejects(runLocalMineru(process.execPath, ["-e", "setTimeout(()=>{},10000)"], { timeout: 80 }), error => error instanceof LocalMineruError && error.reason === "timeout");
 });
 
 test("refuses unsupported files and does not submit unrelated documents for extraction", async () => {

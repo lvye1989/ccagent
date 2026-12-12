@@ -548,9 +548,9 @@ test("transformer investment remains pending until its confirmed amount is enter
   close(metric(zero.finance, "totalInvestment"), 105);
 });
 
-test("climate compensation item prices update the shared heating investment and total", () => {
+test("climate compensation shares direct line costs with finance and keeps Huixian workbook replay explicit", () => {
   const plan = {
-    heatingInvestmentBasis: "按明细估算", heatingInvestment: "17500",
+    projectName: "辉县市市委政府大院", heatingInvestmentBasis: "按辉县原表复核", heatingInvestment: "17500",
     heatControlCount: "1", heatValveCount: "2", heatUltrasonicCount: "2", heatOutdoorSensors: "1",
     heatIndoorSensors: "12", heatIoTemperature: "4", heatPressurePoints: "4", heatControlCable: "600", heatAdjustedBuildings: "11",
     heatingControlUnitCost: "1800", heatingValveUnitCost: "800", heatingUltrasonicUnitCost: "1200",
@@ -561,6 +561,15 @@ test("climate compensation item prices update the shared heating investment and 
   };
   const { financeEngineering, ...operations } = workbookInputs;
   const inputs = { ...operations, financeOtherConstruction: "0", financeIncome: "300000", heatingInvestment: "19000" };
+  const current = { ...plan, projectName: "市机关办公楼", heatingInvestmentBasis: "按明细估算" };
+  for (const solarBudgetTotal of ["", "800000", "880000"]) {
+    const direct = evaluate({ ...current, solarBudgetTotal }, inputs);
+    close(direct.calculations.heatingInvestmentUsedWan.value, 1.2);
+    assert.equal(field(direct.finance, "heatingInvestment")?.value, "12000");
+    assert.equal(field(direct.finance, "financeEngineering")?.value, "751539");
+    close(metric(direct.finance, "totalInvestment"), 789115.95);
+    close(direct.calculations.proposalTotalInvestment.value, 789115.95);
+  }
   const original = evaluate(plan, inputs);
   close(original.calculations.heatingInvestmentUsedWan.value, 1.85);
   assert.equal(field(original.finance, "heatingInvestment")?.value, "18500");

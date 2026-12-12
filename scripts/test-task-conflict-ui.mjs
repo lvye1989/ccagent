@@ -56,6 +56,8 @@ function harness() {
         return { input, filePaths: submitted, consume: () => attachments.delete(id) };
       },
       sync: noop, close: noop,
+      setPlaceholder: (id, text) => { window.document.getElementById(id).placeholder = text; },
+      setSuggestedPrompt: noop,
       clear(id) { attachments.delete(id); },
       getDraft(id) { return { files: attachments.get(id) ?? [], search: false }; },
       setDraft(id, draft) { attachments.set(id, draft?.files ?? []); },

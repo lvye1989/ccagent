@@ -86,6 +86,7 @@ import { listWorkspaceDocuments, resolveWorkspaceDocument } from "./webLibrary.j
 import { loadMemoryHeaders } from "../context/memory/memdir.js";
 import { WebScheduleStore, type WebScheduledTask } from "./webSchedules.js";
 import { handleCustomization, readSessionTeam, saveSessionTeam, sessionTeamInstructions } from "./webCustomization.js";
+import { generateNextPrompt, nextPromptReply, nextPromptUserText, type NextPromptContext } from "./webNextPrompt.js";
 import { getActiveTeam } from "../state/teamContext.js";
 import { clearPendingNotifications } from "../state/notificationStore.js";
 import { createWebNotificationDispatcher } from "./webNotifications.js";
@@ -118,8 +119,7 @@ import { sanitizeToolProgress, toolProgressSummary } from "../tools/toolProgress
 import { ENERGY_DRAFT_LIMIT, ENERGY_IMPORT_REQUEST_TIMEOUT_MS, ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS, ENERGY_REQUEST_LIMIT, EnergyError, OfficeEnergyTasks, publicEnergySnapshot, type ProjectRainfallOffer } from "../energy/workbench.js";
 import type { CompletedEnergyMeasurement, EnergySnapshot } from "../energy/types.js";
 import type { EnergyWorkbenchRequest, EnergyWorkbenchResponse } from "../tools/energyWorkbenchRequest.js";
-import { isLightingOptimizationToolRequest, isMonitoringPlatformToolRequest, isRainwaterToolRequest, isSolarPvToolRequest,
-  isTransformerEfficiencyToolRequest, isWaterSavingToolRequest, officeChatMode } from "../energy/office-chat-intent.js";
+import { routeOfficeToolRequest, officeToolPreparationQuestion, type OfficeToolRoute, officeChatMode } from "../energy/office-chat-intent.js";
 import { isOfficeSurveySearchRequest } from "../energy/office-survey-search.js";
 import { enableWaterSavingRetrofitTool } from "../tools/waterSavingRetrofitTool.js";
 import { enableRainwaterReuseTool } from "../tools/rainwaterReuseTool.js";
@@ -265,6 +265,13 @@ type WebExecution = {
   tools: Array<{ id: string; name: string; startedAt: string; completedAt: string | null; phase?: "preparing" | "running"; isError?: boolean; outcome?: "handoff" | "discarded"; detail?: string; summary?: string; progress?: string }>;
 };
 
+type NextPromptTurn = {
+  turnId: string;
+  model: string;
+  context: NextPromptContext;
+  request?: { controller: AbortController; result: Promise<string | null> };
+};
+
 type WebSession = {
   id: string;
   model: string;
@@ -287,6 +294,7 @@ type WebSession = {
   persistenceUnavailable: boolean;
   browserUrl?: string;
   lastTurn: TurnOutcome;
+  nextPrompt?: NextPromptTurn;
   execution?: WebExecution;
   interactions: PendingInteraction[];
   approvalRevision: number;
@@ -400,6 +408,8 @@ function terminalState(session: WebSession) {
   const knownQuotaFailure = failure?.source === "gateway" &&
     ["INSUFFICIENT_BALANCE", "KEY_LIMIT_EXCEEDED", "UPSTREAM_INSUFFICIENT_BALANCE"].includes(failure.code ?? "");
   return { lastTurnReason: running ? null : approvalExpired ? "approval_expired" : session.lastTurn.reason ?? null, lastTurnFailure: failure,
+    nextPromptTurnId: !running && session.lastTurn.reason === "completed" && !session.interactions.length && !session.draftSteering.length
+      ? session.nextPrompt?.turnId ?? null : null,
     resumableTurnId: approvalExpired || knownQuotaFailure || (failure?.legacy && failure.requestId) ? session.lastTurn.turnId ?? null : null };
 }
 
@@ -622,6 +632,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     "water-saving": "节水改造比选", rainwater: "雨水回用测算", "lighting-optimization": "照明系统优化",
     "monitoring-platform": "能源监测平台系统", "solar-pv": "分布式光伏测算", "transformer-efficiency": "变压器能效提升测算",
   };
+  const energyTurnRoutes = new WeakMap<WebSession, OfficeToolRoute>();
   const preparedEnergyTools = new WeakMap<WebSession, { turnId: string; tasks: Map<string, Promise<WorkbenchToolOpened>> }>();
 
   function energyToolTurn(session: WebSession, signal: AbortSignal) {
@@ -730,7 +741,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       return {
         taskId: scope.taskId, id: run.id, revision: run.revision, fingerprint: run.fingerprint, baselineVersion: run.baseline.version,
         coefficientFingerprint: run.coefficientTable.fingerprint, status: run.approval ? "approved" : run.result.status,
-        candidates: run.review.ranking.map(({ id, rank, score, risk, metrics }) => ({ id, rank, score, risk, metrics })),
+        candidates: run.review.ranking.map(({ id, rank, score, risk, metrics, financialReview }) => ({ id, rank, score, risk, metrics, financialReview })),
         scenarios: run.result.scenarios.map(({ orientation, label, status, conflicts }) => ({ orientation, label, status, conflicts })),
         sensitivity: run.result.sensitivity?.robustness, excludedTiers: run.result.excludedTiers,
         ...(run.approval && { approval: run.approval }),
@@ -820,6 +831,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
       return { status: "pending_confirmation", taskId, operationId: current.id, message: `该任务的${title}尚未确认测算。` };
     }
 
+    const officeToolRoute = energyTurnRoutes.get(session);
+    const question = officeToolPreparationQuestion(officeToolRoute, action);
+    if (question) throw new EnergyError(question, 400, "ENERGY_TOOL_CLARIFICATION");
     let prepared = preparedEnergyTools.get(session);
     if (prepared?.turnId !== turnId) {
       prepared = { turnId, tasks: new Map() };
@@ -838,13 +852,13 @@ export async function runWebWorker(args: string[]): Promise<void> {
       if (taskId !== undefined) {
         operationId = await energyTasks.use(taskId, true, async workbench => {
           const { state } = await workbench.view();
-          return card(await workbench.mutate(action, { op: "start", revision: state.revision }, context))?.id;
+          return card(await workbench.mutate(action, { op: "start", revision: state.revision }, { ...context, officeToolRoute }))?.id;
         });
       } else {
         const created = await energyTasks.create(assertCurrent, signal, {
           title,
           async initialize(workbench) {
-            operationId = card(await workbench.mutate(action, { op: "start", revision: 0 }, context))?.id;
+            operationId = card(await workbench.mutate(action, { op: "start", revision: 0 }, { ...context, officeToolRoute }))?.id;
           },
         });
         taskId = created.taskId;
@@ -953,6 +967,11 @@ export async function runWebWorker(args: string[]): Promise<void> {
       modelFiles: await modelFiles.list(id),
       clients: new Set(), events: [], interactions: [], approvalRevision: 0, nextEventId: 1, persistenceUnavailable: false,
     };
+    if (restored.completedDialogue && restored.lastTurn.turnId) {
+      const { user, assistant, model } = restored.completedDialogue;
+      const reply = nextPromptReply(assistant);
+      if (reply) session.nextPrompt = { turnId: restored.lastTurn.turnId, model, context: { user: nextPromptUserText(user), reply } };
+    }
     if (workspace !== sessionWorkspace || deletedSessions.has(id)) throw new Error("Session not found");
     const opened = sessions.get(id);
     if (opened) return opened;
@@ -1180,13 +1199,18 @@ export async function runWebWorker(args: string[]): Promise<void> {
   async function runTurn(session: WebSession, input: string, queueMs = 0, canvas?: { token: string; accountId: string },
     rainfallOffer?: ProjectRainfallOffer): Promise<boolean> {
     const isPrompt = classifyUserInput(input).isLlmTriggering;
+    energyTurnRoutes.set(session, routeOfficeToolRequest(input));
     const liveTurn = isPrompt || rainfallOffer ? new LiveTurnInput() : undefined;
     let settleTurn!: () => void;
     session.liveTurn = liveTurn;
     session.turnSettled = new Promise<void>(resolve => { settleTurn = resolve; });
     session.busy = true;
     activeTurn = session.id;
+    session.nextPrompt?.request?.controller.abort();
+    session.nextPrompt = undefined;
     publish(session, { type: "turn_started" });
+    let nextUserText = nextPromptUserText(input);
+    let nextReplyText = "", nextModel = "";
     let succeeded = true;
     let measured = false;
     const turnTimings = () => measured ? session.engine.getTurnTimings() : undefined;
@@ -1208,6 +1232,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
           publish(session, { type: "notice", tone: "error", message: "本轮执行状态无法写入会话记录，重新打开后请核对执行结果。" });
         }
         session.lastTurn = projectTurnEvent(session.lastTurn, event, session.id);
+      }
+      if (reason === "completed" && isPrompt && input.trim() && !session.scheduled && nextReplyText && nextModel) {
+        session.nextPrompt = { turnId: session.execution!.id, model: nextModel, context: { user: nextUserText, reply: nextReplyText } };
       }
       publish(session, { type: "turn_complete", reason, timings: turnTimings() });
     };
@@ -1250,6 +1277,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
         const outgoing = summarizeEvent(value);
         if (outgoing) publish(session, outgoing);
         if (value.type === "user_steering") {
+          nextUserText = nextPromptUserText(value.prompt.text) || nextUserText;
+          nextReplyText = "";
           session.steeringMessages.add(value.message);
           publish(session, { type: "user", text: value.prompt.text, steering: true });
           await persistTranscript(session, {
@@ -1270,6 +1299,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
           session.model = value.model;
           await persistTranscript(session, { type: "model_change", timestamp: new Date().toISOString(), model: value.model });
         } else if (value.type === "assistant_message" || value.type === "tool_result_message") {
+          nextReplyText = value.type === "assistant_message" ? nextPromptReply(value.message) : "";
+          if (nextReplyText) nextModel = session.engine.getState().model;
           await persistTranscript(session, {
             type: "message", timestamp: new Date().toISOString(),
             role: value.type === "assistant_message" ? "assistant" : "user",
@@ -1294,6 +1325,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       publish(session, { type: "notice", tone: "error", message: error instanceof Error ? error.message : String(error) });
       await finishTurn("error");
     } finally {
+      energyTurnRoutes.delete(session);
       if (activeCadcraftToken) cadcraft.end(activeCadcraftToken);
       activeCadcraftToken = undefined;
       session.busy = false;
@@ -1496,7 +1528,12 @@ export async function runWebWorker(args: string[]): Promise<void> {
         const write = req.method === "POST" && !["calculate", "survey-calculate", "library/graph"].includes(action);
         const requestedSurface = url.searchParams.get("surface");
         const surface = requestedSurface === "finance" ? "finance" : "proposal";
-        return await energyTasks.use(url.searchParams.get("task"), write, async energy => {
+        const taskId = url.searchParams.get("task");
+        if (action === "database/processing/send" && (!taskId || url.searchParams.get("workspace") !== workspace || pluginMutationBusy)) {
+          throw new EnergyError("工作文件夹或任务已切换，请重新打开当前任务的数据处理。", 409, "ENERGY_PROCESSING_SCOPE");
+        }
+        const measurement = write && Object.hasOwn(workbenchToolTitles, action);
+        return await energyTasks.use(taskId, write && !measurement, async energy => {
           if (res.destroyed) return;
           if (req.method === "GET" && route === "/api/energy") return json(res, 200, publicEnergySnapshot(await energy.view()));
           if (req.method === "GET" && action === "admin") {
@@ -1554,6 +1591,15 @@ export async function runWebWorker(args: string[]): Promise<void> {
           const deadline = AbortSignal.timeout(requestTimeout);
           const signal = AbortSignal.any([controller.signal, deadline]);
           const assertCurrent = async () => { await requirePlatformScope(0); };
+          if (action === "database/processing/send" && req.method === "POST") {
+            const { runId, revision, ...extra } = await readJson(req, 2048);
+            if (typeof runId !== "string" || !Number.isSafeInteger(revision) || Object.keys(extra).length) {
+              throw new EnergyError("请选择最新处理记录后再发送至调研报告。");
+            }
+            const result = await dataProcessing.withCompletedRun({ workspace, accountId: account.user.id }, runId, revision as number,
+              run => energy.fillSurveyFromAudit(run, { signal, assertCurrent }));
+            return json(res, 200, result);
+          }
           if (action === "database/surveys/sources" && req.method === "GET") {
             const query = url.searchParams.get("q") ?? "";
             if (query.length > 300) throw new EnergyError("检索词过长。");
@@ -1708,9 +1754,11 @@ export async function runWebWorker(args: string[]): Promise<void> {
           }
           if (action === "chat" && body.quick !== undefined) throw retiredEnergyProject();
           const chat = action === "chat" || action === "survey-search";
-          const toolRequest = chat && (isLightingOptimizationToolRequest(body.message) || isMonitoringPlatformToolRequest(body.message) ||
-            isRainwaterToolRequest(body.message) || isSolarPvToolRequest(body.message) || isTransformerEfficiencyToolRequest(body.message) ||
-            isWaterSavingToolRequest(body.message));
+          const officeToolRoute = chat ? routeOfficeToolRequest(body.message) : undefined;
+          if (officeToolRoute?.kind === "clarify" || officeToolRoute?.kind === "multiple") {
+            throw new EnergyError(officeToolRoute.question, 400, "ENERGY_TOOL_CLARIFICATION");
+          }
+          const toolRequest = officeToolRoute?.kind === "open";
           const surveySearch = chat && typeof body.message === "string" && officeChatMode(body.message) !== "report"
             && isOfficeSurveySearchRequest(body.message) && !toolRequest;
           if (action === "survey-search" && !surveySearch) throw new EnergyError("请输入调研资料联网查询指令。");
@@ -1722,7 +1770,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
           const sendSnapshot = (snapshot: EnergySnapshot) => json(res, 200,
             isPublic ? publicEnergySnapshot(snapshot) : { ...snapshot, canAdmin: true });
           const modelOperation = !toolRequest && ["chat", "import", "visualize"].includes(operation);
-          if (!modelOperation) return sendSnapshot(await energy.mutate(operation, body, { signal, assertCurrent: authorize }));
+          if (!modelOperation) return sendSnapshot(await energy.mutate(operation, body, {
+            signal, assertCurrent: authorize, officeToolRoute,
+            ...(measurement && { commitMeasurement: <T>(commit: () => Promise<T>) => energyTasks.use(taskId, true, commit) }),
+          }));
           if (activeTurn || scheduleDispatching || pluginMutationBusy || teamOwner || getActiveTeam() || getRunningAsyncAgents().length) throw new EnergyError("请等待当前任务完成后再操作合同能源方案。", 409, "ENERGY_BUSY");
           const owner = randomUUID();
           energyTurn = activeTurn = owner;
@@ -1985,6 +2036,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
               clearPendingNotifications({ sessionId: id });
               sessions.delete(id);
               if (active) {
+                active.nextPrompt?.request?.controller.abort();
                 publish(active, { type: "session_deleted" });
                 for (const client of active.clients) client.end();
               }
@@ -2331,12 +2383,36 @@ export async function runWebWorker(args: string[]): Promise<void> {
         await modelFiles.open(modelFileMatch[1]!, modelFileMatch[2]!);
         return json(res, 200, { opened: true });
       }
-      const match = /^\/api\/sessions\/([0-9a-f-]{36})(?:\/(events|messages|interrupt|respond|model|mode|browser|team))?$/.exec(route);
+      const match = /^\/api\/sessions\/([0-9a-f-]{36})(?:\/(events|messages|interrupt|respond|model|mode|browser|team|next-prompt))?$/.exec(route);
       if (match) {
         const session = await openSession(match[1]!);
         const action = match[2];
         if (req.method === "GET" && !action) {
           return json(res, 200, sessionSnapshot(session));
+        }
+        if (req.method === "POST" && action === "next-prompt") {
+          const { turnId } = await readJson(req, 1024);
+          if (typeof turnId !== "string" || !/^[a-f0-9-]{36}$/u.test(turnId)) {
+            return json(res, 400, { error: "无效的对话轮次。" });
+          }
+          if (session.execution?.id === turnId && session.execution.completedAt) await session.turnSettled;
+          const turn = session.nextPrompt;
+          const eligible = () => sessions.get(session.id) === session && session.nextPrompt === turn &&
+            !activeTurn && !session.busy && !shuttingDown && terminalState(session).nextPromptTurnId === turnId;
+          if (!turn || !eligible() || turn.model !== session.engine.getState().model || res.destroyed) {
+            if (!res.destroyed) return json(res, 200, { suggestion: null });
+            return;
+          }
+          if (!turn.request) {
+            const controller = new AbortController();
+            const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+            turn.request = { controller, result: generateNextPrompt(turn.model, turn.context, signal) };
+          }
+          const suggestion = await turn.request.result;
+          if (res.destroyed) return;
+          await requirePlatformScope();
+          if (session.energyProposalHistory) await requireEnergyProposalHistoryAccess();
+          return json(res, 200, { suggestion: eligible() && session.engine.getState().model === turn.model ? suggestion : null });
         }
         if (req.method === "GET" && action === "events") {
           res.writeHead(200, {

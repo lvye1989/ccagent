@@ -1,6 +1,6 @@
-import { setImmediate as yieldEventLoop } from "node:timers/promises";
+import { EnergyError } from "./energy-error.js";
 import { netPresentValue } from "./finance-math.js";
-import { getHighs } from "./highs.js";
+import { solveHighs } from "./highs.js";
 import { energyPortfolioInputSchema, type PortfolioBenefit, type PortfolioInput, type PortfolioTier } from "./portfolio-input.js";
 import { diagnosePortfolioConflict } from "./portfolio-conflicts.js";
 import { runPortfolioSensitivity } from "./portfolio-sensitivity.js";
@@ -208,20 +208,26 @@ async function solve(model: Model, objective: Terms, direction: "min" | "max", s
   if (lpRows.some(row => !row.terms.size && !passes(0, row.relation, row.limit))) return { status: "infeasible" };
   const variable = model.variables[0];
   if (!variable) return { status: "optimal", candidate: evaluate(model, [], rows) };
-  const highs = await getHighs();
-  await yieldEventLoop(undefined, { signal });
   const retained = lpRows.filter(row => row.terms.size);
   const text = [direction === "min" ? "Minimize" : "Maximize", ` obj: ${expression(objective, variable)}`, "Subject To",
     ...(retained.length ? retained.map((row, index) => ` c${index}: ${expression(row.terms, variable)} ${row.relation} ${row.limit}`) : [` c0: ${variable} <= 1`]),
     "Binary", ...model.variables.map(name => ` ${name}`), "End"].join("\n");
-  const result = highs.solve(text, { output_flag: false, time_limit: 2, mip_abs_gap: 0, mip_rel_gap: 0, mip_feasibility_tolerance: 1e-9 });
+  const result = await solveHighs(text, {
+    output_flag: false, time_limit: 2, mip_abs_gap: 0, mip_rel_gap: 0, mip_feasibility_tolerance: 1e-9,
+  }, signal).catch(error => {
+    if (error instanceof EnergyError && error.code === "ENERGY_SOLVER_TIMEOUT") return null;
+    throw error;
+  });
   signal?.throwIfAborted();
+  if (!result) return { status: "unresolved" };
   if (result.Status === "Infeasible") return { status: "infeasible" };
   if (result.Status !== "Optimal") return { status: "unresolved" };
   const ids: string[] = [];
   for (const [id, variable] of model.tierVariables) {
     const value = result.Columns[variable]?.Primal;
-    if (value === undefined || !Number.isFinite(value) || Math.abs(value - Math.round(value)) > 1e-6) return { status: "unresolved" };
+    if (value === undefined || !Number.isFinite(value) || Math.min(Math.abs(value), Math.abs(1 - value)) > 1e-6) {
+      return { status: "unresolved" };
+    }
     if (value > 0.5) ids.push(id);
   }
   const candidate = evaluate(model, ids, rows);

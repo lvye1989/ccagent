@@ -61,7 +61,25 @@ try {
   assert.match(view.panel.textContent, /已审定 C1/u);
   click(view.panel, "下载报告与 Excel 五表");
   assert.equal(downloaded, id);
-  console.log("Portfolio review UI passed: candidates, sources, conflicts, engineer approval, and bundle download.");
+  assert.match(view.panel.textContent, /筛选草案 · 财务待核/u);
+  run = { ...saved, financialReview: { contract: { type: "entrusted", sourceId: "CONTRACT-2" } },
+    review: { ranking: [{ ...candidate, financialReview: { status: "pending", issues: ["分档造价未签认"] } }] } };
+  await view.refresh();
+  const find = title => [...view.panel.querySelectorAll("button")].find(button => button.textContent === title);
+  assert.equal(find("选择并审定").disabled, true);
+  assert.match(view.panel.textContent, /分档造价未签认/u);
+  run.review.ranking[0].financialReview = { status: "verified", totalInvestment: 52500, projectNpv: 28160,
+    equityNpv: 18500, equityIrr: 12.75 };
+  await view.refresh();
+  assert.match(view.panel.textContent, /项目 NPV 28,160.00 元/u);
+  assert.match(view.panel.textContent, /资本金 IRR 12.75%/u);
+  click(view.panel, "选择并审定");
+  assert.doesNotMatch(modal.textContent, /服务方分享比例/u);
+  modal.remove();
+  run.approval = { scope: "financial", reviewer: "审核人", reason: "已复核", candidateId: candidate.id };
+  await view.refresh();
+  assert.equal(find("下载报告与 Excel 五表").disabled, false);
+  console.log("Portfolio review UI passed: sources, technical draft, financial review, approval gates, and export.");
 } finally {
   globalThis.document = previous.document;
   globalThis.HTMLElement = previous.HTMLElement;

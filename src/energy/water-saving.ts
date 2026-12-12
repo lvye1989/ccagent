@@ -1,5 +1,5 @@
 import type { LegacyHighsSolution } from "highs";
-import { getHighs } from "./highs.js";
+import { solveHighs } from "./highs.js";
 
 export type WaterSavingCategory = "toilet" | "faucet" | "leak";
 
@@ -393,12 +393,23 @@ function milp(
 
 function amounts(solution: LegacyHighsSolution, candidates: Candidate[]): number[] {
   if (solution.Status !== "Optimal") throw new Error("求解器未能证明最优解，请检查参数后重试。");
+  const stockUsed = new Map<string, number>();
+  const chosenGroups = new Set<string>();
   return candidates.map((row, index) => {
     const column = solution.Columns[`x${index}`];
     const value = column && "Primal" in column ? column.Primal : NaN;
     const units = Math.round(value);
     if (!Number.isSafeInteger(units) || units < 0 || units > row.maxUnits || Math.abs(value - units) > 1e-6) {
       throw new Error(`「${row.name}」的数量未通过求解复核。`);
+    }
+    if (row.stockGroup && row.stockLimit !== undefined) {
+      const used = (stockUsed.get(row.stockGroup) ?? 0) + units;
+      if (used > row.stockLimit) throw new Error(`「${row.name}」与其他方案合计超过可改造数量。`);
+      stockUsed.set(row.stockGroup, used);
+    }
+    if (units && row.exclusiveGroup) {
+      if (units > 1 || chosenGroups.has(row.exclusiveGroup)) throw new Error(`「${row.name}」的互斥条件未通过复核。`);
+      chosenGroups.add(row.exclusiveGroup);
     }
     return units;
   });
@@ -451,13 +462,11 @@ export async function calculateWaterSaving(inputs: WaterSavingInputs, signal?: A
   if (!rows.length) return result(inputs, targetM3, "infeasible");
   const areaIds = new Set(rows.map(row => row.detectionAreaId));
   const areas = inputs.detectionAreas.filter(area => areaIds.has(area.id));
-  const highs = await getHighs();
-  signal?.throwIfAborted();
   const options = { output_flag: false, time_limit: 10, mip_rel_gap: 0, mip_abs_gap: 0, mip_feasibility_tolerance: 1e-8 };
-  const optimum = highs.solve(milp(inputs.baselineM3, targetM3, rows, areas, false), options);
+  const optimum = await solveHighs(milp(inputs.baselineM3, targetM3, rows, areas, false), options, signal);
   signal?.throwIfAborted();
   if (optimum.Status !== "Infeasible") return result(inputs, targetM3, "optimal", rows, amounts(optimum, rows));
-  const maximum = highs.solve(milp(inputs.baselineM3, targetM3, rows, areas, true), options);
+  const maximum = await solveHighs(milp(inputs.baselineM3, targetM3, rows, areas, true), options, signal);
   signal?.throwIfAborted();
   return result(inputs, targetM3, "infeasible", rows, amounts(maximum, rows));
 }

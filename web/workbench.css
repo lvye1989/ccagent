@@ -117,12 +117,7 @@
 .composer-editor-toggle:hover { background: #f2f2f5; color: #303039; }
 .composer-editor-toggle:focus-visible { outline: 2px solid #8375d8; outline-offset: 2px; }
 .composer textarea::placeholder { color: #c4c4c8; }
-.composer-completion { display: flex; align-items: center; gap: 8px; width: fit-content; max-width: calc(100% - 26px); margin: 0 13px 6px; padding: 4px 7px; border: 0; border-radius: 8px; background: #f5f5f7; color: #62626d; text-align: left; font-size: 12px; line-height: 1.45; }
-.composer-completion[hidden] { display: none; }
-.composer-completion:hover { background: #ededf2; color: #303039; }
-.composer-completion:focus-visible { outline: 2px solid #8375d8; outline-offset: 2px; }
-.composer-completion span { min-width: 0; overflow-wrap: anywhere; }
-.composer-completion kbd { flex-shrink: 0; padding: 1px 5px; border: 1px solid #d4d4df; border-radius: 4px; color: inherit; font: inherit; font-size: 10px; background: #fff; }
+.composer textarea.has-composer-suggestion::placeholder { color: #71717a; opacity: 1; }
 .composer .composer-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 10px; min-height: 42px; padding: 3px 9px 9px; }
 .composer .composer-options { display: flex; align-items: center; gap: 9px; flex-shrink: 0; }
 .composer .composer-plus { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: #29292e; font-size: 21px; line-height: 1; font-weight: 300; }

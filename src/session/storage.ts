@@ -109,6 +109,7 @@ export type TranscriptEntry =
 export interface RestoredSession {
   summary: SessionSummary;
   lastTurn: TurnOutcome;
+  completedDialogue?: { user: string; assistant: MessageParam; model: string };
   messages: MessageParam[];
   steeringMessages: WeakSet<MessageParam>;
   draftSteering: Array<{ id: string; text: string }>;
@@ -697,6 +698,27 @@ export async function getLatestSessionId(cwd: string): Promise<string | null> {
   }
 }
 
+function completedDialogue(entries: readonly TranscriptEntry[], lastTurn: TurnOutcome, sessionId: string): RestoredSession["completedDialogue"] {
+  if (lastTurn.reason !== "completed" || !lastTurn.turnId) return;
+  const sameTurn = (scope: ExecutionScope | undefined) =>
+    scope?.turnId === lastTurn.turnId && scope?.agentSessionId === sessionId;
+  let assistant: Extract<TranscriptEntry, { type: "message" }> | undefined;
+  let model: string | undefined;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]!;
+    if (!assistant && entry.type === "message" && entry.role === "assistant" && sameTurn(entry.executionScope)) {
+      if (!entry.executionScope?.requestId) return;
+      assistant = entry;
+    } else if (assistant && entry.type === "execution" && entry.event.phase === "request_end" &&
+        sameTurn(entry.event) && entry.event.requestId === assistant.executionScope?.requestId && entry.event.status === "response_complete") {
+      model = entry.event.model;
+    } else if (assistant && model && entry.type === "message" && entry.role === "user" &&
+        typeof entry.message.content === "string" && sameTurn(entry.executionScope)) {
+      return { user: entry.message.content, assistant: assistant.message, model };
+    }
+  }
+}
+
 export async function restoreSession(cwd: string, sessionId?: string): Promise<RestoredSession> {
   const resolvedSessionId = sessionId ?? (await getLatestSessionId(cwd));
   if (!resolvedSessionId) {
@@ -776,8 +798,10 @@ export async function restoreSession(cwd: string, sessionId?: string): Promise<R
     }
   }
 
+  const dialogue = completedDialogue(entries, lastTurn, meta.sessionId);
   return {
     lastTurn,
+    ...(dialogue && { completedDialogue: dialogue }),
     summary: {
       sessionId: meta.sessionId,
       cwd: meta.cwd,

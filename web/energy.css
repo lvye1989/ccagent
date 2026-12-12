@@ -199,6 +199,14 @@
 .energy-water-saving-table th, .energy-water-saving-table td { padding: 6px 8px; border-bottom: 1px solid #dce7e0; text-align: right; white-space: nowrap; }
 .energy-water-saving-table th:first-child, .energy-water-saving-table td:first-child { text-align: left; }
 .energy-dock { padding: 0 18px 24px; max-width: 738px; width: 100%; margin-inline: auto; }
+.energy-button[aria-busy="true"] { cursor: progress; background: #eff4f1; }
+.energy-button[aria-busy="true"]::after {
+  content: ""; display: inline-block; width: 10px; height: 10px; margin-left: 5px;
+  border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%;
+  animation: energy-loading-spin .8s linear infinite;
+}
+@keyframes energy-loading-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .energy-button[aria-busy="true"]::after { animation: none; } }
 .energy-status:empty { display: none; }
 .energy-status { font-size: 12px; padding: 9px 0; color: #525252; white-space: pre-wrap; overflow-wrap: anywhere; }
 .energy-status .energy-button { margin-left: 6px; }
@@ -318,6 +326,13 @@
 .energy-formula > summary { cursor: pointer; }
 .energy-formula-detail { white-space: pre-wrap; overflow-wrap: anywhere; margin: 3px 0; }
 .energy-table-scroll { max-width: 100%; overflow-x: auto; }
+/* Keep the entire document selectable while deferring layout of distant tables. */
+@media screen {
+  .energy-paper > .energy-template-table {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 280px;
+  }
+}
 .energy-template-table { margin: 12px 0; scroll-margin-top: 14px; }
 .energy-table { border-collapse: collapse; width: 100%; min-width: 200px; line-height: 1.55; font-size: 12px; }
 .energy-table :is(td,th) { border: 1px solid #dedede; padding: 7px 8px; text-align: start; vertical-align: top; min-width: 45px; }

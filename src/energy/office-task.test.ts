@@ -203,9 +203,15 @@ test("the Hui County default heat rate reproduces the area-billed estimate witho
       assert.equal(linkedValues.heatingInvestmentBasis, "按明细估算");
       assert.equal(linkedValues.heatingValveUnitCost, "800");
       assert.equal(calculations.heatingBaseInvestment?.value, 12000);
-      assert.ok(Math.abs((calculations.heatingInvestmentUsedWan?.value ?? NaN) - 1.97) < .000001);
+      assert.ok(Math.abs((calculations.heatingInvestmentUsedWan?.value ?? NaN) - 1.2) < .000001);
       assert.ok(calculations.heatingInvestmentUsedWan?.adjustableInputs?.includes("heatingValveUnitCost"));
-      assert.equal(finance.groups.flatMap(group => group.fields).find(field => field.id === "heatingInvestment")?.value, "19700");
+      assert.ok(!calculations.heatingInvestmentUsedWan?.adjustableInputs?.includes("solarBudgetTotal"));
+      assert.equal(finance.groups.flatMap(group => group.fields).find(field => field.id === "heatingInvestment")?.value, "12000");
+      const historical = { ...values, heatingInvestmentBasis: "按辉县原表复核" };
+      const workbook = await workbench.calculate({ values: historical });
+      assert.ok(Math.abs((workbook.calculations.heatingInvestmentUsedWan?.value ?? NaN) - 1.97) < .000001);
+      assert.ok(workbook.calculations.heatingInvestmentUsedWan?.adjustableInputs?.includes("solarBudgetTotal"));
+      assert.equal(workbook.finance.groups.flatMap(group => group.fields).find(field => field.id === "heatingInvestment")?.value, "19700");
       for (const [id, expected] of Object.entries({ heatingSavedGj: 611.52, heatingOnlyRetrofitGj: 5503.68,
         heatingSavingCoal: 20.8650624, heatingSavingCarbon: 67.2672 })) {
         assert.ok(Math.abs((calculations[id]?.value ?? NaN) - expected) < .000001, id);
@@ -217,7 +223,9 @@ test("the Hui County default heat rate reproduces the area-billed estimate witho
 
       const detailed = await workbench.calculate({ values: { ...values, heatingValveUnitCost: "900" } });
       assert.equal(detailed.calculations.heatingBaseInvestment?.value, 12200);
-      assert.equal(detailed.calculations.heatingInvestmentUsed?.value, 20000);
+      assert.equal(detailed.calculations.heatingInvestmentUsed?.value, 12200);
+      const historicalDetailed = await workbench.calculate({ values: { ...historical, heatingValveUnitCost: "900" } });
+      assert.equal(historicalDetailed.calculations.heatingInvestmentUsed?.value, 20000);
       const override = await workbench.calculate({ values: { ...values, heatPrice: "80", heatingInvestmentBasis: "按总额计列", heatingInvestment: "20000", heatingTargetPct: "12" } });
       assert.equal(override.linkedValues.heatPrice, undefined);
       assert.equal(override.calculations.heatFromInvoice?.value, 5460);
@@ -230,7 +238,9 @@ test("the Hui County default heat rate reproduces the area-billed estimate witho
       assert.equal(verifiedZero.calculations.heatingPayback?.displayValue, "—");
       const verifiedSettlement = await workbench.calculate({ values: { ...values, heatRealizableSavingWan: "2000", heatingIncrementalOpexWan: "150" } });
       assert.equal(verifiedSettlement.calculations.heatingSavingCost?.value, 2000);
-      assert.equal(verifiedSettlement.calculations.heatingPayback?.value, 19700 / 1850);
+      assert.equal(verifiedSettlement.calculations.heatingPayback?.value, 12000 / 1850);
+      const historicalSettlement = await workbench.calculate({ values: { ...historical, heatRealizableSavingWan: "2000", heatingIncrementalOpexWan: "150" } });
+      assert.equal(historicalSettlement.calculations.heatingPayback?.value, 19700 / 1850);
 
       const meteredValues = { ...values, heatBillingMode: "热量计费", measuredBaselineHeatGj: "6000", heatCost: "436800" };
       const metered = await workbench.calculate({ values: meteredValues });

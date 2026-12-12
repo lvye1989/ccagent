@@ -5,6 +5,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { strFromU8, unzipSync } from "fflate";
 import { read, utils } from "xlsx";
+import { calculateEnergyFinance } from "./finance.js";
+import { netPresentValue } from "./finance-math.js";
 import { approveOfficeDatabaseBaseline, buildOfficeDatabaseBaseline } from "./office-database-baseline.js";
 import { exportOfficePortfolioBundle } from "./office-portfolio-export.js";
 import { OfficeProjectExecution } from "./office-project-execution.js";
@@ -60,6 +62,7 @@ test("approved baseline flows through real tier computation, engineering approva
       riskResolutions: [{ riskId: "risk-01", reason: "样板区照度已复查", sourceId: "LUX-ACCEPTED" }] }, actor);
     assert.equal(approved.revision, 2);
     assert.equal(approved.approval?.reviewer, actor.actor);
+    assert.equal(approved.approval?.scope, "technical");
     await assert.rejects(project.approve(decision, actor), { code: "ENERGY_PORTFOLIO_REVIEW_STALE" });
     const bundle = exportOfficePortfolioBundle(approved);
     const parts = unzipSync(bundle.bytes);
@@ -68,6 +71,8 @@ test("approved baseline flows through real tier computation, engineering approva
     const manifest = Object.entries(parts).find(([name]) => name.endsWith(".json"))?.[1];
     assert.ok(word && excel && manifest);
     const doc = strFromU8(unzipSync(word)["word/document.xml"]!);
+    assert.match(doc, /技术筛选草案/u);
+    assert.equal(JSON.parse(strFromU8(manifest)).npvBasis, "screening");
     assert.match(doc, /LUX-ACCEPTED/u);
     assert.ok(/总投资（元）(?:1200|1,200\.00)<\/w:t>/u.test(doc), "Word 正文总投资须与核定投资相同");
     assert.match(doc, /POWER-TARIFF/u);
@@ -115,6 +120,112 @@ test("approved baseline flows through real tier computation, engineering approva
     await assert.rejects(project.approve({ ...decision, id: nextRun.id, candidateId: nextRun.review.ranking[0]!.id }, actor),
       { code: "ENERGY_PORTFOLIO_REVIEW_BASELINE" });
     assert.equal((await project.review.read(approved.id)).fingerprint, approved.fingerprint);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+const financialReview = {
+  sourceId: "SIGNED-FINANCE", contract: { type: "shared", sourceId: "SIGNED-CONTRACT", companySharePct: 60 },
+  costs: [{ tierId: "LED-20", construction: 400, sourceId: "LED-QUOTE" }],
+  values: {
+    financeConstructionMonths: "1", financePayroll: "0", financeOtherConstructionPct: "5", contingencyPct: "2",
+    financeWorkingCapital: "20", financeResidual: "10", financeOtherOperating: "0", financeManagement: "0",
+    financeIncomeGrowthPct: "2", financeOperatingGrowthPct: "0", financeEquityPct: "60", financeShareholderDebt: "0",
+    financeBankConstructionRatePct: "3", financeBankRatePct: "3", financeBankTerm: "8", financeBankMethod: "annuity",
+    financeVatConstructionPct: "9", financeVatEquipmentPct: "13", financeVatOtherConstructionPct: "6", financeVatContingencyPct: "6",
+    financeVatOutputPct: "6", financeVatPowerPct: "13", financeVatUtilitiesPct: "9", financeVatMaintenancePct: "9",
+    financeVatOtherPct: "0", financeVatSurtaxPct: "12", financeIncomeTaxPct: "25", financeLossYears: "5", financeVatCreditMode: "carry",
+  },
+};
+
+test("full after-tax cash flows drive approval and export for sharing and entrusted projects", async () => {
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-finance-review-")));
+  try {
+    const actor = { actor: "财务审核人" };
+    const project = new OfficeProjectExecution(folder, folder, async () => buildOfficeDatabaseBaseline({ ...survey, versions: [baseline] }));
+    for (const contract of [financialReview.contract, { type: "entrusted", sourceId: "SERVICE-AGREEMENT", annualServiceFee: 3000,
+      baselinePowerCost: 2000, baselineUtilitiesCost: 200 }]) {
+      const run = await project.prepare({ ...portfolioRequest, risks: [], financialReview: { ...financialReview, contract } }, actor);
+      const ranked = run.review.ranking[0]!, review = ranked.financialReview;
+      assert.ok(review?.status === "verified", JSON.stringify(review));
+      assert.equal(review.modelInputs.financeIncome, contract.type === "shared" ? "192" : "3000");
+      assert.equal(review.modelInputs.financePower, contract.type === "shared" ? "0" : "1680");
+      assert.equal(review.modelInputs.financeUtilities, contract.type === "shared" ? "0" : "200");
+      assert.equal(review.modelInputs.financeEquipment, "800");
+      assert.equal(review.modelInputs.financeMaintenance, "12");
+      assert.ok(review.totalInvestment > 1200);
+      assert.equal(review.equityFlows.length, 11);
+      assert.ok(Math.abs(netPresentValue(-review.equityFlows[0]!, review.equityFlows.slice(1), 0.06) - review.equityNpv) < 0.005);
+      assert.notEqual(review.projectNpv, ranked.metrics.npv);
+      const model = calculateEnergyFinance({}, {}, review.modelInputs, false);
+      assert.equal(review.projectNpv, model.metrics.find(metric => metric.id === "projectNpv")?.value);
+      assert.equal(review.equityIrr, model.metrics.find(metric => metric.id === "equityIrr")?.value);
+      const decision = { id: run.id, revision: run.revision, candidateId: ranked.id, reason: "依据同版合同及报价签认" };
+      await assert.rejects(project.approve({ ...decision, contract: { companySharePct: 20, sourceId: "OTHER" } }, actor),
+        { code: "ENERGY_PORTFOLIO_REVIEW_CONTRACT" });
+      const approved = await project.approve(decision, actor);
+      assert.equal(approved.approval?.scope, "financial");
+      assert.equal((await project.review.list()).find(item => item.id === approved.id)?.approvalScope, "financial");
+      assert.equal(approved.approval?.contract?.companySharePct, contract.type === "shared" ? 60 : undefined);
+      const files = unzipSync(exportOfficePortfolioBundle(await project.review.read(run.id)).bytes);
+      const part = (ext: string) => Object.entries(files).find(([name]) => name.endsWith(ext))![1];
+      const workbook = read(part(".xlsx"), { type: "array" });
+      assert.equal(workbook.Sheets["逐年现金流"]!.A12.v, 10);
+      assert.equal(workbook.Sheets["逐年现金流"]!.C12.v, Number(review.equityFlows[10]!.toFixed(2)));
+      if (contract.type === "shared") assert.equal(workbook.Sheets["效益分享测算表"]!.I3.v, 195.84);
+      const doc = strFromU8(unzipSync(part(".docx"))["word/document.xml"]!);
+      assert.match(doc, /税后资本金 IRR/u);
+      assert.match(doc, /摊销期默认与运营期一致/u);
+      const manifest = JSON.parse(strFromU8(part(".json")));
+      assert.equal(manifest.npvBasis, "project_after_tax");
+      assert.equal(manifest.investment, Number(review.totalInvestment.toFixed(2)));
+      assert.equal(manifest.engineeringInvestment, 1200);
+      assert.equal(manifest.npv, Number(review.projectNpv.toFixed(2)));
+      assert.deepEqual(manifest.financialReview.equityFlows, review.equityFlows);
+      assert.ok(manifest.sourceIds.includes(contract.sourceId));
+    }
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test("a requested financial review cannot be approved with missing inputs, unrelated quotes or excess investment", async () => {
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-finance-pending-")));
+  try {
+    const actor = { actor: "财务审核人" };
+    const project = new OfficeProjectExecution(folder, folder, async () => buildOfficeDatabaseBaseline({ ...survey, versions: [baseline] }));
+    for (const changes of [{ values: {} }, { costs: [{ tierId: "LED-20", construction: 400, sourceId: "UNRELATED" }] },
+      { costs: [{ tierId: "LED-20", construction: 400, sourceId: "POWER-TARIFF" }] },
+      { values: { ...financialReview.values, financeWorkingCapital: "1000" } }]) {
+      const run = await project.prepare({ ...portfolioRequest, risks: [], financialReview: { ...financialReview, ...changes } }, actor);
+      const ranked = run.review.ranking[0]!;
+      assert.equal(ranked.financialReview?.status, "pending");
+      await assert.rejects(project.approve({ id: run.id, revision: run.revision, candidateId: ranked.id, reason: "待财务审核" }, actor),
+        { code: "ENERGY_PORTFOLIO_FINANCE_PENDING" });
+    }
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test("the after-tax result can reverse the flat annual screening order", async () => {
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-finance-ranking-")));
+  try {
+    const project = new OfficeProjectExecution(folder, folder, async () => buildOfficeDatabaseBaseline({ ...survey, versions: [baseline] }));
+    const intensive = { ...portfolioRequest.tiers[0], id: "LED-15", sourceIds: ["LED-15-QUOTE"],
+      inputs: { baselineKwh: 800, installationUnitCost: 20, groups: [{ id: "g1", name: "办公区", count: 20, beforeW: 40,
+        candidates: [{ id: "g1-led", name: "15W LED", afterW: 15, unitCost: 60, quantity: 20 }] }] } };
+    const run = await project.prepare({ ...portfolioRequest, tiers: [...portfolioRequest.tiers, intensive], risks: [], economyBudgetPct: 70,
+      financialReview: { ...financialReview, costs: [...financialReview.costs,
+        { tierId: "LED-15", construction: 400, sourceId: "LED-15-QUOTE" }] } }, { actor: "财务审核人" });
+    const [first, second] = run.review.ranking;
+    assert.ok(first?.financialReview?.status === "verified" && second?.financialReview?.status === "verified");
+    assert.deepEqual(first.metrics.tierIds, ["LED-20"]);
+    assert.ok(first.financialReview.projectNpv > second.financialReview.projectNpv);
+    assert.ok(first.metrics.npv < second.metrics.npv);
+    assert.ok(first.score > second.score);
+    assert.equal(run.review.gate, "human_review");
   } finally {
     await rm(folder, { recursive: true, force: true });
   }

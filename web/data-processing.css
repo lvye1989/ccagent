@@ -140,6 +140,11 @@
 .dp-candidate .dp-evidence { margin-top: 3px; }
 .dp-review-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
 
+.dp-transfer { position: sticky; bottom: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 14px; }
+.dp-transfer > div { min-width: 0; overflow-wrap: anywhere; }
+.dp-transfer p { margin: 0; }
+.dp-transfer .dp-notice { margin-top: 6px; }
+
 @media (max-width: 940px) {
   .data-processing-page { padding: 18px 14px 28px; }
   .dp-layout { grid-template-columns: minmax(153px, 190px) minmax(0, 1fr); }
@@ -156,4 +161,6 @@
   .dp-file-picker { flex-wrap: wrap; padding: 9px; }
   .dp-upload-controls { align-items: flex-start; flex-direction: column; }
   .dp-upload-controls .dp-primary { width: 100%; }
+  .dp-transfer { flex-wrap: wrap; }
+  .dp-transfer .dp-primary { width: 100%; }
 }

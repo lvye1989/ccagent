@@ -104,6 +104,54 @@ test("reported upstream outages do not fabricate rainfall or expose HTTP details
     { code: "ENERGY_RAINFALL_PROVIDER", message: /Wikidata 地点检索暂未返回可用数据.*MIRROR_EARTH_API_KEY/u });
 });
 
+test("a temporary socket reset retries only the affected NASA GET and keeps the same coordinates", async () => {
+  const primary = fixture();
+  const nasa: URL[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(input as URL);
+    assert.equal(init?.method, "GET");
+    if (url.hostname === "power.larc.nasa.gov") {
+      nasa.push(url);
+      if (nasa.length === 1) {
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("socket reset"), { code: "ECONNRESET" }) });
+      }
+    }
+    return primary.fetcher(input, init);
+  };
+  const result = await downloadHistoricalRainfall("吉林省长春市朝阳区", new AbortController().signal, fetcher, now, "");
+  assert.equal(nasa.length, 2);
+  assert.equal(nasa[0]?.href, nasa[1]?.href);
+  assert.equal(primary.calls.length, 3);
+  assert.equal(parseRainfallRows(result.csv).length, 3653);
+});
+
+test("permanent failures, malformed content, and retry directives beyond the deadline do not repeat", async () => {
+  for (const response of [
+    new Response("denied", { status: 403 }),
+    new Response("invalid JSON"),
+    new Response("rate limit", { status: 429, headers: { "Retry-After": "1800" } }),
+  ]) {
+    let requests = 0;
+    const fetcher: typeof fetch = async () => { requests++; return response; };
+    await assert.rejects(downloadHistoricalRainfall("吉林省长春市朝阳区", new AbortController().signal, fetcher, now, ""),
+      { code: "ENERGY_RAINFALL_PROVIDER" });
+    assert.equal(requests, 1);
+  }
+});
+
+test("a cancellation during backoff prevents both retry and fallback", async () => {
+  const controller = new AbortController();
+  let requests = 0;
+  const fetcher: typeof fetch = async () => {
+    requests++;
+    setImmediate(() => controller.abort());
+    return new Response(null, { status: 503, headers: { "Retry-After": "3" } });
+  };
+  await assert.rejects(downloadHistoricalRainfall("吉林省长春市朝阳区", controller.signal, fetcher, now, "mirror-fixture-key"),
+    { name: "AbortError" });
+  assert.equal(requests, 1);
+});
+
 test("NASA outage reuses validated coordinates and switches to one complete domestic series", async () => {
   const primary = fixture();
   const calls: URL[] = [];
@@ -138,7 +186,9 @@ test("NASA outage reuses validated coordinates and switches to one complete dome
   const days = parseRainfallRows(result.csv);
   assert.equal(days.length, 3653);
   assert.equal(days.find(row => row.date === "2024-02-29")?.mm, 7.4);
-  assert.equal(calls.filter(url => url.hostname === "power.larc.nasa.gov").length, 1);
+  const primaryAttempts = calls.filter(url => url.hostname === "power.larc.nasa.gov");
+  assert.equal(primaryAttempts.length, 3);
+  assert.equal(new Set(primaryAttempts.map(url => url.href)).size, 1);
   assert.equal(calls.filter(url => url.hostname === "api.mirror-earth.com").length, 10);
 });
 

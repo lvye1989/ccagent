@@ -1,5 +1,5 @@
 import type { LegacyHighsSolution } from "highs";
-import { getHighs } from "./highs.js";
+import { solveHighs } from "./highs.js";
 import { netPresentValue } from "./finance-math.js";
 
 /**
@@ -252,14 +252,26 @@ function buildResult(inputs: PortfolioInputs, objective: "maxNpv" | "minInvestme
 }
 
 async function solvePortfolio(inputs: PortfolioInputs, objective: "maxNpv" | "minInvestment", budgetYuan: number, signal?: AbortSignal): Promise<PortfolioResult> {
-  const highs = await getHighs();
   signal?.throwIfAborted();
-  const solution = highs.solve(portfolioModel(inputs, objective, budgetYuan), {
+  const solution = await solveHighs(portfolioModel(inputs, objective, budgetYuan), {
     output_flag: false, time_limit: 30, mip_abs_gap: 0, mip_rel_gap: 0, mip_feasibility_tolerance: 1e-9,
-  });
+  }, signal);
   signal?.throwIfAborted();
   if (solution.Status === "Infeasible") return buildResult(inputs, objective, null);
-  return buildResult(inputs, objective, chosenSelection(solution, inputs.tiers));
+  const result = buildResult(inputs, objective, chosenSelection(solution, inputs.tiers));
+  const selected = result.rows.filter(row => row.selected);
+  const measures = selected.map(row => row.measureId);
+  const groups = selected.flatMap(row => row.exclusiveGroup ? [row.exclusiveGroup] : []);
+  const tolerance = 1e-6;
+  if (new Set(measures).size !== measures.length || new Set(groups).size !== groups.length
+    || result.investment > budgetYuan + tolerance
+    || result.annualKwhSaved + tolerance < (inputs.minKwhSaved ?? 0)
+    || result.annualWaterSavedM3 + tolerance < (inputs.minWaterSavedM3 ?? 0)
+    || result.co2ReductionT + tolerance < (inputs.minCo2ReductionT ?? 0)
+    || inputs.maxPaybackYears !== undefined && result.investment > inputs.maxPaybackYears * result.annualSavingYuan + tolerance) {
+    throw new Error("求解组合未通过互斥、预算、节约目标或回收期复核。");
+  }
+  return result;
 }
 
 /** 价值视角：预算与回收期等硬约束下 NPV 最大的组合。 */

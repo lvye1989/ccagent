@@ -92,6 +92,13 @@ function runFile(directory: string, id: string, extension: "json" | "source" = "
   return path.join(directory, `${id}.${extension}`);
 }
 
+async function checkTransactionFile(file: string) {
+  try {
+    const info = await lstat(`${file}.transaction`);
+    if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) throw new AuditProcessingError("处理结果存储无效。", 500);
+  } catch (error) { if (!isMissing(error)) throw error; }
+}
+
 async function readPrivateFile(file: string, limit: number): Promise<Buffer> {
   try {
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -166,6 +173,20 @@ export class AuditReportProcessing {
 
   async get(scope: Scope, id: string) { return this.readRun(await this.directory(scope), id); }
 
+  async withCompletedRun<T>(scope: Scope, id: string, revision: number, transfer: (run: AuditProcessingRun) => Promise<T>): Promise<T> {
+    if (!Number.isSafeInteger(revision) || revision < 1) throw new AuditProcessingError("处理结果版本无效。");
+    const directory = await this.directory(scope);
+    const file = runFile(directory, id);
+    await this.readRun(directory, id);
+    await checkTransactionFile(file);
+    return withFileTransaction(file, async () => {
+      const run = await this.readRun(directory, id);
+      if (run.revision !== revision) throw new AuditProcessingError("处理结果已有更新，请刷新后重试。", 409, "audit_review_conflict");
+      if (run.status !== "completed") throw new AuditProcessingError("等待报告处理完成后再发送。", 409);
+      return transfer(run);
+    });
+  }
+
   async source(scope: Scope, id: string) {
     const directory = await this.directory(scope);
     const { name } = await this.readRun(directory, id);
@@ -181,11 +202,7 @@ export class AuditReportProcessing {
     const directory = await this.directory(scope);
     const file = runFile(directory, id);
     await this.readRun(directory, id);
-    const sentinel = `${file}.transaction`;
-    try {
-      const info = await lstat(sentinel);
-      if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) throw new AuditProcessingError("复核存储无效。", 500);
-    } catch (error) { if (!isMissing(error)) throw error; }
+    await checkTransactionFile(file);
     return withFileTransaction(file, async () => {
       const run = await this.readRun(directory, id);
       if (run.revision !== revision) throw new AuditProcessingError("复核列表已有更新，请刷新后重试。", 409, "audit_review_conflict");

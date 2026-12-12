@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createRuleDecisionBackend,
+  createJevDecisionBackend,
   decideScheme,
   reviewSchemeCandidates,
   type DecisionBackend,
@@ -27,6 +28,10 @@ test("rule backend chooses the high-NPV scheme and never auto-recommends uncalib
   assert.equal(result.rows[0]?.candidateId, "lighting-pv130");
   const probabilitySum = result.rows.reduce((total, row) => total + row.probability, 0);
   assert.ok(Math.abs(probabilitySum - 1) < 1e-6);
+});
+
+test("choosing a provider alone cannot mark energy decisions as calibrated", () => {
+  assert.equal(createJevDecisionBackend({ apiKey: "" }).calibrated, false);
 });
 
 test("calibrated backend passing all gates auto-recommends", async () => {

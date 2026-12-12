@@ -39,10 +39,10 @@ test("uses writable office fields by topic and returns verifiable physical page 
 });
 
 test("keeps actual table evidence and correct units when normalizing scaled quantities", async () => {
-  const table = "| 用水项目 | 数值（万m³） |\n| --- | --- |\n| 年用水量 | 1.5 |";
+  const table = "| 用水项目 | 数值（万m³） |\n| --- | --- |\n| 基准年用水量 | 1.5 |";
   const result = await extractAuditReportFields([chunk("p1", table, "water")], async () => ({ facts: [
-    fact("waterM3", "1.5", "万m³", "| 用水项目 | 数值（万m³） | | --- | --- | | 年用水量 | 1.5 |"),
-    fact("waterM3", "1.5", "m³", "| 用水项目 | 数值（万m³） | | --- | --- | | 年用水量 | 1.5 |"),
+    fact("waterM3", "1.5", "万m³", "| 用水项目 | 数值（万m³） | | --- | --- | | 基准年用水量 | 1.5 |"),
+    fact("waterM3", "1.5", "m³", "| 用水项目 | 数值（万m³） | | --- | --- | | 基准年用水量 | 1.5 |"),
   ] }));
   assert.equal(result.accepted[0]?.value, "15000");
   assert.equal(result.accepted[0]?.unit, "m³");
@@ -50,6 +50,26 @@ test("keeps actual table evidence and correct units when normalizing scaled quan
   assert.equal(result.accepted[0]?.evidence?.endLine, 22);
   assert.equal(result.review[0]?.reviewable, false);
   assert.ok(result.review[0]?.reasons.some(reason => /原文片段未同时/u.test(reason)));
+});
+
+test("matches cited utility table columns to the declared baseline and historical years", async () => {
+  const table = ["表 8-2 年度能源账单", "| 年度 | 用电量（万kWh） | 电费（元） |", "| --- | --- | --- |",
+    "| 2023年 | 15.6 | 106000 |", "| 2024年 | 15.8 | 108000 |", "| 2025年 | 15.1 | 102000 |"].join("\n");
+  const result = await extractAuditReportFields([chunk("p1", `本项目选用2025年作为基准年。\n${table}`, "consumption")], async (_, payload) => {
+    assert.equal((payload as { baselineYear?: string }).baselineYear, "2025");
+    return { facts: [
+      fact("historyElectricityKwh1", "15.6", "万kWh", table),
+      fact("historyElectricityKwh2", "15.6", "万kWh", table),
+      fact("electricityKwh", "15.1", "万kWh", table),
+      fact("electricityKwh", "15.8", "万kWh", table),
+    ] };
+  });
+  assert.equal(result.accepted.find(row => row.fieldId === "historyElectricityKwh1")?.value, "156000");
+  const accepted = result.accepted.find(row => row.fieldId === "electricityKwh");
+  assert.equal(accepted?.value, "151000");
+  assert.equal(accepted.evidence?.table, "表8-2");
+  assert.match(result.review.find(row => row.fieldId === "historyElectricityKwh2")?.reasons.join() ?? "", /年度顺序不符/u);
+  assert.match(result.review.find(row => row.fieldId === "electricityKwh")?.reasons.join() ?? "", /基准年/u);
 });
 
 test("queues low confidence, distinct conflicts and unsupported candidates with reviewability", async () => {

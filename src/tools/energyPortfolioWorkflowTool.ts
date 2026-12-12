@@ -12,7 +12,7 @@ const { $schema, ...inputSchema } = z.toJSONSchema(request, { io: "input", targe
 
 export const energyPortfolioWorkflowTool: Tool = {
   name: "EnergyPortfolioWorkflow",
-  description: "在当前合同能源项目中正式生成可供工程师审定的组合候选。先用 EnergyProjectContext collection=baseline 读取当前核定版本、指纹和启用方向。从项目资料核对每档工程参数、运维、来源编号、预算、回收目标和财务年限；待核档位标为 estimate。prepare 由服务从已签认基线重算系数和组合，保存候选版本。list 或 read 查询已有版本。工程师在数据库的组合与方案审定中选择候选、处置风险和签认，然后从该版本联合导出。",
+  description: "在当前合同能源项目中生成可供工程师审定的组合候选。先用 EnergyProjectContext collection=baseline 读取当前核定版本、指纹和启用方向。从项目资料核对每档工程参数、运维、来源编号、预算、回收目标和财务年限，待核档位标为 estimate。prepare 从签认基线重算系数和组合。正式财务复算须按已核定资料传 financialReview，包含合同、逐档建安费和财务参数。资料缺失时仅作技术筛选，说明待核项，禁止编造输入。list 或 read 查询已有版本，工程师在数据库审定后联合导出。",
   inputSchema: { type: "object", ...inputSchema } as Tool["inputSchema"],
   decisionPolicy: "local",
   isEnabled: () => true,

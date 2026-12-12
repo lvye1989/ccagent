@@ -11,6 +11,7 @@ import { WORD_NS, parseEnergyXml, wordChildren } from "./sourceDocuments.js";
 import { paragraphFormulas } from "./office-mapping.js";
 import { officeCooperationFeeRows, officePhotovoltaicInvestmentParagraph, retiredOfficeProposalParagraphs,
   reviseOfficeProposalText } from "./office-proposal-revision.js";
+import { proposalSourceNotes, type ProposalAudit } from "./office-proposal-audit.js";
 import { officeDraftNoteIds } from "./template.js";
 import type { EnergyCalculations, EnergyExhibit, EnergyGraphic, EnergyParagraph, EnergyParagraphEdit, EnergyParagraphPart, EnergyState, EnergyTemplate } from "./types.js";
 
@@ -25,6 +26,7 @@ const templateFieldColor = "1F3864";
 
 export type EnergyExportFormat = "doc" | "docx" | "pdf";
 export interface ExportEnergyProposalInput {
+  audit?: ProposalAudit;
   templatePath: string;
   template: EnergyTemplate;
   state: EnergyState;
@@ -555,6 +557,25 @@ async function renderWordTemplate(input: ExportEnergyProposalInput) {
       return snippet(doc, `<w:p><w:pPr><w:spacing w:after="55"/></w:pPr><w:r><w:rPr><w:sz w:val="19"/></w:rPr><w:t xml:space="preserve">${xmlText(locator)}</w:t></w:r></w:p>`);
     })];
     after(following.get(chapter.chapterId) ?? first, blocks);
+  }
+  if (input.audit && isProjectExport) {
+    const visible = new Set<string>();
+    for (const { block, removed } of entries) {
+      if (removed) continue;
+      for (const paragraph of block.kind === "paragraph" ? [block] : block.rows.flat(2)) {
+        const parts = (!paragraph.fixedText && state.edits[paragraph.id]) || paragraph.parts;
+        if (Array.isArray(parts)) for (const part of parts) if (typeof part !== "string") visible.add(part.field);
+        for (const id of paragraph.formulas ?? []) visible.add(id);
+      }
+    }
+    const notes = proposalSourceNotes(input.audit, template.fields, visible, calculations);
+    if (notes.length) {
+      const end = wordChildren(body, "sectPr").at(-1) ?? null;
+      body.insertBefore(caption(doc, "方案参数与测算依据", true), end);
+      for (const note of notes) {
+        body.insertBefore(snippet(doc, `<w:p><w:pPr><w:spacing w:after="80"/></w:pPr><w:r><w:rPr><w:sz w:val="19"/></w:rPr><w:t>${xmlText(note)}</w:t></w:r></w:p>`), end);
+      }
+    }
   }
   const financeHeading = input.finance?.sections.length ? appendFinanceAnnex(doc, body, input.finance) : undefined;
   rebuildHeadingIndex(doc, body, anchors, entries, financeHeading);

@@ -1,5 +1,5 @@
 import type { LegacyHighsSolution } from "highs";
-import { getHighs } from "./highs.js";
+import { solveHighs } from "./highs.js";
 import { defaultLightingInstallationUnitCost } from "./office-fields.js";
 
 export interface LightingCandidate {
@@ -273,6 +273,9 @@ function result(inputs: LightingOptimizationInputs, preview: LightingOptimizatio
   const afterKw = (originalWattsRetained + replacementWatts) / 1000;
   const annualValue = annualSavingKwh * inputs.electricityPrice;
   if (![afterKw, annualSavingKwh, annualValue].every(Number.isFinite)) throw new Error("照明测算超出计算范围，请核对输入参数。");
+  if (annualSavingKwh - inputs.baselineKwh > Math.max(1e-6, inputs.baselineKwh * 1e-9)) {
+    throw new Error("照明节电量超过改造范围原用电量，请核对计量范围和运行时间。");
+  }
   const installationCost = inputs.installationUnitCost * replacedCount;
   if (status === "optimal" && !meetsTarget(annualSavingKwh, inputs.targetKwh!)) {
     throw new Error("求解结果未通过目标节电量复核，请核对节电目标的小数位。");
@@ -352,11 +355,9 @@ export async function calculateLightingOptimization(value: LightingOptimizationI
   const eligible = preview.rows.filter(row => row.unitAnnualSavingKwh > 0 && row.maxUnits > 0);
   const maximum = result(inputs, preview, "infeasible", maximumSavingsPlan(inputs, eligible));
   if (!meetsTarget(maximum.annualSavingKwh, target)) return maximum;
-  const highs = await getHighs();
-  signal?.throwIfAborted();
   const model = investmentModel(inputs, eligible);
   const options = { output_flag: false, time_limit: 10, mip_abs_gap: 0, mip_rel_gap: 0, mip_feasibility_tolerance: 1e-9 };
-  const solution = highs.solve(model, options);
+  const solution = await solveHighs(model, options, signal);
   signal?.throwIfAborted();
   return result(inputs, preview, "optimal", chosenQuantities(solution, eligible));
 }
