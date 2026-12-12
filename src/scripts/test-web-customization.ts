@@ -24,6 +24,7 @@ const deepseekSecret = "test-only-deepseek-secret", deepseekRequestPath = "/deep
 const deepseekCalls: { model: unknown; authenticated: boolean }[] = [];
 let menuAttachment = "";
 const mock = createServer(async (req, res) => {
+  req.setEncoding("utf8");
   let input = ""; for await (const chunk of req) input += chunk;
   const body = JSON.parse(input || "{}");
   if (req.url === "/retrieve") {
@@ -54,8 +55,10 @@ const mock = createServer(async (req, res) => {
   else if (history.includes("RUN_CLI_IMAGE_CASE")) output = "CLI_IMAGE_FINISHED";
   else if (history.includes("RUN_LARGE_PRINT_CASE")) output = "数据".repeat(100_000) + "PRINT_COMPLETE";
   else if (history.includes("RUN_MCP_SHARED_CASE")) {
-    const name = body.tools?.find((t: any) => t.function.name.startsWith("mcp__") && t.function.name.endsWith("__echo"))?.function.name;
-    if (!name) output = "MCP_TOOL_MISSING";
+    const name = "mcp__stdio-fixture__echo";
+    const offered = (name: string) => body.tools?.some((item: any) => item.function.name === name);
+    if (!has("SearchMcpTools") && offered("SearchMcpTools")) tool = { name: "SearchMcpTools", args: { query: name } };
+    else if (!offered(name)) output = "MCP_TOOL_MISSING";
     else if (!has(name)) tool = { name, args: {} };
     else output = "MCP_SHARED_FINISHED";
   }
