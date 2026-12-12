@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { strFromU8, unzipSync } from "fflate";
 import { auditFileBytes, auditSizeHint } from "../../../web/audit-upload.js";
 import { LocalMineruError, prepareLocalMineru, runLocalMineru, type RunLocalMineru } from "../../energy/local-mineru.js";
+import type { OfficeLibrarySection } from "../../energy/office-library.js";
 import { decodeEnergyText, extractEnergySource, rasterizeEnergyPdfPages, readEnergyPdfPages } from "../../energy/sourceDocuments.js";
 import { hasBasicAuditRecord, matchAuditSurveyFields, type AuditReportField } from "./audit-report-fields.js";
 import { extractVerifiedMonthlyBills, readVerifiedMonthlyBills } from "./audit-report-monthly-bills.js";
@@ -27,11 +28,13 @@ export type ParsedAuditReport = {
   sections: AuditReportSection[];
   warnings: string[];
   verifiedBillFields?: AuditReportField[];
+  archive?: AuditArchiveContent;
 };
 
+export type AuditArchiveContent = { sections: OfficeLibrarySection[]; warnings: string[] };
 type SourcePart = { text: string; page?: number };
 type SourceLine = { text: string; number: number; page?: number };
-type AuditReportSource = { filename: string; bytes: Uint8Array; signal?: AbortSignal };
+type AuditReportSource = { filename: string; bytes: Uint8Array; signal?: AbortSignal; includeArchive?: boolean };
 
 const run = promisify(execFile);
 const maxLocalOcrPages = 8;
@@ -100,6 +103,35 @@ function trimLines(lines: SourceLine[]) {
   while (start < end && !lines[start]!.text.trim()) start++;
   while (end > start && !lines[end - 1]!.text.trim()) end--;
   return lines.slice(start, end);
+}
+
+function archiveSections(parts: readonly SourcePart[]): OfficeLibrarySection[] {
+  const sections: OfficeLibrarySection[] = [];
+  const noIndex = new Set<string>();
+  let pending: SourceLine[] = [];
+  let heading: string | undefined;
+  let size = 0;
+  function flush() {
+    const lines = trimLines(pending);
+    pending = [];
+    size = 0;
+    if (!lines.length) return;
+    const first = lines[0]!, last = lines.at(-1)!;
+    const position = first.page !== undefined ? `第 ${first.page} 页`
+      : first.number === last.number ? `第 ${first.number} 行` : `第 ${first.number}–${last.number} 行`;
+    sections.push({ locator: heading ? `${heading} · ${position}` : position,
+      text: lines.map(line => line.text).join("\n"), page: first.page });
+  }
+  for (const line of numberedLines(parts)) {
+    const next = headingOf(line.text.normalize("NFKC"), noIndex)?.title;
+    if (pending.length && (next || line.page !== pending[0]!.page || size + line.text.length > maxChunk)) flush();
+    if (next) heading = next;
+    if (!pending.length && !line.text.trim()) continue;
+    pending.push(line);
+    size += line.text.length + 1;
+  }
+  flush();
+  return sections;
 }
 
 function relevantSections(parts: readonly SourcePart[]) {
@@ -364,6 +396,7 @@ export async function parseAuditReport(input: AuditReportSource, runMineru = run
 
   signal?.throwIfAborted();
   const sections = relevantSections(parts);
+  const archive = input.includeArchive ? { sections: archiveSections(parts), warnings: [...warnings] } : undefined;
   if (!sections.length && !verifiedBillFields?.length) warnings.push("未定位到调研报告所需的字段或相关章节。请检查文件是否含可读正文和表格。");
-  return { parser, sections, warnings, ...(verifiedBillFields?.length && { verifiedBillFields }) };
+  return { parser, sections, warnings, ...(verifiedBillFields?.length && { verifiedBillFields }), ...(archive && { archive }) };
 }

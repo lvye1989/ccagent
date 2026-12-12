@@ -1,6 +1,8 @@
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import type { AuditArchiveSource } from "../services/data/audit-report-processing.js";
+import { matchAuditSurveyFields } from "../services/data/audit-report-fields.js";
 import { OfficeReportComposition } from "./office-report-composition.js";
 import { EnergyError } from "./energy-error.js";
 import { annualBillUsageAliases } from "./office-fields.js";
@@ -34,6 +36,19 @@ export class OfficeProjectLibrary {
     const content = await extractOfficeLibraryDocument(original, ctx.signal);
     await ctx.assertCurrent();
     return library.add({ ...original, ...content }, ctx.signal);
+  }
+
+  async archiveAuditReport({ name, bytes, content }: AuditArchiveSource, ctx: Pick<Context, "signal" | "assertCurrent">) {
+    await ctx.assertCurrent();
+    ctx.signal.throwIfAborted();
+    const existing = await this.library.get(officeLibraryId(bytes));
+    if (existing?.sectionCount) return { item: existing, alreadyImported: true };
+    const archive = await content(ctx.signal);
+    if (!archive.sections.length) throw new EnergyError("没有可导入检索的正文，请检查报告原件。", 422, "ENERGY_AUDIT_ARCHIVE_EMPTY");
+    await ctx.assertCurrent();
+    const mimeType = /\.pdf$/iu.test(name) ? "application/pdf" : "text/markdown; charset=utf-8";
+    const item = await this.library.add({ name, bytes, mimeType, ...archive, matchFields: text => [...matchAuditSurveyFields(text)] }, ctx.signal);
+    return { item, alreadyImported: false };
   }
 
   private async migrateProjectReports(ctx: Pick<Context, "signal" | "assertCurrent">) {
@@ -103,7 +118,7 @@ export class OfficeProjectLibrary {
   async libraryAsset(id: string, kind: string, administrator = false) {
     if (kind !== "original" && kind !== "markdown") throw new EnergyError("请选择原件或 Markdown。");
     const file = await this.library.asset(id, kind) ?? (administrator ? await this.proposalArchive.asset(id, kind) : undefined);
-    if (!file) throw new EnergyError("项目库资料不存在。", 404);
+    if (!file) throw new EnergyError("数据检索资料不存在。", 404);
     return file;
   }
 
@@ -111,7 +126,7 @@ export class OfficeProjectLibrary {
     const key = checkedText(id, "资料编号", 64);
     await ctx.assertCurrent();
     ctx.signal.throwIfAborted();
-    if (!await this.library.delete(key) && !(administrator && await this.proposalArchive.delete(key))) throw new EnergyError("项目库资料不存在。", 404);
+    if (!await this.library.delete(key) && !(administrator && await this.proposalArchive.delete(key))) throw new EnergyError("数据检索资料不存在。", 404);
     return administrator ? this.databaseProjects(ctx, true) : this.libraryList();
   }
 
@@ -121,7 +136,7 @@ export class OfficeProjectLibrary {
     await ctx.assertCurrent();
     ctx.signal.throwIfAborted();
     if (!await this.library.setEnabled(id, body.enabled) && !(administrator && await this.proposalArchive.setEnabled(id, body.enabled))) {
-      throw new EnergyError("项目库资料不存在。", 404);
+      throw new EnergyError("数据检索资料不存在。", 404);
     }
     return administrator ? this.databaseProjects(ctx, true) : this.libraryList();
   }

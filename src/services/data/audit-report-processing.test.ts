@@ -28,10 +28,12 @@ test("persists imported evidence and review decisions in the submitting account 
   const gate = new Promise<void>(resolve => { release = resolve; });
   let modelCalls = 0, checks = 0;
   const service = new AuditReportProcessing({ home,
-    parse: async ({ bytes }) => {
+    parse: async ({ bytes, includeArchive }) => {
       assert.deepEqual(bytes, source);
+      assert.equal(includeArchive, true);
       await gate;
-      return { parser: "markdown", sections: [{ id: "overview-1", topic: "overview", heading: "项目概况", text: source.toString("utf8"), startLine: 1, endLine: 4 }], warnings: [] };
+      return { parser: "markdown", sections: [{ id: "overview-1", topic: "overview", heading: "项目概况", text: source.toString("utf8"), startLine: 1, endLine: 4 }], warnings: [],
+        archive: { sections: [{ locator: "表 1 · 第 4 页", page: 4, text: source.toString("utf8").trim() }], warnings: [] } };
     },
     extract: async (sections, ask) => {
       await ask("抽取字段", { text: sections[0]?.text });
@@ -58,6 +60,7 @@ test("persists imported evidence and review decisions in the submitting account 
     await assert.rejects(service.source({ ...scope, workspace: other }, run.id), { status: 404 });
     const pending = await service.get(scope, run.id);
     await assert.rejects(service.withCompletedRun(scope, run.id, pending.revision, async () => assert.fail("pending transfer")), { status: 409 });
+    await assert.rejects(service.archiveSource(scope, run.id, pending.revision), { status: 409, code: "audit_processing_busy" });
     assert.deepEqual((await service.source(scope, run.id)).bytes, source);
     release();
 
@@ -79,12 +82,15 @@ test("persists imported evidence and review decisions in the submitting account 
     const stale = revisions.find(item => item.status === "rejected");
     assert.ok(stale?.reason instanceof AuditProcessingError && stale.reason.status === 409);
 
-    const reopened = new AuditReportProcessing({ home });
+    const reopened = new AuditReportProcessing({ home, parse: async () => assert.fail("cached reports should not be parsed for archive") });
     const persistent = await reopened.get(scope, run.id);
     await assert.rejects(reopened.withCompletedRun(scope, run.id, result.revision, async () => assert.fail("stale transfer")), { status: 409 });
     assert.deepEqual(await reopened.withCompletedRun(scope, run.id, persistent.revision,
       async latest => latest.fields.filter(row => row.status === "accepted").map(row => row.fieldId)), ["buildingArea", "occupants"]);
     const approved = persistent.fields.find(row => row.fieldId === "occupants");
+    const archive = await reopened.archiveSource(scope, run.id, persistent.revision);
+    assert.deepEqual(archive.bytes, source);
+    assert.equal((await archive.content(new AbortController().signal)).sections[0]?.locator, "表 1 · 第 4 页");
     assert.equal(approved?.status, "accepted");
     assert.equal(approved?.candidates?.length, 2);
     assert.ok(approved?.evidence?.quote.includes(approved.value));
@@ -101,6 +107,9 @@ test("persists imported evidence and review decisions in the submitting account 
     assert.deepEqual(await deletion, { deleted: true, id: run.id });
     assert.equal(sent.length, 2);
     assert.deepEqual(await reopened.list(scope), []);
+    const dataRoot = path.join(home, "data-processing");
+    const directory = path.join(dataRoot, (await readdir(dataRoot))[0]!);
+    await assert.rejects(access(path.join(directory, `${run.id}.parsed`)), { code: "ENOENT" });
     await assert.rejects(reopened.remove(scope, run.id), { status: 404 });
     await assert.rejects(reopened.get(scope, run.id), { status: 404 });
     await assert.rejects(reopened.source(scope, run.id), { status: 404 });

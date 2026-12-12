@@ -73,6 +73,7 @@ async function api(path, options = {}) {
     if (workspace !== firstWorkspace) assert.fail("Cannot display the other workspace's run");
     if (previousRun && url.searchParams.get("id") === previousRun.id) return { run: previousRun };
     assert.equal(url.searchParams.get("id"), run.id);
+    if (run.status === "failed") return { run };
     return { run: run = { ...run, status: "completed", revision: run.revision || 1, parser: "markdown", sectionCount: 1, fields: [...fields] } };
   }
   if (oldWorkspaceRequest && workspace === firstWorkspace) return oldWorkspaceRequest;
@@ -80,17 +81,24 @@ async function api(path, options = {}) {
 }
 
 const record = { workspace: firstWorkspace, taskId: "default", title: "任务 A" };
-const sent = [], transfers = [];
-let sendError, sendPending;
+const sent = [], transfers = [], imports = [], imported = [];
+const libraryItem = { id: "archive-001", name: "办公楼报告.md", enabled: true };
+let sendError, sendPending, importError, importPending, importResult;
 const db = createEnergyDatabasePanels({ api, getWorkspace: () => workspace,
   canInteract: current => current.workspace === workspace,
   getTaskTitle: current => current.title,
   async request(current, route, query, body) {
+    if (route === "database/processing/import") {
+      imports.push({ current, route, query, body });
+      if (importError) throw importError;
+      return importPending ?? importResult ?? { item: libraryItem, alreadyImported: false };
+    }
     transfers.push({ current, route, query, body });
     if (sendError) throw sendError;
     return sendPending ?? { revision: 11, applied: 2, alreadyPresent: 0, skippedExisting: 0, skippedUnverified: 0, skippedConflict: 0 };
   },
   afterProcessingSend: (current, result) => sent.push({ current, result }),
+  afterProcessingImport: (current, result, message) => imported.push({ current, result, message }),
 });
 db.show("processing", host, record);
 const root = host.firstElementChild;
@@ -140,6 +148,7 @@ try {
   byText("开始提取").click();
   await waitFor(() => root.textContent.includes("等待处理"));
   assert(byText("删除").disabled);
+  assert(byText("导入").disabled);
   await waitFor(() => root.querySelector('.dp-detail [data-status="completed"]'));
   assert.match(root.textContent, /已定位 1 个片段/);
   assert.match(root.textContent, /已入库（1）/);
@@ -175,6 +184,24 @@ try {
   assert.equal(sent[0].result.applied, 2);
   await waitFor(() => !send.disabled);
 
+  const importButton = () => root.querySelector(".dp-run-import");
+  assert.match(importButton().getAttribute("aria-label"), /导入 办公楼报告\.md.*数据检索/);
+  importError = Object.assign(new Error("处理结果已更新，请刷新重试。"), { status: 409 });
+  importButton().click();
+  await waitFor(() => root.querySelector('[role="alert"]').textContent.includes(importError.message));
+  assert.equal(imported.length, 0);
+  importError = undefined;
+  importButton().click();
+  await waitFor(() => imported.length === 1);
+  assert.deepEqual(imports.at(-1), { current: record, route: "database/processing/import",
+    query: { workspace: firstWorkspace, task: "default" }, body: { runId: run.id, revision: run.revision } });
+  assert.match(imported[0].message, /已将「办公楼报告\.md」导入当前任务的数据检索/);
+  importResult = { item: { ...libraryItem, enabled: false }, alreadyImported: true };
+  importButton().click();
+  await waitFor(() => imported.length === 2);
+  assert.match(imported[1].message, /已在当前任务的数据检索中。启用资料后可供 Agent 检索/);
+  importResult = undefined;
+
   let releaseSend;
   sendPending = new Promise(resolve => { releaseSend = resolve; });
   send.click();
@@ -187,6 +214,19 @@ try {
   await waitFor(() => !send.disabled);
   assert.equal(sent.length, 1, "A response for the previous task must not open the current task's survey");
   assert.match(footer.textContent, /「任务 B」/);
+
+  let releaseImport;
+  importPending = new Promise(resolve => { releaseImport = resolve; });
+  importButton().click();
+  assert(byText("导入中…").disabled);
+  db.close("processing");
+  db.show("processing", host, record);
+  await open();
+  releaseImport({ item: libraryItem, alreadyImported: false });
+  await waitFor(() => !importButton().disabled);
+  assert.equal(imported.length, 2, "A response for the previous task must not open the current task's data retrieval panel");
+  assert.equal(imports.at(-1).query.task, "other");
+  importPending = undefined;
 
   let releaseOld;
   oldWorkspaceRequest = new Promise((resolve) => { releaseOld = resolve; });
@@ -207,7 +247,7 @@ try {
   const deletion = root.querySelector(".dp-delete-dialog");
   byText("删除").click();
   assert(deletion.open);
-  assert.match(deletion.textContent, /办公楼报告\.md.*上传原件和处理结果.*已发送到调研报告的字段会保留/);
+  assert.match(deletion.textContent, /办公楼报告\.md.*上传原件和处理结果.*已发送到调研报告的字段会保留.*已导入数据检索的资料也会保留/);
   byText("取消", deletion).click();
   assert(!deletion.open);
   assert.equal(history.filter(({ method }) => method === "DELETE").length, 0);
@@ -237,7 +277,18 @@ try {
   assert.deepEqual(history.findLast(({ method }) => method === "POST"), {
     workspace: firstWorkspace, id: completed.id, method: "POST", input: undefined, retry: true,
   });
-  console.log("Data processing UI passed: upload, retry, polling, review, source evidence, survey transfer and task/workspace isolation.");
+  const olderRow = root.querySelector(`[data-run-id="${completed.id}"]`);
+  assert.equal(olderRow.querySelector(".dp-run").getAttribute("aria-current"), null);
+  byText("导入", olderRow).click();
+  await waitFor(() => imported.length === 3);
+  assert.deepEqual(imports.at(-1).body, { runId: completed.id, revision: completed.revision });
+  assert.equal(new URL(root.querySelector(".dp-detail a[download]").href).searchParams.get("id"), "run-002");
+  run = { ...run, status: "failed", error: "测试抽取失败" };
+  await open();
+  const failedRow = root.querySelector(`[data-run-id="${run.id}"]`);
+  assert.match(failedRow.textContent, /处理失败/);
+  assert(!byText("导入", failedRow).disabled);
+  console.log("Data processing UI passed: upload, retry, polling, review, source evidence, survey transfer, history import and task/workspace isolation.");
 } finally {
   db.close("processing");
   window.happyDOM.abort();

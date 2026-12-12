@@ -57,10 +57,10 @@ function createPanel(initialOptions) {
   let lastItems, lastResults, lastGraph, lastCalculations;
   const panel = element("section", "energy-library");
   panel.id = "energy-library";
-  panel.setAttribute("aria-label", "项目库");
+  panel.setAttribute("aria-label", "数据检索");
 
   const header = element("header", "energy-library-header");
-  const heading = element("h2", "", "项目库");
+  const heading = element("h2", "", "数据检索");
   const actions = element("div", "energy-library-actions");
   const files = element("input");
   files.type = "file";
@@ -75,12 +75,12 @@ function createPanel(initialOptions) {
   });
   const upload = button("上传并归档", () => files.click());
   const close = button("×", () => options.onClose?.(), "energy-icon-button");
-  close.setAttribute("aria-label", "关闭项目库");
+  close.setAttribute("aria-label", "关闭数据检索");
   actions.append(upload, close, files);
   header.append(heading, actions);
 
   const navigation = element("nav", "energy-library-navigation");
-  navigation.setAttribute("aria-label", "知识库视图");
+  navigation.setAttribute("aria-label", "数据检索视图");
   const documents = button("归档资料", () => selectView(false));
   const relations = button("公式图谱", () => selectView(true));
   documents.setAttribute("aria-controls", "energy-library-documents");
@@ -96,7 +96,7 @@ function createPanel(initialOptions) {
   search.type = "search";
   search.maxLength = 180;
   search.placeholder = "检索文件名、内容或参数";
-  search.setAttribute("aria-label", "检索项目库");
+  search.setAttribute("aria-label", "检索项目资料");
   const submitSearch = element("button", "energy-button", "搜索");
   submitSearch.type = "submit";
   const resetSearch = button("清除", () => {
@@ -175,7 +175,7 @@ function createPanel(initialOptions) {
 
   function markForDeletion(item) {
     removing = item.id;
-    confirmMessage.textContent = `删除《${item.name}》的归档原件和 Markdown？此资料将从知识库检索中移除。`;
+    confirmMessage.textContent = `删除《${item.name}》的归档原件和 Markdown？此资料将从数据检索中移除。`;
     confirm.showModal();
   }
 
@@ -185,7 +185,7 @@ function createPanel(initialOptions) {
     const control = element("input", "energy-library-switch-control");
     control.type = "checkbox";
     control.setAttribute("role", "switch");
-    control.setAttribute("aria-label", `允许在报告中检索${name}`);
+    control.setAttribute("aria-label", `允许 Agent 检索${name}`);
     control.checked = enabled;
     control.dataset.libraryEnabled = String(enabled);
     const track = element("span", "energy-library-switch-track");
@@ -201,7 +201,7 @@ function createPanel(initialOptions) {
 
   function renderDocuments(items, results) {
     rows.replaceChildren();
-    rows.setAttribute("aria-label", results ? "知识库搜索结果" : "项目归档资料");
+    rows.setAttribute("aria-label", results ? "数据检索结果" : "项目归档资料");
     if (results) {
       resultSummary.textContent = results.length ? `找到 ${results.length} 个资料片段` : "未找到匹配的资料。";
       for (const hit of results) {
@@ -221,7 +221,7 @@ function createPanel(initialOptions) {
       }
       return;
     }
-    resultSummary.textContent = items.length ? `已归档 ${items.length} 份资料` : "暂无归档资料。可上传资料，供本项目后续报告引用。";
+    resultSummary.textContent = items.length ? `已归档 ${items.length} 份资料` : "暂无归档资料。上传资料后，Agent 可在当前任务中检索和引用。";
     for (const item of items) {
       const row = element("li", "energy-library-card");
       const head = element("div", "energy-library-card-header");
@@ -315,9 +315,9 @@ function createPanel(initialOptions) {
   function update(nextOptions) {
     options = nextOptions;
     const { record } = options;
-    const { items, results, query = "", formulaId, graph: graphData, error, loading, pending } = record.library ?? {};
+    const { items, results, query = "", formulaId, graph: graphData, error, loading, pending, notice } = record.library ?? {};
     const busy = Boolean(loading || pending || record.pending);
-    const updates = error || pending || (loading ? "正在加载项目库…" : "");
+    const updates = error || pending || (loading ? "正在加载数据检索…" : notice ?? "");
     if (status.textContent !== updates) status.textContent = updates;
     status.classList.toggle("energy-library-error", Boolean(error));
     upload.disabled = Boolean(busy || record.loading);

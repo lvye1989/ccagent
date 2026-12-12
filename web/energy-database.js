@@ -731,7 +731,7 @@ function createRainfallPanel(options, record) {
   };
 }
 
-function createProcessingPanel({ api, getWorkspace, request, canInteract, getTaskTitle, afterProcessingSend, launchAudit }) {
+function createProcessingPanel({ api, getWorkspace, request, canInteract, getTaskTitle, afterProcessingSend, afterProcessingImport, launchAudit }) {
   const panel = element("section", "data-processing-page");
   panel.setAttribute("aria-label", "数据处理");
   let record;
@@ -741,6 +741,9 @@ function createProcessingPanel({ api, getWorkspace, request, canInteract, getTas
     sendToSurvey: (current, run) => request(current, "database/processing/send", { workspace: current.workspace, task: current.taskId },
       { runId: run.id, revision: run.revision }),
     onSurveySent: (current, result) => afterProcessingSend?.(current, result),
+    importToLibrary: (current, run) => request(current, "database/processing/import", { workspace: current.workspace, task: current.taskId },
+      { runId: run.id, revision: run.revision }),
+    onLibraryImported: (current, result, message) => afterProcessingImport?.(current, result, message),
   });
   return { panel, refresh: open, close, workspaceChanged, updateTask(current) { record = current; updateControls(); } };
 }

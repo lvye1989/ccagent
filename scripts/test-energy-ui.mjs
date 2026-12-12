@@ -241,6 +241,15 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       failAuditRefresh = true;
       return { revision: state.revision, applied: 1, alreadyPresent: 0, skippedExisting: 1, skippedUnverified: 0, skippedConflict: 0 };
     }
+    if (pathname === "/api/energy/database/processing/import") {
+      assert.equal(method, "POST");
+      assert.equal(url.searchParams.get("workspace"), processingWorkspace);
+      assert.equal(url.searchParams.get("task"), "default");
+      assert.deepEqual(body, { runId: auditRun.id, revision: auditRun.revision });
+      const item = { id: "audit-archive", name: auditRun.name, sectionCount: 2, size: 512, enabled: true };
+      archives(taskId).push(item);
+      return { item, alreadyImported: false };
+    }
     if (pathname === "/api/energy/database/surveys/sources") {
       return { items: state.sources.map(source => ({ ...source,
         facts: source.status === "processed" ? [{ field: "area", label: "建筑面积", value: "800", unit: "㎡", reference: "第 1 页" }] : [], notes: [] })) };
@@ -1071,7 +1080,7 @@ openDatabasePage("调研报告");
 const survey = root.querySelector("#energy-survey");
 assert(survey && root.querySelector(".energy-work").classList.contains("hidden"));
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据", "气象数据"]);
+  ["调研报告", "数据检索", "产品库", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据", "气象数据"]);
 openDatabasePage("热源比选");
 await wait(1);
 const heatSourceHost = root.querySelector("#energy-database-heatSource");
@@ -1130,13 +1139,14 @@ for (const question of ["为什么不能生成完整报告？", "只修改第3�
 assert.equal(root.querySelector("[aria-label='按项目生成方案']"), null);
 assert.equal(root.querySelector(".energy-quick-toggle"), null);
 
-const libraryButton = databaseTab("项目库");
+const libraryButton = databaseTab("数据检索");
 assert.equal(libraryButton.previousElementSibling.textContent.trim(), "调研报告");
-openDatabasePage("项目库");
+openDatabasePage("数据检索");
 await wait(1);
 const library = root.querySelector("#energy-library");
 const libraryAction = label => byText("#energy-library button", label);
 assert.equal(libraryButton.getAttribute("aria-current"), "page");
+assert.equal(library.getAttribute("aria-label"), "数据检索");
 assert.match(library.querySelector(".energy-library-count").textContent, /暂无归档资料/);
 addFile('#energy-library input[type="file"]', new File(["内容"], "核验台账.pdf", { type: "application/pdf" }));
 await wait(1);
@@ -2216,7 +2226,7 @@ assert.equal(reportRequests(), previousReports);
 assert.match(root.querySelector(".energy-status").textContent, /仅管理员可以进入编辑方案/u);
 closeDatabase();
 
-openDatabasePage("项目库");
+openDatabasePage("数据检索");
 await wait(1);
 byText("#energy-library button", "公式图谱").click();
 const publicFormula = root.querySelector(".energy-library-graph-form select");
@@ -2511,6 +2521,17 @@ assert.equal(root.querySelector("#energy-survey-field-factor").value, "17.2");
 assert.match(root.querySelector("#energy-survey").textContent, /能源审计报告\.pdf · 第 20 页/);
 assert.match(root.querySelector(".energy-survey-status").textContent, /已补填 1 项。已保留 1 项现有值。当前未保存的编辑仍在。/);
 
+openDatabasePage("数据处理");
+await wait(1);
+const importAudit = root.querySelector("#energy-database-processing .dp-run-import");
+assert(importAudit && !importAudit.disabled);
+importAudit.click();
+await wait(1);
+assert.equal(databaseTab("数据检索").getAttribute("aria-current"), "page");
+assert.equal(document.activeElement, databaseTab("数据检索"));
+assert.match(root.querySelector("#energy-library .energy-library-card").textContent, /能源审计报告\.pdf.*已启用/u);
+assert.match(root.querySelector("#energy-library .energy-library-status").textContent, /已将「能源审计报告\.pdf」导入当前任务的数据检索/u);
+
 energy.close();
 await window.happyDOM.close();
-console.log("Energy UI passed: office tasks and proposal editing, database navigation, survey field alignment and audit transfer, project archives, product CRUD, baseline approval, rainfall upload and lookup, permissions, and lighting, monitoring and photovoltaic card reviews.");
+console.log("Energy UI passed: office tasks and proposal editing, database navigation, survey field alignment and audit transfer, audit archive and data retrieval, product CRUD, baseline approval, rainfall upload and lookup, permissions, and lighting, monitoring and photovoltaic card reviews.");

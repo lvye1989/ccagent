@@ -99,7 +99,8 @@
   text-align: left;
 }
 
-.dp-run-delete {
+.dp-run-actions { display: flex; align-items: center; gap: 2px; }
+.dp-run-import, .dp-run-delete {
   min-height: 30px;
   padding: 2px 6px;
   border: 1px solid transparent;
@@ -108,9 +109,12 @@
   color: var(--dp-muted);
   font: inherit;
   font-size: 11px;
+  white-space: nowrap;
 }
+.dp-run-import { color: var(--dp-blue); }
+.dp-run-import:hover:not(:disabled), .dp-run-import:focus-visible { background: #e3edfc; color: #23476f; }
 .dp-run-delete:hover:not(:disabled), .dp-run-delete:focus-visible { background: #fff2f2; color: #962b34; }
-.dp-run-delete:disabled { opacity: 0.5; }
+.dp-run-import:disabled, .dp-run-delete:disabled { opacity: 0.5; }
 .dp-delete-dialog {
   width: min(410px, calc(100vw - 32px));
   padding: 17px;

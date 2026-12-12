@@ -8,11 +8,12 @@ import type { EnergyAsk } from "../../energy/agent.js";
 import { withFileTransaction, writeJsonAtomically } from "../../utils/fileTransaction.js";
 import { getCCAgentPath } from "../../utils/paths.js";
 import { auditFileBytes, auditSizeHint } from "../../../web/audit-upload.js";
-import { parseAuditReport } from "./audit-report-source.js";
+import { parseAuditReport, type AuditArchiveContent } from "./audit-report-source.js";
 import { checkAuditFieldConsistency, extractAuditReportFields, type AuditBatchProgress, type AuditReportExtraction, type AuditReportField } from "./audit-report-fields.js";
 
 export { AUDIT_PDF_BYTES as MAX_AUDIT_REPORT_BYTES } from "../../../web/audit-upload.js";
 const MAX_RUN_BYTES = 12 * 1024 * 1024;
+const MAX_ARCHIVE_CACHE_BYTES = 48 * 1024 * 1024;
 const RUN_TIMEOUT_MS = 30 * 60_000;
 const sourceLease = { realpath: false, stale: 60_000 };
 const stagedSuffix = ".json.deleting";
@@ -40,6 +41,7 @@ export type AuditProcessingRun = {
   error?: string;
   fields: AuditProcessingField[];
 };
+export type AuditArchiveSource = { name: string; bytes: Buffer; content: (signal: AbortSignal) => Promise<AuditArchiveContent> };
 type Scope = { workspace: string; accountId: string };
 type Model = (signal: AbortSignal) => EnergyAsk;
 type Dependencies = { parse?: typeof parseAuditReport; extract?: typeof extractAuditReportFields; home?: string };
@@ -116,7 +118,7 @@ async function safeDirectory(directory: string) {
   if (info.isSymbolicLink() || !info.isDirectory()) throw new AuditProcessingError("报告存储目录无效。", 500);
 }
 
-function runFile(directory: string, id: string, extension: "json" | "source" = "json") {
+function runFile(directory: string, id: string, extension: "json" | "source" | "parsed" = "json") {
   if (!uuid.test(id)) throw new AuditProcessingError("报告记录编号无效。");
   return path.join(directory, `${id}.${extension}`);
 }
@@ -241,6 +243,32 @@ export class AuditReportProcessing {
     return { name, bytes: await readPrivateFile(runFile(directory, id, "source"), auditFileBytes(name)) };
   }
 
+  async archiveSource(scope: Scope, id: string, revision: number): Promise<AuditArchiveSource> {
+    if (!Number.isSafeInteger(revision) || revision < 1) throw new AuditProcessingError("处理结果版本无效。");
+    const directory = await this.directory(scope);
+    return this.lockedRun(directory, id, async run => {
+      if (run.revision !== revision) throw new AuditProcessingError("处理记录已有更新，请刷新后重试。", 409, "audit_review_conflict");
+      if (isActive(run)) throw new AuditProcessingError("请等待报告处理结束后再导入。", 409, "audit_processing_busy");
+      const bytes = await readPrivateFile(runFile(directory, id, "source"), auditFileBytes(run.name));
+      const cached = runFile(directory, id, "parsed");
+      const snapshot = await privateFileExists(cached) ? await readPrivateFile(cached, MAX_ARCHIVE_CACHE_BYTES) : undefined;
+      return { name: run.name, bytes, content: async signal => {
+        signal.throwIfAborted();
+        if (snapshot) {
+          try { return JSON.parse(snapshot.toString("utf8")) as AuditArchiveContent; }
+          catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+        }
+        try {
+          const parsed = await this.parse({ filename: run.name, bytes, signal, includeArchive: true });
+          return parsed.archive ?? { sections: [], warnings: parsed.warnings };
+        } catch {
+          signal.throwIfAborted();
+          throw new AuditProcessingError("未能读取可检索的报告正文，请核对原件后重试。", 422, "audit_archive_unreadable");
+        }
+      } };
+    });
+  }
+
   async remove(scope: Scope, id: string) {
     await this.deleteRun(await this.directory(scope), id, false);
     return { deleted: true as const, id };
@@ -248,6 +276,7 @@ export class AuditReportProcessing {
 
   private async deleteRun(directory: string, id: string, recovery: boolean) {
     const file = runFile(directory, id), source = runFile(directory, id, "source"), staged = file + ".deleting";
+    const parsed = runFile(directory, id, "parsed");
     if (!await privateFileExists(file) && !await privateFileExists(staged)) {
       throw new AuditProcessingError("报告记录不存在。", 404, "audit_not_found");
     }
@@ -260,6 +289,7 @@ export class AuditReportProcessing {
       const run = await this.readRun(directory, id, resuming);
       if (isActive(run)) throw new AuditProcessingError("报告正在处理，请等待处理结束后再删除。", 409, "audit_processing_busy");
       const hasSource = await privateFileExists(source);
+      const hasParsed = await privateFileExists(parsed);
       // Hide the result before removing its source. A retry can finish after interruption at either unlink.
       try {
         if (!resuming) await rename(file, staged);
@@ -272,6 +302,7 @@ export class AuditReportProcessing {
             }
           }
         }
+        if (hasParsed) await unlink(parsed).catch(error => { if (!isMissing(error)) throw error; });
         await unlink(staged);
       } catch {
         throw new AuditProcessingError("删除报告失败，请稍后重试。", 500, "audit_delete_failed");
@@ -356,23 +387,30 @@ export class AuditReportProcessing {
   private async process(directory: string, initial: AuditProcessingRun, bytes: Buffer, model: Model, authorize: () => Promise<void>, stop: AbortSignal) {
     const signal = AbortSignal.any([stop, AbortSignal.timeout(RUN_TIMEOUT_MS)]);
     let run = initial;
-    const update = async (fields: Partial<AuditProcessingRun>) => {
+    const update = async (fields: Partial<AuditProcessingRun>, archive?: AuditArchiveContent) => {
       const next = { ...run, ...fields, revision: run.revision + 1, updatedAt: new Date().toISOString() };
       // A suspended worker must not recreate a record deleted while its lease was stale.
-      await this.lockedRun(directory, run.id, () => this.saveRun(directory, next));
+      await this.lockedRun(directory, run.id, async () => {
+        if (archive?.sections.length && Buffer.byteLength(JSON.stringify(archive, null, 2)) < MAX_ARCHIVE_CACHE_BYTES) {
+          await writeJsonAtomically(runFile(directory, run.id, "parsed"), archive).catch(() => {
+            console.warn("Unable to cache parsed audit report for archive");
+          });
+        }
+        await this.saveRun(directory, next);
+      });
       run = next;
     };
     try {
       await update({ status: "parsing" });
-      const parsed = await this.parse({ filename: run.name, bytes, signal });
+      const parsed = await this.parse({ filename: run.name, bytes, signal, includeArchive: true });
       signal.throwIfAborted();
       const verified = parsed.verifiedBillFields ?? [];
       const diagnostics = { parser: parsed.parser, sectionCount: parsed.sections.length, notices: parsed.warnings };
       if (!parsed.sections.length && !verified.length) {
-        await update({ ...diagnostics, status: "failed", error: "没有定位到可用于抽取的审计报告正文。请核对解析提示后重试。" });
+        await update({ ...diagnostics, status: "failed", error: "没有定位到可用于抽取的审计报告正文。请核对解析提示后重试。" }, parsed.archive);
         return;
       }
-      await update({ ...diagnostics, status: "extracting" });
+      await update({ ...diagnostics, status: "extracting" }, parsed.archive);
       let result: AuditReportExtraction = { accepted: [], review: [], notices: [] };
       if (parsed.sections.length) {
         try {

@@ -3,7 +3,7 @@ import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { getPlatformHome } from "../platform/account.js";
-import type { AuditProcessingRun } from "../services/data/audit-report-processing.js";
+import type { AuditArchiveSource, AuditProcessingRun } from "../services/data/audit-report-processing.js";
 import { energyHeadingText, energyOutlineEntries } from "../../web/energy-outline.js";
 import { OfficeProductDatabase } from "./office-product-database.js";
 import { officeTemplate } from "./template.js";
@@ -375,6 +375,9 @@ export class EnergyWorkbench {
   }
   libraryAdd(body: Body, ctx: Context) {
     return this.projectLibrary.libraryAdd(body, ctx);
+  }
+  archiveAuditReport(source: AuditArchiveSource, ctx: Pick<Context, "signal" | "assertCurrent">) {
+    return this.projectLibrary.archiveAuditReport(source, ctx);
   }
   libraryGraph(body: Body, projectMode = false, allowProposal = true) {
     return this.projectLibrary.libraryGraph(body, projectMode, allowProposal);

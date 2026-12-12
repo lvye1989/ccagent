@@ -76,7 +76,7 @@ function createPanel(callbacks) {
   const archiveChoice = element("input");
   archiveChoice.type = "checkbox";
   archiveChoice.addEventListener("change", () => callbacks.onArchiveChange?.(archiveChoice.checked));
-  archiveLabel.append(archiveChoice, document.createTextNode("同时加入项目库"));
+  archiveLabel.append(archiveChoice, document.createTextNode("同时导入数据检索"));
   toolbar.append(filter, count, archiveLabel);
   const content = element("div", "energy-survey-content");
   const sourceList = element("details", "energy-survey-materials");

@@ -417,7 +417,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const archiveChoice = element("input");
   archiveChoice.type = "checkbox";
   archiveChoice.addEventListener("change", () => { if (draft) draft.archiveUploads = archiveChoice.checked; });
-  archiveLabel.append(archiveChoice, document.createTextNode("同时加入项目库"));
+  archiveLabel.append(archiveChoice, document.createTextNode("同时加入数据检索"));
   const models = element("select", "energy-models");
   models.setAttribute("aria-label", "选择方案模型");
   const send = button("", "energy-send", null, "send");
@@ -497,7 +497,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   databaseNav.setAttribute("aria-label", "数据库栏目");
   const databasePages = [
     ["survey", "调研报告", "energy-survey-host"],
-    ["library", "项目库", "energy-library-host"],
+    ["library", "数据检索", "energy-library-host"],
     ["products", "产品库", ""],
     ["baseline", "项目数据包与基线核定", ""],
     ["study", "多目标比选", ""],
@@ -591,6 +591,16 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         pendingReview ? `${pendingReview} 项待核对。` : "", years ? `请核对 ${years} 的账期。` : "",
         unverified ? `请在数据处理中核对 ${unverified}。` : "", record.dirty ? "当前未保存的编辑仍在。" : ""].join("");
       setDatabase("survey", true);
+    },
+    async afterProcessingImport(record, { item }, message) {
+      const stillProcessing = () => currentOffice(record) && databasePage === "processing";
+      if (!stillProcessing()) return;
+      const state = libraryState(record);
+      if (state.request) await state.request.catch(() => {});
+      if (!stillProcessing()) return;
+      if (item) state.items = [item, ...state.items.filter(entry => entry.id !== item.id)];
+      Object.assign(state, { query: "", results: null, graph: null, notice: message });
+      setDatabase("library", true);
     },
     afterBaseline: async record => { if (currentOffice(record)) await load(record, true); },
     launchPortfolio(record) {
@@ -1369,10 +1379,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     Object.assign(state, { loading: true, pending: message, error: "" });
     syncLibrary();
     syncTaskControls(Boolean(record.snapshot) && !record.loading && !record.pending);
-    try { await callback(record, state); }
+    const request = Promise.resolve().then(() => callback(record, state));
+    state.request = request;
+    try { await request; }
     catch (error) { state.error = error.message; }
     finally {
-      Object.assign(state, { loading: false, pending: "" });
+      Object.assign(state, { loading: false, pending: "", request: undefined });
       if (draft === record) {
         syncLibrary();
         syncTaskControls(Boolean(record.snapshot) && !record.loading && !record.pending);
@@ -1381,7 +1393,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   }
 
   async function refreshLibrary(query) {
-    return libraryRequest(query ? "正在检索资料…" : "正在读取项目库…", async (record, state) => {
+    return libraryRequest(query ? "正在检索资料…" : "正在读取数据检索资料…", async (record, state) => {
+      if (query !== undefined) state.notice = "";
       const term = query ?? state.query;
       if (term) {
         const { results } = await api(taskURL(record, "database/projects/search", { q: term }, true));
@@ -1396,6 +1409,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   async function addArchive(files) {
     return libraryRequest("正在转换 Markdown 并建立索引…", async (record, state) => {
+      state.notice = "";
       const packed = await uploadFiles(files, false);
       if ((getWorkspace() || "") !== record.workspace) return;
       const result = await api(taskURL(record, "database/projects/add"), { method: "POST", body: JSON.stringify({ files: packed }) });
@@ -1406,6 +1420,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   async function deleteArchive(id) {
     return libraryRequest("正在删除归档资料…", async (record, state) => {
+      state.notice = "";
       const result = await api(taskURL(record, "database/projects/delete"), { method: "POST", body: JSON.stringify({ id }) });
       Object.assign(state, { items: result.items, query: "", results: null, graph: null });
     });
@@ -1413,6 +1428,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
 
   async function toggleArchive(id, enabled) {
     return libraryRequest("正在更新资料状态…", async (record, state) => {
+      state.notice = "";
       const result = await api(taskURL(record, "database/projects/toggle"), { method: "POST", body: JSON.stringify({ id, enabled }) });
       state.items = result.items;
       if (state.results) state.results = state.results.map(hit => hit.documentId === id ? { ...hit, enabled } : hit);
@@ -3208,7 +3224,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
             activity.focus({ preventScroll: true });
           } else void mutate(tool.action, { op: "start" }, tool.pending);
         } })),
-        { name: "上传调研资料", description: "提取资料中的调研字段，可同时归档到项目库。", run: () => {
+        { name: "上传调研资料", description: "提取资料中的调研字段，可同时归档到数据检索。", run: () => {
           revealActivity();
           documents.click();
         } },

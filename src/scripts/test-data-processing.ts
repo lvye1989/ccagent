@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import type { OfficeLibraryHit, OfficeLibraryItem } from "../energy/office-library.js";
 import type { EnergySnapshot } from "../energy/types.js";
 import type { EnergyWorkbench } from "../energy/workbench.js";
 import { accountHome } from "../platform/account.js";
@@ -15,10 +16,13 @@ import { startAccountFixture } from "./helpers/accountFixture.js";
 const temporaryParent = await realpath(os.tmpdir());
 const base = await mkdtemp(path.join(temporaryParent, "ccagent-audit-http-"));
 const home = path.join(base, "home"), workspace = path.join(base, "办公楼"), envFile = path.join(base, "empty.env");
-const report = ["# 审计附录", "UNRELATED_APPENDIX_MARKER", "", "# 一、项目概况", "总建筑面积 1200 m²", "用能人数 110 人", "建筑栋数 3 栋",
+const archiveQuery = "ARCHIVE_AUDIT_EVIDENCE_780";
+const report = ["# 审计附录", "UNRELATED_APPENDIX_MARKER", "<!-- Page 8 -->", "# 一、项目概况", "总建筑面积 1200 m²", "用能人数 110 人", "建筑栋数 3 栋",
   "基准年 2024 年", "基准年用电量 12000 kWh", "近三年（第1年）年份 2022 年", "近三年（第1年）账单用电量 11000 kWh",
-  "项目名称：东楼改造", "被审计单位：机关事务中心", "地址：测试路 18 号", "账单统计期：3 年", "近三年（第2年）账单用电量 11500 kWh"].join("\n");
+  "项目名称：东楼改造", "被审计单位：机关事务中心", "地址：测试路 18 号", "账单统计期：3 年", "近三年（第2年）账单用电量 11500 kWh",
+  "本节数据见表8-2。", "| 点位 | 表列读数 |", "| --- | --- |", `| ${archiveQuery} | 751.8 |`].join("\n");
 let calls = 0, mockError: unknown;
+const archiveToolResults = new Map<string, { taskId: string; results: OfficeLibraryHit[] }>();
 // Keep extraction in flight until the DELETE request completes, even on fast hosts.
 let releaseModel!: () => void;
 const modelGate = new Promise<void>(resolve => { releaseModel = resolve; });
@@ -27,8 +31,29 @@ const account = await startAccountFixture(home, { async handleService(req, res) 
   try {
     let json = "";
     for await (const chunk of req) json += chunk;
-    const { messages } = JSON.parse(json);
-    const input = JSON.parse(messages.findLast((message: { role: string }) => message.role === "user").content);
+    type ModelMessage = { role: string; content: string; tool_call_id?: string };
+    const { messages, tools } = JSON.parse(json) as { messages: ModelMessage[]; tools?: { function?: { name: string } }[] };
+    const event = (choices: unknown[]) => `data: ${JSON.stringify({ id: "audit-fixture", model: "fixture", object: "chat.completion.chunk", choices })}\n\n`;
+    function respond(delta: object, finish = "stop") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(event([{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }]) + event([{ index: 0, delta: {}, finish_reason: finish }]) + "data: [DONE]\n\n");
+    }
+    const latest = messages.filter(message => message.role === "user").at(-1)?.content ?? "";
+    const archiveTest = /AUDIT_ARCHIVE_SEARCH_(ENABLED|DISABLED|OTHER_TASK|OTHER_ACCOUNT)/u.exec(latest)?.[0];
+    if (archiveTest) {
+      const toolCall = messages.find(message => message.role === "tool" && message.tool_call_id === archiveTest);
+      if (!toolCall) {
+        assert(tools?.some(item => item.function?.name === "EnergyProjectContext"));
+        respond({ tool_calls: [{ index: 0, id: archiveTest, type: "function", function: {
+          name: "EnergyProjectContext", arguments: JSON.stringify({ collection: "projects", query: archiveQuery }),
+        } }] }, "tool_calls");
+      } else {
+        archiveToolResults.set(archiveTest, JSON.parse(toolCall.content));
+        respond({ content: `${archiveTest}_COMPLETE` });
+      }
+      return true;
+    }
+    const input = JSON.parse(latest);
     assert.ok(input.fields.some((field: { id: string }) => field.id === "buildingArea"));
     const section = input.sections.find((part: { text: string }) => part.text.includes("总建筑面积"));
     assert.ok(section);
@@ -45,9 +70,7 @@ const account = await startAccountFixture(home, { async handleService(req, res) 
       { fieldId: "historyElectricityKwh1", chunkId: section.id, value: 11000, unit: "kWh", quote: "近三年（第1年）账单用电量 11000 kWh", confidence: 0.98 },
       { fieldId: "historyElectricityKwh2", chunkId: section.id, value: 11500, unit: "kWh", quote: "近三年（第2年）账单用电量 11500 kWh", confidence: 0.98 },
     ] });
-    const event = (choices: unknown[]) => `data: ${JSON.stringify({ id: "audit-fixture", model: "fixture", object: "chat.completion.chunk", choices })}\n\n`;
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(event([{ index: 0, delta: { role: "assistant", content }, finish_reason: null }]) + event([{ index: 0, delta: {}, finish_reason: "stop" }]) + "data: [DONE]\n\n");
+    respond({ content });
   } catch (error) { mockError = error; res.writeHead(500); res.end(); }
   return true;
 } });
@@ -74,8 +97,10 @@ let logs = "", cookie = "";
 for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { logs = (logs + String(data)).slice(-6000); });
 const origin = `http://127.0.0.1:${port}`;
 const api = `/api/data/processing?${new URLSearchParams({ workspace })}`;
-const taskRoute = (task: string, action = "") => `/api/energy${action}?${new URLSearchParams({ task })}`;
+const taskRoute = (task: string, action = "", parameters: Record<string, string> = {}) => `/api/energy${action}?${new URLSearchParams({ task, ...parameters })}`;
 const transferRoute = (task: string) => `/api/energy/database/processing/send?${new URLSearchParams({ workspace, task })}`;
+const archiveRoute = (task: string) => taskRoute(task, "/database/processing/import", { workspace });
+const libraryRoute = (task: string, action = "", parameters: Record<string, string> = {}) => taskRoute(task, `/database/projects${action}`, parameters);
 const request = (route: string, method = "GET", body?: unknown) => fetch(origin + route, {
   method, redirect: "manual", headers: { ...(cookie && { cookie }), "x-ccagent-web": "1", ...(method !== "GET" && { origin }),
     ...(body !== undefined && { "content-type": "application/json" }) },
@@ -103,6 +128,27 @@ async function waitForRun(started: AuditProcessingRun) {
 const readSurvey = async (task: string) => readResponse<EnergySnapshot>(await request(taskRoute(task)));
 const send = async (task: string, run: AuditProcessingRun) => readResponse<Awaited<ReturnType<EnergyWorkbench["fillSurveyFromAudit"]>>>(
   await request(transferRoute(task), "POST", { runId: run.id, revision: run.revision }));
+const importArchive = async (task: string, run: AuditProcessingRun) => readResponse<{ item: OfficeLibraryItem; alreadyImported: boolean }>(
+  await request(archiveRoute(task), "POST", { runId: run.id, revision: run.revision }));
+
+async function searchAsAgent(task: string, scenario: string) {
+  const marker = `AUDIT_ARCHIVE_SEARCH_${scenario}`;
+  const { sessionId } = await readResponse<{ sessionId: string }>(await request(taskRoute(task, "/agent"), "POST", { model: "fixture", mode: "full" }));
+  const sessionRoute = `/api/sessions/${sessionId}`;
+  await readResponse(await request(`${sessionRoute}/messages`, "POST", { text: `${marker} 查找任务资料中的审计记录。` }), 202);
+  for (let i = 0; i < 100; i++) {
+    if (mockError) throw mockError;
+    const { busy, messages } = await readResponse<{ busy: boolean; messages: unknown[] }>(await request(sessionRoute));
+    if (!busy && JSON.stringify(messages).includes(`${marker}_COMPLETE`)) {
+      const result = archiveToolResults.get(marker);
+      assert(result, "The Agent received the project search result");
+      assert.equal(result.taskId, task);
+      return result.results;
+    }
+    await delay(100);
+  }
+  throw new Error(`The Agent did not complete the project search for ${scenario}\n${logs}`);
+}
 
 async function loginAs(index: number) {
   const response = await request("/api/account/login", "POST", { email: account.users[index]!.email, password: account.password });
@@ -127,6 +173,8 @@ try {
   const route = `${api}&id=${started.id}`;
   try {
     assert.equal((await request(route, "DELETE")).status, 409, "An active extraction cannot be deleted");
+    assert.equal((await request(archiveRoute("default"), "POST", { runId: started.id, revision: started.revision })).status, 409,
+      "An active extraction cannot be imported into the project library");
   } finally { releaseModel(); }
   let run = await waitForRun(started);
   assert.equal(calls, 1);
@@ -162,7 +210,7 @@ try {
   const updated = await readSurvey(targetTask);
   assert.deepEqual(updated.state.values, { ...manual, buildingCount: "3", owner: "机关事务中心", projectAddress: "测试路 18 号", statisticsPeriod: "3" },
     "An established project keeps existing values and rejects bills without a matching confirmed year");
-  assert.match(updated.surveySources.buildingCount ?? "", /审计报告\.md.*第 7.*行.*项目概况/u);
+  assert.match(updated.surveySources.buildingCount ?? "", /审计报告\.md.*第 8 页.*项目概况/u);
   assert.equal(updated.surveySources.buildingArea, saved.surveySources.buildingArea, "Preserved values retain their original sources");
   const { taskId: emptyTask } = await readResponse<{ taskId: string }>(await request("/api/energy/tasks", "POST", {}));
   const emptyTransfer = await send(emptyTask, run);
@@ -190,6 +238,51 @@ try {
   const { runs } = await (await request(api)).json() as { runs: { acceptedCount: number; reviewCount: number }[] };
   assert.deepEqual([runs[0]?.acceptedCount, runs[0]?.reviewCount], [12, 0]);
 
+  const latestArchivePayload = { runId: run.id, revision: run.revision };
+  assert.equal((await request(archiveRoute(targetTask), "POST", { runId: preReview.id, revision: preReview.revision })).status, 409,
+    "The library never imports an outdated processing revision");
+  assert.equal((await request(taskRoute(targetTask, "/database/processing/import", { workspace: path.join(base, "其他工作区") }), "POST", latestArchivePayload)).status, 409);
+  assert.equal((await request(archiveRoute(targetTask), "POST", { ...latestArchivePayload, sourceText: "客户端伪造内容" })).status, 400,
+    "Library import must only use server-owned audit evidence");
+  const { item: archivedItem, alreadyImported } = await importArchive(targetTask, run);
+  assert.equal(alreadyImported, false);
+  assert.equal(archivedItem.name, "审计报告.md");
+  assert.equal(archivedItem.enabled, true);
+  assert(archivedItem.sectionCount > 0, "The archived item must have indexed content");
+  const { items: archivedItems } = await readResponse<{ items: OfficeLibraryItem[] }>(await request(libraryRoute(targetTask)));
+  assert.deepEqual(archivedItems, [archivedItem]);
+  assert.deepEqual((await readSurvey(targetTask)).state, completed.state, "Archiving does not change the survey");
+  assert.deepEqual(await runFrom(await request(route)), run, "Archiving does not change the processing record or its review decisions");
+
+  const archiveFile = (task: string, kind: "original" | "markdown") => request(libraryRoute(task, "/asset", { id: archivedItem.id, kind }));
+  const archivedOriginal = await archiveFile(targetTask, "original");
+  assert.equal(archivedOriginal.status, 200);
+  assert.deepEqual(Buffer.from(await archivedOriginal.arrayBuffer()), Buffer.from(report));
+  const archivedMarkdown = await archiveFile(targetTask, "markdown");
+  assert.equal(archivedMarkdown.status, 200);
+  const markdown = await archivedMarkdown.text();
+  assert.match(markdown, /表8-2/u);
+  assert.match(markdown, /\| ARCHIVE_AUDIT_EVIDENCE_780 \| 751\.8 \|/u);
+
+  const requireArchiveEvidence = (hits: OfficeLibraryHit[]) => {
+    const excerpt = hits.find(hit => hit.documentId === archivedItem.id && hit.text.includes(archiveQuery));
+    assert(excerpt, "The archive search returns the parsed table row");
+    assert.equal(excerpt.page, 8, "The search result points to the source page");
+    assert.match(`${excerpt.locator}\n${excerpt.text}`, /表8-2/u);
+  };
+  const { results: archivedHits } = await readResponse<{ results: OfficeLibraryHit[] }>(
+    await request(libraryRoute(targetTask, "/search", { q: archiveQuery })));
+  requireArchiveEvidence(archivedHits);
+  requireArchiveEvidence(await searchAsAgent(targetTask, "ENABLED"));
+  assert.equal((await archiveFile(otherTask, "original")).status, 404);
+  assert.deepEqual(await searchAsAgent(otherTask, "OTHER_TASK"), []);
+  await readResponse(await request(libraryRoute(targetTask, "/toggle"), "POST", { id: archivedItem.id, enabled: false }));
+  const importedAgain = await importArchive(targetTask, run);
+  assert.equal(importedAgain.alreadyImported, true);
+  assert.equal(importedAgain.item.id, archivedItem.id);
+  assert.equal(importedAgain.item.enabled, false, "Import cannot silently enable a document the user disabled");
+  assert.deepEqual(await searchAsAgent(targetTask, "DISABLED"), []);
+
   const retry = await runFrom(await request(route + "&retry=1", "POST"), 202);
   assert.notEqual(retry.id, run.id);
   assert.equal(retry.name, run.name);
@@ -199,6 +292,19 @@ try {
   assert.equal(calls, 2);
   assert.deepEqual(repeat.fields, preReview.fields, "New extraction starts with fresh evidence and review decisions");
   assert.deepEqual(await runFrom(await request(route)), run, "Retry leaves the reviewed snapshot unchanged");
+  const retriedArchive = await importArchive(targetTask, repeat);
+  assert.equal(retriedArchive.alreadyImported, true);
+  assert.equal(retriedArchive.item.id, archivedItem.id, "A second extraction of the same original does not duplicate the archive");
+  const legacySidecar = (await readdir(home, { recursive: true })).find(file => path.basename(file) === repeat.id + ".parsed");
+  assert(legacySidecar, "Processing keeps parsed sections for later import without reprocessing the original");
+  await unlink(path.join(home, legacySidecar));
+  const legacyArchive = await importArchive(emptyTask, repeat);
+  assert.equal(legacyArchive.alreadyImported, false);
+  assert.equal(legacyArchive.item.id, archivedItem.id);
+  const { results: legacyHits } = await readResponse<{ results: OfficeLibraryHit[] }>(
+    await request(libraryRoute(emptyTask, "/search", { q: archiveQuery })));
+  requireArchiveEvidence(legacyHits);
+  assert.equal(calls, 2, "Import of a legacy record can parse locally without another model extraction");
   for (const idRoute of [route, repeatRoute]) assert.equal(await (await request(idRoute + "&source=1")).text(), report);
   assert.deepEqual((await readSurvey(targetTask)).state, completed.state, "Retry never changes the survey");
   const history = await readResponse<{ runs: { id: string; acceptedCount: number; reviewCount: number }[] }>(await request(api));
@@ -213,6 +319,9 @@ try {
   assert.equal((await request(repeatRoute + "&source=1")).status, 404);
   assert.equal(calls, 2, "Cross-account retry must not start a model request");
   assert.equal((await request(transferRoute("default"), "POST", { runId: run.id, revision: run.revision })).status, 404);
+  assert.equal((await request(archiveRoute("default"), "POST", latestArchivePayload)).status, 404);
+  assert.equal((await archiveFile("default", "original")).status, 404);
+  assert.deepEqual(await searchAsAgent("default", "OTHER_ACCOUNT"), []);
   assert.equal((await readSurvey("default")).state.values.buildingCount, undefined);
   await loginAs(0);
   const otherWorkspace = "/api/data/processing?" + new URLSearchParams({ workspace: path.join(base, "other"), id: run.id });
@@ -232,6 +341,7 @@ try {
     assert.ok(before.includes(id + ".source"));
     assert.ok(before.includes(id + ".json"));
   }
+  assert.ok(before.includes(run.id + ".parsed"));
   const removed = await readResponse<{ deleted: boolean; id: string }>(await request(route, "DELETE"));
   assert.equal(removed.deleted, true);
   assert.equal(removed.id, run.id);
@@ -244,6 +354,7 @@ try {
     assert.ok(!after.includes(run.id + ext));
     assert.ok(after.includes(repeat.id + ext));
   }
+  assert.ok(!after.includes(run.id + ".parsed"));
   const remaining = await readResponse<{ runs: { id: string }[] }>(await request(api));
   assert.deepEqual(remaining.runs.map(row => row.id), [repeat.id]);
   assert.deepEqual(await runFrom(await request(repeatRoute)), repeat, "A same-name retry remains intact");
@@ -251,8 +362,9 @@ try {
   const preserved = await readSurvey(targetTask);
   assert.deepEqual(preserved.state, completed.state, "Deleting an extraction never clears already-transferred survey values");
   assert.deepEqual(preserved.surveySources, completed.surveySources);
+  assert.equal(await (await archiveFile(targetTask, "original")).text(), report, "Deleting processing history does not remove the library copy");
   assert.equal(calls, 2);
-  console.log("PASS Data processing HTTP: extraction, review, transfer, retry and deletion are scoped to the requested record, task and account.");
+  console.log("PASS Data processing HTTP: extraction, review, survey transfer, library import, Agent retrieval, retry and deletion are scoped to the requested record, task and account.");
 } finally {
   if (child.exitCode === null && child.signalCode === null) {
     const exited = once(child, "exit");

@@ -112,9 +112,10 @@ function resultTable(fields) {
   return wrapper;
 }
 
-export function createDataProcessingUI({ root, api, getWorkspace, getRecord, getTaskTitle, canSend, sendToSurvey, onSurveySent, launchAudit }) {
+export function createDataProcessingUI({ root, api, getWorkspace, getRecord, getTaskTitle, canSend, sendToSurvey, onSurveySent,
+  importToLibrary, onLibraryImported, launchAudit }) {
   const state = { workspace: "", epoch: 0, visible: false, runs: [], run: null, runId: "", file: null,
-    mutation: "", listRequest: 0, runRequest: 0, listPending: false, poll: null };
+    mutation: "", importingRunId: "", listRequest: 0, runRequest: 0, listPending: false, poll: null };
 
   const title = element("header", "dp-heading");
   title.append(element("h1", "", "数据处理"), element("p", "dp-muted", "按调研报告所需字段，从能源审计报告等资料中提取数据并核对来源。"));
@@ -216,14 +217,19 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
   }
 
   function updateControls() {
+    const record = getRecord();
     chooseFile.disabled = !state.workspace || !!state.mutation;
-    study.disabled = chooseFile.disabled || !getRecord() || (state.file && !/\.pdf$/iu.test(state.file.name));
+    study.disabled = chooseFile.disabled || !record || (state.file && !/\.pdf$/iu.test(state.file.name));
     study.title = state.file ? "从当前 PDF 提取、诊断并生成比选草案" : "选择工作区 PDF 进行本地分析";
     start.disabled = !state.workspace || !state.file || !!state.mutation;
     start.textContent = state.mutation === "start" ? "正在提交…" : "开始提取";
     refresh.disabled = !state.workspace || state.listPending || !!state.mutation;
     for (const control of historyList.querySelectorAll("button")) {
       control.disabled = !!state.mutation || control.dataset.dpDelete === "busy";
+      if (control.dataset.dpImport) {
+        control.disabled ||= control.dataset.dpImport === "blocked" || !importToLibrary || !canSend(record);
+        control.textContent = control.closest(".dp-run-row").dataset.runId === state.importingRunId ? "导入中…" : "导入";
+      }
     }
     confirmDelete.disabled = !!state.mutation;
     const retry = detail.querySelector("[data-dp-retry]");
@@ -231,7 +237,6 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     for (const control of detail.querySelectorAll("[data-dp-review]")) {
       control.disabled = !!state.mutation || control.dataset.dpReview === "blocked";
     }
-    const record = getRecord();
     const confirmed = state.run?.status === "completed" ? fieldCounts(state.run.fields).acceptedCount : 0;
     const task = record && getTaskTitle?.(record);
     send.disabled = !confirmed || !!state.mutation || !canSend(record);
@@ -272,6 +277,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     const active = document.activeElement;
     const focusedRow = historyList.contains(active) ? active.closest(".dp-run-row") : null;
     const focusedId = focusedRow?.dataset.runId;
+    const focusedImport = active?.hasAttribute("data-dp-import");
     const focusedDelete = active?.hasAttribute("data-dp-delete");
     historyList.replaceChildren();
     if (!state.runs.length) {
@@ -293,13 +299,20 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
       remove.disabled = busy || !!state.mutation;
       remove.title = busy ? "处理结束后可删除" : "删除处理记录";
       remove.setAttribute("aria-label", `删除 ${run.name}（${formatDate(run.createdAt)}）`);
+      const add = button("导入", () => void importRun(run), "dp-run-import");
+      add.dataset.dpImport = busy ? "blocked" : "ready";
+      add.title = busy ? "处理结束后可导入数据检索" : "导入当前任务的数据检索";
+      add.setAttribute("aria-label", `导入 ${run.name}（${formatDate(run.createdAt)}）到数据检索`);
       const line = element("span", "dp-run-meta");
       line.append(runStatus(run.status), element("span", "dp-muted", formatDate(run.createdAt)));
       pick.append(element("strong", "", run.name), line);
-      entry.append(pick, remove);
+      const actions = element("div", "dp-run-actions");
+      actions.append(add, remove);
+      entry.append(pick, actions);
       historyList.append(entry);
-      if (run.id === focusedId) (focusedDelete ? remove : pick).focus({ preventScroll: true });
+      if (run.id === focusedId) (focusedImport ? add : focusedDelete ? remove : pick).focus({ preventScroll: true });
     }
+    updateControls();
   }
 
   function rememberRun(run) {
@@ -531,7 +544,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     if (!state.visible || state.mutation || isRunning(run.status)) return;
     pendingDeleteId = run.id;
     const date = formatDate(run.createdAt);
-    deleteMessage.textContent = `将永久删除「${run.name}」${date ? `（${date}）` : ""}的上传原件和处理结果。已发送到调研报告的字段会保留。`;
+    deleteMessage.textContent = `将永久删除「${run.name}」${date ? `（${date}）` : ""}的上传原件和处理结果。已发送到调研报告的字段会保留。已导入数据检索的资料也会保留。`;
     deleteDialog.showModal();
     cancelDelete.focus();
   }
@@ -659,11 +672,45 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     }
   }
 
+  async function importRun(run) {
+    const record = getRecord(), epoch = state.epoch;
+    if (!state.visible || state.mutation || !importToLibrary || !canSend(record) || isRunning(run.status)) return;
+    const current = () => sameWorkspace(epoch) && state.visible && getRecord() === record;
+    state.mutation = "import";
+    state.importingRunId = run.id;
+    stopHistoryRequests();
+    showNotice("");
+    updateControls();
+    try {
+      const result = await importToLibrary(record, run);
+      if (!current()) return;
+      const name = result.item?.name || run.name;
+      const receipt = result.alreadyImported ? `「${name}」已在当前任务的数据检索中。` : `已将「${name}」导入当前任务的数据检索。`;
+      const message = result.item?.enabled === false ? `${receipt}启用资料后可供 Agent 检索。` : receipt;
+      showNotice(message);
+      await onLibraryImported?.(record, result, message);
+    } catch (error) {
+      if (!current()) return;
+      if (error.status === 409) {
+        await refreshRuns();
+        if (current() && state.runId === run.id) await fetchRun(run.id);
+      }
+      if (current()) showNotice(error.message || "暂时无法导入数据检索，请重试。", true);
+    } finally {
+      if (sameWorkspace(epoch)) {
+        state.mutation = "";
+        state.importingRunId = "";
+        updateControls();
+        schedulePoll();
+      }
+    }
+  }
+
   function workspaceChanged(workspace) {
     if (state.workspace === workspace) return false;
     if (deleteDialog.open) deleteDialog.close();
     clearTimeout(state.poll);
-    Object.assign(state, { workspace, epoch: state.epoch + 1, runs: [], run: null, runId: "", mutation: "", listPending: false });
+    Object.assign(state, { workspace, epoch: state.epoch + 1, runs: [], run: null, runId: "", mutation: "", importingRunId: "", listPending: false });
     resetFile();
     showNotice("");
     showTransferError();

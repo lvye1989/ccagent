@@ -12,7 +12,7 @@ import { EnergyWorkbench } from "./workbench.js";
 
 const attachments = { name: "办公楼雨水回用调研.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" };
 const temporary = { name: "未归档的现场调研.txt", mimeType: "text/plain", text: "照明改造投资：36000 元" };
-const title = "项目库流程验证办公楼";
+const title = "数据检索流程验证办公楼";
 const tableNumber = "表 3-2";
 const archiveOnlyFact = "已核验的雨水计量台账由运维组按月归档。";
 const selectedParagraphs = new Map([["p92", "p117"], ["p166", "p170"], ["p182", "p217"], ["p272", "p275"]]);
@@ -118,7 +118,7 @@ test("office upload opt-in connects durable archives to report citations and the
   }, context);
   assert.equal(imported.state.values.projectName, title);
   assert.equal(imported.calculations.rainWaterValue?.value, 168);
-  assert.match(imported.state.messages.at(-1)?.text ?? "", /办公楼雨水回用调研\.docx已加入项目库/u);
+  assert.match(imported.state.messages.at(-1)?.text ?? "", /办公楼雨水回用调研\.docx已导入数据检索/u);
   assert.deepEqual((await workbench.libraryList()).items.map(({ id, name }) => ({ id, name })), [{ id: archiveId, name: attachments.name }]);
 
   const original = await workbench.libraryAsset(archiveId, "original");

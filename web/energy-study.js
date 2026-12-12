@@ -204,7 +204,7 @@ export function createStudyPanel(options, record) {
       if (!result.id || result.fingerprint !== fingerprint) throw new Error("结果版本已变更，请刷新后再生成。");
       return () => {
         options.downloadComposedStudy(record, result.id);
-        notify("已按编辑方案模板生成综合推荐报告，Word 已存入项目库。");
+        notify("已按编辑方案模板生成综合推荐报告，可在数据检索中查看 Word。");
       };
     });
   }, true);

@@ -162,7 +162,7 @@ export class OfficeSurveyImport {
         try {
           const item = await this.archiveLibraryFile(file, ctx);
           archivedToLibrary = true;
-          archiveMessages.push(`${file.name}已加入项目库。${item.warnings?.length ? ` ${item.warnings.join(" ")}` : ""}`);
+          archiveMessages.push(`${file.name}已导入数据检索。${item.warnings?.length ? ` ${item.warnings.join(" ")}` : ""}`);
         } catch (error) {
           ctx.signal.throwIfAborted();
           if (typeof (error as { status?: unknown })?.status === "number") throw error;

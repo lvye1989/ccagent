@@ -202,7 +202,7 @@ export class OfficeLibrary {
     }
     // SQLite requires the node: prefix, which the bundled Node 22 target may strip from imports.
     const sqlite = process.getBuiltinModule?.("node:sqlite") as typeof import("node:sqlite") | undefined;
-    if (!sqlite) throw new Error("项目库需要支持 SQLite 的 Node.js 运行时。");
+    if (!sqlite) throw new Error("数据检索需要支持 SQLite 的 Node.js 运行时。");
     const db = new sqlite.DatabaseSync(path.toNamespacedPath(this.file));
     try {
       db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000;");
@@ -216,7 +216,7 @@ export class OfficeLibrary {
 
   async add(input: ArchiveInput, signal?: AbortSignal): Promise<OfficeLibraryItem> {
     if (!input.name.trim() || /[\\/\u0000-\u001f]/u.test(input.name) || !input.bytes.length) {
-      throw new Error("项目库资料名称或内容无效。");
+      throw new Error("数据检索资料名称或内容无效。");
     }
     const sections = input.sections.flatMap(section => {
       const locator = heading(section.locator);

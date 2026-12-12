@@ -1630,7 +1630,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
         const requestedSurface = url.searchParams.get("surface");
         const surface = requestedSurface === "finance" ? "finance" : "proposal";
         const taskId = url.searchParams.get("task");
-        if (action === "database/processing/send" && (!taskId || url.searchParams.get("workspace") !== workspace || pluginMutationBusy)) {
+        const processingArchive = action === "database/processing/import";
+        const processingTransfer = processingArchive || action === "database/processing/send";
+        if (processingTransfer && (!taskId || url.searchParams.get("workspace") !== workspace || pluginMutationBusy)) {
           throw new EnergyError("工作文件夹或任务已切换，请重新打开当前任务的数据处理。", 409, "ENERGY_PROCESSING_SCOPE");
         }
         const measurement = write && Object.hasOwn(workbenchToolTitles, action);
@@ -1687,17 +1689,22 @@ export async function runWebWorker(args: string[]): Promise<void> {
           }
           const controller = new AbortController();
           res.once("close", () => controller.abort());
-          const requestTimeout = ["import", "library/add"].includes(action) ? ENERGY_IMPORT_REQUEST_TIMEOUT_MS
+          const requestTimeout = (processingArchive || ["import", "library/add"].includes(action)) ? ENERGY_IMPORT_REQUEST_TIMEOUT_MS
             : ["chat", "survey-search"].includes(action) ? 480_000 : 240_000;
           const deadline = AbortSignal.timeout(requestTimeout);
           const signal = AbortSignal.any([controller.signal, deadline]);
           const assertCurrent = async () => { await requirePlatformScope(0); };
-          if (action === "database/processing/send" && req.method === "POST") {
+          if (processingTransfer && req.method === "POST") {
             const { runId, revision, ...extra } = await readJson(req, 2048);
             if (typeof runId !== "string" || !Number.isSafeInteger(revision) || Object.keys(extra).length) {
-              throw new EnergyError("请选择最新处理记录后再发送至调研报告。");
+              throw new EnergyError(processingArchive ? "请选择最新处理记录后再导入数据检索。" : "请选择最新处理记录后再发送至调研报告。");
             }
-            const result = await dataProcessing.withCompletedRun({ workspace, accountId: account.user.id }, runId, revision as number,
+            const scope = { workspace, accountId: account.user.id };
+            if (processingArchive) {
+              const source = await dataProcessing.archiveSource(scope, runId, revision as number);
+              return json(res, 200, await energy.archiveAuditReport(source, { signal, assertCurrent }));
+            }
+            const result = await dataProcessing.withCompletedRun(scope, runId, revision as number,
               run => energy.fillSurveyFromAudit(run, { signal, assertCurrent }));
             return json(res, 200, result);
           }
@@ -1911,7 +1918,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
             return json(res, 200, { formula: graph.formula, parameters: graph.parameters.filter(parameter => fields.has(parameter.id)) });
           }
           if (req.method === "POST" && ["library/add", "library/delete", "library/toggle"].includes(action) && energyTurn) {
-            throw new EnergyError("请等待当前合同能源任务完成后再修改项目库。", 409, "ENERGY_BUSY");
+            throw new EnergyError("请等待当前合同能源任务完成后再修改数据检索资料。", 409, "ENERGY_BUSY");
           }
           if (req.method === "POST" && action === "library/add") {
             const context = { signal, assertCurrent };
