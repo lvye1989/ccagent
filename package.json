@@ -343,6 +343,7 @@
     "mailparser": "^3.9.31",
     "marked": "^18.0.4",
     "nodemailer": "^10.0.12",
+    "ol": "10.11.0",
     "polygon-clipping": "0.15.7",
     "pptxgenjs": "4.0.1",
     "proper-lockfile": "^4.1.2",
@@ -355,8 +356,5 @@
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "yaml": "^2.8.3",
     "zod": "^4.4.3"
-  },
-  "dependencies": {
-    "ol": "10.11.0"
   }
 }

@@ -193,31 +193,60 @@ try {
     "npm pack --dry-run succeeds",
   );
 
-  const editorFiles: string[] = [];
-  async function collectEditorFiles(relative = ""): Promise<void> {
-    const directory = path.join(PROJECT_ROOT, "dist", "whiteboard", relative);
-    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) throw new Error("The whiteboard release assets must not contain links.");
+  async function collectReleaseFiles(base: string, relative = ""): Promise<string[]> {
+    const files: string[] = [];
+    for (const entry of await fs.readdir(path.join(PROJECT_ROOT, base, relative), { withFileTypes: true })) {
       const file = path.posix.join(relative, entry.name);
-      if (entry.isDirectory()) await collectEditorFiles(file);
-      else if (entry.isFile()) editorFiles.push(file);
-      else throw new Error("The whiteboard release assets must be regular files.");
+      if (entry.isDirectory()) files.push(...await collectReleaseFiles(base, file));
+      else if (entry.isFile()) files.push(file);
+      else throw new Error(`Release asset must be a regular file: ${base}/${file}`);
     }
+    return files;
   }
-  await collectEditorFiles();
+  const editorFiles = await collectReleaseFiles("dist/whiteboard");
   const editorPattern = /^(?:whiteboard-editor\.(?:js|css)|[A-Za-z0-9][A-Za-z0-9._-]*-[A-Z0-9]{8}\.js|Assistant-(?:Bold|Medium|Regular|SemiBold)-[A-Z0-9]{8}\.woff2|fonts\/[A-Za-z0-9][A-Za-z0-9._/-]*\.woff2|licenses\/(?:Excalidraw|Excalidraw-fonts|React|ReactDOM)\.txt)$/;
   assert(editorFiles.every(file => editorPattern.test(file)), "editor assets contain only generated scripts, styles, fonts and named licenses", editorFiles.filter(file => !editorPattern.test(file)).join(", "));
   assert(["whiteboard-editor.js", "whiteboard-editor.css", "licenses/Excalidraw.txt", "licenses/Excalidraw-fonts.txt", "licenses/React.txt", "licenses/ReactDOM.txt"].every(file => editorFiles.includes(file))
     && editorFiles.some(file => file.startsWith("fonts/") && file.endsWith(".woff2")), "editor entrypoints, fonts and license notices are packaged");
+
+  const cadcraftFiles = await collectReleaseFiles("dist/cadcraft");
+  const cadcraftWeb = /^(?:index\.html|ATTRIBUTION\.md|LICENSE-(?:APACHE|MIT)|NOTICE|cadcraft-web-[a-f\d]+(?:\.js|_bg\.wasm)|snippets\/eframe-[a-f\d]+\/inline0\.js)$/u;
+  const nativeCadcraft = process.platform === "win32" && ["arm64", "x64"].includes(process.arch);
+  const nativePrefix = `native/${process.arch}/`;
+  const cadcraftNativeFile = /^(?:cadcraft-cli\.exe|ATTRIBUTION\.md|LICENSE-(?:APACHE|MIT)|NOTICE|OFL-[\w.-]+\.txt)$/u;
+  const unexpectedCadcraft = cadcraftFiles.filter(file => !cadcraftWeb.test(file)
+    && !(nativeCadcraft && file.startsWith(nativePrefix) && cadcraftNativeFile.test(file.slice(nativePrefix.length))));
+  assert(unexpectedCadcraft.length === 0, "CADCraft assets contain only its runtime and license notices", unexpectedCadcraft.join(", "));
+  assert(["index.html", "ATTRIBUTION.md", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"].every(file => cadcraftFiles.includes(file))
+    && cadcraftFiles.some(file => /^cadcraft-web-[a-f\d]+\.js$/u.test(file))
+    && cadcraftFiles.some(file => /^cadcraft-web-[a-f\d]+_bg\.wasm$/u.test(file))
+    && cadcraftFiles.some(file => /^snippets\/eframe-[a-f\d]+\/inline0\.js$/u.test(file))
+    && (!nativeCadcraft || cadcraftFiles.includes(`${nativePrefix}cadcraft-cli.exe`)), "CADCraft runtime and license notices are packaged");
+
+  const productImages = (await collectReleaseFiles("web/energy"))
+    .filter(file => /^product-emc-[hlmprtw]\d{2}\.jpg$/u.test(file));
+  assert(productImages.length > 0, "energy product illustrations are present");
   const expectedFiles = [
     ".env.example",
     "LICENSE",
     "README.md",
     "README.zh-CN.md",
     "plugin-api.mjs",
+    "depthmapx/README.md",
+    "depthmapx/cad-geometry.js",
+    "depthmapx/dxf.js",
+    "depthmapx/engine.js",
+    "depthmapx/graph-modes.js",
+    "depthmapx/isovist.js",
+    "depthmapx/visibility.js",
+    "depthmapx/worker.js",
     "dist/ccagent.js",
     "dist/ccagent.js.map",
     "dist/charts.js",
+    "dist/gis-ol.css",
+    "dist/gis-ol.js",
+    "dist/parking-worker.js",
+    ...cadcraftFiles.map(file => `dist/cadcraft/${file}`),
     ...editorFiles.map(file => `dist/whiteboard/${file}`),
     "package.json",
     "rhino/TOOLKIT.md",
@@ -225,6 +254,9 @@ try {
     "rhino/ccagent_rhino_architecture.py",
     "rhino/ccagent_rhino_runner.py",
     "rhino/ccagent_rhino_toolkit.py",
+    "src/cad/parking_mode/README.md",
+    "src/cad/parking_mode/standards.json",
+    "src/cad/parking_mode/standards.schema.json",
     "web/README.md",
     "web/account-center.js",
     "web/account-menu.js",
@@ -233,6 +265,9 @@ try {
     "web/app.js",
     "web/browser-panel.css",
     "web/browser-panel.js",
+    "web/cadcraft-parking.js",
+    "web/cadcraft.css",
+    "web/cadcraft.js",
     "web/caiyunjian-logo.jpg",
     "web/chatgpt-web.css",
     "web/cloudtv-logo.jpg",
@@ -242,20 +277,61 @@ try {
     "web/composer-tools.js",
     "web/customization.css",
     "web/customization.js",
+    "web/data-processing.css",
+    "web/data-processing.js",
     "web/data-visualization-NOTICES.txt",
+    "web/energy-database.js",
+    "web/energy-finance.css",
+    "web/energy-finance.js",
+    "web/energy-library.css",
+    "web/energy-library.js",
+    "web/energy-lighting-optimization.js",
+    "web/energy-monitoring-platform.js",
+    "web/energy-mv-records.js",
+    "web/energy-outline.js",
+    "web/energy-portfolio-review.js",
+    "web/energy-rainwater.js",
+    "web/energy-solar-pv.js",
+    "web/energy-survey-review-card.js",
+    "web/energy-survey.css",
+    "web/energy-survey.js",
+    "web/energy-transformer-efficiency.js",
+    "web/energy-water-saving.js",
+    "web/energy.css",
+    "web/energy.js",
+    "web/energy/office-template.docx",
+    ...productImages.map(file => `web/energy/${file}`),
     "web/favicon.svg",
+    "web/gis-amap-frame.css",
+    "web/gis-amap-frame.js",
+    "web/gis-amap.html",
+    "web/gis-demo.js",
+    "web/gis-geometry.js",
+    "web/gis-openlayers-LICENSE.txt",
+    "web/gis-shichahai.json",
+    "web/gis.css",
+    "web/gis.js",
     "web/index.html",
     "web/library.js",
     "web/login.css",
     "web/login.html",
     "web/login.js",
     "web/memory.js",
+    "web/parking-cad-io.js",
+    "web/parking-cad-layers.js",
+    "web/parking-cad-picker.js",
+    "web/parking-cad-runtime.js",
+    "web/parking-gate-input.js",
+    "web/parking-level-editor.js",
+    "web/parking-question-card.js",
     "web/plugins.css",
     "web/plugins.js",
     "web/promotion.css",
     "web/promotion.js",
     "web/schedules.js",
     "web/select-folder.ps1",
+    "web/space-syntax.js",
+    "web/split-pane.js",
     "web/styles.css",
     "web/visualization-model.js",
     "web/visualization.css",
@@ -312,7 +388,12 @@ try {
       : run(ccagentBin, ["--version"]);
     assert(installed.stdout.trim() === `ccagent ${packageJson.version}`, "installed ccagent reports the release version", installed.stderr);
 
-    const installedPackage = path.join(installPrefix, "lib", "node_modules", packageJson.name);
+    const globalModules = process.platform === "win32"
+      ? path.join(installPrefix, "node_modules")
+      : path.join(installPrefix, "lib", "node_modules");
+    const installedPackage = path.join(globalModules, packageJson.name);
+    assert(await fs.access(path.join(installedPackage, "package.json")).then(() => true, () => false),
+      "the package is installed in npm's platform-specific global directory");
     const nestedDependencies = path.join(installedPackage, "node_modules");
     const hasNestedDependencies = await fs.access(nestedDependencies).then(() => true, () => false);
     assert(!hasNestedDependencies, "installed package has no nested dependency tree");
