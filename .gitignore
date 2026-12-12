@@ -23,6 +23,7 @@ output/runtime/
 docs/Everything.db
 .playwright-cli/
 deliverables/
+/合同能源资料/
 output/desktop/
 output/desktop-npm-audit.json
 output/npm-cache/

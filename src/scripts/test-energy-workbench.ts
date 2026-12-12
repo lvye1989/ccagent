@@ -10,6 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { parseEnergyXml, WORD_NS, wordChildren, wordParagraphText } from "../energy/sourceDocuments.js";
 import { OFFICE_DRAFT_TEMPLATE_VERSION, type StoredEnergy } from "../energy/office-draft-migration.js";
+import { fixture as studyWorkbook } from "../energy/office-study-workbook-fixture.js";
+import type { StudyRun } from "../energy/office-study.js";
 import { EnergyWorkbench } from "../energy/workbench.js";
 import { energyProductCategories } from "../energy/types.js";
 import type { EnergyChatProgress, EnergyImportProgress, EnergySnapshot } from "../energy/types.js";
@@ -360,6 +362,25 @@ try {
     assert.equal(response.status, 200, data);
     return JSON.parse(data) as T;
   }
+  const studyRoute = "database/portfolio/study";
+  const uploadStudy = { name: "测算.xlsx", data: Buffer.from(studyWorkbook()).toString("base64") };
+  const inspected = await databaseJson<{ digest: string }>(studyRoute, { ...uploadStudy, operation: "inspect" });
+  assert.equal((await databaseJson<{ run: null }>(studyRoute)).run, null);
+  const study = (await databaseJson<{ run: StudyRun }>(studyRoute, { ...uploadStudy, operation: "compare", digest: inspected.digest,
+    budget: 419958, minElectricitySavingKwh: 6822.55 })).run;
+  assert.equal(study.candidates.length, 20);
+  assert.equal(study.status, "draft");
+  assert.equal(study.objectives.length, 9);
+  assert.equal((await databaseJson<{ run: StudyRun }>(studyRoute)).run.fingerprint, study.fingerprint);
+  const intent = await databaseJson<{ objective: string }>("database/portfolio/intent", { message: "按资本金 IRR 最高给我方案" });
+  assert.equal(intent.objective, "equity_irr");
+  const studyFile = (objective: string, fingerprint = study.fingerprint) => request(databaseRoute(studyRoute + "/export", { objective, fingerprint }));
+  await assertError(await studyFile("all", "other"), 409, "ENERGY_STUDY_STALE");
+  const allGoals = await studyFile("all");
+  assert.equal(allGoals.status, 200);
+  const goalFiles = Object.keys(unzipSync(new Uint8Array(await allGoals.arrayBuffer())));
+  assert.equal(goalFiles.filter(name => name.endsWith(".docx")).length, 9);
+  assert.equal(goalFiles.filter(name => name.endsWith(".xlsx")).length, 1);
   const baselineAction = "database/baseline";
   const baseline = (body?: unknown) => databaseJson<Awaited<ReturnType<EnergyWorkbench["databaseBaseline"]>>>(baselineAction, body);
   const emptyBaseline = await baseline();

@@ -2,15 +2,23 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { strToU8, zipSync } from "fflate";
 import { utils, write } from "xlsx";
+import { evaluateObjectives, objectiveLabels } from "./office-objectives.js";
 import { EnergyError } from "./energy-error.js";
 import { exportEnergySectionsWord } from "./finance-export.js";
-import { cashPayback, netPresentValue, parseFinanceNumber } from "./finance-math.js";
+import { cashPayback, internalRateReview, netPresentValue, parseFinanceNumber } from "./finance-math.js";
 import { mvUnits as settlementUnits } from "./mv-meter-import.js";
 import { assertOfficePortfolioIntegrity, type OfficePortfolioRun } from "./office-portfolio-review.js";
 import { reviewCandidateFinance } from "./office-portfolio-finance.js";
 import type { PortfolioBenefit } from "./portfolio-input.js";
 
 type Cell = string | number | null;
+
+function irrText(value: number | null, flows: readonly number[]) {
+  if (value !== null) return value.toFixed(4) + "%";
+  const { status } = internalRateReview(-flows[0], flows.slice(1));
+  return status === "none" ? "无解" : status === "multiple" ? "存在多个解，待复核" : "暂未核定";
+}
+
 type Grid = { name: string; columns: string[]; rows: Cell[][]; money: number[] };
 export type OfficePortfolioSettlementFeedback = {
   id: string; version: number; fingerprint: string; schemeId: string; schemeFingerprint: string; baselineVersion: number;
@@ -97,6 +105,15 @@ function reconciled(run: OfficePortfolioRun) {
       [metrics.annualNetBenefit, gross - operating], [metrics.npv, value], ...metricChecks]);
     const ids = new Set(selected.flatMap(({ coefficient }) => coefficient.sourceIds));
     if (metrics.sourceIds.some(id => !ids.has(id)) || metrics.sourceIds.length !== ids.size) throw new EnergyError("比选矩阵来源编号与系数表不一致。", 409);
+  }
+  if (run.review.objectives && finance) {
+    const entries = run.review.ranking.map(item => {
+      if (!item.financialReview) throw new EnergyError("缺少候选财务测算。", 409);
+      return { ...item, financialReview: item.financialReview };
+    });
+    const recalculated = evaluateObjectives(entries.sort((a,b) => a.id.localeCompare(b.id, "en", { numeric: true })), run.review.preference.weights)
+      .map(({ ranking: _, ...goal }) => goal);
+    if (!isDeepStrictEqual(recalculated, run.review.objectives)) throw new EnergyError("目标比选与逐年财务复算不一致，请重新比选。", 409, "ENERGY_PORTFOLIO_EXPORT_RECONCILIATION");
   }
   return { approval, decision, source, finance, years, contractSource: contract?.sourceId ?? approval.contract!.sourceId };
 }
@@ -267,6 +284,12 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
   const revisions = settledVersions(run, audit, feedback);
   const tables = workbookTables(run, audit, revisions);
   const [coefficients, candidates, investments, sensitivity, sharing] = tables as [Grid, Grid, Grid, Grid, Grid];
+  const objectives: Grid | undefined = !run.review.objectives?.length ? undefined : {
+    name: "多目标比选", money: [], columns: ["目标", "可比数", "优选", "指标值", "单位", "同值方案", "取舍依据"],
+    rows: run.review.objectives.map(g => [g.label, g.comparable, g.candidateId, g.value,
+      g.code.endsWith("irr") ? "%" : g.code.endsWith("payback") ? "年" : g.code === "carbon" ? "tCO₂e/年" : g.code === "balanced" ? "分" : "元",
+      g.ties.length > 1 ? g.ties.join("、") : "—", g.reason]),
+  };
   const selectedTierIds = new Set(decision.metrics.tierIds);
   const selectedCoefficients = coefficients.rows.filter(row => typeof row[0] === "string" && selectedTierIds.has(row[0]));
   const coefficientFinance = [0, 1, 2, 3, 4, 5, 11, 12, 13], coefficientEvidence = [0, 6, 7, 8, 9, 10, 14, 15, 16];
@@ -282,7 +305,7 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
   const investmentSummary = finance ? [
     `措施工程费（元）${money(decision.metrics.investment)}，项目总投资（元）${money(finance.totalInvestment)}`,
     `税后全投资 NPV（元）${money(finance.projectNpv)}，税后资本金 NPV（元）${money(finance.equityNpv)}`,
-    `税后全投资 IRR ${finance.projectIrr === null ? "无唯一解" : finance.projectIrr.toFixed(4) + "%"}，税后资本金 IRR ${finance.equityIrr === null ? "无唯一解" : finance.equityIrr.toFixed(4) + "%"}`,
+    `税后全投资 IRR ${irrText(finance.projectIrr, finance.projectFlows)}，税后资本金 IRR ${irrText(finance.equityIrr, finance.equityFlows)}`,
   ] : [`筛选总投资（元）${money(decision.metrics.investment)}`, `筛选 NPV（元）${money(decision.metrics.npv)}`];
   const report = exportEnergySectionsWord({ title, subtitle: `${version}${warning ? ` · ${warning}` : ""}`, footer: warning, sections: [
     { title: "1 项目概况", paragraphs: [`项目 ${run.projectName}`, `计量边界 ${run.baseline.boundary}`, `预算（元）${money(run.portfolio.constraints.budget)}`, `基线期间 ${run.baseline.periodStart} 至 ${run.baseline.periodEnd}`] },
@@ -293,9 +316,11 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
     ],
       tables: run.review.risks.some(item => item.sourceId) ? [{ columns: ["档位", "问题", "影响等级", "依据"], rows: run.review.risks.filter(item => item.sourceId).map(item => [item.tierId, item.reason, riskLabels[item.level] ?? item.level, item.sourceId!]) }] : [] },
     { title: "4 节能技术方案", tables: [projectGrid(coefficients, coefficientFinance, selectedCoefficients), projectGrid(coefficients, coefficientEvidence, selectedCoefficients)] },
-    { title: "5 方案比选", tables: [projectGrid(candidates, candidateFinance), projectGrid(candidates, candidateEvidence),
+    { title: "5 方案比选", tables: [...(objectives ? [projectGrid(objectives, [0,1,2,3,4,5])] : []), projectGrid(candidates, candidateFinance), projectGrid(candidates, candidateEvidence),
       ...(finance ? [projectGrid(candidates, [0, 20, 21, 22, 23, 24, 25])] : [])],
-      paragraphs: ["筛选 NPV 采用稳定年净收益折现。", ...(finance ? ["入围组合按逐年税后现金流复算，NPV 评分依据为全投资净现值。"] : []),
+      paragraphs: ["筛选 NPV 采用稳定年净收益折现。", ...(finance ? ["入围组合按逐年税后现金流复算。"] : []),
+        ...(objectives ? ["本次排序目标为" + objectiveLabels[run.review.preference.orientation ?? "npv"] + "。同值按全投资 NPV、总投资和编号依次排序。",
+          "综合评分采用极差标准化，权重为 " + Object.entries(run.review.preference.weights ?? {}).map(([k,v]) => k + " " + v).join("、") + "。缺少必要指标的组合不参与该项排名。"] : []),
         ...run.result.scenarios.filter(scenario => scenario.status !== "optimal").map(scenario => `${scenario.label} ${scenario.status === "infeasible" ? "无可行方案" : "待核"}`)] },
     { title: finance ? "6 推荐方案与审定理由" : "6 技术筛选与复核理由", paragraphs: [`入选 ${decision.id} · ${decision.metrics.measures.map(item => item.name ?? item.id).join(" + ")}`, `审定人 ${approval.reviewer}`, `审定时间 ${approval.approvedAt}`, `工程师理由 ${approval.reason}`,
       `规则排名 ${decision.rank} / 规则评分 ${decision.score}`, "审定闸门为人工复核。", ...approval.riskResolutions.map(item => `风险 ${item.riskId} · 处置 ${item.reason} · 依据 ${item.sourceId}`)] },
@@ -321,7 +346,7 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
 
   const book = utils.book_new();
   book.Props = { Title: title, Subject: version, Comments: `审定指纹 ${run.fingerprint} · 系数表 ${run.coefficientTable.fingerprint}` };
-  for (const grid of tables) {
+  for (const grid of objectives ? [...tables, objectives] : tables) {
     const sheet = utils.aoa_to_sheet([grid.columns, ...grid.rows, [], ["出件版本", version], ["审定指纹", run.fingerprint], ["系数表指纹", run.coefficientTable.fingerprint], ...(warning ? [["资料口径", warning]] : [])]);
     sheet["!cols"] = grid.columns.map((label, index) => ({ wch: index === 0 ? 22 : Math.min(36, Math.max(13, label.length * 2 + 4)) }));
     if (grid.rows.length) sheet["!autofilter"] = { ref: utils.encode_range({ s: { r: 0, c: 0 }, e: { r: grid.rows.length, c: grid.columns.length - 1 } }) };
@@ -344,7 +369,7 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
       annualNetBenefit: money(decision.metrics.annualNetBenefit), npv: money(finance?.projectNpv ?? decision.metrics.npv),
       npvBasis: finance ? "project_after_tax" : "screening", screeningNpv: money(decision.metrics.npv),
       financialReview: finance ?? null, financeEvidence: run.financialReview ?? null, sourceIds: finance?.sourceIds ?? decision.metrics.sourceIds,
-      approval, settlementFingerprint, settlementVersions: revisions, files: [reportName, workbookName],
+      objectives: run.review.objectives, preference: run.review.preference, approval, settlementFingerprint, settlementVersions: revisions, files: [reportName, workbookName],
       fileFingerprints: { [reportName]: checksum(report), [workbookName]: checksum(workbook) } }, null, 2)) }, { level: 5 });
   return { name: `${tag}-联合出件.zip`, mimeType: "application/zip", bytes };
 }

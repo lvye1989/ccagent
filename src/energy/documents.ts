@@ -356,9 +356,16 @@ function caption(document: Document, title: string, keepNext = true) {
 
 function tableBlock(document: Document, exhibit: EnergyGraphic) {
   const { columns, rows } = exhibit;
-  const rowXml = (row: string[], heading: boolean) => `<w:tr>${heading ? '<w:trPr><w:tblHeader/></w:trPr>' : ""}${columns.map((_column, index) => `<w:tc><w:tcPr>${heading ? '<w:shd w:fill="E8EFF3"/>' : ""}</w:tcPr><w:p><w:pPr><w:spacing w:before="75" w:after="75"/></w:pPr><w:r><w:rPr>${heading ? "<w:b/>" : ""}<w:sz w:val="21"/></w:rPr><w:t xml:space="preserve">${xmlText(row[index] ?? "")}</w:t></w:r></w:p></w:tc>`).join("")}</w:tr>`;
+  const widths = exhibit.columnWeights;
+  const valid = Array.isArray(widths) && widths.length === columns.length && widths.every(w => Number.isFinite(w) && w > 0 && w <= 100);
+  const weights = valid ? widths : columns.map(() => 1);
+  const total = weights.reduce((a,b) => a+b, 0);
+  const rowXml = (row: string[], heading: boolean) => `<w:tr><w:trPr><w:cantSplit/>${heading ? '<w:tblHeader/>' : ""}</w:trPr>${columns.map((_column, i) => {
+    const align = heading || (valid && weights[i] / total < 0.4) ? "center" : "left";
+    return `<w:tc><w:tcPr><w:tcW w:w="${Math.round(5000 * weights[i] / total)}" w:type="pct"/>${heading ? '<w:shd w:fill="E8EFF3"/>' : ""}<w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr>${heading ? "<w:keepNext/>" : ""}<w:spacing w:before="70" w:after="70" w:line="285" w:lineRule="auto"/><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${align}"/></w:pPr><w:r><w:rPr>${heading ? "<w:b/>" : ""}<w:sz w:val="21"/></w:rPr><w:t xml:space="preserve">${xmlText(row[i] ?? "")}</w:t></w:r></w:p></w:tc>`;
+  }).join("")}</w:tr>`;
   const borders = ["top", "left", "bottom", "right", "insideH", "insideV"].map((edge) => `<w:${edge} w:val="single" w:sz="4" w:color="CDD8DE"/>`).join("");
-  return snippet(document, `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:jc w:val="center"/><w:tblBorders>${borders}</w:tblBorders></w:tblPr><w:tblGrid>${columns.map(() => `<w:gridCol w:w="${Math.floor(9000 / columns.length)}"/>`).join("")}</w:tblGrid>${rowXml(columns, true)}${rows.map((row) => rowXml(row, false)).join("")}</w:tbl>`);
+  return snippet(document, `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:jc w:val="center"/><w:tblBorders>${borders}</w:tblBorders></w:tblPr><w:tblGrid>${weights.map(w => `<w:gridCol w:w="${Math.floor(9000 * w / total)}"/>`).join("")}</w:tblGrid>${rowXml(columns, true)}${rows.map((row) => rowXml(row, false)).join("")}</w:tbl>`);
 }
 
 function dimensions(bytes: Uint8Array, mime: string): [number, number] {

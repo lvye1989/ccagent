@@ -28,6 +28,10 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run verify:release
+      # Keep the energy verdict visible when an earlier release gate stops the chain.
+      - name: Run energy checks after an earlier release failure
+        if: failure() && hashFiles('node_modules/tsx/package.json') != ''
+        run: npm run test:energy
   cloud:
     runs-on: ubuntu-latest
     services:

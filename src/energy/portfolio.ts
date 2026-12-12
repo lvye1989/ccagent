@@ -25,7 +25,7 @@ type Row = Pick<Check, "id" | "label" | "limit" | "relation"> & { terms: Terms }
 type SolveResult = { status: "optimal"; candidate: PortfolioCandidate } | { status: "infeasible" | "unresolved"; candidate?: undefined };
 
 const orientations = [
-  ["npv", "NPV 优先"], ["carbon", "减碳优先"], ["fast_payback", "快速回本"], ["economy", "省钱优先"],
+  ["npv", "净现值最大"], ["carbon", "年减碳量最大"], ["fast_payback", "静态回收期最短"], ["economy", "投资最少"],
 ] as const;
 type Orientation = typeof orientations[number][0];
 const metricNames: Metric[] = ["investment", "annualOperatingCost", "annualGrossBenefit", "annualNetBenefit", "annualElectricitySavingKwh",
@@ -33,7 +33,7 @@ const metricNames: Metric[] = ["investment", "annualOperatingCost", "annualGross
 const claimMetrics = ["annualElectricitySavingKwh", "annualWaterSavingM3", "annualHeatSavingGj", "annualGasSavingM3", "annualCarbonReductionTons"] as const;
 const minPositiveCash = 0.000001;
 
-function reviewedTiers(input: PortfolioInput) {
+export function reviewedTiers(input: PortfolioInput) {
   const eligible: ReviewedTier[] = [];
   const excluded: { id: string; measureId: string; missing: string[] }[] = [];
   for (const tier of input.tiers) {
@@ -194,6 +194,42 @@ function evaluate(model: Model, ids: readonly string[], rows = model.constraints
   return { tierIds: tiers.map(tier => tier.id), measures, sourceIds: [...new Set(tiers.flatMap(tier => tier.sourceIds))], ...totals, npv, paybackYears, checks, overlaps };
 }
 
+/** Full financial reviews need every eligible combination, including those that win no linear objective. */
+export async function enumeratePortfolioCandidates(input: PortfolioInput, signal?: AbortSignal): Promise<{
+  candidates: PortfolioCandidate[]; combinations: number;
+}> {
+  signal?.throwIfAborted();
+  const model = portfolioModel(energyPortfolioInputSchema.parse(input));
+  const groups = [...group(model.tiers, tier => tier.measureId).values()];
+  const limit = 4096;
+  let combinations = 1;
+  for (const options of groups) {
+    combinations *= options.length + 1;
+    if (combinations - 1 > limit) {
+      throw new EnergyError(`非空档位组合超过 ${limit} 组，请合并或减少档位后重新比选。`, 422, "ENERGY_PORTFOLIO_ENUMERATION_LIMIT");
+    }
+  }
+  combinations--; // All zero digits would select nothing.
+  const candidates: PortfolioCandidate[] = [];
+  for (let index = 1; index <= combinations; index++) {
+    signal?.throwIfAborted();
+    // Each mixed-radix digit is zero (omit the measure) or a unique one-based tier ID within its group.
+    let digits = index;
+    const ids: string[] = [];
+    for (const options of groups) {
+      const radix = options.length + 1;
+      const digit = digits % radix;
+      if (digit) ids.push(options[digit - 1]!.id);
+      digits = Math.floor(digits / radix);
+    }
+    const candidate = evaluate(model, ids);
+    if (candidate.checks.every(check => check.passed)) candidates.push(candidate);
+    if (index % 32 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+  }
+  signal?.throwIfAborted();
+  return { candidates, combinations };
+}
+
 function expression(terms: Terms, fallback: string) {
   return [...terms].map(([variable, coefficient], index) => `${coefficient < 0 ? "- " : index ? "+ " : ""}${Math.abs(coefficient)} ${variable}`).join(" ") || `0 ${fallback}`;
 }
@@ -235,31 +271,48 @@ async function solve(model: Model, objective: Terms, direction: "min" | "max", s
   return { status: "optimal", candidate };
 }
 
-function objectiveFor(model: Model, orientation: Orientation, carbonWeight: number) {
-  if (orientation === "carbon") return combine([model.npv, 1], [model.metric.annualCarbonReductionTons, carbonWeight]);
-  if (orientation === "fast_payback") return combine([model.metric.annualNetBenefit, 10], [model.metric.investment, -1]);
-  return model.npv;
+async function shortestPayback(model: Model, signal?: AbortSignal): Promise<SolveResult> {
+  const { investment, annualNetBenefit } = model.metric;
+  const initial = await solve(model, annualNetBenefit, "max", signal);
+  if (initial.status !== "optimal") return initial;
+  let best = initial.candidate;
+  // Dinkelbach's method. For positive cash flow B and current ratio q, only I - qB < 0 improves I/B.
+  for (let step = 0; step < 64; step++) {
+    const years = best.paybackYears;
+    if (years === null) return { status: "unresolved" };
+    if (years === 0) return { status: "optimal", candidate: best };
+    const next = await solve(model, combine([investment, 1], [annualNetBenefit, -years]), "min", signal);
+    if (next.status !== "optimal" || next.candidate.paybackYears === null) return { status: "unresolved" };
+    if (next.candidate.paybackYears >= years) return { status: "optimal", candidate: best };
+    best = next.candidate;
+  }
+  return { status: "unresolved" };
+}
+
+function optimize(model: Model, orientation: Orientation, signal?: AbortSignal) {
+  switch (orientation) {
+    case "carbon": return solve(model, model.metric.annualCarbonReductionTons, "max", signal);
+    case "fast_payback": return shortestPayback(model, signal);
+    case "economy": return solve(model, model.metric.investment, "min", signal);
+    case "npv": return solve(model, model.npv, "max", signal);
+  }
 }
 
 export async function compareEnergyPortfolio(value: unknown, signal?: AbortSignal) {
   const input = energyPortfolioInputSchema.parse(value);
-  const carbonWeight = input.carbonWeight ?? 30_000;
-  const economyBudgetPct = input.economyBudgetPct ?? 50;
-  const economyElectricityTargetPct = input.economyElectricityTargetPct ?? economyBudgetPct;
   const base = portfolioModel(input);
-  const economy = portfolioModel({ ...input, constraints: { ...input.constraints,
-    budget: input.constraints.budget * (economyBudgetPct / 100),
-    minElectricitySavingKwh: input.constraints.minElectricitySavingKwh === undefined ? undefined
-      : input.constraints.minElectricitySavingKwh * (economyElectricityTargetPct / 100),
-  } });
+  const payback: Model = input.constraints.maxPaybackYears === undefined
+    ? { ...base, constraints: [...base.constraints, { id: "positive_cash", label: "静态回收期要求年净收益为正",
+      terms: base.metric.annualNetBenefit, relation: ">=", limit: minPositiveCash }] }
+    : base;
   const scenarios = [];
   const unique = new Map<string, PortfolioCandidate & { orientations: Orientation[] }>();
   const infeasibleModels = new Map<Model, Awaited<ReturnType<typeof diagnosePortfolioConflict>>>();
   for (const [orientation, label] of orientations) {
-    const model = orientation === "economy" ? economy : base;
-    const knownInfeasible = infeasibleModels.get(model);
+    const model = orientation === "fast_payback" ? payback : base;
+    const knownInfeasible = infeasibleModels.get(base) ?? infeasibleModels.get(model);
     const result: SolveResult = knownInfeasible ? { status: "infeasible" }
-      : await solve(model, objectiveFor(model, orientation, carbonWeight), "max", signal);
+      : await optimize(model, orientation, signal);
     const candidate = result.candidate ?? null;
     const missingRequired = (model.input.constraints.requiredMeasures ?? []).filter(id => !model.tiers.some(tier => tier.measureId === id)
       && model.excluded.some(tier => tier.measureId === id));
@@ -291,8 +344,8 @@ export async function compareEnergyPortfolio(value: unknown, signal?: AbortSigna
   return {
     status: primary ? "optimal" : unique.size ? "partial" : baselineStatus, baselineStatus, scenarios,
     candidates: [...unique.values()], sensitivity, excludedTiers: base.excluded,
-    assumptions: { finance: input.finance, carbonWeight, carbonWeightBasis: input.carbonWeight === undefined ? "规格书演示权重" : "项目输入",
-      economyBudgetPct, economyElectricityTargetPct, paybackBasis: "静态回收期＝组合投资÷年净收益", sensitivityOrientation: "npv",
-      objectiveFastPayback: "最大化 10 × 年净收益 − 投资", overlapBasis: "同编号计入年毛收益最高的一项及其物理节约量和减碳量，保留所有入选档位的投资和运维" },
+    assumptions: { finance: input.finance, paybackBasis: "静态回收期＝组合投资÷正年净收益", sensitivityOrientation: "npv",
+      ignoredLegacyOptions: (["carbonWeight", "economyBudgetPct", "economyElectricityTargetPct"] as const).filter(key => input[key] !== undefined),
+      objectiveFastPayback: "最小化静态回收期", overlapBasis: "同编号计入年毛收益最高的一项及其物理节约量和减碳量，保留所有入选档位的投资和运维" },
   };
 }

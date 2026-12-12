@@ -292,6 +292,8 @@ try {
     "web/energy-portfolio-review.js",
     "web/energy-rainwater.js",
     "web/energy-solar-pv.js",
+    "web/energy-study.css",
+    "web/energy-study.js",
     "web/energy-survey-review-card.js",
     "web/energy-survey.css",
     "web/energy-survey.js",

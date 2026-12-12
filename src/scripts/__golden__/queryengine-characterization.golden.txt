@@ -178,7 +178,7 @@ command[info]:
   |
   |   System prompt <PATH-DEPENDENT TOKEN ESTIMATE>
   |   AGENT.md + memory      ░░░░░░░░░░░░░░░░░░░░   0.0%  4 tok
-  |   Tool definitions       █████░░░░░░░░░░░░░░░  22.9%  45,856 tok
+  |   Tool definitions       █████░░░░░░░░░░░░░░░  24.4%  48,876 tok
   |   Conversation history   ░░░░░░░░░░░░░░░░░░░░   0.0%  42 tok
   |   Free space <PATH-DEPENDENT TOKEN ESTIMATE>
   |

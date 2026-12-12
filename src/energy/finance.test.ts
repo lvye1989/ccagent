@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { calculateEnergyFinance, energyFinanceInputIds, getFinanceProposalInputs, type EnergyFinance } from "./finance.js";
+import { internalRate, internalRateReview, netPresentValue } from "./finance-math.js";
 import { calculateOfficeFields } from "./office-formulas.js";
 import { exportEnergyFinance } from "./finance-export.js";
 import { migrateOfficeDraft, OFFICE_DRAFT_TEMPLATE_VERSION, type StoredEnergy } from "./office-draft-migration.js";
@@ -32,6 +33,34 @@ const metric = (result: EnergyFinance, id: string) => result.metrics.find(item =
 const field = (result: EnergyFinance, id: string) => result.groups.flatMap(group => group.fields).find(item => item.id === id);
 const row = (result: EnergyFinance, section: string, label: string) => result.sections.find(item => item.id === section)?.rows.find(item => item.label === label)?.values ?? [];
 
+test("IRR certifies distinct positive discount factors, including repeated roots and zero returns", () => {
+  for (const [flows, expected] of [
+    [[100, -10, 10], 0], [[120, -10, 12], 20], [[90, -10, 9], -10],
+    [[220, -121], 10], [[22, -1.21], -89], [[202, -102.01], 1], [[198, -98.01], -1], [[100, 0, 0], 0],
+  ] as const) {
+    const result = internalRateReview(100, flows);
+    assert.equal(result.status, "unique");
+    close(result.value, expected);
+    close(netPresentValue(100, flows, internalRate(100, flows) / 100), 0);
+  }
+  const form = calculateOfficeFields({
+    lightingInvestment: "100", solarInvestment: "0", waterInvestment: "0", monitorInvestment: "0",
+    heatingInvestment: "0", transformerInvestment: "0", contingencyPct: "0", annualCashFlows: "100,-10,10",
+  });
+  close(form.internalRateOfReturn.value, 0);
+});
+
+test("IRR distinguishes multiple solutions, no solution, and unverified data without selecting a rate", () => {
+  for (const [flows, status] of [
+    [[230, -132], "multiple"], [[210, -110], "multiple"], [[100, -50], "none"],
+    [[200, -99.9999999999], "multiple"], [[200, -100.0000000001], "none"],
+    [[0, 0], "none"], [[NaN, 20], "unverified"], [[], "unverified"],
+  ] as const) {
+    assert.deepEqual(internalRateReview(100, flows), { status, value: null });
+    assert.ok(Number.isNaN(internalRate(100, flows)));
+  }
+});
+
 test("office workbook assumptions reproduce the project investment, operating flows, VAT, returns and recovery", () => {
   const { finance, calculations } = evaluate({}, workbookInputs);
   const sectionIds = new Set(finance.sections.map(section => section.id));
@@ -53,6 +82,7 @@ test("office workbook assumptions reproduce the project investment, operating fl
   close(row(finance, "full-investment", "调整所得税后净现金流量")[2], 65797.6667615221);
   close(metric(finance, "projectNpv"), 108445.968301924);
   close(metric(finance, "projectIrr"), 9.12475442763065);
+  assert.equal(finance.metrics.find(item => item.id === "projectIrr")?.irrStatus, "unique");
   close(metric(finance, "staticPayback"), 6.38256674848519);
   close(metric(finance, "equityIrr"), 9.12475442763065);
   close(metric(finance, "equityNpv"), 108445.968301924);

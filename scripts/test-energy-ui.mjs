@@ -1020,7 +1020,7 @@ openDatabasePage("调研报告");
 const survey = root.querySelector("#energy-survey");
 assert(survey && root.querySelector(".energy-work").classList.contains("hidden"));
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据"]);
+  ["调研报告", "项目库", "产品库", "项目数据包与基线核定", "多目标比选", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据"]);
 openDatabasePage("数据处理");
 await wait(1);
 const processingHost = root.querySelector("#energy-database-processing");

@@ -38,6 +38,8 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference, open
   toggle.setAttribute("aria-expanded", "false");
   document.querySelector(".topbar-tools").prepend(toggle);
   let workspace = "", directory = "", selected = null, nextOffset = null, request = 0, previewRequest = 0, opened = false, view = "tasks", timer;
+  let energyOpen = false;
+  const visiblePanel = () => view === "energy" ? energyOpen : opened && ["tasks", "thread"].includes(view);
   const widthStorageKey = "ccagent.workspaceFiles.width.v1";
   let preferredWidth = null, currentWidth = 0, drag = null;
   try {
@@ -131,7 +133,7 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference, open
     resizer.setAttribute("aria-valuenow", String(currentWidth));
     resizer.setAttribute("aria-valuetext", `${currentWidth} 像素`);
     resizer.setAttribute("aria-disabled", String(!bounds.adjustable));
-    const visible = opened && ["tasks", "thread"].includes(view) && bounds.adjustable;
+    const visible = visiblePanel() && bounds.adjustable;
     resizer.classList.toggle("hidden", !visible);
     resizer.tabIndex = visible ? 0 : -1;
   }
@@ -149,7 +151,7 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference, open
   }
 
   function sync() {
-    const visible = opened && ["tasks", "thread"].includes(view);
+    const visible = visiblePanel();
     if (!visible) { finishResize(); closeMenu(); }
     panel.classList.toggle("hidden", !visible);
     body.classList.toggle("files-open", visible);
@@ -227,7 +229,7 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference, open
       const meta = element("p", "files-preview-meta", `${file.path} · ${formatSize(file.size)}`);
       const actions = element("div", "files-preview-actions");
       const add = element("button", "", "引用到对话"); add.type = "button";
-      add.addEventListener("click", () => reference(file));
+      add.addEventListener("click", () => { reference(file); if (view === "energy") close(); });
       const download = element("a", "", "下载原文件"); download.href = fileUrl("download", file.path); download.download = file.name;
       const drawing = openCadDrawing && /\.(?:dxf|dwg)$/i.test(file.path);
       if (drawing) {
@@ -263,12 +265,13 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference, open
       pane.replaceChildren(element("p", "files-empty", `预览失败：${error.message}`), download);
     }
   }
-  async function show() { opened = true; sync(); await browse(); }
-  function close() { opened = false; sync(); toggle.focus(); }
+  async function show() { if (view === "energy") energyOpen = true; else opened = true; sync(); await browse(); }
+  function close() { if (view === "energy") { energyOpen = false; sync(); return; } opened = false; sync(); toggle.focus(); }
   async function workspaceChanged(next, forceOpen = false) {
     if (next !== workspace) {
       finishResize();
       closeMenu();
+      energyOpen = false;
       workspace = next; directory = ""; selected = null; request++; previewRequest++;
       $("files-query").value = "";
       $("files-list").replaceChildren();
@@ -319,5 +322,5 @@ export function createWorkspaceFiles({ api, toast, getWorkspace, reference, open
   document.addEventListener("visibilitychange", () => { if (document.hidden) cancelPointerActions(); });
   if (typeof window.ResizeObserver === "function") new window.ResizeObserver(resize).observe(body);
   applyWidth();
-  return { open: show, close, refresh: () => browse(), workspaceChanged, setView: (next) => { view = next; sync(); }, openPath: async (file) => { if (getWorkspace() !== workspace) await workspaceChanged(getWorkspace()); opened = true; sync(); await preview(file); } };
+  return { open: show, close, refresh: () => browse(), workspaceChanged, setView: (next) => { if (next !== "energy") energyOpen = false; view = next; sync(); }, openPath: async (file) => { if (getWorkspace() !== workspace) await workspaceChanged(getWorkspace()); if (view === "energy") energyOpen = true; else opened = true; sync(); await preview(file); } };
 }

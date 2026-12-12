@@ -55,7 +55,7 @@
 .energy-type-office { background: #ededed; color: #444; }
 .energy-type-label { font-size: clamp(14px, 1.46vw, 19px); font-weight: 650; overflow-wrap: anywhere; }
 
-.energy-workbench { display: flex; flex-direction: column; height: 100%; min-height: 0; background: #fff; }
+.energy-workbench { container: energy-pane / inline-size; display: flex; flex-direction: column; height: 100%; min-height: 0; background: #fff; }
 .energy-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; min-height: 61px; padding: 10px 22px 10px 17px; border-bottom: 1px solid var(--energy-line); background: #fff; }
 .energy-workspace-heading { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .energy-workspace-heading h1 { min-width: 0; font-size: 17px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -435,6 +435,14 @@
   .sidebar-resizer { display: none; }
   .energy-active .topbar { display: flex; flex-basis: 39px; height: 39px; border-bottom: 1px solid #e9e9e9; }
 }
+@container energy-pane (max-width: 670px) {
+  .energy-bar { flex-wrap: wrap; align-items: center; gap: 5px; padding: 6px 10px; }
+  .energy-workspace-heading { flex: 1 0 100%; gap: 5px; }
+  .energy-workspace-heading h1 { font-size: 14px; margin-right: auto; }
+  .energy-task-picker { flex: 0 1 35%; max-width: 165px; min-width: 78px; }
+  .energy-bar-actions { width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+  .energy-bar .energy-button { padding: 4px 9px; min-height: 30px; font-size: 12px; }
+}
 @media (max-width: 600px) {
   .energy-category { padding: 36px 16px; }
   .energy-category-grid { grid-template-columns: minmax(0, 1fr); gap: 9px; }
@@ -454,6 +462,14 @@
   .energy-paper-scroll { padding: 8px; }
   .energy-paper { padding: 15px 12px; }
   .energy-product > img { width: 70px; height: 63px; flex-basis: 70px; }
+}
+@container energy-pane (max-width: 670px) {
+  .energy-bar { flex-wrap: wrap; align-items: center; gap: 5px; padding: 6px 10px; }
+  .energy-workspace-heading { flex: 1 0 100%; gap: 5px; }
+  .energy-workspace-heading h1 { font-size: 14px; margin-right: auto; }
+  .energy-task-picker { flex: 0 1 35%; max-width: 165px; min-width: 78px; }
+  .energy-bar-actions { width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+  .energy-bar .energy-button { padding: 4px 9px; min-height: 30px; font-size: 12px; }
 }
 @media (max-width: 600px) {
   .energy-bar { flex-wrap: wrap; gap: 4px 8px; }

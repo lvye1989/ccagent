@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { EnergyError } from "./energy-error.js";
+import { projectRainfallLocality } from "./rainfall-locality.js";
 import {
   parseRainfallRows, rainfallCityKey, rainfallDataSources, rainfallLocationMatch, readRainfall,
   type RainfallDataSource, type RainfallDay, type RainfallProfile,
@@ -28,6 +29,8 @@ type RainfallItem = RainfallIdentity & {
 };
 type RainfallRecord = { identity: RainfallIdentity; observations: RainfallDay[]; annual: RainfallYear[] };
 type RainfallStorage = { version: 1; records: RainfallRecord[] };
+type RainfallRequest = { city: string; dailyRainCsv?: string; exactLocation?: boolean };
+export type RainfallReader = Pick<RainfallDatabase, "read">;
 type UploadContext = { signal: AbortSignal; assertCurrent: () => Promise<void> };
 export type RainfallQuery = {
   query?: unknown;
@@ -229,11 +232,24 @@ export class RainfallDatabase {
     });
   }
 
-  async read(input: { city: string; dailyRainCsv?: string; exactLocation?: boolean }, signal?: AbortSignal): Promise<RainfallProfile> {
-    if (input.dailyRainCsv?.trim()) return readRainfall(input, this.workspace, signal);
+  read(input: RainfallRequest, signal?: AbortSignal) {
+    return RainfallDatabase.resolve(input, this.workspace, signal, () => this.storage(signal));
+  }
+
+  // Unscoped tools may use a CSV or a workspace pack, never an account's uploaded records.
+  static workspaceReader(workspace: string): RainfallReader {
+    return { read: (input, signal) => RainfallDatabase.resolve(input, workspace, signal) };
+  }
+
+  private static async resolve(input: RainfallRequest, workspace: string, signal?: AbortSignal,
+    load?: () => Promise<RainfallStorage>): Promise<RainfallProfile> {
+    if (input.dailyRainCsv?.trim()) {
+      const profile = await readRainfall(input, workspace, signal);
+      return { ...profile, datasetId: `csv-${createHash("sha256").update(JSON.stringify(profile)).digest("hex")}` };
+    }
     const city = input.city.trim();
     if (!city) throw new Error("请填写项目城市或区县。");
-    const [sources, stored] = await Promise.all([rainfallDataSources(this.workspace, signal), this.storage(signal)]);
+    const [sources, stored] = await Promise.all([rainfallDataSources(workspace, signal), load?.() ?? { records: [] }]);
     const keyLength = rainfallCityKey(city).length;
     const match = (site: { city: string; aliases: string[] }) => {
       const score = rainfallLocationMatch(site, city);
@@ -258,4 +274,9 @@ export class RainfallDatabase {
     }
     throw new MissingRainfallCoverageError(`离线降雨数据包未覆盖 ${city}，请填写已覆盖的地区名称，或导入该项目的逐日降雨 CSV。`);
   }
+}
+
+export function projectRainfallRequest({ city, dailyRainCsv }: RainfallRequest): RainfallRequest {
+  const locality = projectRainfallLocality(city);
+  return { city: locality ?? city, ...(locality && { exactLocation: true }), ...(dailyRainCsv && { dailyRainCsv }) };
 }

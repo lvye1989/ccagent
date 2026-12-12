@@ -5,8 +5,7 @@ import { applyOfficeToolParameters, type OfficeToolId, RAINWATER_TOOL_REQUEST, W
 import { EnergyError } from "./energy-error.js";
 import { type StoredEnergy } from "./office-draft-migration.js";
 import { calculateRainwater, reviewRainwaterInputs } from "./rainwater.js";
-import { RainfallDatabase } from "./rainfall-database.js";
-import { projectRainfallLocality } from "./rainfall-locality.js";
+import { projectRainfallRequest, type RainfallDatabase } from "./rainfall-database.js";
 import { calculateWaterSaving, reviewWaterSavingInputs } from "./water-saving.js";
 import type { EnergySnapshot } from "./types.js";
 import { type Body, type Context, checkRevision, appendMessage, checkedText } from "./office-workbench-input.js";
@@ -99,9 +98,7 @@ export class OfficeMeasurementService {
         } else if (body.op === "confirm" && previous.status === "review" && body.inputs === undefined) {
           try {
             const inputs = reviewRainwaterInputs(previous.inputs, { requireProjectInputs: previous.projectInputsRequired });
-            const locality = projectRainfallLocality(inputs.city);
-            const rainfall = inputs.mode === "simulated" ? await this.rainfall.read({ ...inputs,
-              ...(locality && { city: locality, exactLocation: true }) }, ctx.signal) : undefined;
+            const rainfall = inputs.mode === "simulated" ? await this.rainfall.read(projectRainfallRequest(inputs), ctx.signal) : undefined;
             const result = calculateRainwater(inputs, rainfall);
             state.rainwater = { ...previous, status: "done", revision: previous.revision + 1, result };
           } catch (error) {

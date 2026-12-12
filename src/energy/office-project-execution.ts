@@ -7,9 +7,11 @@ import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransacti
 import { EnergyError } from "./energy-error.js";
 import type { OfficeDatabaseBaselineVersion } from "./office-database-baseline.js";
 import { OfficePortfolioReview, type OfficePortfolioContext } from "./office-portfolio-review.js";
+import { objectiveSchema } from "./office-objectives.js";
 import { portfolioFinanceReviewSchema } from "./office-portfolio-finance.js";
 import { calculateMvSettlement, MAX_MV_METER_BYTES, parseMvMeterFile, type MvSettlementResult } from "./mv-settlement.js";
 import { energyPortfolioInputSchema } from "./portfolio-input.js";
+import type { RainfallReader } from "./rainfall-database.js";
 import { buildEnergyTierCoefficientTable, energyTierCoefficientTableSchema } from "./tier-coefficients.js";
 
 const recordId = z.uuid();
@@ -31,7 +33,7 @@ export const officePortfolioPreparationSchema = z.strictObject({
   economyElectricityTargetPct: portfolioOptions.economyElectricityTargetPct,
   waterPricePerM3: portfolioOptions.waterPricePerM3,
   sensitivity: portfolioOptions.sensitivity,
-  preference: z.strictObject({ orientation: z.enum(["npv", "carbon", "fast_payback", "economy"]).optional(), weights: z.strictObject({
+  preference: z.strictObject({ orientation: objectiveSchema.optional(), weights: z.strictObject({
     npv: z.number().min(0).max(100).optional(), carbon: z.number().min(0).max(100).optional(), payback: z.number().min(0).max(100).optional(),
     investment: z.number().min(0).max(100).optional(), risk: z.number().min(0).max(100).optional(),
   }).optional() }).optional(),
@@ -83,7 +85,8 @@ export class OfficeProjectExecution {
   readonly review: OfficePortfolioReview;
   private readonly meterFolder: string;
 
-  constructor(folder: string, private readonly workspace: string, private readonly currentBaseline: CurrentBaseline) {
+  constructor(folder: string, private readonly workspace: string, private readonly currentBaseline: CurrentBaseline,
+    private readonly rainfall?: RainfallReader) {
     this.review = new OfficePortfolioReview(path.join(folder, "schemes"));
     this.meterFolder = path.join(folder, "mv");
   }
@@ -106,6 +109,10 @@ export class OfficeProjectExecution {
     } };
   }
 
+  previewTiers(input: unknown, signal?: AbortSignal) {
+    return buildEnergyTierCoefficientTable(input, { workspace: this.workspace, signal, rainfall: this.rainfall });
+  }
+
   async prepare(value: unknown, context: OfficePortfolioContext) {
     const { baselineVersion, baselineFingerprint, finance, financialReview, tiers, assumptions, risks, preference, ...options } = parse(officePortfolioPreparationSchema, value);
     await guard(context);
@@ -115,9 +122,36 @@ export class OfficeProjectExecution {
     }
     const disabled = tiers.filter(tier => !baseline.enabledDirections?.includes(tier.measureId));
     if (disabled.length) throw new EnergyError(`以下档位的措施方向未经启用：${disabled.map(tier => tier.id).join("、")}。`, 409, "ENERGY_EXECUTION_DIRECTION");
-    const coefficientTable = await buildEnergyTierCoefficientTable({ baseline, finance, tiers, assumptions }, { workspace: this.workspace, signal: context.signal });
-    const portfolio = parse(energyPortfolioInputSchema, { ...options, finance, tiers: coefficientTable.portfolioTiers });
-    return this.review.create({ portfolio, financialReview, risks, preference }, baseline, this.forBaseline(baseline, context), coefficientTable);
+    const coefficientTable = await this.previewTiers({ baseline, finance, tiers, assumptions }, context.signal);
+    // A new product must not bypass exclusions, site risks or a quote-specific cost split.
+    const children = (id: string) => coefficientTable.rows.filter(row => row.parentTierId === id).map(row => row.id);
+    const mutualExclusions = options.mutualExclusions?.map(group => ({ ...group,
+      tierIds: [...group.tierIds, ...group.tierIds.flatMap(children).filter(id => !group.tierIds.includes(id))] }));
+    const inheritedRisks = risks?.flatMap(risk => [risk, ...children(risk.tierId).map(tierId => ({
+      ...risk, tierId, id: "R-" + createHash("sha256").update(JSON.stringify([risk.id, tierId])).digest("hex").slice(0, 24),
+    }))]);
+    if (financialReview) for (const row of coefficientTable.rows) {
+      const split = row.construction;
+      if (!split || row.status !== "confirmed") continue;
+      const declared = financialReview.costs.find(item => item.tierId === row.id);
+      if (declared && (declared.sourceId !== split.sourceId || declared.construction !== split.amount)) {
+        throw new EnergyError(`档位 ${row.id} 的财务建安费与产品报价不一致。`, 400, "ENERGY_EXECUTION_COST_CONFLICT");
+      }
+      if (!declared) financialReview.costs.push({ tierId: row.id, construction: split.amount, sourceId: split.sourceId });
+    }
+    const portfolio = parse(energyPortfolioInputSchema, { ...options, mutualExclusions, finance, tiers: coefficientTable.portfolioTiers });
+    return this.review.create({ portfolio, financialReview, risks: inheritedRisks, preference }, baseline, this.forBaseline(baseline, context), coefficientTable);
+  }
+
+  async currentReport(id: string, fingerprint: string) {
+    const baseline = await this.activeBaseline();
+    const run = await this.review.read(id);
+    if (run.fingerprint !== fingerprint || run.approval?.scope !== "financial"
+      || run.baseline.version !== baseline.version || run.baseline.approvalFingerprint !== baseline.approvalFingerprint
+      || run.baseline.projectData.fingerprint !== baseline.projectData.fingerprint) {
+      throw new EnergyError("请核对当前签认基线和财务审定版本。", 409, "ENERGY_REPORT_STALE");
+    }
+    return run;
   }
 
   async approve(value: unknown, context: OfficePortfolioContext) {

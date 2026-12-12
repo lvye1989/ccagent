@@ -5,6 +5,8 @@ import { withTestAccount } from "../scripts/helpers/accountFixture.js";
 import { prepareRequest } from "../services/api/providers/providerStream.js";
 import { toolResultText } from "./Tool.js";
 import { findEnabledToolByName, getToolsApiParams } from "./index.js";
+import { energyPortfolioComparisonTool } from "./energyPortfolioComparisonTool.js";
+import type { compareEnergyPortfolio } from "../energy/portfolio.js";
 
 const name = "EnergyPortfolioComparison";
 const input = {
@@ -14,6 +16,19 @@ const input = {
     benefits: [{ annualRevenue: 100, driver: "electricity", annualCarbonReductionTons: 1, annualElectricitySavingKwh: 100 }] }],
   sensitivity: false,
 };
+
+test("legacy weights and percentages cannot change the four baseline objectives", async () => {
+  const result = await energyPortfolioComparisonTool.call({ ...input, carbonWeight: 0, economyBudgetPct: 10, economyElectricityTargetPct: 10,
+    constraints: { ...input.constraints, minElectricitySavingKwh: 100 }, tiers: [
+      ...input.tiers,
+      { ...input.tiers[0], id: "carbon", investment: 850, benefits: [{ ...input.tiers[0]!.benefits[0], annualCarbonReductionTons: 2 }] },
+      { ...input.tiers[0], id: "cheap", investment: 5, benefits: [{ ...input.tiers[0]!.benefits[0], annualElectricitySavingKwh: 50 }] },
+    ] }, { cwd: process.cwd() });
+  assert.ok(!result.isError);
+  const output: Awaited<ReturnType<typeof compareEnergyPortfolio>> = JSON.parse(toolResultText(result.content));
+  assert.deepEqual(output.scenarios.map(item => item.candidate?.tierIds), [["a"], ["carbon"], ["a"], ["a"]]);
+  assert.deepEqual(output.assumptions.ignoredLegacyOptions, ["carbonWeight", "economyBudgetPct", "economyElectricityTargetPct"]);
+});
 
 test("the agent can discover and call the portfolio calculation without a workbench task", async () => {
   assert.equal(findEnabledToolByName(name)?.isReadOnly(), true);

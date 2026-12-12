@@ -141,7 +141,7 @@ export function createPortfolioPanel(options, record) {
     const heading = node("div", undefined, "energy-database-actions");
     heading.append(node("h3", run.projectName), node("span", `基线 ${run.baseline.version} · 方案版本 ${run.revision}`));
     if (run.approval) {
-      const download = button("下载报告与 Excel 五表", async () => {
+      const download = button(reviewed ? "下载审定报告与测算表" : "下载报告与 Excel 五表", async () => {
         download.disabled = true;
         try { await options.downloadPortfolio(record, run.id); }
         catch (error) { notify(error.message, true); }
@@ -158,6 +158,13 @@ export function createPortfolioPanel(options, record) {
       "筛选草案 · 财务待核。初筛按年净收益估算，正式审定需补充合同与造价依据。", "energy-database-muted"));
     if (run.approval && !canExport) detail.append(node("p", "该审定记录缺少签认的合同年数或效益分享依据，联合出件待核。", "energy-database-muted"));
 
+    if (review.objectives?.length) {
+      detail.append(table(["目标", "可比方案", "优选", "指标值", "并列", "取舍依据"], review.objectives.map(goal => {
+        const unit = goal.code.endsWith("irr") ? "%" : goal.code.endsWith("payback") ? " 年" : goal.code === "carbon" ? " tCO₂e/年" : goal.code === "balanced" ? " 分" : " 元";
+        return [goal.label, String(goal.comparable), goal.candidateId ?? "—", goal.value == null ? "—" : format(goal.value, unit === " 元") + unit,
+          goal.ties.length > 1 ? goal.ties.join("、") : "—", goal.reason];
+      })));
+    }
     if (review.ranking.length) detail.append(table(["候选", "取向与构成", "投资（元）", "年运维（元）", "年净收益（元）", "节电 / 水 / 气 / 热", "年减碳（t）", "初筛 NPV（元）", "初筛回收期（年）", "财务复核", "规则排名", "来源编号", "审定"],
       review.ranking.map(candidate => {
         const row = candidate.metrics;
@@ -167,7 +174,7 @@ export function createPortfolioPanel(options, record) {
         if (sign instanceof HTMLElement) sign.disabled = blocked || !options.canInteract(record);
         const summary = finance?.status === "verified"
           ? [`总投资 ${format(finance.totalInvestment, true)} 元`, `项目 NPV ${format(finance.projectNpv, true)} 元`,
-            `资本金 NPV ${format(finance.equityNpv, true)} 元`, `资本金 IRR ${finance.equityIrr == null ? "—" : format(finance.equityIrr) + "%"}`,
+            `资本金 NPV ${format(finance.equityNpv, true)} 元`, `全投资 IRR ${finance.projectIrr == null ? "—" : format(finance.projectIrr) + "%"}`, `资本金 IRR ${finance.equityIrr == null ? "—" : format(finance.equityIrr) + "%"}`,
             ...(finance.assumptions ?? [])].join(" · ")
           : finance?.issues?.join(" ") || "待核";
         return [candidate.id, `${row.orientations.map(key => orientations[key] ?? key).join("、")} · ${row.measures.map(item => item.name || item.id).join(" + ")}`, format(row.investment, true),

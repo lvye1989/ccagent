@@ -11,6 +11,8 @@ import { exportEnergyProposal } from "./documents.js";
 import { exportEnergyFinance } from "./finance-export.js";
 import { officeChatMode, routeOfficeToolRequest } from "./office-chat-intent.js";
 import { officeChatParagraphText } from "./office-chat-edits.js";
+import { energyReportComposeTool } from "../tools/energyReportComposeTool.js";
+import { OfficeStudy } from "./office-study.js";
 import { OfficeReportComposition, type OfficeReportCompositionRequest } from "./office-report-composition.js";
 import { EnergyError } from "./energy-error.js";
 import { officeSurveyFields } from "./office-survey-form.js";
@@ -58,6 +60,7 @@ export class EnergyWorkbench {
   readonly products: OfficeProductDatabase;
   readonly rainfall: RainfallDatabase;
   private readonly projectRainfall: OfficeProjectRainfall;
+  readonly study: OfficeStudy;
   readonly execution: OfficeProjectExecution;
   private readonly survey: OfficeSurveyImport;
   private readonly editor: OfficeProposalEditor;
@@ -69,12 +72,13 @@ export class EnergyWorkbench {
     if (taskId !== undefined && !progressId.test(taskId)) throw new EnergyError("合同能源任务编号无效。");
     this.folder = energyWorkspaceFolder(accountHome, workspace, taskId);
     this.file = path.join(this.folder, "office.json");
-    this.execution = new OfficeProjectExecution(this.folder, workspace, () => this.databaseBaseline());
     this.surveyStaging = new OfficeSurveyStaging(path.join(this.folder, "survey-staging"));
     this.library = new OfficeLibrary(path.join(this.folder, "project-library"));
     const database = path.join(energyWorkspaceFolder(accountHome, workspace), "database");
     this.products = new OfficeProductDatabase(path.join(database, "products.json"));
     this.rainfall = new RainfallDatabase(path.join(database, "rainfall.json"), workspace);
+    this.study = new OfficeStudy(this.folder, workspace);
+    this.execution = new OfficeProjectExecution(this.folder, workspace, () => this.databaseBaseline(), this.rainfall);
     this.projectRainfall = new OfficeProjectRainfall(this.folder, this.rainfall, () => this.read());
     this.survey = new OfficeSurveyImport(workspace, this.surveyStaging, this.library);
     this.editor = new OfficeProposalEditor(webRoot, this.library, this.products, this.survey);
@@ -221,6 +225,31 @@ export class EnergyWorkbench {
     const completed = await this.reportComposition.export(result.id, ctx.signal);
     const archived = await this.projectLibrary.archiveGeneratedReport(this.library, completed, state.values.projectName, ctx);
     return { ...result, projectDocumentId: archived.id };
+  }
+
+  async composeStudyReport(fingerprint: string, ctx: Pick<Context, "signal" | "assertCurrent">) {
+    if (!/^[0-9a-f]{64}$/u.test(fingerprint)) throw new EnergyError("请先选择审计比选版本。", 400);
+    const study = await this.study.read(fingerprint);
+    if (!study?.audit || study.status !== "draft") throw new EnergyError("请先完成当前任务的审计报告比选。", 409);
+    const assertCurrent = async () => {
+      await ctx.assertCurrent();
+      if (!await this.study.read(fingerprint)) throw new EnergyError("当前比选版本已失效。", 409);
+    };
+    const context = {
+      cwd: this.workspace, abortSignal: ctx.signal,
+      composeEnergyReport: (request: OfficeReportCompositionRequest) =>
+        this.reportComposition.run(request, {}, { signal: ctx.signal, assertCurrent }, study),
+    };
+    const inspect = await energyReportComposeTool.call({ operation: "inspect" }, context);
+    if (inspect.isError) throw new EnergyError(String(inspect.content), 422);
+    const output = await energyReportComposeTool.call({ operation: "compose" }, context);
+    if (output.isError) throw new EnergyError(String(output.content), 422);
+    if (typeof output.content !== "string") throw new EnergyError("报告编排未返回有效结果。", 502);
+    const result = JSON.parse(output.content) as { id: string; templateVersion: string; missingFields: number; name: string };
+    await assertCurrent();
+    const completed = await this.reportComposition.export(result.id, ctx.signal);
+    const archived = await this.projectLibrary.archiveGeneratedReport(this.library, completed, study.input.projectName, { signal: ctx.signal, assertCurrent });
+    return { ...result, projectDocumentId: archived.id, fingerprint, tool: energyReportComposeTool.name };
   }
 
   exportComposedReport(id: string, signal: AbortSignal) {

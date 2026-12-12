@@ -78,7 +78,7 @@ try {
   modal.remove();
   run.approval = { scope: "financial", reviewer: "审核人", reason: "已复核", candidateId: candidate.id };
   await view.refresh();
-  assert.equal(find("下载报告与 Excel 五表").disabled, false);
+  assert.equal(find("下载审定报告与测算表").disabled, false);
   console.log("Portfolio review UI passed: sources, technical draft, financial review, approval gates, and export.");
 } finally {
   globalThis.document = previous.document;

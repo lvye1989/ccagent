@@ -128,6 +128,9 @@ import { enableMonitoringPlatformTool } from "../tools/monitoringPlatformTool.js
 import { enableDistributedPhotovoltaicTool } from "../tools/distributedPhotovoltaicTool.js";
 import { enableEnergyProjectContextTool, type EnergyProjectContextRequest } from "../tools/energyProjectContextTool.js";
 import type { EnergyPortfolioWorkflowRequest } from "../tools/energyPortfolioWorkflowTool.js";
+import { objectiveSchema } from "../energy/office-objectives.js";
+import { exportStudy } from "../energy/office-study-export.js";
+import { studyIntent } from "../energy/office-study-intent.js";
 import { exportOfficePortfolioBundle } from "../energy/office-portfolio-export.js";
 import { MAX_MV_UPLOAD_REQUEST } from "../energy/office-project-execution.js";
 import { enableEnergyReportComposeTool, type EnergyReportComposeRequest } from "../tools/energyReportComposeTool.js";
@@ -721,6 +724,17 @@ export async function runWebWorker(args: string[]): Promise<void> {
     return searchOfficeDatabase(energyTasks, taskId, request, context, !scope);
   }
 
+  async function previewEnergyTiers(session: WebSession, request: unknown, signal = new AbortController().signal) {
+    const scope = session.energyScope;
+    if (!scope) return undefined;
+    if (scope.projectMode) throw retiredEnergyProject();
+    const context = energyToolTurn(session, signal);
+    await context.assertCurrent();
+    const result = await energyTasks.use(scope.taskId, false, workbench => workbench.execution.previewTiers(request, signal));
+    await context.assertCurrent();
+    return result;
+  }
+
   async function runEnergyPortfolioWorkflow(session: WebSession, request: EnergyPortfolioWorkflowRequest, signal = new AbortController().signal) {
     const scope = session.energyScope;
     if (!scope) throw new EnergyError("请打开对应合同能源项目的任务对话。", 409);
@@ -730,6 +744,16 @@ export async function runWebWorker(args: string[]): Promise<void> {
     const { user } = await requirePlatformScope(0);
     return await energyTasks.use(scope.taskId, request.operation === "prepare", async workbench => {
       const execution = workbench.execution;
+      if (request.operation === "study") {
+        const study = await workbench.study.read();
+        if (!study) throw new EnergyError("请先在多目标比选中上传能源审计 PDF，或导入工作簿、情景参数计算。", 409);
+        const objectives = study.objectives.filter(o => !request.objective || o.code === request.objective);
+        await context.assertCurrent();
+        return { taskId: scope.taskId, status: study.status, fingerprint: study.fingerprint, projectName: study.input.projectName,
+          stages: study.stages, audit: study.audit && { fileName: study.audit.fileName, analysis: study.audit.analysis,
+            issues: study.audit.evidence.issues, missing: study.audit.evidence.missing, sources: study.input.sources }, notes: study.input.notes, diagnoses: study.diagnoses, constraints: study.input.portfolio.constraints, objectives,
+          candidates: study.candidates.filter(c => objectives.some(o => o.candidateId === c.id)) };
+      }
       if (request.operation === "list") {
         const items = await execution.review.list();
         await context.assertCurrent();
@@ -741,7 +765,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
       return {
         taskId: scope.taskId, id: run.id, revision: run.revision, fingerprint: run.fingerprint, baselineVersion: run.baseline.version,
         coefficientFingerprint: run.coefficientTable.fingerprint, status: run.approval ? "approved" : run.result.status,
-        candidates: run.review.ranking.map(({ id, rank, score, risk, metrics, financialReview }) => ({ id, rank, score, risk, metrics, financialReview })),
+        objectives: run.review.objectives, candidateCount: run.review.ranking.length,
+        candidates: run.review.ranking.filter((c, i) => i < 12 || run.review.objectives?.some(o => o.candidateId === c.id) || c.id === run.approval?.candidateId).map(({ id, rank, score, risk, metrics, financialReview }) => ({ id, rank, score, risk, metrics, financialReview })),
         scenarios: run.result.scenarios.map(({ orientation, label, status, conflicts }) => ({ orientation, label, status, conflicts })),
         sensitivity: run.result.sensitivity?.robustness, excludedTiers: run.result.excludedTiers,
         ...(run.approval && { approval: run.approval }),
@@ -940,6 +965,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
         runEnergyPortfolioWorkflow: (request, signal) => runEnergyPortfolioWorkflow(session, request, signal),
+        previewEnergyTiers: (request, signal) => previewEnergyTiers(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
         recordExecutionEvent: observeExecution(() => session, createExecutionRecorder(sessionWorkspace, id)),
@@ -1014,6 +1040,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
         runEnergyPortfolioWorkflow: (request, signal) => runEnergyPortfolioWorkflow(session, request, signal),
+        previewEnergyTiers: (request, signal) => previewEnergyTiers(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
         findUnresolvedExecutions: journal.findUnresolvedExecutions,
@@ -1616,16 +1643,61 @@ export async function runWebWorker(args: string[]): Promise<void> {
             const id = url.searchParams.get("id");
             const context = { signal, assertCurrent, actor: account.user.email || account.user.id };
             await assertCurrent();
-            if (req.method === "GET" && action === "database/portfolio/export" && id) {
-              const run = await execution.review.read(id);
-              const { versions } = await execution.settlementFeedback();
-              const file = await exportOfficePortfolioBundle(run, versions.filter(item => item.schemeId === run.id && item.schemeFingerprint === run.fingerprint));
+            if (action === "database/portfolio/study" && req.method === "GET") {
+              res.setHeader("cache-control", "no-store");
+              return json(res, 200, { run: await energy.study.read() });
+            }
+            if (action === "database/portfolio/study" && req.method === "POST") {
+              const result = await energy.study.execute(await readJson(req, 33 * 1024 * 1024), context);
+              await assertCurrent();
+              return json(res, 200, result);
+            }
+            if (action === "database/portfolio/study/compose" && req.method === "POST") {
+              const { fingerprint } = await readJson(req, 1024);
+              if (typeof fingerprint !== "string") throw new EnergyError("请刷新审计比选结果。", 400);
+              return json(res, 200, await energy.composeStudyReport(fingerprint, context));
+            }
+            if (action === "database/portfolio/intent" && req.method === "POST") {
+              const { message } = await readJson(req, 8192);
+              const intent = typeof message === "string" ? studyIntent(message) : { kind: "none" as const };
+              if (intent.kind === "study" && !(await energy.study.read()) && (await execution.review.list()).length) {
+                return json(res, 200, { kind: "formal", objective: intent.objective });
+              }
+              return json(res, 200, intent);
+            }
+            if (req.method === "GET" && action === "database/portfolio/study/export") {
+              const fingerprint = url.searchParams.get("fingerprint"), code = url.searchParams.get("objective");
+              const objective = objectiveSchema.safeParse(code);
+              if (!fingerprint || (!objective.success && code !== "all")) throw new EnergyError("请选择有效的比选版本和目标。");
+              const run = await energy.study.read(fingerprint);
+              if (!run) throw new EnergyError("请先完成方案比选。", 409);
+              const file = await exportStudy(run, objective.success ? objective.data : "all");
               await assertCurrent();
               signal.throwIfAborted();
               res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length,
                 "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name).replaceAll("'", "%27")}`,
                 "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'", "cache-control": "no-store" });
               return res.end(file.bytes);
+            }
+            if (req.method === "GET" && action === "database/portfolio/export" && id) {
+              const currentVersion = url.searchParams.get("currentVersion");
+              const run = currentVersion !== null ? await execution.currentReport(id, currentVersion) : await execution.review.read(id);
+              const { versions } = await execution.settlementFeedback();
+              const file = await exportOfficePortfolioBundle(run, versions.filter(item => item.schemeId === run.id && item.schemeFingerprint === run.fingerprint));
+              if (currentVersion !== null) await execution.currentReport(id, currentVersion);
+              await assertCurrent();
+              signal.throwIfAborted();
+              res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length,
+                "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name).replaceAll("'", "%27")}`,
+                "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'", "cache-control": "no-store" });
+              return res.end(file.bytes);
+            }
+            if (req.method === "GET" && action === "database/portfolio/current") {
+              const baseline = await energy.databaseBaseline();
+              const items = baseline.status === "approved" ? (await execution.review.list()).filter(r =>
+                r.approvalScope === "financial" && r.baselineVersion === baseline.approved?.version) : [];
+              await assertCurrent();
+              return json(res, 200, { items });
             }
             if (req.method === "GET" && action === "database/portfolio") return json(res, 200, id ? await execution.review.read(id) : { items: await execution.review.list() });
             if (req.method === "POST" && action === "database/portfolio/prepare") {

@@ -499,6 +499,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     ["library", "项目库", "energy-library-host"],
     ["products", "产品库", ""],
     ["baseline", "项目数据包与基线核定", ""],
+    ["study", "多目标比选", ""],
     ["portfolio", "组合与方案审定", ""],
     ["mv", "实施核验与结算", ""],
     ["processing", "数据处理", ""],
@@ -561,8 +562,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const databasePanels = createEnergyDatabasePanels({
     api,
     getWorkspace,
-    request: (record, resource, params = {}, body) => api(taskURL(record, resource, params, body === undefined),
-      body === undefined ? undefined : { method: "POST", body: JSON.stringify(body) }),
+    request: (record, resource, params = {}, body, signal) => api(taskURL(record, resource, params, body === undefined),
+      body === undefined ? { signal } : { method: "POST", body: JSON.stringify(body), signal }),
     openModal,
     closeModal: form => { if (modalBody.contains(form)) modal.close(); },
     canInteract: record => currentOffice(record) && !record.pending && !record.loading,
@@ -586,6 +587,23 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (!agent || !currentOffice(record)) return;
       setDatabase(null);
       void agent.send("请核对本任务的已签认基线、启用方向和工程参数。使用正式组合候选工作流生成可审定的候选版本。预算、回收期、分析年限、项目报价或工程依据缺失时，请逐项列明待确认信息。");
+    },
+    launchAudit(record, file) {
+      if (currentOffice(record)) setDatabase("study", { audit: true, file });
+    },
+    downloadComposedStudy(record, id) {
+      if (!currentOffice(record)) return;
+      const link = element("a");
+      link.href = taskURL(record, "database/projects/report-output", { id }, true);
+      link.download = "";
+      link.click();
+    },
+    downloadStudy(record, fingerprint, objective) {
+      if (!currentOffice(record)) return;
+      const link = element("a");
+      link.href = taskURL(record, "database/portfolio/study/export", { fingerprint, objective }, true);
+      link.download = "";
+      link.click();
     },
     downloadPortfolio(record, id) {
       if (!currentOffice(record)) return;
@@ -809,6 +827,21 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         if (!currentOffice(record)) return;
         record.agentConnected = true;
         syncActivity();
+      },
+      async onStudy(message, pdfPath) {
+        // A local study reads only the PDF explicitly selected by the user.
+        if ((pdfPath || /能源审计报告/u.test(message)) && /比选|比较方案/u.test(message)
+          && /测算|诊断|提取|改造报告/u.test(message)
+          && !/暂停|取消|不要.{0,5}(?:分析|比选|生成|报告|测算)|不(?:用|必|需要|想)|如何|能否|是否|为什么|怎么|[?？]|[0-9]+(?:万|元|%|年)|修改|签署|签认|删除/u.test(message)) {
+          if (!currentOffice(record)) return { kind: "cancelled" };
+          setDatabase("study", { audit: true, path: pdfPath });
+          return { kind: "study" };
+        }
+        if (pdfPath) return { kind: "none" };
+        const result = await api(taskURL(record, "database/portfolio/intent"), { method: "POST", body: JSON.stringify({ message }) });
+        if (!currentOffice(record)) return { kind: "cancelled" };
+        if (result.kind === "study") setDatabase("study", result.objective);
+        return result;
       },
       onSubmit: () => { if (currentOffice(record)) syncActivity(); },
       onTool: async (reveal = false) => {
@@ -1198,7 +1231,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     const wasOpen = Boolean(databasePage);
     if (databasePage !== page) databasePanels.close(databasePage, draft);
     databasePage = page;
-    productPlacement = page === "products" ? after : undefined;
+    productPlacement = page === "products" || page === "study" ? after : undefined;
     for (const [key, { host, tab }] of databaseItems) {
       host.hidden = key !== page;
       tab.classList.toggle("selected", key === page);
@@ -2464,7 +2497,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         () => showParameters(inputs, undefined, placement.result)]] : []),
       ["项目参数", () => showParameters()],
       ["插入产品", () => setDatabase("products", placement.after), !placement.after],
-      ...(origin === editorMenu && draft.adminSurface ? [["保存为报告模板", showPublishTemplate]] : []),
+      ...(origin === editorMenu && draft.adminSurface ? [["多目标比选", () => setDatabase("study")],
+        ["下载当前基线审定版", () => void showReviewedReports(draft)], ["保存为报告模板", showPublishTemplate]] : []),
     ];
     context.replaceChildren(...choices.map(([label, action, disabled]) => {
       const choice = button(label, "energy-context-choice", () => { dismissContext(); action(); });
@@ -2475,6 +2509,22 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     context.classList.remove("hidden");
     positionContext(context, origin, pointer);
     context.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
+  }
+
+  async function showReviewedReports(record) {
+    try {
+      const { items } = await api(taskURL(record, "database/portfolio/current", {}, true));
+      if (!currentOffice(record)) return;
+      const body = element("div", "energy-database-actions");
+      for (const run of items) {
+        const choice = element("a", "energy-button", run.projectName + " · 基线 " + run.baselineVersion + " · " + run.approvedCandidateId + " · " + run.id.slice(0, 8));
+        choice.href = taskURL(record, "database/portfolio/export", { id: run.id, currentVersion: run.fingerprint }, true);
+        choice.download = "";
+        body.append(choice);
+      }
+      if (!items.length) body.append(button("进入组合与方案审定", "energy-button", () => { modal.close(); setDatabase("portfolio"); }));
+      openModal("当前基线审定版", element("p", "", items.length ? "报告与测算表使用同一份签认记录，编辑中的草稿单独保留。" : "当前基线尚无财务审定版。"), body);
+    } catch (error) { if (currentOffice(record)) openModal("读取审定版", element("p", "", error.message)); }
   }
 
   function openModal(title, ...contents) {

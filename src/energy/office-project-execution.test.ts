@@ -139,6 +139,38 @@ const financialReview = {
   },
 };
 
+test("derived products inherit project risk and receive their own measured financial cost breakdown", async () => {
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-expanded-")));
+  try {
+    const project = new OfficeProjectExecution(folder, folder, async () => buildOfficeDatabaseBaseline({ ...survey, versions: [baseline] }));
+    const original = portfolioRequest.tiers[0]!, group = original.inputs.groups[0]!;
+    const expanded = { ...original, expansion: { enabled: true, products: true, installationSourceId: "LED-QUOTE" },
+      inputs: { ...original.inputs, targetKwh: 400, groups: [{ ...group, candidates: [
+        { ...group.candidates[0], sourceId: "LED-QUOTE" },
+        { id: "alternative", name: "15W LED", afterW: 15, unitCost: 60, sourceId: "LED-15-QUOTE" },
+      ] }] } };
+    const actor = { actor: "核定员" };
+    const request = { ...portfolioRequest, tiers: [expanded], financialReview };
+    const run = await project.prepare(request, actor);
+    const child = run.coefficientTable.rows.find(row => row.parentTierId === original.id)!;
+    assert.equal(child.investment, 1280);
+    assert.deepEqual(run.financialReview?.costs, [...financialReview.costs,
+      { tierId: child.id, construction: 320, sourceId: "LED-QUOTE" }]);
+    assert.equal(financialReview.costs.length, 1, "do not mutate the submitted quote table");
+    const alt = run.review.ranking.find(candidate => candidate.metrics.tierIds.includes(child.id));
+    assert.equal(alt?.financialReview?.status, "verified");
+    assert.ok(alt?.metrics.sourceIds.includes("LED-15-QUOTE"));
+    assert.equal(alt?.risk[0]?.level, "blocking");
+    assert.equal(alt?.risk[0]?.tierId, child.id);
+    assert.notEqual(alt?.risk[0]?.id, portfolioRequest.risks[0]!.id);
+    await assert.rejects(project.prepare({ ...request, financialReview: { ...financialReview, costs: [
+      ...financialReview.costs, { tierId: child.id, construction: 400, sourceId: "LED-QUOTE" },
+    ] } }, actor), { code: "ENERGY_EXECUTION_COST_CONFLICT" });
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
 test("full after-tax cash flows drive approval and export for sharing and entrusted projects", async () => {
   const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-finance-review-")));
   try {
@@ -166,12 +198,17 @@ test("full after-tax cash flows drive approval and export for sharing and entrus
         { code: "ENERGY_PORTFOLIO_REVIEW_CONTRACT" });
       const approved = await project.approve(decision, actor);
       assert.equal(approved.approval?.scope, "financial");
+      assert.equal((await project.currentReport(approved.id, approved.fingerprint)).approval?.candidateId, ranked.id);
+      await assert.rejects(project.currentReport(approved.id, run.fingerprint), { code: "ENERGY_REPORT_STALE" });
       assert.equal((await project.review.list()).find(item => item.id === approved.id)?.approvalScope, "financial");
       assert.equal(approved.approval?.contract?.companySharePct, contract.type === "shared" ? 60 : undefined);
       const files = unzipSync(exportOfficePortfolioBundle(await project.review.read(run.id)).bytes);
       const part = (ext: string) => Object.entries(files).find(([name]) => name.endsWith(ext))![1];
       const workbook = read(part(".xlsx"), { type: "array" });
       assert.equal(workbook.Sheets["逐年现金流"]!.A12.v, 10);
+      assert.equal(workbook.Sheets["多目标比选"]!.C2.v, ranked.id);
+      assert.equal(workbook.Sheets["多目标比选"]!.D2.v, review.projectNpv);
+      assert.equal(workbook.Sheets["多目标比选"]!.D5.v, review.equityIrr);
       assert.equal(workbook.Sheets["逐年现金流"]!.C12.v, Number(review.equityFlows[10]!.toFixed(2)));
       if (contract.type === "shared") assert.equal(workbook.Sheets["效益分享测算表"]!.I3.v, 195.84);
       const doc = strFromU8(unzipSync(part(".docx"))["word/document.xml"]!);
@@ -225,6 +262,10 @@ test("the after-tax result can reverse the flat annual screening order", async (
     assert.ok(first.financialReview.projectNpv > second.financialReview.projectNpv);
     assert.ok(first.metrics.npv < second.metrics.npv);
     assert.ok(first.score > second.score);
+    assert.equal(run.review.objectives?.length, 9);
+    assert.equal(run.review.objectives?.find(goal => goal.code === "npv")?.candidateId, first.id);
+    assert.equal(run.review.objectives?.find(goal => goal.code === "carbon")?.candidateId, second.id);
+    assert.equal(run.review.combinations, 2);
     assert.equal(run.review.gate, "human_review");
   } finally {
     await rm(folder, { recursive: true, force: true });

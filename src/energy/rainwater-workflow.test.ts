@@ -3,6 +3,8 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { energyTierCoefficientTableTool } from "../tools/energyTierCoefficientTableTool.js";
+import { toolResultText } from "../tools/Tool.js";
 import { isRainwaterToolRequest } from "./office-chat-intent.js";
 import { projectRainfallLocality } from "./rainfall-locality.js";
 import { EnergyWorkbench } from "./workbench.js";
@@ -75,6 +77,21 @@ test("survey import prepares a location-scoped offer and loads the approved dail
       rainwaterRevision: reviewed.rainwater!.revision }, context);
     assert.equal(calculated.rainwater?.result?.rainfall?.datasetId, loaded.datasetId);
     assert.ok(Math.abs((calculated.rainwater?.result?.annualReuseM3 ?? NaN) - 32.94) < 1e-8);
+    const tier = { id: "rain", measureId: "rainwater", inputs: { ...reviewed.rainwater!.inputs, city: address } };
+    const preview = await workbench.execution.previewTiers({ tiers: [tier] });
+    assert.deepEqual(preview.rows[0]?.rainfall, calculated.rainwater?.result?.rainfall);
+    assert.equal(preview.rows[0]?.annualWaterSavingM3, calculated.rainwater?.result?.annualReuseM3);
+    assert.match(preview.sourceCatalog[loaded.datasetId!]!, /测试降水.*碑林区数据点.*2024.*example\.test\/daily/u);
+    const isolated = new EnergyWorkbench(path.join(home, "other-account"), home, "");
+    const missing = await isolated.execution.previewTiers({ tiers: [tier] });
+    assert.equal(missing.rows[0]?.rainfall, undefined, "do not substitute the bundled municipality for a missing district");
+    assert.match(missing.rows[0]!.missing.join(" "), /未覆盖 陕西省西安市碑林区/u);
+    const standalone = await energyTierCoefficientTableTool.call({ tiers: [tier] }, { cwd: home });
+    assert.match(toolResultText(standalone.content), /未覆盖 陕西省西安市碑林区/u);
+    assert.ok(!toolResultText(standalone.content).includes(loaded.datasetId!));
+    const scoped = await energyTierCoefficientTableTool.call({ tiers: [tier] }, { cwd: home,
+      previewEnergyTiers: (input, signal) => workbench.execution.previewTiers(input, signal) });
+    assert.equal(toolResultText(scoped.content), JSON.stringify(preview));
     const reopened = new EnergyWorkbench(home, home, home);
     assert.equal((await reopened.acquireProjectRainfall(offer!.token, context, download)).datasetId, loaded.datasetId);
     assert.equal(downloads, 1, "An available series is not downloaded again");
@@ -236,6 +253,36 @@ test("rainwater simulation uses the workspace database and records the selected 
       label: "站点实际记录", location: "项目附近站点", years: [2026], datasetId: item.id,
     });
     assert.equal(done.rainwater?.result?.annualReuseM3, 9);
+    await workbench.mutate("survey-save", { revision: done.state.revision, values: {
+      projectName: "水务办公楼", buildingArea: "1200", facilityUse: "公共办公", baselineYear: "2025", electricityKwh: "120000", waterM3: "100",
+    } }, context);
+    const current = await workbench.databaseBaseline();
+    const { approved } = await workbench.confirmDatabaseBaseline({ revision: current.revision, reviewer: "核定员",
+      boundary: "主楼电水总表", periodStart: "2025-01-01", periodEnd: "2025-12-31", enabledDirections: ["rainwater"],
+      evidence: Object.fromEntries(current.metrics.map(metric => [metric.id, { source: "总表与建筑台账", date: "2026-01-05", kind: "actual" }])) }, context);
+    assert.ok(approved);
+    const tier = { id: "rain", measureId: "rainwater", inputs: reviewed.inputs, basis: "approved_design",
+      annualOperatingCost: 0, sourceIds: ["雨水报价"] };
+    const prepare = () => workbench.execution.prepare({ baselineVersion: approved.version, baselineFingerprint: approved.fingerprint,
+      finance: { analysisYears: 10, discountRatePct: 6 }, constraints: { budget: 4000, requiredMeasures: ["rainwater"] },
+      assumptions: { waterPrice: 5, waterCarbonFactor: 0.3, sourceIds: ["用水核定"] }, tiers: [tier] }, { actor: "核定员", ...context });
+    const run = await prepare();
+    const row = run.coefficientTable.rows[0]!;
+    assert.equal(row.status, "confirmed");
+    assert.deepEqual(row.rainfall, done.rainwater?.result?.rainfall);
+    assert.equal(row.annualWaterSavingM3, done.rainwater?.result?.annualReuseM3);
+    assert.ok(run.result.candidates[0]?.sourceIds.includes(item.id));
+    assert.match(row.rainfallFingerprint!, /^[0-9a-f]{64}$/u);
+    const newer = await uploader.rainfall.upload({ city: "测试地点市", location: "另一站点", label: "新记录",
+      csv: csv.replace("01-01,20", "01-01,40") }, context);
+    const next = await prepare();
+    assert.equal(next.coefficientTable.rows[0]?.rainfall?.datasetId, newer.item.id);
+    assert.notEqual(next.coefficientTable.fingerprint, run.coefficientTable.fingerprint);
+    assert.notEqual(next.coefficientTable.rows[0]?.rainfallFingerprint, row.rainfallFingerprint);
+    assert.equal((await workbench.execution.review.read(run.id)).coefficientTable.rows[0]?.rainfall?.datasetId, item.id);
+    const manual = await workbench.execution.previewTiers({ tiers: [{ ...tier, inputs: { ...tier.inputs, dailyRainCsv: csv } }] });
+    assert.match(manual.rows[0]?.rainfall?.datasetId ?? "", /^csv-/u);
+    assert.equal(manual.rows[0]?.rainfallFingerprint, row.rainfallFingerprint);
     const other = new EnergyWorkbench(home, path.join(home, "other-workspace"), "");
     assert.deepEqual((await other.rainfall.query({ query: "测试地点市" })).items, []);
   });

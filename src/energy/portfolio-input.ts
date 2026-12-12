@@ -53,9 +53,9 @@ export const energyPortfolioInputSchema = z.strictObject({
   })).min(1).max(120),
   mutualExclusions: z.array(z.strictObject({ id, tierIds: z.array(id).min(2).max(60) })).max(40).optional()
     .describe("跨方向的额外互斥组，每组列出的档位最多选一个。"),
-  carbonWeight: nonnegative.optional().describe("减碳场景权重（元/吨年减碳量）。缺省采用规格书演示权重 30000。"),
-  economyBudgetPct: z.number().positive().max(100).optional().describe("省钱场景预算占基准预算比例（%），缺省 50。"),
-  economyElectricityTargetPct: z.number().min(0).max(100).optional().describe("省钱场景节电目标占基准目标比例（%），缺省与预算缩减比例相同。"),
+  carbonWeight: nonnegative.optional().describe("仅兼容历史请求，已停用。减碳按年减碳量最大求解。"),
+  economyBudgetPct: z.number().positive().max(100).optional().describe("仅兼容历史请求，已停用。所有目标使用项目预算上限。"),
+  economyElectricityTargetPct: z.number().min(0).max(100).optional().describe("仅兼容历史请求，已停用。所有目标使用同一节电下限。"),
   waterPricePerM3: nonnegative.optional().describe("已确认的基准计量水价（元/m³），用于求水价盈亏平衡。"),
   sensitivity: z.boolean().optional().describe("默认执行敏感性分析。"),
 }).superRefine((input, ctx) => {

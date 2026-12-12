@@ -1,0 +1,149 @@
+import { createHash } from "node:crypto";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import path from "node:path";
+import { z } from "zod";
+import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { EnergyError } from "./energy-error.js";
+import { diagnoseStudy, type StudyDiagnosis } from "./office-study-diagnostics.js";
+import { evaluateStudy, type StudyEvaluation } from "./office-study-evaluation.js";
+import { auditDiagnoses, auditFees, readAuditStudy, type AuditRecord } from "./office-audit-study.js";
+import { readStudyWorkbook } from "./office-study-workbook.js";
+import { studyInputSchema } from "./office-study-input.js";
+import type { OfficePortfolioContext } from "./office-portfolio-review.js";
+
+const source = { name: z.string().min(1).max(220), data: z.string().min(4).max(8 * 1024 * 1024) };
+const sourceSchema = z.object(source);
+const quantity = z.number().nonnegative().max(1e12);
+const body = z.discriminatedUnion("operation", [
+  z.strictObject({ operation: z.literal("audit"), name: z.string().min(5).max(220).regex(/^[^/\\\u0000-\u001f]+\.pdf$/iu),
+    data: z.string().min(8).max(32 * 1024 * 1024) }),
+  z.strictObject({ operation: z.literal("reassess"), fingerprint: z.string().length(64), budget: quantity, minElectricitySavingKwh: quantity }),
+  z.strictObject({ operation: z.literal("inspect"), ...source }),
+  z.strictObject({ operation: z.literal("compare"), ...source, digest: z.string().length(64), budget: quantity, minElectricitySavingKwh: quantity }),
+]);
+const workspaceBody = z.discriminatedUnion("operation", [
+  z.strictObject({ operation: z.literal("inspect"), workspaceWorkbook: z.literal(true) }),
+  z.strictObject({ operation: z.literal("compare"), workspaceWorkbook: z.literal(true), digest: z.string().length(64),
+    budget: quantity, minElectricitySavingKwh: quantity }),
+]);
+const limit = 24 * 1024 * 1024;
+const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export type StudyRun = StudyEvaluation & { audit?: AuditRecord; fees?: ReturnType<typeof auditFees>; fingerprint: string; digest: string; createdAt: string; elapsedMs: number; diagnoses: StudyDiagnosis[];
+  timings: { parse: number; diagnosis: number; evaluation: number }; stages: string[]; status: "draft" | "pending" };
+
+function inspect(file: z.infer<typeof sourceSchema>) {
+  try {
+    const bytes = Buffer.from(file.data, "base64");
+    if (bytes.toString("base64") !== file.data) throw new Error("上传文件编码错误。");
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    if (/\.xlsx$/i.test(file.name)) return { digest, input: readStudyWorkbook(bytes) };
+    if (!/\.json$/i.test(file.name)) throw new Error("请选择测算工作簿或项目情景 JSON。");
+    const input = studyInputSchema.parse(JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/u, "")));
+    return { digest, input };
+  } catch (error) {
+    const reason = error instanceof z.ZodError ? error.issues.slice(0, 4).map(i => i.path.join(".") + " " + i.message).join("，")
+      : error instanceof SyntaxError ? "JSON 格式无效" : error instanceof Error ? error.message.slice(0, 280) : "请核对资料格式";
+    throw new EnergyError("无法读取项目资料。" + reason, 422, "ENERGY_STUDY_INPUT");
+  }
+}
+
+async function guard(ctx: OfficePortfolioContext) {
+  ctx.signal?.throwIfAborted();
+  await ctx.assertCurrent?.();
+  ctx.signal?.throwIfAborted();
+}
+
+export function verifyStudy(run: StudyRun) {
+  const { fingerprint, ...record } = run;
+  if (hash(record) !== fingerprint) throw new EnergyError("比选结果已变更，请重新计算。", 409, "ENERGY_STUDY_INTEGRITY");
+}
+
+// The calculation record is scoped to one task. It grants no baseline, approval or settlement authority.
+export class OfficeStudy {
+  private readonly file: string;
+  constructor(folder: string, private readonly workspace?: string) { this.file = path.join(folder, "scenario", "latest.json"); }
+
+  async read(fingerprint?: string) {
+    const info = await lstat(this.file).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    });
+    if (!info) return null;
+    if (!info.isFile() || info.nlink !== 1 || info.size > limit) throw new EnergyError("比选结果文件异常。", 409);
+    const run = JSON.parse(await readFile(this.file, "utf8")) as StudyRun;
+    verifyStudy(run);
+    if (fingerprint && fingerprint !== run.fingerprint) throw new EnergyError("比选条件已变化，请刷新后下载。", 409, "ENERGY_STUDY_STALE");
+    return run;
+  }
+
+  // Resolve a single project-local workbook. Never accept arbitrary paths from a browser.
+  private async workspaceSource(value: unknown, ctx: OfficePortfolioContext) {
+    const request = workspaceBody.safeParse(value);
+    if (!request.success) return value;
+    if (!this.workspace) throw new EnergyError("请先打开项目工作区。", 409);
+    await guard(ctx);
+    const directory = path.join(await realpath(this.workspace), "合同能源资料");
+    const filename = path.join(directory, "测算.xlsx");
+    const info = await lstat(filename).catch(() => null);
+    if (!info?.isFile() || info.nlink !== 1 || info.size > 6 * 1024 * 1024 || (await lstat(directory)).isSymbolicLink()
+      || path.relative(filename, await realpath(filename)) !== "") {
+      throw new EnergyError("请在当前工作区的「合同能源资料」文件夹放入测算.xlsx，或直接选择文件。", 422, "ENERGY_STUDY_WORKSPACE");
+    }
+    const { workspaceWorkbook: _, ...rest } = request.data;
+    const bytes = await readFile(filename, { signal: ctx.signal });
+    return { ...rest, name: "测算.xlsx", data: bytes.toString("base64") };
+  }
+
+  private async loadSource(file: z.infer<typeof body>, ctx: OfficePortfolioContext) {
+    if (file.operation === "audit") return readAuditStudy(file, ctx.signal);
+    if (file.operation === "reassess") {
+      const prior = await this.read(file.fingerprint);
+      if (!prior?.audit) throw new EnergyError("请重新上传审计报告。", 409);
+      const { digest, input, audit } = prior;
+      return { digest, input, audit };
+    }
+    return { ...inspect(file), audit: undefined };
+  }
+
+  async execute(value: unknown, ctx: OfficePortfolioContext) {
+    const request = body.safeParse(await this.workspaceSource(value, ctx));
+    if (!request.success) throw new EnergyError("请确认上传文件大小、预算和最低节电量。", 422);
+    await guard(ctx);
+    const start = performance.now();
+    const file = request.data;
+    const { input, digest, audit } = await this.loadSource(file, ctx);
+    if (file.operation === "inspect") return { input, digest };
+    if (file.operation === "compare" && digest !== file.digest) throw new EnergyError("上传资料已变化，请重新核对。", 409);
+    if (file.operation !== "audit") {
+      const { budget, minElectricitySavingKwh } = file;
+      const constraints = input.portfolio.constraints;
+      if (constraints.budget !== budget || (constraints.minElectricitySavingKwh ?? 0) !== minElectricitySavingKwh) {
+        input.notes = input.notes.filter(note => !note.startsWith("本次试算以页面输入为准"));
+        input.notes.push("本次试算以页面输入为准，总投资上限 " + budget + " 元，年最低节电量 " + minElectricitySavingKwh + " kWh，覆盖原资料的同名假设。");
+      }
+      input.portfolio.constraints = { ...constraints, budget, minElectricitySavingKwh };
+    }
+    await guard(ctx);
+    const parsedAt = performance.now();
+    const diagnoses = audit ? auditDiagnoses(input, audit.evidence) : diagnoseStudy(input);
+    const diagnosedAt = performance.now();
+    const evaluation = await evaluateStudy(input, ctx.signal);
+    const status = evaluation.candidates.length ? "draft" as const : "pending" as const;
+    const timings = { parse: Math.round(parsedAt - start), diagnosis: Math.round(diagnosedAt - parsedAt),
+      evaluation: Math.round(performance.now() - diagnosedAt) };
+    const record = { ...evaluation, ...(audit && { audit, fees: auditFees(audit, input, evaluation.candidates) }), timings, createdAt: new Date().toISOString(), elapsedMs: Math.round(performance.now() - start), diagnoses, digest, status,
+      stages: [audit ? "审计提取" : "核对资料", "诊断用能", "测算档位", "约束比选", "逐年财务复核", status === "draft" ? "草案待审" : "待核对约束"] };
+    const run: StudyRun = { ...record, fingerprint: hash(record) };
+    if (Buffer.byteLength(JSON.stringify(run, null, 2)) + 1 > limit) throw new EnergyError("候选过多，请收紧约束后重算。", 413);
+    return withFileTransaction(this.file, async () => {
+      await guard(ctx);
+      const existing = await this.read();
+      if (file.operation === "reassess" && existing?.fingerprint !== file.fingerprint) throw new EnergyError("方案已更新，请刷新后重试。", 409);
+      if (existing?.digest === digest && hash(existing.audit ?? null) === hash(audit ?? null) && hash(existing.fees ?? null) === hash(record.fees ?? null) && hash(existing.input) === hash(run.input)
+        && hash(existing.candidates) === hash(run.candidates) && hash(existing.objectives) === hash(run.objectives)
+        && hash(existing.diagnoses) === hash(run.diagnoses)) return { run: existing };
+      await guard(ctx);
+      await writeJsonAtomically(this.file, run);
+      return { run };
+    });
+  }
+}

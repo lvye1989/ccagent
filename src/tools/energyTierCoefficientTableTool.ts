@@ -14,7 +14,8 @@ export const energyTierCoefficientTableTool: Tool = {
   async call(input, context) {
     context.abortSignal?.throwIfAborted();
     try {
-      const result = await buildEnergyTierCoefficientTable(input, { workspace: context.cwd, signal: context.abortSignal });
+      const result = await context.previewEnergyTiers?.(input, context.abortSignal)
+        ?? await buildEnergyTierCoefficientTable(input, { workspace: context.cwd, signal: context.abortSignal });
       return { content: JSON.stringify(result) };
     } catch (error) {
       if (!(error instanceof z.ZodError)) throw error;

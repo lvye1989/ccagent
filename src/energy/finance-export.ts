@@ -30,8 +30,8 @@ function paragraph(value: WordValue, { style = "", alignment = "", bold = false,
   return `<w:p>${properties}<w:r>${format}<w:t xml:space="preserve">${xmlText(text(value, unit))}</w:t></w:r></w:p>`;
 }
 
-function table(columns: string[], rows: WordValue[][], redRows = false, unitColumn?: number) {
-  const labelWidth = columns.length <= 4 ? Math.floor(PAGE_WIDTH * 0.35) : 3300;
+function table(columns: string[], rows: WordValue[][], redRows = false, unitColumn?: number, labelShare?: number) {
+  const labelWidth = labelShare ? Math.floor(PAGE_WIDTH * labelShare) : columns.length <= 4 ? Math.floor(PAGE_WIDTH * 0.35) : 3300;
   const unitWidth = unitColumn === undefined ? 0 : 1300;
   const remainder = Math.floor((PAGE_WIDTH - labelWidth - unitWidth) / Math.max(columns.length - (unitWidth ? 2 : 1), 1));
   const widths = columns.map((_, index) => index === 0 ? labelWidth : index === unitColumn ? unitWidth : remainder);
@@ -92,13 +92,13 @@ function wordPackage(finance: EnergyFinance, options: ExportOptions): Uint8Array
 }
 
 export function exportEnergySectionsWord(input: { title: string; subtitle: string; footer?: string; sections: {
-  title: string; paragraphs?: readonly string[]; tables?: readonly { columns: string[]; rows: WordValue[][] }[];
+  title: string; paragraphs?: readonly string[]; tables?: readonly { columns: string[]; rows: WordValue[][]; labelShare?: number }[];
 }[] }): Uint8Array {
   const blocks = [paragraph(input.title, { style: "Title" }), paragraph(input.subtitle, { style: "Subtitle" })];
   for (const section of input.sections) {
     blocks.push(paragraph(section.title, { style: "Heading1" }));
     for (const line of section.paragraphs ?? []) blocks.push(paragraph(line));
-    for (const grid of section.tables ?? []) blocks.push(table(grid.columns, grid.rows));
+    for (const grid of section.tables ?? []) blocks.push(table(grid.columns, grid.rows, false, undefined, grid.labelShare));
   }
   return wordPackageFromBlocks(blocks, input.footer);
 }
@@ -114,7 +114,10 @@ function wordPackageFromBlocks(blocks: readonly string[], footer?: string): Uint
     "word/styles.xml": `<w:styles xmlns:w="${WORD}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Microsoft YaHei"/><w:sz w:val="21"/><w:color w:val="202733"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:before="0" w:after="0" w:line="300" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>${style("Title", "Title", 46, '<w:spacing w:after="200"/>')}${style("Subtitle", "Subtitle", 25, '<w:spacing w:after="140"/>')}${style("Heading1", "heading 1", 28, '<w:spacing w:before="300" w:after="110"/><w:outlineLvl w:val="0"/>')}</w:styles>`,
     "word/document.xml": `<w:document xmlns:w="${WORD}"${footer ? ` xmlns:r="${officeRelationships}"` : ""}><w:body>${blocks.join("")}<w:sectPr>${footer ? '<w:footerReference w:type="default" r:id="rId2"/>' : ""}${financePageProperties}</w:sectPr></w:body></w:document>`,
   };
-  if (footer) parts["word/footer1.xml"] = `<w:ftr xmlns:w="${WORD}">${paragraph(footer, { alignment: "center" })}</w:ftr>`;
+  if (footer) {
+    const pages = '<w:r><w:t xml:space="preserve">　 </w:t></w:r><w:fldSimple w:instr="PAGE"/><w:r><w:t>/</w:t></w:r><w:fldSimple w:instr="NUMPAGES"/>';
+    parts["word/footer1.xml"] = `<w:ftr xmlns:w="${WORD}">${paragraph(footer, { alignment: "center" }).replace("</w:p>", pages + "</w:p>")}</w:ftr>`;
+  }
   return zipSync(Object.fromEntries(Object.entries(parts).map(([name, content]) => [name, strToU8(front + content)])), { level: 5 });
 }
 

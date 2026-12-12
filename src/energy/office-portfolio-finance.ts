@@ -25,10 +25,11 @@ const acceptedFields = new Set([...requiredFinanceFields,
   "financeDepreciationYears", "financeIncomeTaxReliefSchedule", "financeReservePct", "financeReserveCapPct", "financeDividendPct",
 ]);
 
-// Only project-wide assumptions may be supplied. The service derives engineering costs,
-// operating savings and proceeds for each combination from its own signed tiers.
+// Only project-wide assumptions may be supplied. Engineering costs and
+// incremental operating costs come from the selected tiers.
 export const portfolioFinanceReviewSchema = z.strictObject({
   sourceId: source.describe("已核定的项目投融资、税费、经营参数和折现率依据编号。"),
+  projectMaintenance: money.optional().describe("项目公共运维费（首年含税，元/年），不含各档位新增运维费。"),
   contract: z.discriminatedUnion("type", [
     z.strictObject({ type: z.literal("shared"), sourceId: source, companySharePct: z.number().min(0).max(100) }),
     z.strictObject({ type: z.literal("entrusted"), sourceId: source, annualServiceFee: money,
@@ -76,13 +77,39 @@ function missingFinanceInputs(values: Record<string, string>) {
 export function reviewCandidateFinance(candidate: PortfolioCandidate, portfolio: PortfolioInput, baseline: OfficeDatabaseBaselineVersion,
   coefficients: EnergyTierCoefficientTable, input?: PortfolioFinanceInputs): PortfolioFinanceReview {
   if (!input) return { status: "pending", issues: ["待补签认合同、分档报价拆分和项目财务参数。"] };
+  if (!baseline || !coefficients) return { status: "pending", issues: ["缺少签认基线或档位系数表。"] };
+  const issues = baselineConsumptionIssues(candidate, baseline);
+  if (issues.length) return { status: "pending", issues };
+  return calculateCandidateFinance(candidate, portfolio, input, { baseline, coefficients });
+}
+
+export function baselineConsumptionIssues(candidate: PortfolioCandidate, baseline: OfficeDatabaseBaselineVersion) {
+  const issues: string[] = [];
+  for (const [id, actual] of [["electricityKwh", candidate.annualElectricitySavingKwh], ["waterM3", candidate.annualWaterSavingM3],
+    ["heatGj", candidate.annualHeatSavingGj]] as const) {
+    const metric = baseline.metrics.find(m => m.id === id);
+    if (metric?.value !== undefined && actual > metric.value + 1e-6) issues.push("组合节约量超过" + metric.label + "，请核对计量边界和重叠效益。");
+  }
+  return issues;
+}
+
+// This verifies arithmetic and tier references only. Approval must go through reviewCandidateFinance.
+export function simulateCandidateFinance(candidate: PortfolioCandidate, portfolio: PortfolioInput,
+  input: PortfolioFinanceInputs): PortfolioFinanceReview {
+  const parsed = portfolioFinanceReviewSchema.safeParse(input);
+  if (!parsed.success) return { status: "pending", issues: parsed.error.issues.map(issue => issue.path.join(".") + " " + issue.message) };
+  return calculateCandidateFinance(candidate, portfolio, parsed.data);
+}
+
+function calculateCandidateFinance(candidate: PortfolioCandidate, portfolio: PortfolioInput, input: PortfolioFinanceInputs,
+  signed?: { baseline: OfficeDatabaseBaselineVersion; coefficients: EnergyTierCoefficientTable }): PortfolioFinanceReview {
   const { contract, costs, values } = input;
   const { analysisYears, discountRatePct } = portfolio.finance;
   const issues: string[] = [];
   const missing = missingFinanceInputs(values);
   if (missing.length) issues.push("财务参数待核 " + missing.join("、"));
   const sources = new Set([input.sourceId, contract.sourceId, ...candidate.sourceIds]);
-  for (const field of baseline.projectData.fields) {
+  for (const field of signed?.baseline.projectData.fields ?? []) {
     if (field.kind !== "actual" || !field.evidenceSource) continue;
     if (field.id === "companySharePct" && (contract.type !== "shared" || parseFinanceNumber(field.value, "%") !== contract.companySharePct)) {
       issues.push("服务方分享比例与签认基线不一致。");
@@ -92,9 +119,9 @@ export function reviewCandidateFinance(candidate: PortfolioCandidate, portfolio:
   let construction = 0, avoidedPower = 0, avoidedUtilities = 0;
   for (const id of candidate.tierIds) {
     const tier = portfolio.tiers.find(item => item.id === id);
-    const declaredSources = coefficients.rows.find(item => item.id === id)?.tierSourceIds;
+    const declaredSources = signed?.coefficients.rows.find(item => item.id === id)?.tierSourceIds;
     const breakdown = costs.find(item => item.tierId === id);
-    if (!breakdown || tier?.investment == null || !declaredSources?.includes(breakdown.sourceId)
+    if (!breakdown || tier?.investment == null || (signed && !declaredSources?.includes(breakdown.sourceId))
       || !tier.sourceIds?.includes(breakdown.sourceId) || breakdown.construction > tier.investment) {
       issues.push("请核对档位建安费及同版报价来源 " + id);
       continue;
@@ -117,7 +144,8 @@ export function reviewCandidateFinance(candidate: PortfolioCandidate, portfolio:
     ...values, contractYears: String(analysisYears), discountPct: String(discountRatePct),
     financeEngineering: String(candidate.investment), financeConstruction: String(construction),
     financeEquipment: String(Math.max(0, candidate.investment - construction)), financeIncome: String(income),
-    financePower: String(power), financeUtilities: String(utilities), financeMaintenance: String(candidate.annualOperatingCost),
+    financePower: String(power), financeUtilities: String(utilities),
+    financeMaintenance: String((input.projectMaintenance ?? 0) + candidate.annualOperatingCost),
     annualIncrementalOpexWan: String(candidate.annualOperatingCost),
   };
   const finance = calculateEnergyFinance({}, {}, modelInputs, false);
@@ -143,6 +171,7 @@ export function reviewCandidateFinance(candidate: PortfolioCandidate, portfolio:
   }
   if (issues.length) return { status: "pending", issues };
   const assumptions = [];
+  if (!signed) assumptions.push("情景试算，未核验签认基线及档位系数表");
   if (!values.financeDepreciationYears) assumptions.push("摊销期默认与运营期一致");
   if (!values.financeInvestmentSchedule && parseFinanceNumber(values.financeConstructionMonths, "月") > 1) {
     assumptions.push("未指定分项进度的投资按建设月数均摊");

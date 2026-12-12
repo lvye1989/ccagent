@@ -1,4 +1,5 @@
 import { createDataProcessingUI } from "./data-processing.js";
+import { createStudyPanel } from "./energy-study.js";
 import { createPortfolioPanel } from "./energy-portfolio-review.js";
 import { createMvPanel } from "./energy-mv-records.js";
 
@@ -728,12 +729,12 @@ function createRainfallPanel(options, record) {
   };
 }
 
-function createProcessingPanel({ api, getWorkspace, request, canInteract, getTaskTitle, afterProcessingSend }) {
+function createProcessingPanel({ api, getWorkspace, request, canInteract, getTaskTitle, afterProcessingSend, launchAudit }) {
   const panel = element("section", "data-processing-page");
   panel.setAttribute("aria-label", "数据处理");
   let record;
   const { open, close, workspaceChanged, updateControls } = createDataProcessingUI({ root: panel, api, getWorkspace,
-    getRecord: () => record, getTaskTitle,
+    getRecord: () => record, getTaskTitle, launchAudit,
     canSend: current => Boolean(current?.taskId && request && canInteract?.(current)),
     sendToSurvey: (current, run) => request(current, "database/processing/send", { workspace: current.workspace, task: current.taskId },
       { runId: run.id, revision: run.revision }),
@@ -744,7 +745,7 @@ function createProcessingPanel({ api, getWorkspace, request, canInteract, getTas
 
 export function createEnergyDatabasePanels(options) {
   const builders = { products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel,
-    portfolio: createPortfolioPanel, mv: createMvPanel };
+    study: createStudyPanel, portfolio: createPortfolioPanel, mv: createMvPanel };
   const pages = new WeakMap();
   let processing;
   function pageFor(page, record) {

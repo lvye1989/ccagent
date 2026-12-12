@@ -86,6 +86,7 @@ export interface ToolContext {
   composeEnergyReport?: (request: import("./energyReportComposeTool.js").EnergyReportComposeRequest, signal?: AbortSignal) => Promise<unknown>;
   runEnergySurveyReview?: (request: import("./energySurveyReviewTool.js").EnergySurveyReviewRequest, signal?: AbortSignal) => Promise<unknown>;
   runEnergyPortfolioWorkflow?: (request: import("./energyPortfolioWorkflowTool.js").EnergyPortfolioWorkflowRequest, signal?: AbortSignal) => Promise<unknown>;
+  previewEnergyTiers?: (request: unknown, signal?: AbortSignal) => Promise<import("../energy/tier-coefficients.js").EnergyTierCoefficientTable | undefined>;
   /** Most recent parking card result from this chat's tool history. */
   getParkingConfirmation?: () => import("../cad/parking_mode/protocol.js").ParkingOptions | undefined;
   /** Entrypoint-owned durable audit writer, inherited by child agents. */

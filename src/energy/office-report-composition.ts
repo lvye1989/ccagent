@@ -9,6 +9,9 @@ import { EnergyError } from "./energy-error.js";
 import { currentTransformerInvestmentEdit, officeEditHash, OFFICE_DRAFT_TEMPLATE_VERSION, type StoredEnergy } from "./office-draft-migration.js";
 import { paragraphFormulas } from "./office-mapping.js";
 import { officeSurveyFields } from "./office-survey-form.js";
+import { auditReportFields } from "./office-audit-report-fields.js";
+import { buildAuditReport } from "./office-audit-report.js";
+import type { StudyRun } from "./office-study.js";
 import { officeTemplate } from "./template.js";
 import type { EnergyCalculations, EnergyOutline, EnergyParagraphEdit, EnergyProjectInputDefault } from "./types.js";
 
@@ -149,15 +152,15 @@ export class OfficeReportComposition {
       chapterCount: reportEntries(template).filter(entry => entry.heading).length };
   }
 
-  private async inspect(request: Extract<OfficeReportCompositionRequest, { operation: "inspect" }>, survey: Record<string, string>) {
+  private async inspect(request: Extract<OfficeReportCompositionRequest, { operation: "inspect" }>, survey: Record<string, string>, study?: StudyRun) {
     const template = await readSharedTemplate(this.templateFile);
-    const draft = await readStored<CompositionDraft>(this.draftFile, { values: {} });
+    const draft = study ? { values: auditReportFields(study) } : await readStored<CompositionDraft>(this.draftFile, { values: {} });
     const entries = reportEntries(template);
     const offset = request.offset ?? 0;
     if (!Number.isSafeInteger(offset) || offset < 0) throw new EnergyError("调研字段页码无效。");
-    const values = mergeSurvey(survey, draft.values);
+    const values = study ? draft.values : mergeSurvey(survey, draft.values);
     const dependencies = new Map<string, Set<string>>();
-    const { projectDefaults: defaults } = this.evaluate(values, dependencies);
+    const defaults: Record<string, EnergyProjectInputDefault> = study ? {} : this.evaluate(values, dependencies).projectDefaults;
     const used = reportFields(selectedEntries(entries, request.section), template, dependencies);
     const fields = officeSurveyFields.filter(field => used.has(field.id));
     return { status: "inspected" as const, templateVersion: template.version, publishedAt: template.publishedAt,
@@ -169,38 +172,58 @@ export class OfficeReportComposition {
       nextOffset: offset + pageSize < fields.length ? offset + pageSize : undefined, reportId: draft.reportId };
   }
 
-  async run(request: OfficeReportCompositionRequest, survey: Record<string, string>, ctx: CompositionContext) {
+  async run(request: OfficeReportCompositionRequest, survey: Record<string, string>, ctx: CompositionContext, study?: StudyRun) {
     if (request.operation === "inspect") {
-      const result = await this.inspect(request, survey);
+      const result = await this.inspect(request, survey, study);
       await ctx.assertCurrent();
       ctx.signal.throwIfAborted();
       return result;
     }
     if (request.operation !== "set_fields" && request.operation !== "compose") throw new EnergyError("未知的报告编排操作。");
     const updates = checkFields(request.fields);
-    return withFileTransaction(this.draftFile, async () => {
+    // A single-source audit must never inherit an earlier survey, manual composition draft or workbook defaults.
+    if (study && (request.operation !== "compose" || request.fields?.length)) throw new EnergyError("审计比选只支持独立编排。", 400);
+    const draftFile = study ? path.join(path.dirname(this.draftFile), "audit.json") : this.draftFile;
+    return withFileTransaction(draftFile, async () => {
       await ctx.assertCurrent();
       ctx.signal.throwIfAborted();
-      const draft = await readStored<CompositionDraft>(this.draftFile, { values: {} });
+      const draft = await readStored<CompositionDraft>(draftFile, { values: {} });
       draft.values = { ...draft.values, ...updates };
       if (request.operation === "set_fields") {
         await writeJsonAtomically(this.draftFile, draft);
         return { status: "updated" as const, updated: Object.keys(updates).length };
       }
       const template = await readSharedTemplate(this.templateFile);
-      const values = mergeSurvey(survey, draft.values);
-      const dependencies = new Map<string, Set<string>>();
-      const { calculations, projectDefaults: defaults, linkedValues } = this.evaluate(values, dependencies);
-      const resolved = { ...values, ...linkedValues };
-      const used = reportFields(reportEntries(template), template, dependencies);
-      const missingFields = [...used].filter(id => !resolved[id]?.trim() || !values[id]?.trim() && defaults[id]?.requiresVerification).length;
-      if (![...used].some(id => values[id]?.trim())) {
-        throw new EnergyError("请上传调研资料或填写报告编排参数后再生成报告。", 400, "ENERGY_REPORT_SOURCES");
+      let missingFields: number;
+      let result: Awaited<ReturnType<typeof exportEnergyProposal>>;
+      let record: object;
+      if (study) {
+        if (template.outline?.added.length || template.outline?.removed.length || Object.keys(template.edits).length) {
+          throw new EnergyError("当前工作区使用自定义编排模板，请在编辑方案中核对章节后生成。", 409);
+        }
+        const prepared = buildAuditReport(study);
+        missingFields = prepared.pending.length;
+        record = { values: prepared.fields, fingerprint: study.fingerprint, candidateId: prepared.candidateId,
+          digest: study.digest, templateVersion: template.version, pending: prepared.pending };
+        result = await exportEnergyProposal({ templatePath: this.wordTemplate, template: officeTemplate,
+          calculations: {}, state: prepared.state, signal: ctx.signal,
+          loadImage: async () => { throw new EnergyError("审计报告中未附工程图片。"); } }, "docx");
+      } else {
+        const values = study ? draft.values : mergeSurvey(survey, draft.values);
+        const dependencies = new Map<string, Set<string>>();
+        const { calculations, projectDefaults: defaults, linkedValues } = this.evaluate(values, dependencies);
+        const resolved = { ...values, ...linkedValues };
+        const used = reportFields(reportEntries(template), template, dependencies);
+        missingFields = [...used].filter(id => !resolved[id]?.trim() || !values[id]?.trim() && defaults[id]?.requiresVerification).length;
+        if (![...used].some(id => values[id]?.trim())) {
+          throw new EnergyError("请上传调研资料或填写报告编排参数后再生成报告。", 400, "ENERGY_REPORT_SOURCES");
+        }
+        record = draft;
+        result = await exportEnergyProposal({ templatePath: this.wordTemplate, template: officeTemplate, calculations,
+          state: { revision: 0, values: resolved, edits: template.edits, outline: template.outline, exhibits: [],
+            messages: [], conflicts: [], sources: [], savedAt: new Date().toISOString() },
+          loadImage: async () => { throw new EnergyError("编排模板的图片不可用。"); }, signal: ctx.signal }, "docx");
       }
-      const result = await exportEnergyProposal({ templatePath: this.wordTemplate, template: officeTemplate, calculations,
-        state: { revision: 0, values: resolved, edits: template.edits, outline: template.outline, exhibits: [],
-          messages: [], conflicts: [], sources: [], savedAt: new Date().toISOString() },
-        loadImage: async () => { throw new EnergyError("编排模板的图片不可用。"); }, signal: ctx.signal }, "docx");
       const id = randomUUID();
       const destination = path.join(this.outputDirectory, `${id}.docx`);
       const temporary = `${destination}.tmp`;
@@ -210,7 +233,7 @@ export class OfficeReportComposition {
         await ctx.assertCurrent();
         ctx.signal.throwIfAborted();
         await rename(temporary, destination);
-        await writeJsonAtomically(this.draftFile, { ...draft, reportId: id }).catch(async error => {
+        await writeJsonAtomically(draftFile, { ...record, reportId: id }).catch(async error => {
           await rm(destination, { force: true });
           throw error;
         });

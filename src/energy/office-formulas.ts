@@ -1165,7 +1165,7 @@ function projectCashFlows(r: NumberReader, s: NumberReader, text: (field: string
 }
 rule("netPresentValue", "净现值（NPV）", "元", "Σ 各年净现金流量现值 − 初始投资", (r, s, text, hasInput) => netPresentValue(...projectCashFlows(r, s, text, hasInput), r("discountPct") / 100));
 rule("discountedPayback", "动态投资回收期", "年", "累计现金流量现值首次回收时，按上一年尚未收回金额 / 当年净现金流量现值折算", (r, s, text, hasInput) => cashPayback(...projectCashFlows(r, s, text, hasInput), r("discountPct") / 100));
-rule("internalRateOfReturn", "内部收益率（IRR）", "%", "使净现值为零的折现率（要求现金流仅发生一次正负转换）", (r, s, text, hasInput) => internalRate(...projectCashFlows(r, s, text, hasInput)));
+rule("internalRateOfReturn", "内部收益率（IRR）", "%", "使净现值为零的折现率（须大于 −100% 且有唯一可核定解）", (r, s, text, hasInput) => internalRate(...projectCashFlows(r, s, text, hasInput)));
 
 const displayInputs = new Map<string, [field: string, scale: number][]>([
   ["baselineYear", [["baselineYearUsed", 1]]],

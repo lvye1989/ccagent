@@ -57,7 +57,7 @@ export type EnergyCalculations = Record<string, EnergyCalculation>;
 
 type ExhibitPlacement = { id: string; after: string; title: string };
 export type EnergyImage = ExhibitPlacement & { kind: "image"; assetId: string; mimeType: "image/png" | "image/jpeg" };
-export type EnergyGraphic = ExhibitPlacement & { kind: "table" | "chart"; columns: string[]; rows: string[][] };
+export type EnergyGraphic = ExhibitPlacement & { kind: "table" | "chart"; columns: string[]; rows: string[][]; columnWeights?: number[] };
 export type EnergyExhibit = EnergyImage | EnergyGraphic;
 export const energyProductCategories = ["lighting", "water-saving", "rainwater", "solar-pv", "monitoring", "heating", "transformer"] as const;
 export type EnergyProductCategory = typeof energyProductCategories[number];

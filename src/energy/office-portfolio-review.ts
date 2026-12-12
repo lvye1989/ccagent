@@ -7,8 +7,9 @@ import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransacti
 import { EnergyError } from "./energy-error.js";
 import { parseFinanceNumber } from "./finance-math.js";
 import type { OfficeDatabaseBaselineVersion } from "./office-database-baseline.js";
-import { portfolioFinanceReviewSchema, reviewCandidateFinance, type PortfolioFinanceInputs, type PortfolioFinanceReview } from "./office-portfolio-finance.js";
-import { compareEnergyPortfolio } from "./portfolio.js";
+import { baselineConsumptionIssues, portfolioFinanceReviewSchema, reviewCandidateFinance, type PortfolioFinanceInputs, type PortfolioFinanceReview } from "./office-portfolio-finance.js";
+import { evaluateObjectives, objectiveSchema, defaultWeights, type ObjectiveResult } from "./office-objectives.js";
+import { compareEnergyPortfolio, enumeratePortfolioCandidates } from "./portfolio.js";
 import { energyPortfolioInputSchema, type PortfolioInput } from "./portfolio-input.js";
 import type { EnergyTierCoefficientTable } from "./tier-coefficients.js";
 
@@ -16,7 +17,7 @@ const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const shortText = z.string().trim().min(1).max(160).regex(/^[^\u0000-\u001f\u007f]+$/u);
 const description = z.string().trim().min(1).max(1200).regex(/^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+$/u);
 const weight = z.number().min(0).max(100);
-const orientation = z.enum(["npv", "carbon", "fast_payback", "economy"]);
+const orientation = objectiveSchema;
 const risk = z.strictObject({ id: shortText, tierId: shortText, level: z.enum(["low", "medium", "high", "blocking"]), reason: description, sourceId: shortText.optional() });
 const preference = z.strictObject({ orientation: orientation.optional(), weights: z.strictObject({ npv: weight.optional(),
   carbon: weight.optional(), payback: weight.optional(), investment: weight.optional(), risk: weight.optional() }).optional() });
@@ -40,7 +41,7 @@ export type OfficePortfolioRun = {
   projectName: string; createdAt: string; createdBy: string;
   baseline: OfficeDatabaseBaselineVersion; coefficientTable: EnergyTierCoefficientTable; portfolio: PortfolioInput;
   financialReview?: PortfolioFinanceInputs;
-  result: PortfolioResult; review: { mode: "rule"; gate: "human_review"; preference: Preference; ranking: RankedCandidate[]; risks: Risk[] };
+  result: PortfolioResult; review: { mode: "rule"; gate: "human_review"; preference: Preference; ranking: RankedCandidate[]; objectives?: ObjectiveResult[]; combinations?: number; risks: Risk[] };
   approval?: { candidateId: string; reviewer: string; approvedAt: string; reason: string; acceptedEconomyConstraints: boolean; scope?: "technical" | "financial";
     riskResolutions: NonNullable<z.infer<typeof approveRequest>["riskResolutions"]>; contract?: Contract };
 };
@@ -85,21 +86,39 @@ function evidenceContract(baseline: OfficeDatabaseBaselineVersion): Contract | u
   return parsed.data;
 }
 
-function rank(result: PortfolioResult, requested: Preference | undefined, risks: readonly Risk[],
-  portfolio: PortfolioInput, baseline: OfficeDatabaseBaselineVersion, coefficients: EnergyTierCoefficientTable, finance?: PortfolioFinanceInputs) {
-  const reviews = result.candidates.map(candidate => reviewCandidateFinance(candidate, portfolio, baseline, coefficients, finance));
-  // Keep screening coefficients intact for sensitivity analysis and reconciliation.
-  // Financial rankings compare only candidates that share the full after-tax model.
-  const comparable = result.candidates.map((candidate, index) => {
-    const review = reviews[index]!;
-    if (!finance) return candidate;
-    if (review.status !== "verified") return null;
-    return { ...candidate, npv: review.projectNpv, paybackYears: review.staticPayback, investment: review.totalInvestment };
-  });
+async function rank(result: PortfolioResult, requested: Preference | undefined, risks: readonly Risk[],
+  portfolio: PortfolioInput, baseline: OfficeDatabaseBaselineVersion, coefficients: EnergyTierCoefficientTable, finance: PortfolioFinanceInputs | undefined, signal?: AbortSignal) {
+  // Static investment / savings is not a bound on after-tax payback under an entrusted contract.
+  // Apply the contractual limit only once the full cash-flow model has been evaluated.
+  if (finance) {
+    const { maxPaybackYears: _, ...constraints } = portfolio.constraints;
+    const { candidates, combinations } = await enumeratePortfolioCandidates({ ...portfolio, constraints }, signal);
+    const entries = [];
+    for (const candidate of candidates) {
+      if (entries.length % 8 === 0) { await delay(0); signal?.throwIfAborted(); }
+      const financialReview = reviewCandidateFinance(candidate, portfolio, baseline, coefficients, finance);
+      const metrics = { ...candidate, orientations: result.candidates.find(c => JSON.stringify(c.tierIds) === JSON.stringify(candidate.tierIds))?.orientations ?? [] };
+      entries.push({ id: "C" + (entries.length + 1), metrics, financialReview, risk: risks.filter(item => candidate.tierIds.includes(item.tierId)) });
+    }
+    const preference = { orientation: requested?.orientation ?? (requested?.weights ? "balanced" as const : "npv" as const), weights: requested?.weights ?? defaultWeights };
+    const objectives = evaluateObjectives(entries, preference.weights);
+    const chosen = objectives.find(goal => goal.code === preference.orientation)!;
+    const positions = new Map(chosen.ranking.map((e, i) => [e.id, { position: i, score: e.score }]));
+    const ordered = entries.sort((a,b) => (positions.get(a.id)?.position ?? Infinity) - (positions.get(b.id)?.position ?? Infinity)
+      || Number(a.financialReview.status !== "verified") - Number(b.financialReview.status !== "verified"));
+    return { mode: "rule" as const, gate: "human_review" as const, preference, risks: [...risks], combinations,
+      objectives: objectives.map(({ ranking: _, ...goal }) => goal),
+      ranking: ordered.map((entry, i) => ({ ...entry, rank: i + 1, score: positions.get(entry.id)?.score ?? 0 })) };
+  }
+  if (requested?.orientation && ["equity_npv", "project_irr", "equity_irr", "discounted_payback"].includes(requested.orientation)) {
+    throw new EnergyError("该目标需要合同和项目财务参数，技术初筛不能代替现金流复算。", 422, "ENERGY_OBJECTIVE_FINANCE_REQUIRED");
+  }
+  const reviews = result.candidates.map(candidate => reviewCandidateFinance(candidate, portfolio, baseline, coefficients));
+  const comparable = result.candidates.map(candidate => baselineConsumptionIssues(candidate, baseline).length ? null : candidate);
   const preference = requested ?? { orientation: "npv" as const };
-  const weights = preference.weights ?? (preference.orientation === "carbon" ? { npv: 30, carbon: 70 }
-    : preference.orientation === "fast_payback" ? { npv: 30, payback: 70 }
-      : preference.orientation === "economy" ? { npv: 30, investment: 70 } : { npv: 100 });
+  const weights: NonNullable<Preference["weights"]> = preference.weights ?? (preference.orientation === "carbon" ? { carbon: 100 }
+    : preference.orientation === "fast_payback" ? { payback: 100 }
+      : preference.orientation === "economy" ? { investment: 100 } : preference.orientation === "balanced" ? defaultWeights : { npv: 100 });
   const scoring = {
     npv: (candidate: Candidate) => candidate.npv,
     carbon: (candidate: Candidate) => candidate.annualCarbonReductionTons,
@@ -129,7 +148,7 @@ function rank(result: PortfolioResult, requested: Preference | undefined, risks:
     ? candidate.financialReview.projectNpv : candidate.metrics.npv;
   ranked.sort((a, b) => Number(a.financialReview.status === "pending") - Number(b.financialReview.status === "pending")
     || Number(a.risk.some(item => item.level === "blocking")) - Number(b.risk.some(item => item.level === "blocking"))
-    || b.score - a.score || Number(b.metrics.orientations.includes(preference.orientation ?? "npv")) - Number(a.metrics.orientations.includes(preference.orientation ?? "npv"))
+    || b.score - a.score || Number(b.metrics.orientations.some(o => o === (preference.orientation ?? "npv"))) - Number(a.metrics.orientations.some(o => o === (preference.orientation ?? "npv")))
     || npv(b) - npv(a) || a.id.localeCompare(b.id, "en", { numeric: true }));
   return { mode: "rule" as const, gate: "human_review" as const, preference: { ...preference, weights }, risks: [...risks],
     ranking: ranked.map((item, index) => ({ ...item, rank: index + 1 })) };
@@ -216,7 +235,7 @@ export class OfficePortfolioReview {
     const run = signed({ id: randomUUID(), schemaVersion: 1, revision: 1,
       projectName: projectName ?? baseline.projectData.fields.find(field => field.id === "projectName")?.value ?? "合同能源项目",
       createdAt: new Date().toISOString(), createdBy: actor, baseline, coefficientTable, portfolio,
-      result, ...(financialReview && { financialReview }), review: rank(result, preference, risks, portfolio, baseline, coefficientTable, financialReview) });
+      result, ...(financialReview && { financialReview }), review: await rank(result, preference, risks, portfolio, baseline, coefficientTable, financialReview, context.signal) });
     const file = this.filename(run.id);
     await withFileTransaction(file, async () => { await current(context); await this.save(file, run); });
     return run;
@@ -238,7 +257,9 @@ export class OfficePortfolioReview {
       }
       const selected = existing.review.ranking.find(item => item.id === form.candidateId);
       if (!selected || selected.metrics.checks.some(check => !check.passed)) throw new EnergyError("选择的候选方案未通过约束校验。", 409);
-      const onlyEconomy = selected.metrics.orientations.every(item => item === "economy");
+      const issues = baselineConsumptionIssues(selected.metrics, baseline);
+      if (issues.length) throw new EnergyError(issues.join(" "), 409, "ENERGY_PORTFOLIO_BOUNDARY");
+      const onlyEconomy = selected.metrics.orientations.length > 0 && selected.metrics.orientations.every(item => item === "economy");
       const originalTarget = existing.portfolio.constraints.minElectricitySavingKwh;
       if (onlyEconomy && originalTarget !== undefined && selected.metrics.annualElectricitySavingKwh < originalTarget && !form.acceptEconomyConstraints) {
         throw new EnergyError("该省钱候选未达到基准节电目标，请确认使用降低后的约束。", 409, "ENERGY_PORTFOLIO_REVIEW_ECONOMY");

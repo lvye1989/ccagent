@@ -2323,6 +2323,18 @@ async function submit(text, mode) {
   const current = () => request === submitRequest && context === composeContext;
   try {
     if (embedded) {
+      const auditAttachment = prepared.filePaths.length === 1 && /\.pdf$/iu.test(prepared.filePaths[0]);
+      if (!state.busy && !loadedSteering.length && (!prepared.filePaths.length || auditAttachment) && input.length < 1400 && embedded.onStudy &&
+          /比选|比较|优化|方案|IRR|NPV|NVP|回本|回收期|回款|减碳|投资最/iu.test(input)) {
+        const intent = await embedded.onStudy(auditAttachment ? text.trim() : input, auditAttachment ? prepared.filePaths[0] : undefined);
+        if (!current() || energyThread !== embedded || intent.kind === "cancelled") return false;
+        if (intent.kind === "clarify") { toast(intent.question); return false; }
+        if (intent.kind === "study") {
+          if ($(inputId).value === text) $(inputId).value = "";
+          prepared.consume();
+          return true;
+        }
+      }
       if (!await ensureEnergySession($("thread-mode-select").value) || energyThread !== embedded || state.view !== "energy") return false;
       context = composeContext;
       embedded.onSubmit();

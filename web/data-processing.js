@@ -111,7 +111,7 @@ function resultTable(fields) {
   return wrapper;
 }
 
-export function createDataProcessingUI({ root, api, getWorkspace, getRecord, getTaskTitle, canSend, sendToSurvey, onSurveySent }) {
+export function createDataProcessingUI({ root, api, getWorkspace, getRecord, getTaskTitle, canSend, sendToSurvey, onSurveySent, launchAudit }) {
   const state = { workspace: "", epoch: 0, visible: false, runs: [], run: null, runId: "", file: null,
     mutation: "", listRequest: 0, runRequest: 0, listPending: false, poll: null };
 
@@ -148,7 +148,9 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
   const consent = element("p", "dp-muted", "当前配置的主模型会读取与调研字段相关的报告片段。提取记录保存在当前工作区。");
   consent.id = "data-processing-consent";
   start.setAttribute("aria-describedby", consent.id);
+  const study = button("审计报告比选", () => launchAudit?.(getRecord(), state.file));
   uploadControls.append(consent, start);
+  if (launchAudit) uploadControls.append(study);
   upload.append(fileInput, picker, uploadControls);
 
   const notice = element("p", "dp-notice");
@@ -196,6 +198,8 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
 
   function updateControls() {
     chooseFile.disabled = !state.workspace || !!state.mutation;
+    study.disabled = chooseFile.disabled || !getRecord() || (state.file && !/\.pdf$/iu.test(state.file.name));
+    study.title = state.file ? "从当前 PDF 提取、诊断并生成比选草案" : "选择工作区 PDF 进行本地分析";
     start.disabled = !state.workspace || !state.file || !!state.mutation;
     start.textContent = state.mutation === "start" ? "正在提交…" : "开始提取";
     refresh.disabled = !state.workspace || state.listPending || !!state.mutation;

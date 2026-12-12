@@ -1,4 +1,4 @@
-import { cashPayback, internalRate, netPresentValue, parseCashFlowSeries, parseFinanceNumber, separateVat, type DebtMethod } from "./finance-math.js";
+import { cashPayback, internalRateReview, netPresentValue, parseCashFlowSeries, parseFinanceNumber, separateVat, type DebtMethod, type InternalRateReview } from "./finance-math.js";
 import { projectInvestment, projectOperations, type ProjectionInputs } from "./finance-projection.js";
 import { financeSchedules } from "./finance-schedules.js";
 import { buildConstructionPlan, constructionQuarterCount, readConstructionQuarterShares, validConstructionPaymentTerms } from "./finance-construction.js";
@@ -14,7 +14,7 @@ export type FinanceSection = { id: string; label: string; columns: string[]; not
   rows: { label: string; unit: string; values: FinanceValue[]; pending?: boolean }[] };
 export type EnergyFinance = {
   groups: { id: string; label: string; help?: string; fields: FinanceField[] }[];
-  metrics: { id: string; label: string; unit: string; value: number | null }[];
+  metrics: { id: string; label: string; unit: string; value: number | null; irrStatus?: InternalRateReview["status"] }[];
   sections: FinanceSection[];
   conflicts: { id: string; label: string; proposal: string; finance: string; proposalField?: string }[];
   proposalValues: Values;
@@ -578,18 +578,20 @@ export function calculateEnergyFinance(rawPlan: Values, proposal: EnergyCalculat
   const equityFlows = operations.map(row => row.equityFlow);
   const beforeTaxFlows = operations.map(row => row.beforeTaxProjectFlow);
   const beforeEquityTaxFlows = operations.map(row => row.beforeIncomeTaxEquityFlow);
-  const metrics = [
+  const metrics = ([
     ["totalInvestment", "项目总投资", "元", investment.total],
     ["projectNpv", "全投资净现值（税后）", "元", netPresentValue(initialProjectInvestment, projectFlows, discount)],
-    ["projectIrr", "全投资内部收益率（税后）", "%", internalRate(initialProjectInvestment, projectFlows)],
-    ["equityIrr", "资本金内部收益率（税后）", "%", internalRate(investment.equity, equityFlows)],
+    ["projectIrr", "全投资内部收益率（税后）", "%", internalRateReview(initialProjectInvestment, projectFlows)],
+    ["equityIrr", "资本金内部收益率（税后）", "%", internalRateReview(investment.equity, equityFlows)],
     ["staticPayback", "全投资静态回收期（税后）", "年", cashPayback(initialProjectInvestment, projectFlows)],
     ["discountedPayback", "全投资动态回收期（税后）", "年", cashPayback(initialProjectInvestment, projectFlows, discount)],
-    ["projectIrrBeforeTax", "全投资内部收益率（税前）", "%", internalRate(initialProjectInvestment, beforeTaxFlows)],
-    ["equityIrrBeforeTax", "资本金内部收益率（税前）", "%", internalRate(investment.equity, beforeEquityTaxFlows)],
+    ["projectIrrBeforeTax", "全投资内部收益率（税前）", "%", internalRateReview(initialProjectInvestment, beforeTaxFlows)],
+    ["equityIrrBeforeTax", "资本金内部收益率（税前）", "%", internalRateReview(investment.equity, beforeEquityTaxFlows)],
     ["equityNpv", "资本金净现值（税后）", "元", netPresentValue(investment.equity, equityFlows, discount)],
     ["netProfit", "运营期累计净利润", "元", operations.length ? operations.reduce((sum, row) => sum + row.netProfit, 0) : NaN],
-  ].map(([id, label, unit, value]) => ({ id: String(id), label: String(label), unit: String(unit), value: financeNumber(Number(value)) }));
+  ] as const).map(([id, label, unit, result]) => ({
+    id, label, unit, ...(typeof result === "number" ? { value: financeNumber(result) } : { value: result.value, irrStatus: result.status }),
+  }));
 
   const proposalValues: Values = {};
   const incompatibleProjection = conflicts.some(({ id, proposal: source }) => {

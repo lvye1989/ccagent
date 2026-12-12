@@ -23,6 +23,8 @@ export const WEB_ASSET_MIME: Record<string, string> = {
   "/caiyunjian-logo.jpg": "image/jpeg",
   "/energy.js": "text/javascript; charset=utf-8",
   "/energy-database.js": "text/javascript; charset=utf-8",
+  "/energy-study.js": "text/javascript; charset=utf-8",
+  "/energy-study.css": "text/css; charset=utf-8",
   "/energy-portfolio-review.js": "text/javascript; charset=utf-8",
   "/energy-mv-records.js": "text/javascript; charset=utf-8",
   "/energy.css": "text/css; charset=utf-8",
