@@ -26,6 +26,9 @@
       "@/*": [
         "./src/*"
       ],
+      "@anthropic-ai/sdk": [
+        "./node_modules/@anthropic-ai/sdk"
+      ],
       "zod": [
         "./node_modules/zod"
       ],
