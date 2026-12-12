@@ -64,6 +64,7 @@
     "web/caiyunjian-logo.jpg",
     "web/energy.js",
     "web/energy-database.js",
+    "web/energy-weather.js",
     "web/energy-portfolio-review.js",
     "web/energy-study.js",
     "web/audit-upload.js",
