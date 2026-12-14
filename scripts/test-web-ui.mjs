@@ -47,12 +47,19 @@ const rainwaterCards = new Map([[genericWaterTaskId, {
 }]]);
 const lightingCards = new Map();
 const monitoringCards = new Map();
+let monitoringBasisChanged = false;
 const solarCards = new Map();
 const transformerCards = new Map();
 const energyCardProjectValues = { projectName: "西安市政府合同能源管理项目" };
 let energyAgentCreated = false;
 const energyAgentMessages = [];
 let energyAgentPending = null;
+const portfolioIntents = new Map([
+  ["按内部报酬率排名", { kind: "clarify", question: "请选择全投资 IRR 或资本金 IRR。" }],
+  ["请选出按年减排排序的组合", { kind: "study", objective: "carbon" }],
+  ["开始执行组合比选与敏感性分析", { kind: "formal", objective: "all" }],
+  ["根据能源审计报告测算并按资本金 IRR 比选组合", { kind: "study", objective: "equity_irr", audit: true }],
+]);
 const modelFile = { id: "44444444-4444-4444-8444-444444444444", name: "中国尊模型.3dm", path: "C:\\Users\\Test\\Desktop\\CCAGENT-Rhino\\中国尊\\models\\中国尊模型.3dm", persistent: true };
 modelFile.openUrl = `/api/sessions/${sessionId}/model-files/${modelFile.id}/open`;
 const removableSessionId = "33333333-3333-4333-8333-333333333333";
@@ -176,6 +183,8 @@ globalThis.fetch = async (route, options = {}) => {
   else if (route === "/api/energy/tasks") data = { tasks: [
     { id: "default", title: "原有任务" }, { id: secondEnergyTaskId, title: "独立能源任务" },
   ] };
+  else if (route.startsWith("/api/energy/database/portfolio/intent")) data = portfolioIntents.get(payload?.message) ?? { kind: "none" };
+  else if (route.startsWith("/api/energy/database/portfolio/study") && !payload) data = { run: null };
   else if (route === "/api/energy/agent" || route.startsWith("/api/energy/agent?")) {
     if (options.method === "POST" && !route.includes("?")) energyAgentCreated = true;
     data = { sessionId: energyAgentCreated && !route.includes("?") ? energyAgentId : null };
@@ -204,7 +213,8 @@ globalThis.fetch = async (route, options = {}) => {
     assert.equal(payload.rainwaterRevision, card.revision);
     card.revision++;
     if (payload.op === "review") {
-      assert.equal(payload.useDefaults, true);
+      assert.equal(payload.useDefaults, undefined);
+      assert.deepEqual(payload.inputs, card.inputs);
       card.status = "review";
     } else if (payload.op === "confirm") {
       card.status = "done";
@@ -239,11 +249,26 @@ globalThis.fetch = async (route, options = {}) => {
     const card = monitoringCards.get(taskId);
     assert.equal(payload.id, card.id);
     assert.equal(payload.monitoringPlatformRevision, card.revision);
+    if (payload.op === "confirm" && monitoringBasisChanged) {
+      return { status: 409, ok: false, json: async () => ({
+        error: "项目数据库已更新，请重新读取项目数据。", code: "ENERGY_TOOL_INPUTS_CHANGED",
+      }) };
+    }
     card.revision++;
-    if (payload.op === "review") {
+    if (payload.op === "refresh") {
+      assert.equal(payload.inputs, undefined);
+      assert.equal(payload.useDefaults, undefined);
+      assert.equal(card.status, "review");
+      card.status = "choose";
+      delete card.preview;
+      card.inputs.meterRows[0].target = 5;
+      card.sources["meterRows.meter1.target"] = "最新用能点位清单";
+      monitoringBasisChanged = false;
+    } else if (payload.op === "review") {
       assert.deepEqual(payload.inputs, card.inputs);
+      const { target, installed } = card.inputs.meterRows[0];
       Object.assign(card, { status: "review", preview: {
-        meterRows: [{ id: "meter1", label: "分户电表", target: 4, installed: 2, coveragePct: 50, gap: 2 }],
+        meterRows: [{ id: "meter1", label: "分户电表", target, installed, coveragePct: 100 * installed / target, gap: target - installed }],
         existingMeters: { electric: 2, water: 0, heat: 0 }, connectedMeters: {},
         investment: { mode: "direct", total: 1800, items: [] }, missing: [],
       } });
@@ -810,7 +835,11 @@ try {
   assert.match(inlineWaterCard().textContent, /当前施工条件下无法达到目标/u, "A finished result remains visible when another tool opens");
   assert.equal(inlineWaterCard().querySelector("button"), null, "The previous result cannot re-open an old parameter form");
   const rainwaterAction = label => [...inlineRainwaterCard().querySelectorAll("button")].find(button => button.textContent === label);
-  await click(rainwaterAction("采用已有参数和默认值"));
+  const rainwaterForm = inlineRainwaterCard().querySelector("form");
+  assert.equal(rainwaterForm.hidden, false);
+  assert.equal(rainwaterForm.elements.namedItem("baselineM3").value, "4025");
+  rainwaterForm.requestSubmit();
+  await settle();
   assert.equal(inlineRainwaterCard().querySelector(".energy-rainwater-card").dataset.rainwaterStatus, "review");
   await click(rainwaterAction("确认参数并测算"));
   assert.equal(inlineRainwaterCard().querySelector(".energy-rainwater-card").dataset.rainwaterStatus, "done");
@@ -830,7 +859,8 @@ try {
   assert.notEqual(pendingRainwaterCard, finishedRainwaterCard);
   assert.equal($("timeline").lastElementChild, pendingRainwaterCard, "A newly opened card stays visible below the answer in the latest turn");
   assert.equal(pendingRainwaterCard.querySelector(".energy-rainwater-card").dataset.rainwaterStatus, "choose");
-  await click(rainwaterAction("采用已有参数和默认值"));
+  pendingRainwaterCard.querySelector("form").requestSubmit();
+  await settle();
   assert.equal(pendingRainwaterCard.querySelector(".energy-rainwater-card").dataset.rainwaterStatus, "review");
 
   const reopenedWater = { ...nativeWaterCard, operationId: "82ae0f0c-e29e-4bed-aef6-f92d8ae07a54", sequence: 4 };
