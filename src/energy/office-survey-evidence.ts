@@ -1,4 +1,4 @@
-import type { AuditProcessingRun } from "../services/data/audit-report-processing.js";
+import type { AuditProcessingField, AuditProcessingRun } from "../services/data/audit-report-processing.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { EnergyError } from "./energy-error.js";
 import { evaluateOfficeAgentWorkflow } from "./office-agent-workflow.js";
@@ -10,9 +10,35 @@ import { resolveOfficeBuildingType } from "./office-report-variants.js";
 import { officeTemplate } from "./template.js";
 import type { StoredEnergy } from "./office-draft-migration.js";
 import { checkRevision, checkedText, equivalent, surveyInputIds, surveyValues, surveyWritableFields, type Body, type Context } from "./office-workbench-input.js";
+import type { SurveyFactEvidence, SurveyMeasurementContext } from "./survey-evidence-metadata.js";
 
 const baselineAuditFields = /^(?:baselineYear|electricity(?:Kwh|Cost|Month\d+)|water(?:M3|Cost|Month\d+)|(?:measuredBaselineHeat|heat)Gj|heatCost|gasM3|gasoline(?:L|Cost)|(?:domestic|nonDomestic|green)WaterM3)$/u;
+const historicAuditMeasurements = /^history(?:Electricity(?:Kwh|Cost)?|Water(?:M3|Cost)?|Heat(?:Cost)?|Gasoline(?:Cost)?)[1-3]$/u;
 type SurveyTransferSkip = "unverified" | "existing" | "field_conflict" | "year_conflict" | "year_missing";
+
+function isMatchingMeteringPeriod(fieldId: string, year: string, context: SurveyMeasurementContext) {
+  const month = /^(?:electricity|water)Month([1-9]|1[0-2])$/u.exec(fieldId)?.[1];
+  if (!month) return context.periodStart === `${year}-01-01` && context.periodEnd === `${year}-12-31`;
+  const monthStart = `${year}-${month.padStart(2, "0")}`;
+  const lastDay = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
+  return context.periodStart === `${monthStart}-01` && context.periodEnd === `${monthStart}-${lastDay}`;
+}
+
+function auditSurveyEvidence(sourceId: string, row: AuditProcessingField, evidence: NonNullable<AuditProcessingField["evidence"]>,
+  locator: string, year: string | undefined, unit: string | undefined): SurveyFactEvidence {
+  const { reasons, fieldId, value } = row;
+  const { quote, measurementContext: context } = evidence;
+  const grade = reasons.some(reason => /(?:逐月合计|逐项汇总|复算|推算)/u.test(reason)) ? "calculated"
+    : evidence.table ? "table_location" : "direct_quote";
+  const result = { grade, sourceKind: "audit", locator, quote: quote.slice(0, 1000) } as const;
+  if (grade === "calculated" || !context || !unit || row.unit !== unit || !year || !/^[1-9]\d{3}$/u.test(year)
+    || fieldId === "baselineYear" || !(baselineAuditFields.test(fieldId) || historicAuditMeasurements.test(fieldId))
+    || !/^[+-]?\d+(?:\.\d+)?$/u.test(value) || /预计|预测|估算|推算|复算|设计值|测算值|方案目标/u.test(quote)
+    || reasons.some(reason => /原文同时涉及预测或方案估算/u.test(reason)) || !isMatchingMeteringPeriod(fieldId, year, context)) return result;
+  const { scope, periodStart, periodEnd, recordedOn, startLine, endLine } = context;
+  return { ...result, sourceClassification: { kind: "audit", reference: `${locator} · 计量口径第 ${startLine}–${endLine} 行`,
+    sourceId, unit, scope, periodStart, periodEnd, ...(recordedOn && { recordedOn }) } };
+}
 
 export class OfficeSurveyEvidence {
   constructor(private readonly file: string, private readonly read: () => Promise<StoredEnergy>) {}
@@ -121,7 +147,8 @@ export class OfficeSurveyEvidence {
       for (const field of run.fields) if (!acceptedRows.has(field)) skip(field.fieldId, "unverified");
       const baseline = state.values.baselineYear?.trim() || auditedValues.get("baselineYear")
         || state.values.historyYear3?.trim() || auditedValues.get("historyYear3");
-      for (const { fieldId, value, evidence, periodYear, reasons } of accepted) {
+      for (const row of accepted) {
+        const { fieldId, value, evidence, periodYear } = row;
         const field = surveyWritableFields.get(fieldId);
         if (!field || field.archiveOnly || !evidence || !value.trim() || value.length > 3000 || value.includes("\0")) {
           skip(fieldId, "unverified");
@@ -160,8 +187,7 @@ export class OfficeSurveyEvidence {
         const source = `${run.name}（${locator}）`;
         provenance[fieldId] = source;
         (stored.surveyFieldSelections ??= {})[fieldId] = { value, source, sourceId: run.id,
-          evidence: { grade: reasons.some(reason => /(?:逐月合计|逐项汇总|复算|推算)/u.test(reason)) ? "calculated"
-            : evidence.table ? "table_location" : "direct_quote", sourceKind: "audit", locator, quote: evidence.quote.slice(0, 1000) } };
+          evidence: auditSurveyEvidence(run.id, row, evidence, locator, sourceYear || undefined, field.unit) };
         result.applied++;
       }
       await assertCurrent();

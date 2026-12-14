@@ -240,3 +240,79 @@ test("verified bills survive missing model fields and require a matching survey 
   assert.deepEqual(retried.fields.filter(field => field.status === "accepted").map(field => field.fieldId), ["waterMonth1", "waterMonth2"]);
   assert.match(retried.notices.join(" "), /已保留可独立核验的月度账单/u);
 });
+
+test("reviewed audit measurements retain source scope in later survey conflict decisions", async hooks => {
+  const home = await mkdtemp(path.join(await realpath(os.tmpdir()), "ccagent-audit-survey-scope-"));
+  const scope = { workspace: home, accountId: "test" };
+  const service = new AuditReportProcessing({ home });
+  hooks.after(async () => { service.dispose(); await rm(home, { recursive: true, force: true }); });
+  const context = { signal: new AbortController().signal, assertCurrent: async () => {} };
+  const quote = "2025年基准年用水量：1000 m³";
+  const boundary = "示例星桥校区总水表";
+  const document = (additionalMetadata: string, period: string) => [
+    "# 项目概况", "本项目选用2025年作为基准年。", "", "# 用水现状", `计量边界：${boundary}`,
+    `统计期：${period}`, "出具日期：2026年1月5日", ...(additionalMetadata ? [additionalMetadata] : []), quote,
+  ].join("\n");
+  async function audit(text: string) {
+    const started = await service.start(scope, { name: "星桥校区能源审计报告.md", data: Buffer.from(text).toString("base64") },
+      () => async (_prompt, input) => {
+        const { sections, fields } = input as { sections: { id: string; text: string }[]; fields: { id: string }[] };
+        return { facts: fields.some(field => field.id === "waterM3") ? sections.filter(section => section.text.includes(quote)).map(section => ({
+          fieldId: "waterM3", chunkId: section.id, value: "1000", unit: "m³", quote, confidence: 0.99,
+        })) : [] };
+      }, context.assertCurrent);
+    for (let i = 0; i < 100; i++) {
+      const run = await service.get(scope, started.id);
+      assert.notEqual(run.status, "failed", run.error);
+      if (run.status === "completed") {
+        assert.equal(run.fields.find(field => field.fieldId === "waterM3")?.status, "accepted");
+        return service.review(scope, run.id, { revision: run.revision, fieldId: "waterM3", decision: "approve", verifyAccepted: true });
+      }
+      await delay(20);
+    }
+    assert.fail("audit extraction did not finish");
+  }
+  const normalPeriod = "2025年1月1日至2025年12月31日";
+  const reviewed = await audit(document("", normalPeriod));
+  assert.deepEqual(reviewed.fields.find(field => field.fieldId === "waterM3")?.evidence?.measurementContext, {
+    scope: boundary, periodStart: "2025-01-01", periodEnd: "2025-12-31", recordedOn: "2026-01-05", startLine: 4, endLine: 8,
+  });
+
+  const workbench = (id: string) => new EnergyWorkbench(path.join(home, id), home, path.resolve(import.meta.dirname, "../../../web"));
+  const transfer = (bench: EnergyWorkbench, run: typeof reviewed) =>
+    service.withCompletedRun(scope, run.id, run.revision, source => bench.fillSurveyFromAudit(source, context));
+  async function upload(bench: EnergyWorkbench, kind: "现场调研表" | "能源账单", value: number) {
+    const source = [`资料类型：${kind}`, `计量边界：${boundary}`, "统计期开始日期：2025-01-01", "统计期结束日期：2025-12-31",
+      "记录日期：2026-02-01", `基准年用水量：${value} m³`].join("\n");
+    return bench.mutate("import", { revision: (await bench.view()).state.revision,
+      files: [{ name: `${kind}.md`, mimeType: "text/markdown", data: Buffer.from(source).toString("base64") }] }, context);
+  }
+  const bench = workbench("approved");
+  assert.equal((await transfer(bench, reviewed)).applied, 2);
+  const surveyed = await upload(bench, "现场调研表", 1100);
+  assert.equal(surveyed.state.values.waterM3, "1000");
+  assert.equal(surveyed.state.conflicts.at(-1)?.adjudication?.rule, "higher_source_priority");
+  assert.deepEqual(surveyed.state.conflicts.at(-1)?.options.map(option => option.evidence?.sourceClassification?.kind), ["audit", "survey"]);
+  assert.match(surveyed.state.conflicts.at(-1)?.options[0]?.evidence?.sourceClassification?.reference ?? "", /计量口径第 4–8 行/u);
+  const metered = await upload(bench, "能源账单", 1200);
+  assert.equal(metered.state.values.waterM3, "1200");
+  assert.equal(metered.state.conflicts.at(-1)?.adjudication?.rule, "higher_source_priority");
+  assert.equal(metered.state.conflicts.at(-1)?.firstDisposition?.kind, "automatic");
+  assert.deepEqual(metered.state.conflicts.at(-1)?.options.map(option => option.evidence?.sourceClassification?.kind), ["audit", "meter"]);
+  const retried = await transfer(bench, reviewed);
+  assert.equal(retried.skippedExisting, 1);
+  assert.equal(retried.revision, metered.state.revision);
+  assert.equal((await bench.view()).state.values.waterM3, "1200");
+
+  for (const [id, text] of [
+    ["ambiguous", document("核算边界：另一栋楼分表", normalPeriod)],
+    ["partial", document("", "2025年2月1日至2025年12月31日")],
+  ]) {
+    const unsafe = workbench(id!);
+    assert.equal((await transfer(unsafe, await audit(text!))).applied, 2);
+    const unresolved = await upload(unsafe, "能源账单", 1200);
+    assert.equal(unresolved.state.values.waterM3, "1000");
+    assert.equal(unresolved.state.conflicts.at(-1)?.reviewReason, "missing_verified_evidence");
+    assert.equal(unresolved.state.conflicts.at(-1)?.firstDisposition?.kind, "manual_queue");
+  }
+});

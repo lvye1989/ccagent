@@ -15,6 +15,7 @@ import type { StudyRun } from "../energy/office-study.js";
 import type { calculateHeatSourceComparison } from "../energy/heat-source-comparison.js";
 import { EnergyWorkbench } from "../energy/workbench.js";
 import type { officeSurveyConflictMetrics } from "../energy/office-survey-conflict-metrics.js";
+import type { searchOfficeDiagnosisCases } from "../energy/office-diagnosis-cases.js";
 import { energyWorkspaceFolder } from "../energy/office-workbench-input.js";
 import { WeatherDatabase, weatherTimezone } from "../energy/weather-database.js";
 import { energyProductCategories } from "../energy/types.js";
@@ -412,7 +413,7 @@ try {
   await assertError(await request(databaseRoute(baselineAction), { revision: emptyBaseline.revision, reviewer: "核定员" }),
     409, "ENERGY_BASELINE_BLOCKED");
   const projectData = { projectName: "数据库联调项目", facilityUse: "办公", buildingArea: "1200",
-    baselineYear: "2025", electricityKwh: "160000" };
+    baselineYear: "2025", electricityKwh: "160000", lightingIssue: "办公室仍使用高耗能灯具，现场登记了功率。" };
   const surveySaved = await snapshot(await request(databaseRoute("database/surveys/save"), {
     revision: emptyBaseline.revision, values: projectData,
   }));
@@ -430,8 +431,11 @@ try {
   assert.equal(readyBaseline.status, "ready");
   assert.equal(readyBaseline.projectData.fields.find(field => field.id === "waterM3")?.source, importedName);
   const approval = { revision: readyBaseline.revision, reviewer: "核定员", boundary: "主楼电水总表，排除出租附楼",
-    periodStart: "2025-01-01", periodEnd: "2025-12-31", enabledDirections: ["lighting"], evidence: Object.fromEntries(readyBaseline.metrics.map(metric =>
-      [metric.id, { source: metric.source ?? "总表与建筑台账", date: "2026-01-05", kind: "actual" }])) };
+    periodStart: "2025-01-01", periodEnd: "2025-12-31", enabledDirections: ["lighting"], evidence: {
+      ...Object.fromEntries(readyBaseline.metrics.map(metric => [metric.id, { source: metric.source ?? "总表与建筑台账", date: "2026-01-05", kind: "actual" }])),
+      lightingIssue: { source: "灯具功率现场记录", date: "2026-01-05", kind: "actual" },
+      facilityUse: { source: "建筑用途台账", date: "2026-01-05", kind: "actual" },
+    } };
   const approved = await baseline(approval);
   assert.equal(approved.status, "approved");
   assert.equal(approved.approved?.version, 1);
@@ -589,6 +593,22 @@ try {
   assert(Array.isArray(signals.fallbackErrorProfiles));
   assert(["ready", "provisional", "blocked"].includes(signals.inputCompleteness.report.status));
   assert(signals.inputCompleteness.report.fields.every(field => !field.fallback || field.fallback.error === "unquantified"));
+  const diagnosisRoute = "database/portfolio/diagnosis-cases";
+  const diagnose = (params: Record<string, string>) => databaseJson<ReturnType<typeof searchOfficeDiagnosisCases>>(diagnosisRoute, undefined, params);
+  const diagnoses = await request(databaseRoute(diagnosisRoute, { q: "高耗能", direction: "lighting", buildingType: "office", measuredOnly: "1" }));
+  assert.equal(diagnoses.status, 200);
+  assert.equal(diagnoses.headers.get("cache-control"), "no-store");
+  const diagnosis = await diagnoses.json() as ReturnType<typeof searchOfficeDiagnosisCases>;
+  assert.equal(diagnosis.basis, "historical_project_examples");
+  assert.equal(diagnosis.total, 1);
+  const example = diagnosis.items[0]!;
+  assert.equal(example.finding.evidence.source, "灯具功率现场记录");
+  assert.equal(example.schemeFingerprint, approvedScheme.fingerprint);
+  assert.equal(example.measurementBasis, "approved_scheme");
+  assert.equal(example.measured[0]?.settlementId, meter.id);
+  assert.equal(example.measured[0]?.savings, feedback.versions[0]?.measuredPeriodSavings[0]?.quantity);
+  assert.equal((await diagnose({ q: "蒸汽系统" })).total, 0);
+  await assertError(await request(databaseRoute(diagnosisRoute, { measuredOnly: "true" })), 422, "ENERGY_DIAGNOSIS_QUERY");
   const afterSettlementExport = await request(databaseRoute("database/portfolio/export", { id: run.id }));
   assert.equal(afterSettlementExport.status, 200);
   const signedBundle = unzipSync(new Uint8Array(await afterSettlementExport.arrayBuffer()));
@@ -898,6 +918,7 @@ try {
     await assertError(await request(adminRoute("proposal"), undefined, session), 403, "ENERGY_ADMIN_REQUIRED", /仅管理员可以进入编辑方案/u);
     await assertError(await request(adminRoute("finance"), undefined, session), 403, "ENERGY_ADMIN_REQUIRED", /仅管理员可以进入投资运营测算/u);
     await assertError(await request(conflictMetricsRoute, undefined, session), 403, "ENERGY_ADMIN_REQUIRED");
+    await assertError(await request(`/api/energy/${diagnosisRoute}`, undefined, session), 403, "ENERGY_ADMIN_REQUIRED");
     for (const [route, body] of [
       ["/api/energy/save", { revision, confirm: true, edits: { p96: "UNAUTHORIZED_PROPOSAL_CHANGE" } }],
       ["/api/energy/chat", { revision, message: reportCommand }],

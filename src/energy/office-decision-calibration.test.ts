@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { test } from "node:test";
 import { buildDecisionCalibration, type DecisionCalibrationSample } from "./office-decision-calibration.js";
 import { decideScheme, type DecisionBackend } from "./decision-layer.js";
+import { searchOfficeDiagnosisCases } from "./office-diagnosis-cases.js";
 import { matchingOfficeFallbackErrors, officeFeedbackSignals } from "./office-feedback-signals.js";
 import { OfficeCustomerOutcomes } from "./office-project-feedback.js";
 import type { OfficePortfolioRun } from "./office-portfolio-review.js";
@@ -155,22 +156,25 @@ test("rejects altered evidence, duplicate rows and supplied probabilities and re
 });
 
 test("feedback signals use signed actual values once per project and publish measured diagnosis links", () => {
-  const approval = { approvedAt: "2026-01-03T04:00:00Z" };
+  const approval = { approvedAt: "2026-01-03T04:00:00Z", candidateId: "candidate" };
   const engineering = [5, 6, 7, 8, 9].map((amount, index) => ({ project: "p" + index, id: "run" + index, approval,
-    baseline: { approvalFingerprint: "baseline" + index, fields: [
+    fingerprint: "scheme" + index, baseline: { approvalFingerprint: "baseline" + index, projectDataFingerprint: "data" + index, version: 1, fields: [
       { id: "facilityUse", value: "学校", evidenceSource: "用途证明", sourceDate: "2026-01-01", kind: "actual" },
       { id: "solarTargetDaytimeCoveragePct", value: String(amount * 10), unit: "%", evidenceSource: "meter", sourceDate: "2026-01-01", kind: "actual" },
-    ], findings: [{ id: "water", evidence: { kind: "actual", sourceDate: "2026-01-01" } }] } }));
-  const duplicate = { ...engineering[0], approval: { approvedAt: "2026-01-02T04:00:00Z" },
+    ], findings: [{ id: "water", observation: "阀门磨损", evidence: { source: "设备台账", kind: "actual", sourceDate: "2026-01-01" } }] } }));
+  const duplicate = { ...engineering[0], approval: { ...approval, approvedAt: "2026-01-02T04:00:00Z" },
     baseline: { ...engineering[0]!.baseline, fields: [{ ...engineering[0]!.baseline.fields[1], value: "10" }] } };
-  const measured = [{ completion: { id: "sample", periodStart: "2026-01-01", periodEnd: "2026-12-31" },
-    comparison: { schemeId: "run0" }, measuredOutcome: { savings: [{ commodity: "water", savings: 100, unit: "m³", sourceIds: ["meter"] }] } }];
+  const measured = [{ completion: { kind: "settlement_approved", id: "sample", revision: 1, resultFingerprint: "result",
+    approvedAt: "2027-01-03T04:00:00Z", periodStart: "2026-01-01", periodEnd: "2026-12-31" },
+    comparison: { schemeId: "run0", fingerprint: "scheme0", engineeringApproval: { candidateId: "candidate" } },
+    baseline: { approvalFingerprint: "baseline0", projectDataFingerprint: "data0", version: 1 },
+    measuredOutcome: { savings: [{ commodity: "water", savings: 100, unit: "m³", sourceIds: ["meter"] }] } }];
   const inputs = [{ engineering: [...engineering, duplicate], measured }] as unknown as Parameters<typeof officeFeedbackSignals>[0];
   const report = officeFeedbackSignals(inputs);
   assert.equal(report.projectCount, 5);
   assert.equal(report.defaultDistributions[0]?.median, 70);
   assert.equal(report.defaultDistributions[0]?.buildingType, "education");
-  assert.equal(report.diagnosisCases[0]?.measured[0]?.savings, 100);
+  assert.equal(report.diagnosisCases.find(item => item.approvedScheme === "run0")?.measured[0]?.savings, 100);
   const target = { id: "solarTargetDaytimeCoveragePct", unit: "%" };
   const defaults = officeProjectInputDefaults({});
   const first = report.defaultDistributions[0]?.fallbackError;
@@ -182,6 +186,57 @@ test("feedback signals use signed actual values once per project and publish mea
   assert.deepEqual(matchingOfficeFallbackErrors(report.fallbackErrorProfiles, "education", [target], {
     [target.id]: { ...defaults[target.id]!, value: "79" },
   }), {});
+});
+
+test("searches verified past diagnoses, retaining older versions and only their own signed measured results", () => {
+  const finding = { id: "observation:waterIssue", label: "用水问题", observation: "阀门磨损 夜间漏水", direction: "water-saving",
+    evidence: { fieldId: "waterIssue", source: "巡检台账第 4 页", kind: "actual", sourceDate: "2026-01-05" } };
+  const old = { project: "same-project", id: "run", fingerprint: "old-scheme", approval: { candidateId: "selected", approvedAt: "2026-01-08T00:00:00Z" },
+    baseline: { approvalFingerprint: "old-baseline", projectDataFingerprint: "old-data", version: 1,
+      fields: [{ id: "facilityUse", value: "医院", evidenceSource: "楼栋台账", sourceDate: "2026-01-01", kind: "actual" }],
+      findings: [finding, { ...finding, id: "estimate", evidence: { ...finding.evidence, kind: "estimate" } },
+        { ...finding, id: "bad-date", evidence: { ...finding.evidence, sourceDate: "2026-02-30" } }] } };
+  const latest = { ...old, fingerprint: "new-scheme", approval: { ...old.approval, approvedAt: "2026-02-08T00:00:00Z" },
+    baseline: { ...old.baseline, approvalFingerprint: "new-baseline", projectDataFingerprint: "new-data", version: 2,
+      findings: [{ ...finding, observation: "阀门磨损，待更新设备台账" }] } };
+  const measured = { completion: { kind: "settlement_approved", id: "mv-signed", revision: 3, resultFingerprint: "result-a",
+    approvedAt: "2027-01-08T00:00:00Z", periodStart: "2026-01-01", periodEnd: "2026-12-31" },
+    baseline: { approvalFingerprint: "old-baseline", projectDataFingerprint: "old-data", version: 1 },
+    comparison: { schemeId: "run", fingerprint: "old-scheme", engineeringApproval: { candidateId: "selected" } },
+    measuredOutcome: { savings: [{ commodity: "water", savings: 120, unit: "m³", sourceIds: ["WATER-A"] }] } };
+  const invalid = [
+    { ...measured, comparison: { ...measured.comparison, fingerprint: "new-scheme" } },
+    { ...measured, comparison: { ...measured.comparison, engineeringApproval: { candidateId: "different-candidate" } } },
+    { ...measured, baseline: { ...measured.baseline, projectDataFingerprint: "different-data" } },
+    { ...measured, baseline: { ...measured.baseline, version: 2 } },
+    { ...measured, completion: { ...measured.completion, kind: "draft" } },
+  ].map((sample, idx) => ({ ...sample, completion: { ...sample.completion, id: "unlinked-" + idx } }));
+  const input = [{ engineering: [old, latest], measured: [...invalid, measured] },
+    { engineering: [old], measured: [measured] }] as unknown as Parameters<typeof searchOfficeDiagnosisCases>[0];
+  const all = searchOfficeDiagnosisCases(input);
+  assert.equal(all.basis, "historical_project_examples");
+  assert.equal(all.total, 2);
+  assert.deepEqual(all.items.map(row => row.schemeFingerprint), ["new-scheme", "old-scheme"]);
+  assert.deepEqual(all.items[0]?.measured, []);
+  const match = searchOfficeDiagnosisCases(input, { query: "阀门，巡检台账", buildingType: "医院", direction: "water-saving", measuredOnly: true, limit: 1 });
+  const row = match.items[0]!;
+  assert.equal(match.total, 1);
+  assert.equal(row.buildingType, "healthcare");
+  assert.notEqual(row.buildingTypeLabel, "未分类");
+  assert.equal(row.directionLabel, "节水改造");
+  assert.equal(row.measurementBasis, "approved_scheme");
+  assert.equal(row.baseline, "old-baseline");
+  assert.equal(row.baselineVersion, 1);
+  assert.equal(row.projectDataFingerprint, "old-data");
+  assert.equal(row.finding.evidence.source, "巡检台账第 4 页");
+  assert.deepEqual(row.measured.map(({ settlementId, settlementRevision, resultFingerprint, sourceIds }) =>
+    [settlementId, settlementRevision, resultFingerprint, sourceIds]), [["mv-signed", 3, "result-a", ["WATER-A"]]]);
+  assert.equal(searchOfficeDiagnosisCases(input, { query: "阀门", limit: 1 }).total, 2);
+  assert.equal(searchOfficeDiagnosisCases(input, { buildingType: "office" }).total, 0);
+  assert.equal(searchOfficeDiagnosisCases([], { measuredOnly: true }).total, 0);
+  assert.throws(() => searchOfficeDiagnosisCases(input, { direction: "made-up" }), { code: "ENERGY_DIAGNOSIS_QUERY" });
+  assert.throws(() => searchOfficeDiagnosisCases(input, { buildingType: "made-up" }), { code: "ENERGY_DIAGNOSIS_QUERY" });
+  assert.throws(() => searchOfficeDiagnosisCases(input, { limit: 51 }), { code: "ENERGY_DIAGNOSIS_QUERY" });
 });
 
 test("fallback errors remove target aliases and future, estimated, same-evidence or memorized predictors", () => {

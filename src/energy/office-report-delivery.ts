@@ -113,7 +113,13 @@ export class OfficeReportDelivery {
     return this.proposalDocument(stored, format, signal, quality);
   }
 
-  proposalDocument({ state, provenance }: StoredEnergy, format: "doc" | "docx" | "pdf", signal: AbortSignal, quality?: ReportChecklistQuality) {
+  async archiveProposal(stored: StoredEnergy, ctx: Pick<Context, "signal" | "assertCurrent">) {
+    const file = await this.proposalDocument(stored, "docx", ctx.signal);
+    const { projectLibrary } = this.services;
+    await projectLibrary.archiveGeneratedReport(projectLibrary.proposalArchive, { ...file, name: file.filename }, stored.state.values.projectName, ctx);
+  }
+
+  private proposalDocument({ state, provenance }: StoredEnergy, format: "doc" | "docx" | "pdf", signal: AbortSignal, quality?: ReportChecklistQuality) {
     // Archived evidence is published only through the reviewed chapter citations.
     // A disabled or deleted file must not reappear through draft provenance.
     const archived = state.sources.filter(source => source.archivedToLibrary);

@@ -137,6 +137,7 @@ import { portfolioPreparationIntent, studyIntent } from "../energy/office-study-
 import { exportOfficePortfolioBundle } from "../energy/office-portfolio-export.js";
 import { buildReportChecklist, reportPreflightMetrics, ReportPreflightError } from "../energy/report-checklist.js";
 import { officeFeedbackSignals } from "../energy/office-feedback-signals.js";
+import { searchOfficeDiagnosisCases } from "../energy/office-diagnosis-cases.js";
 import { officeSurveyConflictMetrics } from "../energy/office-survey-conflict-metrics.js";
 import { getToolExecutionMetrics } from "../tools/tool-execution-observability.js";
 import { officeToolMetrics } from "../energy/office-tool-runtime.js";
@@ -636,6 +637,15 @@ export async function runWebWorker(args: string[]): Promise<void> {
   const amap = createAmapService();
   let activeCadcraftToken: string | undefined;
   const energyTasks = new OfficeEnergyTasks(getCCAgentPath(), workspace, webRoot);
+  async function workspaceLearningFeedback(signal: AbortSignal) {
+    const { tasks } = await energyTasks.list();
+    const samples = [];
+    for (const { id } of tasks) {
+      signal.throwIfAborted();
+      samples.push(await energyTasks.use(id, false, project => project.execution.learningFeedback()));
+    }
+    return samples;
+  }
   const dataProcessing = new AuditReportProcessing();
   enableWaterSavingRetrofitTool();
   enableRainwaterReuseTool();
@@ -1951,17 +1961,29 @@ export async function runWebWorker(args: string[]): Promise<void> {
             if (req.method === "GET" && action === "database/portfolio/feedback-signals") {
               await requireEnergyAdmin("proposal");
               res.setHeader("cache-control", "no-store");
-              const { tasks } = await energyTasks.list();
-              const samples = [];
-              for (const task of tasks) {
-                signal.throwIfAborted();
-                samples.push(await energyTasks.use(task.id, false, project => project.execution.learningFeedback()));
-              }
-              const feedback = officeFeedbackSignals(samples);
+              const feedback = officeFeedbackSignals(await workspaceLearningFeedback(signal));
               const { inputCompleteness } = await energy.agentWorkflow(feedback.fallbackErrorProfiles);
               await assertCurrent();
               await requireEnergyAdmin("proposal");
               return json(res, 200, { ...feedback, inputCompleteness });
+            }
+            if (req.method === "GET" && action === "database/portfolio/diagnosis-cases") {
+              await requireEnergyAdmin("proposal");
+              res.setHeader("cache-control", "no-store");
+              const params = url.searchParams;
+              const measuredOnly = params.get("measuredOnly"), limit = params.get("limit");
+              if (measuredOnly !== null && measuredOnly !== "0" && measuredOnly !== "1" || limit !== null && !/^[1-9]\d?$/u.test(limit)) {
+                throw new EnergyError("请使用有效的案例检索条件。", 422, "ENERGY_DIAGNOSIS_QUERY");
+              }
+              const result = searchOfficeDiagnosisCases(await workspaceLearningFeedback(signal), {
+                query: params.get("q") ?? undefined, buildingType: params.get("buildingType") ?? undefined,
+                direction: params.get("direction") ?? undefined, measuredOnly: measuredOnly === "1",
+                limit: limit === null ? undefined : Number(limit),
+              });
+              await assertCurrent();
+              await requireEnergyAdmin("proposal");
+              signal.throwIfAborted();
+              return json(res, 200, result);
             }
             if (req.method === "GET" && action === "database/portfolio/calibration") {
               await requireEnergyAdmin("proposal");

@@ -4,9 +4,14 @@ const risks = { low: "低", medium: "中", high: "高", blocking: "须处置" };
 const parameters = { electricity_price: "电价", discount_rate: "折现率", pv_unit_price: "光伏单价", peak_sunshine: "峰值日照" };
 const contractLabels = { entrusted: "能源费用托管", shared: "节能效益分享" };
 const transitions = { unchanged: "未翻转", tier_switch: "换档", measure_switch: "换措施", infeasible: "无解", unresolved: "待证明" };
+const calibrationStatuses = { insufficient_projects: "独立项目样本不足", insufficient_outcome_balance: "正反样本不足",
+  holdout_failed: "留出验证未通过", validated: "留出验证通过" };
+const commodityLabels = { electricity: "电力", water: "水", heat: "热力", gas: "燃气", gasoline: "汽油" };
 const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
 const currency = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const format = (value, amount = false) => typeof value === "number" && Number.isFinite(value) ? (amount ? currency : number).format(value) : "—";
+const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
+const formatPercent = value => Number.isFinite(value) ? percent.format(value) : "—";
 
 function node(tag, text, className = "") {
   const element = document.createElement(tag);
@@ -64,6 +69,113 @@ function block(title, content) {
   return details;
 }
 
+function reliabilityChart(series) {
+  const chart = node("canvas");
+  const scale = Math.min(2, globalThis.devicePixelRatio || 1);
+  chart.width = 320 * scale;
+  chart.height = 192 * scale;
+  chart.style.width = "320px";
+  chart.style.maxWidth = "100%";
+  chart.style.height = "auto";
+  chart.setAttribute("aria-hidden", "true");
+  const surface = chart.getContext("2d");
+  if (!surface) return chart;
+  surface.scale(scale, scale);
+  surface.fillStyle = "#fff";
+  surface.fillRect(0, 0, 320, 192);
+  const x = value => 46 + 255 * value;
+  const y = value => 145 - 123 * value;
+  function line(points, color, dash = [], width = 1) {
+    const [first, ...rest] = points;
+    surface.beginPath();
+    surface.moveTo(...first);
+    for (const point of rest) surface.lineTo(...point);
+    surface.strokeStyle = color;
+    surface.lineWidth = width;
+    surface.setLineDash(dash);
+    surface.stroke();
+  }
+  line([[x(0), y(1)], [x(0), y(0)], [x(1), y(0)]], "#252c32");
+  line([[x(0), y(0)], [x(1), y(1)]], "#626b73", [2, 4]);
+  surface.font = "11px system-ui, sans-serif";
+  surface.fillStyle = "#252c32";
+  const label = (left, top, content, anchor = "middle") => {
+    surface.textAlign = anchor === "middle" ? "center" : anchor;
+    surface.fillText(content, left, top);
+  };
+  for (const tick of [0, 0.5, 1]) {
+    label(x(tick), y(0) + 16, formatPercent(tick));
+    label(x(0) - 5, y(tick) + 4, formatPercent(tick), "end");
+  }
+  label(x(0), 11, "实际比例", "start");
+  label(x(0.5), 184, "平均预测概率");
+  for (const { bins, color, dash } of series) {
+    // Empty bins have no point. In particular, never plot a missing rate as zero.
+    const points = bins.filter(bin => bin.count > 0 && Number.isFinite(bin.meanPredicted) && Number.isFinite(bin.observedRate))
+      .map(bin => [x(bin.meanPredicted), y(bin.observedRate)]);
+    if (points.length > 1) line(points, color, dash, 2.4);
+    surface.setLineDash([]);
+    surface.lineWidth = 2;
+    surface.strokeStyle = color;
+    surface.fillStyle = dash ? "#fff" : color;
+    for (const [cx, cy] of points) {
+      surface.beginPath();
+      surface.arc(cx, cy, 3.3, 0, 2 * Math.PI);
+      surface.fill();
+      surface.stroke();
+    }
+  }
+  return chart;
+}
+
+function calibrationOutcome(title, { raw, calibrated }) {
+  const section = node("section");
+  const series = [{ label: "校准前", ...raw, color: "#235d77", dash: [6, 4] }, { label: "校准后", ...calibrated, color: "#8a4d19" }];
+  section.append(node("h3", title), table(["留出集", "Brier 分数", "平均校准误差（ECE）"], series.map(item => [
+    item.label, format(item.brier), formatPercent(item.ece),
+  ])), reliabilityChart(series), node("p", "校准前为虚线空心点，校准后为实线实心点，点线为理想校准。", "energy-database-muted"),
+  block("查看可靠性分箱", table(["留出集", "预测区间", "项目数", "平均预测", "实际比例"], series.flatMap(item => item.bins.map(bin => [
+    item.label, bin.range, format(bin.count), formatPercent(bin.meanPredicted), formatPercent(bin.observedRate),
+  ])))));
+  return section;
+}
+
+function showCalibration(groups) {
+  const content = node("div");
+  if (!groups.length) {
+    content.append(node("p", "当前工作区暂无符合校准条件的项目答复，决策建议仍需人工复核。"));
+    return content;
+  }
+  for (const [index, group] of groups.entries()) {
+    const [scope, backend, model, policy] = JSON.parse(group.key);
+    const summary = `${scope === "financial" ? "财务复算" : "技术筛选"} · ${backend === "jev" ? "Jev" : "本地规则"} · ${model} · ${policy}`;
+    const body = node("div");
+    const status = calibrationStatuses[group.status];
+    body.append(node("p", `独立项目 ${group.projects} · 训练 ${group.trainingProjects} · 留出 ${group.holdoutProjects}`));
+    if (group.choice && group.acceptance && group.highConfidence) {
+      body.append(node("p", `留出集达到置信度及接受概率门槛 ${group.highConfidence.count} 项，工程师同意且客户接受 ${group.highConfidence.successful} 项。`),
+        calibrationOutcome("工程师同意推荐方案", group.choice), calibrationOutcome("客户接受推荐方案", group.acceptance));
+    }
+    const details = block(`${summary} · ${status ?? "状态待核"}`, body);
+    details.open = index === 0;
+    content.append(details);
+  }
+  return content;
+}
+
+function historicalCase(item) {
+  const { finding } = item;
+  const body = node("div");
+  body.append(node("p", finding.observation), node("p", `原始证据 ${finding.evidence.source} · ${finding.evidence.sourceDate}`),
+    node("p", `措施方向 ${item.directionLabel ?? finding.direction ?? "未分类"} · 基线 ${item.baselineVersion} · 审定候选 ${item.approvedCandidate} · ${item.approvedAt.slice(0, 10)}`));
+  if (item.measurementBasis === "approved_scheme" && item.measured.length) {
+    body.append(node("h3", "整套已审定方案的实测节约量"), table(["介质", "节约量", "结算期", "表计证据"], item.measured.map(row => [
+      commodityLabels[row.commodity] ?? row.commodity, `${format(row.savings)} ${row.unit}`, `${row.periodStart} 至 ${row.periodEnd}`, row.sourceIds.join("、"),
+    ])));
+  } else body.append(node("p", "该历史方案暂无可核实的整套方案实测记录。", "energy-database-muted"));
+  return block(`${item.buildingTypeLabel ?? item.buildingType} · ${finding.label}`, body);
+}
+
 function showDecision(decision) {
   if (decision.status === "unavailable") {
     return node("p", "暂无符合决策条件的候选。", "energy-database-muted");
@@ -107,8 +219,12 @@ export function createPortfolioPanel(options, record) {
   }, "energy-button energy-primary");
   const reload = button("刷新记录", () => void refresh());
   const importOutcomes = button("导入历史客户答复", () => openHistoricalOutcomes());
+  const calibration = button("校准验收", () => void openCalibration());
+  const diagnosis = button("历史诊断案例", () => openDiagnosisCases());
   importOutcomes.hidden = true;
-  actions.append(launch, reload, importOutcomes);
+  calibration.hidden = true;
+  diagnosis.hidden = true;
+  actions.append(launch, reload, importOutcomes, calibration, diagnosis);
   header.append(node("h2", "方案比选与审定"), actions);
   const status = node("p", undefined, "energy-database-status");
   status.setAttribute("role", "status");
@@ -129,8 +245,10 @@ export function createPortfolioPanel(options, record) {
   async function refresh(id = active) {
     const current = ++sequence;
     launch.disabled = !options.canInteract(record);
-    importOutcomes.hidden = !options.canRecordCustomerOutcome?.(record);
-    importOutcomes.disabled = !options.canInteract(record);
+    for (const action of [importOutcomes, calibration, diagnosis]) {
+      action.hidden = !options.canRecordCustomerOutcome?.(record);
+      action.disabled = !options.canInteract(record);
+    }
     reload.disabled = true;
     notify("正在读取比选记录…");
     try {
@@ -349,6 +467,81 @@ export function createPortfolioPanel(options, record) {
     });
     options.openModal("工程师审定", form);
     reason.input.focus();
+  }
+
+  async function openCalibration() {
+    if (!options.canInteract(record) || !options.canRecordCustomerOutcome?.(record)) return;
+    const owner = sequence;
+    const modal = node("div");
+    const feedback = node("p", "正在读取校准验收结果…", "energy-database-status");
+    feedback.setAttribute("role", "status");
+    modal.append(feedback);
+    options.openModal("决策校准验收", modal);
+    try {
+      const { groups } = await options.request(record, `${resource}/calibration`);
+      if (owner !== sequence || !modal.isConnected || !options.canInteract(record) || !options.canRecordCustomerOutcome?.(record)) return;
+      modal.replaceChildren(showCalibration(groups));
+    } catch (error) {
+      if (owner !== sequence || !modal.isConnected) return;
+      feedback.textContent = error.message;
+      feedback.classList.add("energy-database-error");
+    }
+  }
+
+  function openDiagnosisCases() {
+    if (!options.canInteract(record) || !options.canRecordCustomerOutcome?.(record)) return;
+    const owner = sequence;
+    const form = node("form", undefined, "energy-database-form");
+    const controls = node("div", undefined, "energy-database-form-row");
+    const query = field("问题、证据或措施方向", { maxLength: 300 });
+    const building = field("建筑类型", { maxLength: 80 });
+    building.input.placeholder = "例如医院";
+    controls.append(query.container, building.container);
+    const measured = node("input");
+    measured.type = "checkbox";
+    const measuredLabel = node("label");
+    measuredLabel.append(measured, " 仅显示有整套方案实测的案例");
+    const search = button("检索案例", null, "energy-button energy-primary");
+    search.type = "submit";
+    const actions = node("div", undefined, "energy-modal-actions");
+    actions.append(search);
+    const feedback = node("p", undefined, "energy-database-status");
+    feedback.setAttribute("role", "status");
+    const results = node("div");
+    form.append(controls, measuredLabel, actions, feedback, results);
+    form.addEventListener("submit", event => { event.preventDefault(); void load(); });
+    options.openModal("历史诊断案例", form);
+    void load();
+
+    function current() {
+      return owner === sequence && form.isConnected && options.canInteract(record) && options.canRecordCustomerOutcome?.(record);
+    }
+
+    async function load() {
+      if (search.disabled || !current()) return;
+      const q = query.input.value.trim();
+      const buildingType = building.input.value.trim();
+      const params = { ...(q && { q }), ...(buildingType && { buildingType }), ...(measured.checked && { measuredOnly: "1" }) };
+      search.disabled = true;
+      feedback.textContent = "正在检索历史审定案例…";
+      feedback.classList.remove("energy-database-error");
+      results.replaceChildren();
+      try {
+        const { basis, items, total } = await options.request(record, `${resource}/diagnosis-cases`, params);
+        if (!current()) return;
+        if (basis !== "historical_project_examples") throw new Error("案例来源暂无法核实。");
+        feedback.textContent = items.length ? `找到 ${total} 个案例，当前显示 ${items.length} 个。` : "没有匹配的已签认历史诊断案例。";
+        const cards = items.map(historicalCase);
+        if (cards.length) cards[0].open = true;
+        results.append(...cards);
+      } catch (error) {
+        if (!current()) return;
+        feedback.textContent = error.message;
+        feedback.classList.add("energy-database-error");
+      } finally {
+        search.disabled = false;
+      }
+    }
   }
 
   function openHistoricalOutcomes() {

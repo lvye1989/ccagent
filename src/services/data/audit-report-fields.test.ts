@@ -71,6 +71,36 @@ test("extracts only explicitly declared baseline years and keeps distinct declar
   assert.ok(conflict.review.every(row => row.reviewable && row.reasons.some(reason => /多个不同/u.test(reason))));
 });
 
+test("uses an explicit metering context only for a uniquely scoped audit citation", async () => {
+  const quote = "2025年基准年用水量：1000 m³";
+  const record = (scope: string) => [`计量边界：${scope}`, "计量开始日期：2025-01-01", "计量结束日期：2025-12-31", quote].join("\n");
+  const extract = async (...chunks: AuditEvidenceChunk[]) => {
+    const result = await extractAuditReportFields(chunks, async (_prompt, payload) => {
+      const sections = (payload as { sections: { id: string; text: string }[] }).sections;
+      return { facts: sections.filter(section => section.text.includes(quote)).map(section => fact("waterM3", "1000", "m³", quote, { chunkId: section.id })) };
+    });
+    return result.accepted.find(field => field.fieldId === "waterM3")?.evidence;
+  };
+  const overview = chunk("overview", "本项目选用2025年作为基准年。", "overview");
+  const accepted = await extract(overview, chunk("p1", record("星桥校区总表"), "water"));
+  assert.equal(accepted?.measurementContext?.scope, "星桥校区总表");
+  assert.equal(accepted?.measurementContext?.startLine, 20);
+  const html = ["<table>", "<tr><td>计量边界</td><td>星桥校区总表</td></tr>",
+    "<tr><td>统计期</td><td>2025 年 1 月 1 日至2025 年 12 月 31 日</td></tr>", "</table>", quote].join("\n");
+  assert.deepEqual((await extract(overview, chunk("p1", html, "water")))?.measurementContext, {
+    scope: "星桥校区总表", periodStart: "2025-01-01", periodEnd: "2025-12-31", startLine: 20, endLine: 24,
+  });
+  const duplicate = await extract(overview, chunk("p1", `${record("星桥校区总表")}\n\n${record("星桥校区食堂表")}`, "water"));
+  assert.equal(duplicate?.quote, quote);
+  assert.equal(duplicate?.measurementContext, undefined);
+  const separated = await extract(overview, chunk("p1", record("星桥校区总表").replace(`\n${quote}`, `\n\n${quote}`), "water"));
+  assert.equal(separated?.quote, quote);
+  assert.equal(separated?.measurementContext, undefined);
+  const conflicting = await extract(overview, chunk("p1", record("星桥校区总表"), "water"), chunk("p2", record("星桥校区食堂表"), "water"));
+  assert.equal(conflicting?.quote, quote);
+  assert.equal(conflicting?.measurementContext, undefined);
+});
+
 test("uses writable office fields by topic and returns verifiable physical page and line anchors", async () => {
   assert.ok(auditReportFieldSchema.length > 400);
   const text = "设备运行记录\n单台额定容量 500 千伏安\n变压器实际负载 200 kVA\n变压器实际负载率 40.0%\n";

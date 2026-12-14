@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { parseFinanceNumber } from "./finance-math.js";
+import { officeDiagnosisCases } from "./office-diagnosis-cases.js";
 import { currentOfficeFieldId } from "./office-draft-migration.js";
 import { annualBillUsageAliases } from "./office-fields.js";
 import type { OfficeFallbackErrorSummary } from "./office-input-completeness.js";
@@ -98,16 +99,9 @@ export function officeFeedbackSignals(datasets: readonly Dataset[]) {
     .sort((a, b) => Date.parse(b.approval!.approvedAt) - Date.parse(a.approval!.approvedAt));
   const latest = new Map<string, typeof approved[number]>();
   for (const item of approved) if (!latest.has(item.project!)) latest.set(item.project!, item);
-  const measured = new Map(datasets.flatMap(dataset => dataset.measured).map(sample => [sample.completion.id, sample]));
-  const measurements = new Map<string, NonNullable<ReturnType<typeof measured.get>>[]>();
-  for (const item of measured.values()) {
-    const items = measurements.get(item.comparison.schemeId) ?? [];
-    items.push(item);
-    measurements.set(item.comparison.schemeId, items);
-  }
+  const measured = new Set(datasets.flatMap(dataset => dataset.measured.map(({ completion }) => completion.id)));
   const defaults = new Map<string, { field: string; unit: string; buildingType: string; values: number[]; errors: number[] }>();
   const profiles = new Map<string, ProfileKey & { errors: number[] }>();
-  const cases = [];
   for (const item of latest.values()) {
     const verified = item.baseline.fields.filter(datedActual);
     const values = Object.fromEntries(verified.map(field => [canonicalFieldId(field.id), field.value]));
@@ -133,13 +127,6 @@ export function officeFeedbackSignals(datasets: readonly Dataset[]) {
       profile.errors.push(difference);
       profiles.set(profileKey, profile);
     }
-    for (const finding of item.baseline.findings) {
-      if (finding.evidence.kind !== "actual" || !finding.evidence.sourceDate) continue;
-      cases.push({ project: item.project, buildingType: type, baseline: item.baseline.approvalFingerprint,
-        finding, approvedScheme: item.id,
-        measured: (measurements.get(item.id) ?? []).flatMap(sample => sample.measuredOutcome.savings.map(saving =>
-          ({ ...saving, periodStart: sample.completion.periodStart, periodEnd: sample.completion.periodEnd }))) });
-    }
   }
   return { schemaVersion: 1, projectCount: latest.size, measurementCount: measured.size,
     defaultDistributions: [...defaults.values()].map(({ values, errors, ...field }) => {
@@ -148,5 +135,5 @@ export function officeFeedbackSignals(datasets: readonly Dataset[]) {
         p10: quantile(ordered, 0.1), median: quantile(ordered, 0.5), p90: quantile(ordered, 0.9),
       }) };
     }), fallbackErrorProfiles: [...profiles.values()].map(({ errors, ...profile }): OfficeFallbackErrorProfile =>
-      ({ ...profile, fallbackError: fallbackError(errors, profile.unit) })), diagnosisCases: cases };
+      ({ ...profile, fallbackError: fallbackError(errors, profile.unit) })), diagnosisCases: officeDiagnosisCases(datasets) };
 }
