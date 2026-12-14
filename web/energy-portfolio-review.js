@@ -106,7 +106,9 @@ export function createPortfolioPanel(options, record) {
     catch (error) { notify(error.message, true); }
   }, "energy-button energy-primary");
   const reload = button("刷新记录", () => void refresh());
-  actions.append(launch, reload);
+  const importOutcomes = button("导入历史客户答复", () => openHistoricalOutcomes());
+  importOutcomes.hidden = true;
+  actions.append(launch, reload, importOutcomes);
   header.append(node("h2", "方案比选与审定"), actions);
   const status = node("p", undefined, "energy-database-status");
   status.setAttribute("role", "status");
@@ -127,6 +129,8 @@ export function createPortfolioPanel(options, record) {
   async function refresh(id = active) {
     const current = ++sequence;
     launch.disabled = !options.canInteract(record);
+    importOutcomes.hidden = !options.canRecordCustomerOutcome?.(record);
+    importOutcomes.disabled = !options.canInteract(record);
     reload.disabled = true;
     notify("正在读取比选记录…");
     try {
@@ -345,6 +349,66 @@ export function createPortfolioPanel(options, record) {
     });
     options.openModal("工程师审定", form);
     reason.input.focus();
+  }
+
+  function openHistoricalOutcomes() {
+    if (!options.canInteract(record) || !options.canRecordCustomerOutcome?.(record)) return;
+    const owner = sequence;
+    const form = node("form", undefined, "energy-database-form");
+    const file = field("当前任务的客户答复 JSON", { type: "file", required: true });
+    file.input.accept = ".json,application/json";
+    const preview = button("校验记录", null);
+    preview.type = "submit";
+    const apply = button("导入已校验记录", () => void submit("apply"), "energy-button energy-primary");
+    apply.disabled = true;
+    const feedback = node("p", undefined, "energy-database-status");
+    feedback.setAttribute("role", "status");
+    const details = node("div");
+    form.append(file.container, preview, apply, feedback, details);
+    let observations;
+    let busy = false;
+
+    file.input.addEventListener("change", () => {
+      observations = undefined;
+      apply.disabled = true;
+      feedback.textContent = "";
+      details.replaceChildren();
+    });
+    form.addEventListener("submit", event => { event.preventDefault(); void submit("preview"); });
+
+    async function submit(mode) {
+      if (busy || owner !== sequence || !options.canInteract(record) || !options.canRecordCustomerOutcome?.(record)) return;
+      busy = preview.disabled = apply.disabled = file.input.disabled = true;
+      feedback.textContent = "";
+      feedback.classList.remove("energy-database-error");
+      details.replaceChildren();
+      try {
+        if (mode === "preview") {
+          const chosen = file.input.files?.[0];
+          if (!chosen || chosen.size > 256 * 1024) throw new Error("请选择不超过 256 KB 的 JSON 文件。");
+          try { observations = JSON.parse(await chosen.text()); }
+          catch { throw new Error("无法读取所选文件中的 JSON。"); }
+          if (!Array.isArray(observations)) throw new Error("文件须包含客户答复记录数组。");
+        }
+        if (!observations || owner !== sequence || !options.canInteract(record) || !form.isConnected) return;
+        const result = await options.request(record, `${resource}/customer-outcome-import`, {}, { mode, observations });
+        if (owner !== sequence || !form.isConnected) return;
+        feedback.textContent = mode === "preview"
+          ? `可导入 ${result.ready} 项，已登记 ${result.alreadyRecorded} 项，需修正 ${result.rejected} 项。`
+          : `已导入 ${result.imported} 项，已登记 ${result.alreadyRecorded} 项，需修正 ${result.rejected} 项。`;
+        const failures = result.results.filter(item => item.status === "rejected");
+        if (failures.length) {
+          details.append(table(["记录", "需修正"], failures.map(item => [String(item.row), item.message ?? "证据未通过校验"])));
+        }
+        apply.disabled = mode !== "preview" || !result.canApply || !result.ready;
+      } catch (error) {
+        feedback.textContent = error.message;
+        feedback.classList.add("energy-database-error");
+      } finally {
+        busy = preview.disabled = file.input.disabled = false;
+      }
+    }
+    options.openModal("导入历史客户答复", form);
   }
 
   async function openCustomerOutcome(run) {

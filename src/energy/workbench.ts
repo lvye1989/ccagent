@@ -153,6 +153,10 @@ export class EnergyWorkbench {
     return this.snapshot(await this.read());
   }
 
+  async surveyConflicts() {
+    return (await this.read()).state.conflicts;
+  }
+
   agentWorkflow(profiles?: readonly import("./office-feedback-signals.js").OfficeFallbackErrorProfile[]) {
     return this.surveyEvidence.agentWorkflow(profiles);
   }

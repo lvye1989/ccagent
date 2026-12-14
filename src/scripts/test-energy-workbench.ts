@@ -14,6 +14,7 @@ import { fixture as studyWorkbook } from "../energy/office-study-workbook-fixtur
 import type { StudyRun } from "../energy/office-study.js";
 import type { calculateHeatSourceComparison } from "../energy/heat-source-comparison.js";
 import { EnergyWorkbench } from "../energy/workbench.js";
+import type { officeSurveyConflictMetrics } from "../energy/office-survey-conflict-metrics.js";
 import { energyWorkspaceFolder } from "../energy/office-workbench-input.js";
 import { WeatherDatabase, weatherTimezone } from "../energy/weather-database.js";
 import { energyProductCategories } from "../energy/types.js";
@@ -561,6 +562,24 @@ try {
   const feedback = await databaseJson<Awaited<ReturnType<EnergyWorkbench["execution"]["settlementFeedback"]>>>("database/mv/feedback");
   assert.equal(feedback.versions[0]?.measuredPeriodSavings[0]?.quantity, 400);
   assert.equal(feedback.versions[0]?.investmentVariance, 100);
+  const decision = approvedScheme.review.decision;
+  assert(decision?.status === "evaluated");
+  const observation = { id: approvedScheme.id, fingerprint: approvedScheme.fingerprint, candidateId: decision.result.choice,
+    accepted: true, observedAt: new Date(Date.parse(approvedScheme.approval!.approvedAt) + 1).toISOString(), sourceRef: "CLIENT-TEST-1" };
+  const historicalRoute = "database/portfolio/customer-outcome-import";
+  type OutcomeImport = Awaited<ReturnType<EnergyWorkbench["execution"]["outcomes"]["importHistorical"]>>;
+  const outcomePreview = await databaseJson<OutcomeImport>(historicalRoute, { mode: "preview", observations: [observation] });
+  assert.deepEqual(outcomePreview.results, [{ row: 1, status: "ready" }]);
+  const rejected = await databaseJson<OutcomeImport>(historicalRoute, { mode: "apply", observations: [observation, { ...observation, accepted: "yes" }] });
+  assert.equal(rejected.imported, 0);
+  assert.equal(rejected.results[1]?.status, "rejected");
+  const lookup = () => databaseJson<{ outcome: { sourceRef: string } | null }>("database/portfolio/customer-outcome", undefined, { id: approvedScheme.id });
+  assert.equal((await lookup()).outcome, null);
+  const wrongTask = await databaseJson<OutcomeImport>(historicalRoute, { mode: "preview", observations: [observation] }, { task: "default" });
+  assert.equal(wrongTask.rejected, 1);
+  assert.equal((await databaseJson<OutcomeImport>(historicalRoute, { mode: "apply", observations: [observation] })).imported, 1);
+  assert.equal((await databaseJson<OutcomeImport>(historicalRoute, { mode: "apply", observations: [observation] })).alreadyRecorded, 1);
+  assert.equal((await lookup()).outcome?.sourceRef, observation.sourceRef);
   const signals = await databaseJson<{
     projectCount: number; measurementCount: number; fallbackErrorProfiles: unknown[];
     inputCompleteness: { report: { status: string; fields: { fallback?: { error: string } }[] } };
@@ -693,7 +712,21 @@ try {
   assert.equal(state.state.values.transformerModel, "S-FIX-1");
   const conflict = state.state.conflicts.find(row => row.field === "buildingArea");
   assert.deepEqual(conflict?.options.map(item => item.value), ["1200", "1300"]);
+  const conflictMetricsRoute = "/api/energy/survey-conflict-metrics";
+  const surveyMetrics = async (): Promise<ReturnType<typeof officeSurveyConflictMetrics>> => {
+    const response = await request(conflictMetricsRoute);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return response.json();
+  };
+  const pendingConflicts = await surveyMetrics();
+  assert(pendingConflicts.current.pendingManual > 0);
+  assert(pendingConflicts.observedReviewEntries.actualManualEntries > 0);
   await mutate("resolve", { conflictId: conflict!.id, value: "1300" });
+  const resolvedConflicts = await surveyMetrics();
+  assert.equal(resolvedConflicts.current.pendingManual, pendingConflicts.current.pendingManual - 1);
+  assert.equal(resolvedConflicts.current.manualResolved, pendingConflicts.current.manualResolved + 1);
+  assert.deepEqual(resolvedConflicts.observedReviewEntries, pendingConflicts.observedReviewEntries);
   assert.equal(state.state.values.buildingArea, "1300");
   assert(Object.values(state.calculations).some(result => result.value === 120 && /面积/.test(result.label)));
   await mutate("media", { after, files: [attachment("现场图.jpg", jpg)] });
@@ -864,6 +897,7 @@ try {
   async function denyRestrictedActions(session: string, revision: number) {
     await assertError(await request(adminRoute("proposal"), undefined, session), 403, "ENERGY_ADMIN_REQUIRED", /仅管理员可以进入编辑方案/u);
     await assertError(await request(adminRoute("finance"), undefined, session), 403, "ENERGY_ADMIN_REQUIRED", /仅管理员可以进入投资运营测算/u);
+    await assertError(await request(conflictMetricsRoute, undefined, session), 403, "ENERGY_ADMIN_REQUIRED");
     for (const [route, body] of [
       ["/api/energy/save", { revision, confirm: true, edits: { p96: "UNAUTHORIZED_PROPOSAL_CHANGE" } }],
       ["/api/energy/chat", { revision, message: reportCommand }],
@@ -874,6 +908,7 @@ try {
       [`/api/energy/image?id=${image.assetId}`, undefined],
       ["/api/energy/calculate?surface=finance", { values: {}, financeValues: { financeIncome: "1" } }],
       ["/api/energy/library/graph?surface=finance", { formulaId: "totalInvestment" }],
+      ["/api/energy/database/portfolio/customer-outcome-import", { mode: "preview", observations: [] }],
     ] as const) await assertError(await request(route, body, session), 403, "ENERGY_ADMIN_REQUIRED");
   }
 

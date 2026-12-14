@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { test } from "node:test";
 import { buildDecisionCalibration, type DecisionCalibrationSample } from "./office-decision-calibration.js";
 import { decideScheme, type DecisionBackend } from "./decision-layer.js";
@@ -9,6 +9,7 @@ import { matchingOfficeFallbackErrors, officeFeedbackSignals } from "./office-fe
 import { OfficeCustomerOutcomes } from "./office-project-feedback.js";
 import type { OfficePortfolioRun } from "./office-portfolio-review.js";
 import { officeProjectInputDefaults } from "./office-project-defaults.js";
+import { EnergyError } from "./energy-error.js";
 
 const key = { scope: "financial", backend: "rule", model: "test-fixture", policyVersion: "energy-scheme-v1" } as const;
 const synthetic = Array.from({ length: 60 }, (_, index): DecisionCalibrationSample => {
@@ -53,18 +54,24 @@ test("calibrates a synthetic test gate only for the matching backend, policy and
   assert.equal((await decideScheme([{ ...candidates[0]!, riskLevel: undefined }, candidates[1]!], undefined, backend, gate)).gate.autoRecommend, false);
 });
 
-test("records verified customer choices independently and idempotently, with no calibration from lone labels", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-customer-outcome-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "samples.json");
-  const outcomes = new OfficeCustomerOutcomes(file);
-  const id = "00000000-0000-4000-8000-000000000001", fingerprint = "c".repeat(64);
-  const run = { id, fingerprint, baseline: { approvalFingerprint: "d".repeat(64), projectData: { fields: [{ id: "projectName", value: "PRIVATE TEST" }] } },
+function signedRunFixture(number = 1) {
+  const id = "00000000-0000-4000-8000-" + String(number).padStart(12, "0"), fingerprint = "c".repeat(64);
+  const run = { id, fingerprint, baseline: { approvalFingerprint: "d".repeat(64),
+    projectData: { fields: [{ id: "projectName", value: "PRIVATE TEST " + number }] } },
     review: { decision: { status: "evaluated", scope: "financial", result: { ...key, choice: "C1", acceptanceProbability: 0.9,
       rawAcceptanceProbability: 0.63, rows: [{ candidateId: "C1", probability: 0.76 }, { candidateId: "C2", probability: 0.24 }] } },
       ranking: [{ id: "C1" }, { id: "C2" }] }, approval: { candidateId: "C1", scope: "financial", approvedAt: "2025-06-03T04:00:00Z" } } as unknown as OfficePortfolioRun;
   const input = { id, fingerprint, candidateId: "C1", accepted: false, selectedCandidateId: "C2",
     observedAt: "2025-06-04T04:00:00Z", sourceRef: "客户书面拒绝记录 A-2" };
+  return { run, input };
+}
+
+test("records verified customer choices independently and idempotently, with no calibration from lone labels", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-customer-outcome-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "samples.json");
+  const outcomes = new OfficeCustomerOutcomes(file);
+  const { run, input } = signedRunFixture(), { id, fingerprint } = input;
   assert.deepEqual((await outcomes.calibration()).groups, []);
   await assert.rejects(outcomes.record({ ...input, fingerprint: "0".repeat(64) }, { actor: "Reviewer" }, async () => run), { code: "ENERGY_PROJECT_FEEDBACK" });
   await assert.rejects(outcomes.record({ ...input, accepted: true }, { actor: "Reviewer" }, async () => run), { status: 400 });
@@ -80,6 +87,71 @@ test("records verified customer choices independently and idempotently, with no 
   const report = await outcomes.calibration();
   assert.equal(report.groups[0]?.status, "insufficient_projects");
   assert.equal(report.score(key, 0.76, 0.63), undefined);
+});
+
+test("previews historical outcomes, then imports the whole valid task batch once even under concurrent retry", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-history-outcomes-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "samples.json");
+  const outcomes = new OfficeCustomerOutcomes(file);
+  const first = signedRunFixture(), second = signedRunFixture(2);
+  const archived = new Map([first, second].map(item => [item.run.id, item.run]));
+  const readRun = async (id: string) => {
+    const run = archived.get(id);
+    if (!run) throw new EnergyError("未找到方案比选记录。", 404, "ENERGY_PORTFOLIO_REVIEW_NOT_FOUND");
+    return run;
+  };
+  const context = { actor: "Reviewer" };
+  const observations = [first.input, { ...second.input, accepted: true, selectedCandidateId: "C1", sourceRef: "客户书面接受记录 B-1" }];
+  assert.deepEqual(await outcomes.importHistorical({ mode: "preview", observations }, context, readRun), {
+    mode: "preview", canApply: true, rejected: 0, ready: 2, alreadyRecorded: 0, imported: 0,
+    results: [{ row: 1, status: "ready" }, { row: 2, status: "ready" }],
+  });
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+  const blocked = await outcomes.importHistorical({ mode: "apply", observations: [
+    observations[0], { ...observations[1], id: signedRunFixture(3).run.id },
+  ] }, context, readRun);
+  assert.equal(blocked.canApply, false);
+  assert.equal(blocked.imported, 0);
+  assert.deepEqual(blocked.results, [
+    { row: 1, status: "ready" },
+    { row: 2, status: "rejected", code: "ENERGY_PORTFOLIO_REVIEW_NOT_FOUND", message: "未找到方案比选记录。" },
+  ]);
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+  const attempts = await Promise.all([outcomes, new OfficeCustomerOutcomes(file)].map(store =>
+    store.importHistorical({ mode: "apply", observations }, context, readRun)));
+  assert.deepEqual(attempts.map(attempt => attempt.imported).sort(), [0, 2]);
+  assert.deepEqual(attempts.map(attempt => attempt.alreadyRecorded).sort(), [0, 2]);
+  assert.equal((await outcomes.get(first.input.id, first.input.fingerprint))?.acceptanceProbability, 0.63);
+  assert.equal((await outcomes.get(second.input.id, second.input.fingerprint))?.accepted, true);
+  assert.equal((await outcomes.calibration()).groups[0]?.projects, 2);
+  assert.doesNotMatch(await readFile(file, "utf8"), /PRIVATE TEST/u);
+});
+
+test("rejects altered evidence, duplicate rows and supplied probabilities and reauthorizes before import commit", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-history-rejections-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "samples.json");
+  const outcomes = new OfficeCustomerOutcomes(file);
+  const first = signedRunFixture(), second = signedRunFixture(2), third = signedRunFixture(3);
+  const archived = new Map([first, second, third].map(item => [item.run.id, item.run]));
+  const readRun = async (id: string) => archived.get(id)!;
+  const context = { actor: "Reviewer" };
+  await outcomes.record(first.input, context, readRun);
+  const before = await readFile(file, "utf8");
+  const result = await outcomes.importHistorical({ mode: "apply", observations: [
+    { ...first.input, sourceRef: "变更已存证据" }, second.input, second.input,
+    { ...third.input, choiceProbability: 0.99 },
+  ] }, context, readRun);
+  assert.deepEqual(result.results.map(row => row.status), ["rejected", "ready", "rejected", "rejected"]);
+  assert.equal(result.canApply, false);
+  assert.equal(await readFile(file, "utf8"), before);
+  let checked = false;
+  await assert.rejects(outcomes.importHistorical({ mode: "apply", observations: [second.input] }, {
+    ...context, assertCurrent: async () => { if (checked) throw Error("revoked"); checked = true; },
+  }, readRun), /revoked/);
+  assert.equal(await readFile(file, "utf8"), before);
+  assert.equal(await outcomes.get(second.input.id, second.input.fingerprint), null);
 });
 
 test("feedback signals use signed actual values once per project and publish measured diagnosis links", () => {

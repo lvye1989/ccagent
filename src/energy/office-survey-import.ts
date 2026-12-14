@@ -237,6 +237,7 @@ export class OfficeSurveyImport {
 
   async import(stored: StoredEnergy, files: SourceUpload[], batch: string, ctx: Context, progress: ImportProgressUpdate, archive: boolean): Promise<void> {
     const { state } = stored;
+    const existingConflictCount = state.conflicts.length;
     const surveyBatches = stored.surveyBatches ??= {};
     const surveyDocuments = stored.surveyDocuments ??= {};
     if (state.sources.length + files.length > sourceLimit) throw new EnergyError("当前方案可保留最多 60 份调研资料。");
@@ -376,6 +377,13 @@ export class OfficeSurveyImport {
       outcomes.push(source);
       state.sources = [...state.sources.filter(item => item.id !== id), source];
       progress({ completedFiles: index + 1, filled });
+    }
+    // Only the committed import exposes conflicts to review. Later imports preserve this first disposition.
+    if (state.conflicts.length > existingConflictCount) {
+      const at = new Date().toISOString();
+      for (const conflict of state.conflicts.slice(existingConflictCount)) {
+        conflict.firstDisposition = { at, kind: conflict.resolved === undefined ? "manual_queue" : "automatic" };
+      }
     }
     const conflicts = state.conflicts.filter(item => item.resolved === undefined).length;
     const details = outcomes.filter(item => item.detail).map(item => `${item.name}：${item.detail}`);

@@ -28,6 +28,16 @@ ccagent energy-backup restore --workspace 'D:\项目' --account-id '<账户 ID>'
 
 ## 安装交付
 
-在具备[正式签名配置](signed-desktop-releases.md)的 Windows x64 发布机，从干净的 `power_rule` 检出运行 `npm run desktop:dist:energy`。命令核对 `origin/power_rule` 的实际提交，运行完整发布回归，再核对一次源码身份，随后在 `output/desktop/release` 生成签名安装包与清单。
+使用 GitHub Actions 时，由发布负责人将 `energy-windows-v<package.json 版本>` 标签推到当前 `origin/power_rule` 提交。该标签触发 Windows x64 发布作业。流水线先核对标签、版本和分支提交，再用该提交跑完整发布回归。进入签名环境后，作业在签名前再次核对分支和标签。签名安装包与清单会上传为 `signed-windows-release`。
+
+首次使用前，为 `energy-windows-v*` 设置标签规则，将创建权限限于发布负责人，并限制移动或删除已经使用的标签。为 `windows-release` 环境配置正式签名、限制允许的发布标签，并在仓库方案支持时设置审批人。签名配置和权限要求见 [Windows 发布说明](signed-desktop-releases.md)。
+
+也可以在具备正式签名配置的 Windows x64 发布机，从干净的 `power_rule` 检出运行 `npm run desktop:dist:energy`。命令在完整发布回归前后分别核对 `origin/power_rule`，随后在 `output/desktop/release` 生成签名安装包与清单。
 
 客户机验收覆盖首次启动、登录、打开任务、参数确认、正式 Word/XLSX 下载及重装后记录恢复。交付时以已核对的安装包 SHA-256 和签名发布者为准。
+
+## 客户结果回流与复核验收
+
+管理员先在对应项目任务进入「编辑方案」，再从「组合与方案审定」选择「导入历史客户答复」。上传最多 100 条记录组成的 JSON 数组，先校验再导入。每条提供原比选 `id`、工程师签认后的 `fingerprint`、当时呈交的 `candidateId`、客户是否接受 `accepted`、带时区的实际答复时间 `observedAt` 和可追溯的客户证据编号 `sourceRef`。客户明确选了另一方案时可补 `selectedCandidateId`。从同一任务的签认比选档案核对版本和候选编号。原始决策概率由应用从归档方案读取。历史记录缺少明确客户答复时，保留待核状态。
+
+在「项目数据包与基线核定」打开「调研冲突复核统计」，查看本账户和工作区的当前待复核量和首次进入人工复核的记录。降幅以保留且记录了首次处理方式的同一批冲突为分母，复用没有自动裁决时均需入队的基线。起初已入队的冲突即使后来自动结案，仍计入人工入队。保留口径和样本期一致的项目记录，再用真实样本验收 50% 目标。

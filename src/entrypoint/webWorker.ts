@@ -137,6 +137,7 @@ import { portfolioPreparationIntent, studyIntent } from "../energy/office-study-
 import { exportOfficePortfolioBundle } from "../energy/office-portfolio-export.js";
 import { buildReportChecklist, reportPreflightMetrics, ReportPreflightError } from "../energy/report-checklist.js";
 import { officeFeedbackSignals } from "../energy/office-feedback-signals.js";
+import { officeSurveyConflictMetrics } from "../energy/office-survey-conflict-metrics.js";
 import { getToolExecutionMetrics } from "../tools/tool-execution-observability.js";
 import { officeToolMetrics } from "../energy/office-tool-runtime.js";
 import { officeTemplate } from "../energy/template.js";
@@ -1730,6 +1731,20 @@ export async function runWebWorker(args: string[]): Promise<void> {
           }, controller.signal);
           return json(res, 200, created);
         }
+        if (req.method === "GET" && action === "survey-conflict-metrics") {
+          await requireEnergyAdmin("proposal");
+          const { tasks } = await energyTasks.list();
+          const byTask = [];
+          for (const { id: taskId } of tasks) {
+            if (res.destroyed) return;
+            const conflicts = await energyTasks.use(taskId, false, energy => energy.surveyConflicts());
+            byTask.push({ taskId, conflicts });
+          }
+          await requirePlatformScope(0);
+          await requireEnergyAdmin("proposal");
+          res.setHeader("cache-control", "no-store");
+          return json(res, 200, officeSurveyConflictMetrics(byTask));
+        }
         const task = /^tasks\/([^/]+)$/u.exec(action)?.[1];
         if (task) {
           if (req.method !== "PATCH" && req.method !== "DELETE") return json(res, 405, { error: "不支持此任务操作。" });
@@ -1971,6 +1986,15 @@ export async function runWebWorker(args: string[]): Promise<void> {
               const record = await execution.outcomes.record(await readJson(req, 4096), { ...context, assertCurrent: authorize },
                 runId => execution.review.read(runId));
               return json(res, 200, record);
+            }
+            if (req.method === "POST" && action === "database/portfolio/customer-outcome-import") {
+              const authorize = async () => { await assertCurrent(); await requireEnergyAdmin("proposal"); };
+              await authorize();
+              res.setHeader("cache-control", "no-store");
+              const payload = await readJson(req, 256 * 1024);
+              const result = await execution.outcomes.importHistorical(payload, { ...context, assertCurrent: authorize },
+                runId => execution.review.read(runId));
+              return json(res, 200, result);
             }
             if (req.method === "GET" && action === "database/portfolio") return json(res, 200, id ? await execution.review.read(id) : { items: await execution.review.list() });
             if (req.method === "POST" && action === "database/portfolio/prepare") {

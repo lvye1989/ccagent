@@ -99,6 +99,7 @@ export type EnergyImportProgress = {
 export type EnergyOption = { value: string; source: string; sourceId?: string; evidence?: import("./survey-evidence-metadata.js").SurveyFactEvidence };
 export type EnergyConflict = { id: string; field: string; label: string; options: EnergyOption[]; resolved?: string;
   adjudication?: { at: string; rule: "higher_source_priority" | "newer_record" | "manual"; sourceIds: string[] };
+  firstDisposition?: { at: string; kind: "manual_queue" | "automatic" };
   reviewReason?: Extract<import("./office-survey-conflict.js").SurveyConflictDecision, { status: "manual" }>["reason"] };
 export type EnergyMessageLink = { url: string; title: string };
 export type EnergyMessage = { id: string; role: "user" | "assistant"; text: string; links?: EnergyMessageLink[]; administratorOnly?: boolean };

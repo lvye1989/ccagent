@@ -282,6 +282,12 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         projectData: { fields: [{ id: "area", label: "建筑面积", value: "735", unit: "㎡", kind: "actual" }], conflicts: [] },
         metrics: [{ id: "buildingArea", label: "建筑面积", value: 735, unit: "㎡", source: "核验台账", required: true }] };
     }
+    if (pathname === "/api/energy/survey-conflict-metrics") {
+      assert(isAdmin);
+      return { current: { pendingManual: 1, automatedResolved: 3 }, observedReviewEntries: {
+        manualOnlyBaseline: 4, actualManualEntries: 1, unknownFirstDisposition: 2, reductionRate: 0.75,
+      } };
+    }
     if (pathname === "/api/energy/database/rainfall/acquisition") {
       if (!body) return { offer: state.sources.some(source => source.status === "processed") ? rainfallOffer : null };
       assert.deepEqual(body, { offerToken: rainfallOffer.token, decision: "download" });
@@ -2502,6 +2508,7 @@ await wait(1);
 assert.match(baselinePanel.textContent, /基线已核定.*核定版本记录.*张工/u);
 assert.deepEqual(calls.findLast(call => call.route === "/api/energy/database/baseline" && call.method === "POST").body.evidence,
   { buildingArea: { source: "核验台账", date: "2025-12-31", kind: "actual" } });
+assert(button("调研冲突复核统计").hidden);
 
 openDatabasePage("降水数据");
 await wait(1);
@@ -2590,6 +2597,18 @@ assert.equal(databaseTab("数据检索").getAttribute("aria-current"), "page");
 assert.equal(document.activeElement, databaseTab("数据检索"));
 assert.match(root.querySelector("#energy-library .energy-library-card").textContent, /能源审计报告\.pdf.*已启用/u);
 assert.match(root.querySelector("#energy-library .energy-library-status").textContent, /已将「能源审计报告\.pdf」导入当前任务的数据检索/u);
+
+closeDatabase();
+isAdmin = true;
+button("编辑方案").click();
+await wait(1);
+openDatabasePage("项目数据包与基线核定");
+await wait(1);
+assert.equal(button("调研冲突复核统计").hidden, false);
+button("调研冲突复核统计").click();
+await wait(1);
+assert.match(taskModal().textContent, /人工复核入队量减少\s+75%/u);
+taskModal().close();
 
 energy.close();
 await window.happyDOM.close();

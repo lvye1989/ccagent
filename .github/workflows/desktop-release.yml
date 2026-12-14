@@ -1,5 +1,8 @@
 name: Prepare signed Windows release
 on:
+  push:
+    tags:
+      - 'energy-windows-v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -9,12 +12,35 @@ on:
 permissions:
   contents: read
 jobs:
+  source:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    env:
+      REQUESTED_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify release tag and pin the source commit
+        id: source
+        shell: bash
+        run: |
+          commit="$(node scripts/check-energy-desktop-release.mjs --github)"
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
   verify:
+    needs: source
     uses: ./.github/workflows/verify.yml
     with:
-      ref: ${{ inputs.tag }}
+      ref: ${{ needs.source.outputs.commit }}
   signed-windows:
-    needs: verify
+    needs: [source, verify]
     runs-on: windows-latest
     environment: windows-release
     env:
@@ -23,20 +49,20 @@ jobs:
       CCAGENT_RELEASE_DOWNLOAD_BASE: ${{ vars.RELEASE_DOWNLOAD_BASE }}
       CCAGENT_RELEASE_CERTIFICATE_SHA256: ${{ vars.RELEASE_CERTIFICATE_SHA256 }}
       REQUESTED_TAG: ${{ inputs.tag }}
+      CHECKED_RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-          cache: npm
-      - name: Require an existing exact release tag
-        shell: pwsh
-        run: |
-          node -e "const run=require('node:child_process').execFileSync;const tag=process.env.REQUESTED_TAG;if(!/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(tag)||tag!=='v'+require('./package.json').version)throw Error('EXACT_RELEASE_TAG_REQUIRED');const resolve=x=>run('git',['rev-parse','--verify',x],{encoding:'utf8'}).trim();if(resolve('refs/tags/'+tag+'^{commit}')!==resolve('HEAD'))throw Error('RELEASE_TAG_COMMIT_MISMATCH');"
+          package-manager-cache: false
       - run: npm ci
       - run: npm run verify:release
+      - name: Recheck the verified release source before exposing signing credentials
+        run: node scripts/check-energy-desktop-release.mjs --github
       - name: Materialize signing configuration after unprivileged verification
         shell: pwsh
         env:

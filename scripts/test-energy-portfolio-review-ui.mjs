@@ -21,6 +21,7 @@ const saved = { id, revision: 1, projectName: "验收项目", baseline: { versio
   sensitivity: null, excludedTiers: [] } };
 const record = {};
 let run = saved, launched = false, downloaded, posted, modal, customerOutcome, modalTitle;
+const historicalCalls = [];
 const options = { canInteract: value => value === record, launchPortfolio: value => { assert.equal(value, record); launched = true; },
   canRecordCustomerOutcome: value => value === record,
   downloadPortfolio: (value, key) => { assert.equal(value, record); downloaded = key; },
@@ -37,6 +38,12 @@ const options = { canInteract: value => value === record, launchPortfolio: value
       if (!body) { assert.equal(params.id, id); return { outcome: customerOutcome }; }
       customerOutcome = body;
       return body;
+    }
+    if (route.endsWith("customer-outcome-import")) {
+      historicalCalls.push(body);
+      const apply = body.mode === "apply";
+      return { mode: body.mode, canApply: true, imported: Number(apply), ready: Number(!apply), alreadyRecorded: 0, rejected: 0,
+        results: [{ row: 1, status: apply ? "imported" : "ready" }] };
     }
     if (params?.id) { assert.equal(params.id, id); return { run }; }
     return { items: [{ id, projectName: run.projectName, status: run.approval ? "approved" : "candidate_review", baselineVersion: 7 }] };
@@ -133,6 +140,21 @@ try {
   await delay(0);
   assert.equal(modalTitle, "客户选择记录");
   assert.match(modal.textContent, /接受 C1.*CLIENT-SIGN-1/u);
+  options.closeModal();
+  click(view.panel, "导入历史客户答复");
+  assert.equal(modalTitle, "导入历史客户答复");
+  assert(modal.querySelector("button.energy-primary").disabled);
+  const file = modal.querySelector('input[type="file"]');
+  const observations = [{ ...customerOutcome }];
+  Object.defineProperty(file, "files", { configurable: true, value: [new window.File([JSON.stringify(observations)], "verified.json")] });
+  modal.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+  await delay(0);
+  assert.deepEqual(historicalCalls, [{ mode: "preview", observations }]);
+  assert.match(modal.textContent, /可导入 1 项/u);
+  click(modal, "导入已校验记录");
+  await delay(0);
+  assert.deepEqual(historicalCalls, [{ mode: "preview", observations }, { mode: "apply", observations }]);
+  assert.match(modal.textContent, /已导入 1 项/u);
   console.log("Portfolio review UI passed: sources, technical draft, financial review, approval gates, verified customer choices, and export.");
 } finally {
   globalThis.document = previous.document;

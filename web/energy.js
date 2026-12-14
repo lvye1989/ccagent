@@ -571,6 +571,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     openModal,
     closeModal: form => { if (modalBody.contains(form)) modal.close(); },
     canInteract: record => currentOffice(record) && !record.pending && !record.loading,
+    canViewSurveyConflictMetrics: record => Boolean(record.adminSurface),
     canRecordCustomerOutcome: record => Boolean(record.adminSurface),
     getTaskTitle: record => tasksFor(record.workspace).entries.find(task => task.id === record.taskId)?.title,
     async afterProcessingSend(record, result) {
