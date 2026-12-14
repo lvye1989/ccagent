@@ -11,6 +11,7 @@ export const verifiedSurveyEvidenceSchema = z.object({
   periodEnd: z.string(),
   unit: z.string().min(1),
   recordedOn: z.string().optional(),
+  sourceLines: z.object({ start: z.number().int().positive(), end: z.number().int().positive(), quote: z.number().int().positive() }).optional(),
 });
 export const factEvidenceSchema = z.object({
   grade: surveyEvidenceGradeSchema,

@@ -68,6 +68,7 @@ let formulaVersion = 1;
 let isAdmin = true;
 let cloudLoginExpired = false;
 let monitoringBasisChanged = false;
+let showSurveyReadiness = false;
 const importRead = Promise.withResolvers();
 const importModel = Promise.withResolvers();
 const finishImport = Promise.withResolvers();
@@ -252,8 +253,14 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       return { item, alreadyImported: false };
     }
     if (pathname === "/api/energy/database/surveys/sources") {
+      const readiness = showSurveyReadiness && url.searchParams.get("readiness") === "1" ? { revision: state.revision,
+        outcomes: [{ id: "report", status: "blocked" }, { id: "solar", status: "provisional" }], fields: [
+          { id: "solarTargetDaytimeCoveragePct", label: "白天用电覆盖率", unit: "%", status: "defaulted", uses: ["solar"],
+            fallback: { value: "78", error: "observed", observed: { p90AbsoluteError: 24, unit: "百分点", projectCount: 5 } } },
+          { id: "electricityCost", label: "基准年电费", status: "missing", uses: ["report"] },
+        ] } : undefined;
       return { items: state.sources.map(source => ({ ...source,
-        facts: source.status === "processed" ? [{ field: "area", label: "建筑面积", value: "800", unit: "㎡", reference: "第 1 页" }] : [], notes: [] })) };
+        facts: source.status === "processed" ? [{ field: "area", label: "建筑面积", value: "800", unit: "㎡", reference: "第 1 页" }] : [], notes: [] })), readiness };
     }
     if (pathname === "/api/energy/database/products") {
       if (!productCatalogs.has(workspace)) productCatalogs.set(workspace, { items: structuredClone(products), revision: 0 });
@@ -1098,9 +1105,16 @@ assert.equal(field("area"), null, "The proposal stays private until its administ
 assert.equal(root.querySelectorAll(".energy-exhibit").length, 0);
 assert(!byText("a", "下载 PDF").hasAttribute("href"));
 
+showSurveyReadiness = true;
 openDatabasePage("调研报告");
 const survey = root.querySelector("#energy-survey");
 assert(survey && root.querySelector(".energy-work").classList.contains("hidden"));
+await wait(1);
+assert.match(survey.textContent, /数据完整性 · 待补资料/u);
+assert.match(survey.textContent, /光伏 可初算，待核/u);
+assert.match(survey.textContent, /历史绝对偏差 P90 为 24 百分点（5 个同口径项目）/u);
+assert.match(survey.textContent, /基准年电费缺少输入/u);
+showSurveyReadiness = false;
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
   ["调研报告", "数据检索", "产品库", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据", "气象数据"]);
 openDatabasePage("热源比选");

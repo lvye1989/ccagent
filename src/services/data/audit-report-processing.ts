@@ -236,15 +236,17 @@ export class AuditReportProcessing {
     const run = await this.get(scope, id);
     const samples = run.fields.flatMap(field => field.humanReview ? [{ kind: "audit_extraction_review", reportId: run.id,
       parser: run.parser, fieldId: field.fieldId, ...field.humanReview }] : []);
-    const agreement = (status: AuditHumanReview["inputStatus"]) => {
+    const reviewedScores = (status: AuditHumanReview["inputStatus"]) => {
       const rows = samples.filter(sample => sample.inputStatus === status);
       const verified = rows.filter(sample => sample.verified);
       const matched = verified.filter(({ proposed, verified }) => proposed.value === verified?.value
         && proposed.unit === verified.unit && proposed.periodYear === verified.periodYear).length;
-      return { examined: rows.length, verified: verified.length, matched, rejected: rows.length - verified.length,
-        agreement: verified.length ? matched / verified.length : null };
+      return { examined: rows.length, verified: verified.length, matched, corrected: verified.length - matched,
+        rejected: rows.length - verified.length, agreement: verified.length ? matched / verified.length : null,
+        firstPassRate: rows.length ? matched / rows.length : null };
     };
-    return { schemaVersion: 1, reportId: run.id, samples, diagnostics: { accepted: agreement("accepted"), review: agreement("review") } };
+    return { schemaVersion: 1, reportId: run.id, revision: run.revision, samples,
+      diagnostics: { accepted: reviewedScores("accepted"), review: reviewedScores("review") } };
   }
 
   private async lockedRun<T>(directory: string, id: string, action: (run: AuditProcessingRun) => Promise<T>) {

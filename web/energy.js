@@ -1338,6 +1338,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       },
       sourceItems: record.surveySourceItems,
       sourceError: record.surveySourceError,
+      readiness: record.surveyReadiness?.revision === record.snapshot?.state.revision && !record.dirty ? record.surveyReadiness : undefined,
     });
     if (surveyHost.firstChild !== panel) surveyHost.replaceChildren(panel);
   }
@@ -1346,10 +1347,11 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     const check = (record.surveySourceCheck || 0) + 1;
     record.surveySourceCheck = check;
     try {
-      const { items } = await api(taskURL(record, "database/surveys/sources", {}, true));
+      const { items, readiness } = await api(taskURL(record, "database/surveys/sources", { readiness: "1" }, true));
       if (record.surveySourceCheck !== check) return;
       record.surveySourceItems = items;
       record.surveySourceError = "";
+      record.surveyReadiness = readiness;
     } catch (error) {
       if (record.surveySourceCheck === check) record.surveySourceError = error.message;
     } finally {

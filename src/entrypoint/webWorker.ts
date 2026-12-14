@@ -919,7 +919,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     const context = energyToolTurn(session, signal);
     await context.assertCurrent();
     if (request.operation === "inspect") {
-      const workflow = await energyTasks.use(scope.taskId, false, workbench => workbench.agentWorkflow());
+      const workflow = await energyTasks.use(scope.taskId, false, workbench => workbench.agentWorkflow(signal));
       await context.assertCurrent();
       return workflow;
     }
@@ -932,7 +932,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
   }
 
   async function confirmSurveyInConversation(session: WebSession, taskId: string, context: ReturnType<typeof energyToolTurn>) {
-    const workflow = await energyTasks.use(taskId, false, workbench => workbench.agentWorkflow());
+    const workflow = await energyTasks.use(taskId, false, workbench => workbench.agentWorkflow(context.signal));
     await context.assertCurrent();
     if (workflow.status !== "ready" && workflow.status !== "stale") return workflow;
     const response = await waitForQuestion(session, { questions: [], energySurveyReview: workflow });
@@ -1866,6 +1866,12 @@ export async function runWebWorker(args: string[]): Promise<void> {
             const query = url.searchParams.get("q") ?? "";
             if (query.length > 300) throw new EnergyError("检索词过长。");
             res.setHeader("cache-control", "no-store");
+            if (url.searchParams.get("readiness") === "1") {
+              const [sources, readiness] = await Promise.all([energy.databaseSurveySources(query), energy.surveyReadiness(signal)]);
+              await assertCurrent();
+              signal.throwIfAborted();
+              return json(res, 200, { ...sources, readiness });
+            }
             return json(res, 200, await energy.databaseSurveySources(query));
           }
           if (action === "database/baseline" && (req.method === "GET" || req.method === "POST")) {
@@ -1962,7 +1968,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
               await requireEnergyAdmin("proposal");
               res.setHeader("cache-control", "no-store");
               const feedback = officeFeedbackSignals(await workspaceLearningFeedback(signal));
-              const { inputCompleteness } = await energy.agentWorkflow(feedback.fallbackErrorProfiles);
+              const { inputCompleteness } = await energy.agentWorkflow(signal);
               await assertCurrent();
               await requireEnergyAdmin("proposal");
               return json(res, 200, { ...feedback, inputCompleteness });

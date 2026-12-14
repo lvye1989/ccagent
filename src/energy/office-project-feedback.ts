@@ -74,10 +74,15 @@ function checkCapacity(records: Outcome[]) {
   }
 }
 
+export function feedbackProjectNameKey(name: string | undefined) {
+  const project = name?.normalize("NFKC").toLowerCase().replace(/[\s\p{P}]+/gu, "");
+  if (project) return createHash("sha256").update(project).digest("hex");
+}
+
 export function signedFeedbackProjectKey(run: OfficePortfolioRun) {
-  const project = run.baseline.projectData.fields.find(field => field.id === "projectName")?.value
-    .normalize("NFKC").toLowerCase().replace(/[\s\p{P}]+/gu, "");
-  if (project && run.baseline.approvalFingerprint) return createHash("sha256").update(project).digest("hex");
+  if (run.baseline.approvalFingerprint) {
+    return feedbackProjectNameKey(run.baseline.projectData.fields.find(field => field.id === "projectName")?.value);
+  }
 }
 
 export class OfficeCustomerOutcomes {

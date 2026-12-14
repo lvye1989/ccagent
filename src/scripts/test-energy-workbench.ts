@@ -953,6 +953,15 @@ try {
   }, secondCookie));
   assert.equal(ordinaryImport.state.values.projectName, "普通用户调研办公楼");
   assertPublicSnapshot(ordinaryImport);
+  const ordinaryReadiness = await request("/api/energy/database/surveys/sources?readiness=1", undefined, secondCookie);
+  assert.equal(ordinaryReadiness.status, 200);
+  assert.equal(ordinaryReadiness.headers.get("cache-control"), "no-store");
+  const { readiness } = await ordinaryReadiness.json() as { readiness: Awaited<ReturnType<EnergyWorkbench["surveyReadiness"]>> };
+  assert.equal(readiness.revision, ordinaryImport.state.revision);
+  assert.equal(readiness.outcomes.find(item => item.id === "report")?.status, "blocked");
+  assert(readiness.fields.some(field => field.status === "missing"));
+  assert(readiness.fields.every(field => ordinaryImport.surveyFields.some(visible => visible.id === field.id)));
+  assert(!JSON.stringify(readiness).includes("数据库联调项目"));
   const mixed = await request("/api/energy/survey-save", {
     revision: ordinaryImport.state.revision, values: { projectName: "混合写入" },
     edits: { p96: "UNAUTHORIZED_PROPOSAL_CHANGE" }, financeValues: { financeIncome: "1" },

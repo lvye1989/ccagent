@@ -16,6 +16,7 @@ document.body.append(host);
 const firstWorkspace = "C:\\工作区\\节能", secondWorkspace = "C:\\工作区\\其他";
 let workspace = firstWorkspace;
 const history = [];
+const sampleRequests = [];
 const report = "# 配电系统\n| 项目 | 容量 |\n| 变压器 | 630 kVA |";
 const evidence = { chunkId: "chunk-7", section: "配电系统", quote: "<img src=x> 630 kVA", startLine: 7, endLine: 9, page: 2 };
 const now = new Date().toISOString();
@@ -73,6 +74,16 @@ async function api(path, options = {}) {
     if (workspace !== firstWorkspace) assert.fail("Cannot display the other workspace's run");
     if (previousRun && url.searchParams.get("id") === previousRun.id) return { run: previousRun };
     assert.equal(url.searchParams.get("id"), run.id);
+    if (url.searchParams.get("samples") === "1") {
+      assert.equal(method, "GET");
+      assert.equal(options.body, undefined);
+      sampleRequests.push({ workspace, id: run.id, revision: run.revision });
+      const empty = { examined: 0, matched: 0, corrected: 0, rejected: 0, firstPassRate: null };
+      const accepted = run.revision >= 3 ? { examined: 2, matched: 1, corrected: 0, rejected: 1, firstPassRate: 0.5 } : empty;
+      const review = run.revision >= 2 ? { examined: run.revision - 1, matched: 0, corrected: 1,
+        rejected: run.revision - 2, firstPassRate: 0 } : empty;
+      return { reportId: run.id, revision: run.revision, diagnostics: { accepted, review } };
+    }
     if (run.status === "failed") return { run };
     return { run: run = { ...run, status: "completed", revision: run.revision || 1, parser: "markdown", sectionCount: 1, fields: [...fields] } };
   }
@@ -155,6 +166,13 @@ try {
   assert.match(root.textContent, /第 2 页 · 解析文本第 7–9 行/);
   assert.equal(root.querySelectorAll("img").length, 0);
   assert.equal(new URL(root.querySelector("a[download]").href).searchParams.get("source"), "1");
+  const reviewStats = () => root.querySelector(".dp-review-stats");
+  assert.equal(sampleRequests.length, 0);
+  reviewStats().open = true;
+  reviewStats().dispatchEvent(new window.Event("toggle"));
+  await waitFor(() => reviewStats().textContent.includes("暂无人工复核样本"));
+  assert(!reviewStats().textContent.includes("原结果通过率 0%"));
+  assert.deepEqual(sampleRequests[0], { workspace: firstWorkspace, id: run.id, revision: 1 });
 
   const [capacity, load] = [...root.querySelectorAll(".dp-review")];
   assert(byText("确认入库", capacity).disabled);
@@ -169,6 +187,10 @@ try {
   assert.match(root.textContent, /已入库（2）/);
   byText("不采纳").click();
   await waitFor(() => root.textContent.includes("未采纳（1）"));
+  await waitFor(() => reviewStats().textContent.includes("自动入库抽检：原结果通过率 50%"));
+  assert.match(reviewStats().textContent, /已复核 2 项，原值通过 1 项，改正 0 项，未采纳 1 项/);
+  assert.match(reviewStats().textContent, /待复核字段：原结果通过率 0%。已复核 2 项，原值通过 0 项，改正 1 项，未采纳 1 项/);
+  assert.deepEqual(sampleRequests.map(({ revision }) => revision), [1, 2, 3]);
 
   assert.match(footer.textContent, /已确认 2 项.*「任务 A」.*只补填空白字段/);
   sendError = Object.assign(new Error("处理结果已更新，请重新核对。"), { status: 409 });
@@ -288,7 +310,7 @@ try {
   const failedRow = root.querySelector(`[data-run-id="${run.id}"]`);
   assert.match(failedRow.textContent, /处理失败/);
   assert(!byText("导入", failedRow).disabled);
-  console.log("Data processing UI passed: upload, retry, polling, review, source evidence, survey transfer, history import and task/workspace isolation.");
+  console.log("Data processing UI passed: upload, retry, polling, review and first-pass statistics, source evidence, survey transfer, history import and task/workspace isolation.");
 } finally {
   db.close("processing");
   window.happyDOM.abort();

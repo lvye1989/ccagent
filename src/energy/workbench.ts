@@ -54,14 +54,15 @@ export class EnergyWorkbench {
   private latestImport?: { id: string; progress: EnergyImportProgress };
   private latestChat?: { id: string; progress: EnergyChatProgress };
 
-  constructor(accountHome: string, workspace: string, webRoot: string, taskId?: string) {
+  constructor(accountHome: string, workspace: string, webRoot: string, taskId?: string,
+    profilesFor?: ConstructorParameters<typeof OfficeSurveyEvidence>[2]) {
     if (taskId !== undefined && !progressId.test(taskId)) throw new EnergyError("合同能源任务编号无效。");
     const folder = energyWorkspaceFolder(accountHome, workspace, taskId);
     const workspaceFolder = energyWorkspaceFolder(accountHome, workspace);
     this.draft = new OfficeDraftStore(folder);
     const { file } = this.draft;
     const read = () => this.draft.read();
-    this.surveyEvidence = new OfficeSurveyEvidence(file, read);
+    this.surveyEvidence = new OfficeSurveyEvidence(file, read, profilesFor);
     this.surveyStaging = new OfficeSurveyStaging(path.join(folder, "survey-staging"));
     const library = new OfficeLibrary(path.join(folder, "project-library"));
     const database = path.join(workspaceFolder, "database");
@@ -128,8 +129,12 @@ export class EnergyWorkbench {
     return (await this.draft.read()).state.conflicts;
   }
 
-  agentWorkflow(profiles?: readonly import("./office-feedback-signals.js").OfficeFallbackErrorProfile[]) {
-    return this.surveyEvidence.agentWorkflow(profiles);
+  agentWorkflow(signal?: AbortSignal) {
+    return this.surveyEvidence.agentWorkflow(signal);
+  }
+
+  surveyReadiness(signal?: AbortSignal) {
+    return this.surveyEvidence.surveyReadiness(signal);
   }
 
   databaseBaseline() {

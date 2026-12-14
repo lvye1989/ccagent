@@ -6,6 +6,7 @@ const runLabels = { queued: "等待处理", parsing: "解析文档", extracting:
 const parserLabels = { mineru: "MinerU", "pdf-text": "PDF 文本提取", markdown: "Markdown" };
 const isRunning = (status) => ["queued", "parsing", "extracting"].includes(status);
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const rateFormat = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -334,6 +335,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
       updateControls();
       return;
     }
+    const reopenStats = detail.querySelector(".dp-review-stats[open]")?.dataset.runId === run.id;
     const head = element("header", "dp-section-head dp-detail-head"), heading = element("div");
     const runTitle = element("h2", "", run.name);
     runTitle.tabIndex = -1;
@@ -411,7 +413,53 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
       section.append(resultTable(rejected));
       detail.append(section);
     }
+    showReviewStats(run, reopenStats);
     updateControls();
+  }
+
+  function showReviewStats(run, reopen) {
+    const group = element("details", "dp-result-group dp-review-stats");
+    group.dataset.runId = run.id;
+    const content = element("div");
+    const status = element("p", "dp-muted");
+    status.setAttribute("role", "status");
+    group.append(element("summary", "", "查看抽检与复核统计"), status, content);
+    detail.append(group);
+    const epoch = state.epoch;
+    let loading = false, loaded = false;
+    const current = () => state.visible && sameWorkspace(epoch) && state.runId === run.id
+      && state.run?.revision === run.revision && detail.contains(group);
+
+    async function load() {
+      if (loading || loaded || !group.open || !current()) return;
+      loading = true;
+      status.textContent = "正在读取人工复核记录…";
+      try {
+        const result = await api(url(run.id) + "&samples=1");
+        if (!current()) return;
+        if (result.reportId !== run.id || result.revision !== run.revision) {
+          status.textContent = "复核结果已有更新，请刷新处理记录。";
+          return;
+        }
+        const counts = [["自动入库抽检", result.diagnostics.accepted], ["待复核字段", result.diagnostics.review]];
+        const list = element("ul", "dp-run-notes");
+        for (const [label, row] of counts) {
+          const rate = Number.isFinite(row.firstPassRate) ? `原结果通过率 ${rateFormat.format(row.firstPassRate)}` : "暂无人工复核样本";
+          list.append(element("li", "", `${label}：${rate}。已复核 ${row.examined} 项，原值通过 ${row.matched} 项，改正 ${row.corrected} 项，未采纳 ${row.rejected} 项。`));
+        }
+        status.textContent = "通过率以已人工复核的样本为分母。";
+        content.replaceChildren(list);
+        loaded = true;
+      } catch (error) {
+        if (current()) status.textContent = error.message || "暂时无法读取复核统计。";
+      } finally { loading = false; }
+    }
+
+    group.addEventListener("toggle", () => void load());
+    if (reopen) {
+      group.open = true;
+      void load();
+    }
   }
 
   function detailSection(label, count) {

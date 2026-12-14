@@ -14,12 +14,15 @@ test("persists imported evidence and review decisions in the submitting account 
   const home = path.join(base, "home"), workspace = path.join(base, "project"), other = path.join(base, "other");
   await Promise.all([mkdir(workspace), mkdir(other)]);
   const scope = { accountId: "account-a", workspace };
-  const source = Buffer.from("# 项目概况\n总建筑面积 1,200 m²\n办公人数 100 人\n现场人员 120 人\n");
+  const source = Buffer.from("# 项目概况\n总建筑面积 1,200 m²\n办公人数 100 人\n现场人员 120 人\n年度购电量 60000 kWh\n");
   const evidence = { chunkId: "overview-1", section: "项目概况", quote: "总建筑面积 1,200 m²", startLine: 2, endLine: 2 };
   const baseField: AuditReportField = {
     id: "area", fieldId: "buildingArea", label: "总建筑面积", value: "1200", unit: "m²", confidence: 0.98,
     evidence, reportedValue: "1,200", reportedUnit: "m²", reasons: [], reviewable: true,
   };
+  const electric: AuditReportField = { ...baseField, id: "electricity", fieldId: "electricityKwh", label: "年度购电量",
+    value: "60000", unit: "kWh", reportedValue: "60000", reportedUnit: "kWh",
+    evidence: { ...evidence, quote: "年度购电量 60000 kWh", startLine: 5, endLine: 5 } };
   const first: AuditReportField = { ...baseField, id: "staff-1", fieldId: "occupants", label: "用能人数", value: "100", unit: "人", reportedValue: "100", reportedUnit: "人",
     evidence: { ...evidence, quote: "办公人数 100 人", startLine: 3, endLine: 3 }, reasons: ["存在冲突"] };
   const second: AuditReportField = { ...first, id: "staff-2", value: "120", reportedValue: "120", evidence: { ...evidence, quote: "现场人员 120 人", startLine: 4, endLine: 4 } };
@@ -32,12 +35,12 @@ test("persists imported evidence and review decisions in the submitting account 
       assert.deepEqual(bytes, source);
       assert.equal(includeArchive, true);
       await gate;
-      return { parser: "markdown", sections: [{ id: "overview-1", topic: "overview", heading: "项目概况", text: source.toString("utf8"), startLine: 1, endLine: 4 }], warnings: [],
+      return { parser: "markdown", sections: [{ id: "overview-1", topic: "overview", heading: "项目概况", text: source.toString("utf8"), startLine: 1, endLine: 5 }], warnings: [],
         archive: { sections: [{ locator: "表 1 · 第 4 页", page: 4, text: source.toString("utf8").trim() }], warnings: [] } };
     },
     extract: async (sections, ask) => {
       await ask("抽取字段", { text: sections[0]?.text });
-      return { accepted: [baseField], review: [first, second, unsupported], notices: [] };
+      return { accepted: [baseField, electric], review: [first, second, unsupported], notices: [] };
     },
   });
   try {
@@ -72,7 +75,12 @@ test("persists imported evidence and review decisions in the submitting account 
     assert.equal(result.status, "completed", result.error);
     assert.equal(modelCalls, 1);
     assert.equal(checks, 2);
-    assert.deepEqual(result.fields.map(row => [row.fieldId, row.status]), [["buildingArea", "accepted"], ["occupants", "review"], ["waterM3", "review"]]);
+    assert.deepEqual(result.fields.map(row => [row.fieldId, row.status]),
+      [["buildingArea", "accepted"], ["electricityKwh", "accepted"], ["occupants", "review"], ["waterM3", "review"]]);
+    const emptySamples = await otherWorker.extractionSamples(scope, run.id);
+    assert.equal(emptySamples.revision, result.revision);
+    assert.equal(emptySamples.diagnostics.accepted.firstPassRate, null);
+    assert.equal(emptySamples.diagnostics.review.firstPassRate, null);
     await assert.rejects(service.review(scope, run.id, { revision: result.revision, fieldId: "waterM3", decision: "approve" }), /原文证据/u);
     await assert.rejects(service.review(scope, run.id, { revision: result.revision, fieldId: "occupants", decision: "approve" }), /候选值/u);
     const revisions = await Promise.allSettled(["staff-1", "staff-2"].map(candidateId => service.review(scope, run.id, {
@@ -86,7 +94,7 @@ test("persists imported evidence and review decisions in the submitting account 
     const persistent = await reopened.get(scope, run.id);
     await assert.rejects(reopened.withCompletedRun(scope, run.id, result.revision, async () => assert.fail("stale transfer")), { status: 409 });
     assert.deepEqual(await reopened.withCompletedRun(scope, run.id, persistent.revision,
-      async latest => latest.fields.filter(row => row.status === "accepted").map(row => row.fieldId)), ["buildingArea", "occupants"]);
+      async latest => latest.fields.filter(row => row.status === "accepted").map(row => row.fieldId)), ["buildingArea", "electricityKwh", "occupants"]);
     const approved = persistent.fields.find(row => row.fieldId === "occupants");
     const archive = await reopened.archiveSource(scope, run.id, persistent.revision);
     assert.deepEqual(archive.bytes, source);
@@ -106,11 +114,15 @@ test("persists imported evidence and review decisions in the submitting account 
     await assert.rejects(otherWorker.extractionSamples({ ...scope, accountId: "another" }, run.id), { status: 404 });
     const latest = await reopened.get(scope, run.id);
     await reopened.review(scope, run.id, { revision: latest.revision, fieldId: "buildingArea", decision: "approve", verifyAccepted: true });
+    const beforeRejection = await reopened.get(scope, run.id);
+    await reopened.review(scope, run.id, { revision: beforeRejection.revision, fieldId: "electricityKwh", decision: "reject", verifyAccepted: true });
     const diagnostics = (await reopened.extractionSamples(scope, run.id)).diagnostics;
-    assert.deepEqual(diagnostics.accepted, { examined: 1, verified: 1, matched: 1, rejected: 0, agreement: 1 });
-    assert.equal(diagnostics.review.examined, 2);
+    assert.deepEqual(diagnostics.accepted, { examined: 2, verified: 1, matched: 1, corrected: 0, rejected: 1, agreement: 1, firstPassRate: 0.5 });
+    const originalPassed = Number(approved.value === "100");
+    assert.deepEqual(diagnostics.review, { examined: 2, verified: 1, matched: originalPassed, corrected: 1 - originalPassed,
+      rejected: 1, agreement: originalPassed, firstPassRate: originalPassed / 2 });
     const [summary] = await reopened.list(scope);
-    assert.deepEqual([summary?.acceptedCount, summary?.reviewCount, summary?.rejectedCount], [2, 0, 1]);
+    assert.deepEqual([summary?.acceptedCount, summary?.reviewCount, summary?.rejectedCount], [2, 0, 2]);
     let deletion!: ReturnType<typeof service.remove>;
     const sent = await reopened.withCompletedRun(scope, run.id, summary.revision, async current => {
       deletion = service.remove(scope, run.id);

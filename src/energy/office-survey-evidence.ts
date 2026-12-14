@@ -2,7 +2,7 @@ import type { AuditProcessingField, AuditProcessingRun } from "../services/data/
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { EnergyError } from "./energy-error.js";
 import { evaluateOfficeAgentWorkflow } from "./office-agent-workflow.js";
-import { surveyInputCompleteness } from "./office-survey-completeness.js";
+import { surveyInputCompleteness, surveyReadiness } from "./office-survey-completeness.js";
 import { matchingOfficeFallbackErrors, type OfficeFallbackErrorProfile } from "./office-feedback-signals.js";
 import { approveOfficeDatabaseBaseline, buildOfficeDatabaseBaseline } from "./office-database-baseline.js";
 import { officeProjectInputDefaults } from "./office-project-defaults.js";
@@ -41,24 +41,52 @@ function auditSurveyEvidence(sourceId: string, row: AuditProcessingField, eviden
 }
 
 export class OfficeSurveyEvidence {
-  constructor(private readonly file: string, private readonly read: () => Promise<StoredEnergy>) {}
+  constructor(private readonly file: string, private readonly read: () => Promise<StoredEnergy>,
+    private readonly profilesFor?: (projectName: string | undefined, signal?: AbortSignal) => Promise<readonly OfficeFallbackErrorProfile[]>) {}
 
-  workflowState(stored: StoredEnergy, profiles?: readonly OfficeFallbackErrorProfile[]) {
+  workflowState(stored: StoredEnergy, errors?: Parameters<typeof surveyInputCompleteness>[1]) {
     const { state, provenance, agentReview } = stored;
     const { fingerprint, workflow } = evaluateOfficeAgentWorkflow(state.revision, surveyValues(state.values), provenance,
       state.conflicts.filter(conflict => surveyInputIds.has(conflict.field)), agentReview);
-    const baseline = profiles?.length ? stored.databaseBaselines?.at(-1) : undefined;
-    const usage = baseline?.approvalFingerprint && baseline.projectData.fields.find(field =>
-      field.id === "facilityUse" && field.kind === "actual" && field.sourceDate &&
-      field.value === state.values.facilityUse && field.source === provenance.facilityUse)?.value;
-    const building = resolveOfficeBuildingType(undefined, usage || undefined);
-    const fallbackErrors = building && profiles ? matchingOfficeFallbackErrors(profiles, building.id, officeTemplate.fields,
-      officeProjectInputDefaults(state.values)) : undefined;
-    return { fingerprint, workflow: { ...workflow, inputCompleteness: surveyInputCompleteness(stored, fallbackErrors) } };
+    return { fingerprint, workflow: { ...workflow, inputCompleteness: surveyInputCompleteness(stored, errors) } };
   }
 
-  async agentWorkflow(profiles?: readonly OfficeFallbackErrorProfile[]) {
-    return this.workflowState(await this.read(), profiles).workflow;
+  private async fallbackErrors(stored: StoredEnergy, signal?: AbortSignal) {
+    if (!this.profilesFor) return;
+    const { state, provenance, surveyFieldSelections } = stored;
+    const baseline = stored.databaseBaselines?.at(-1);
+    function currentEvidence(id: "projectName" | "facilityUse") {
+      const value = state.values[id], source = provenance[id];
+      if (!value?.trim() || !source || state.conflicts.some(row => row.field === id && row.resolved === undefined)) return;
+      if (baseline?.approvalFingerprint && baseline.projectData.fields.some(field => field.id === id && field.kind === "actual" &&
+        field.evidenceSource && field.sourceDate && field.value === value && field.source === source)) return value;
+      if (state.surveySavedAt && source === "手动填写") return value;
+      const selection = surveyFieldSelections?.[id];
+      const evidence = selection?.evidence;
+      if (selection?.value === value && selection.source === source && (evidence?.grade === "direct_quote" || evidence?.grade === "table_location") &&
+        evidence.sourceKind !== "estimate" && evidence.sourceClassification?.kind !== "estimate") return value;
+    }
+    const building = resolveOfficeBuildingType(undefined, currentEvidence("facilityUse"));
+    const project = currentEvidence("projectName");
+    if (!building || !project) return;
+    try {
+      const profiles = await this.profilesFor(project, signal);
+      return matchingOfficeFallbackErrors(profiles, building.id, officeTemplate.fields, officeProjectInputDefaults(state.values));
+    } catch {
+      signal?.throwIfAborted();
+      // Historical estimates are supplementary evidence. The current data check remains available.
+      return;
+    }
+  }
+
+  async agentWorkflow(signal?: AbortSignal) {
+    const stored = await this.read();
+    return this.workflowState(stored, await this.fallbackErrors(stored, signal)).workflow;
+  }
+
+  async surveyReadiness(signal?: AbortSignal) {
+    const stored = await this.read();
+    return surveyReadiness(stored.state.revision, surveyInputCompleteness(stored, await this.fallbackErrors(stored, signal)));
   }
 
   private baselineInput({ state, provenance, databaseBaselines }: StoredEnergy) {
@@ -92,15 +120,15 @@ export class OfficeSurveyEvidence {
     }
     const reviewer = checkedText(body.reviewer, "核验人姓名", 80);
     if (/[\u0000-\u001f\u007f]/u.test(reviewer)) throw new EnergyError("核验人姓名无效。");
-    return withFileTransaction(this.file, async () => {
+    const { workflow, stored } = await withFileTransaction(this.file, async () => {
       const stored = await this.read();
       const { fingerprint, workflow } = this.workflowState(stored);
       await ctx.assertCurrent();
       ctx.signal.throwIfAborted();
       if (workflow.status === "verified" && stored.agentReview?.reviewer === reviewer
-        && stored.agentReview.inputRevision === body.revision) return workflow;
+        && stored.agentReview.inputRevision === body.revision) return { workflow, stored };
       checkRevision(body.revision, stored.state.revision);
-      if (workflow.status === "verified") return workflow;
+      if (workflow.status === "verified") return { workflow, stored };
       if (workflow.status === "resolve-conflicts") {
         throw new EnergyError("请先处理调研资料中的冲突，再确认基础数据。", 409, "ENERGY_WORKFLOW_CONFLICT");
       }
@@ -112,8 +140,13 @@ export class OfficeSurveyEvidence {
       stored.agentReview = { reviewer, reviewedAt, inputRevision: stored.state.revision, fingerprint, fields: workflow.fields };
       stored.state.revision++;
       await writeJsonAtomically(this.file, stored);
-      return { ...workflow, revision: stored.state.revision, status: "verified" as const, review: { reviewer, reviewedAt } };
+      return { workflow: { ...workflow, revision: stored.state.revision, status: "verified" as const, review: { reviewer, reviewedAt } }, stored };
     });
+    const errors = await this.fallbackErrors(stored, ctx.signal).catch(error => {
+      if (!ctx.signal.aborted) throw error;
+      return undefined;
+    });
+    return errors ? { ...workflow, inputCompleteness: surveyInputCompleteness(stored, errors) } : workflow;
   }
 
   async fillSurveyFromAudit(run: AuditProcessingRun, { signal, assertCurrent }: Pick<Context, "signal" | "assertCurrent">) {

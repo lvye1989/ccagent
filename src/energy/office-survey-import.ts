@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { rasterizeEnergyPdf } from "./documents.js";
-import { extractEnergySource, extractEnergySourceContent, type EnergySourceContent } from "./sourceDocuments.js";
+import { extractEnergySource, extractEnergySourceContent, wordTableBreak, type EnergySourceContent } from "./sourceDocuments.js";
 import { locateAuditReportSections, readAuditPdfMarkdown, type AuditReportSection } from "./audit-report-input.js";
 import { EnergyError } from "./energy-error.js";
 import { OfficeLibrary, officeLibraryId } from "./office-library.js";
@@ -8,9 +8,9 @@ import { extractOfficeLibraryDocument } from "./office-library-extract.js";
 import { OfficeSurveyStaging, type OfficeSurveyChunk, type StagedOfficeSurvey } from "./office-survey-staging.js";
 import { currentOfficeFieldId, type StoredEnergy } from "./office-draft-migration.js";
 import { extractLabeledFacts, extractModelSurvey, extractOfficeSurveyFacts, readEnergyImage, stripSurveyInstructions, surveyNotesFromText, transcribeEnergyAudio, type EnergyFact } from "./agent.js";
-import { adjudicateSurveyConflict, type SurveyEvidenceKind } from "./office-survey-conflict.js";
+import { adjudicateSurveyConflict, type SurveyEvidenceKind, type VerifiedSurveyEvidence } from "./office-survey-conflict.js";
 import { surveyInputCompleteness } from "./office-survey-completeness.js";
-import { surveyEvidenceGradeRank } from "./survey-evidence-metadata.js";
+import { readSurveyMeasurementContext, surveyEvidenceGradeRank } from "./survey-evidence-metadata.js";
 import type { EnergyConflict, EnergyOption, EnergySource } from "./types.js";
 import { fieldById, importFields, type SourceUpload, type Context, equivalent, type Body, appendMessage, type ImportProgressUpdate, sourceLimit } from "./office-workbench-input.js";
 
@@ -43,43 +43,126 @@ function documentModelChunks(text: string) {
   )];
 }
 
-function sourceFieldFacts(facts: readonly EnergyFact[], text: string, id: string, fallbackKind?: SurveyEvidenceKind): EnergyFact[] {
-  function label(names: string) {
-    const matches = [...text.matchAll(new RegExp(`^\\s*(?:${names})[：:\\t][ \\t]*([^\\r\\n\\t]{1,200})`, "gmu"))]
-      .map(([, value]) => value!.trim());
-    const values = [...new Set(matches)];
-    return values.length === 1 ? values[0] : undefined;
+type MeteringLabel = { label: string; value: string; line: number };
+type Citation = { block: { heading: string; rows: MeteringLabel[] }; line: number };
+
+const sourceTypes = new Map<string, SurveyEvidenceKind>([["计量台账", "meter"], ["原始表计记录", "meter"], ["能源账单", "meter"],
+  ["能源审计报告", "audit"], ["现场调研表", "survey"], ["调研表", "survey"], ["估算资料", "estimate"]]);
+const scopeLabel = /^(?:资料类型|证据类型|(?:计量|统计|核算)边界|(?:统计期|计量|账期|核算期)(?:开始|结束)日期|(?:统计|计量|核算)期(?:间)?|账期|(?:记录|出具)日期)$/u;
+const scopeHeading = /^(?:#{1,6}[ \t]+\S|工作表[：:]|第\s*[一二三四五六七八九十\d]+\s*[章节页](?=[\s：:]|$)|附?表\s*[一二三四五六七八九十\d]+(?=[-－—.．\s：:]|\p{Script=Han}|$))/u;
+const tableRule = /^\|(?:\s*:?-{3,}:?\s*\|)+$/u;
+const estimateLabel = /预计|预测|估算|推算|设计值|测算值|方案目标/u;
+
+function meteringLabel(text: string, line: number): MeteringLabel | undefined {
+  const cleaned = text.replace(/^(?:[*>-])\s+/u, "");
+  const columns = cleaned.startsWith("|") && cleaned.endsWith("|") ? cleaned.slice(1, -1).split("|") : cleaned.split("\t");
+  const cells = columns.length > 1 ? columns : /^([^：:]{1,40})[：:]\s*(.+)$/u.exec(cleaned)?.slice(1);
+  const label = cells?.[0]?.normalize("NFKC").trim();
+  const value = cells?.[1]?.normalize("NFKC").trim();
+  if (!label || !scopeLabel.test(label) || !value || value.length > 200 || cells?.slice(2).some(cell => cell.trim())) return;
+  return { label, value, line };
+}
+
+function indexSourceCitations(text: string, officeSurvey: boolean, quotes: ReadonlySet<string>) {
+  const locations = new Map<string, Citation[]>();
+  let heading = "", tableSeen = false;
+  let line = 0;
+  let block = { heading, rows: [] as MeteringLabel[] };
+  const lines = text.split(/\r?\n/u);
+  for (const [index, raw] of lines.entries()) {
+    if (raw === wordTableBreak) {
+      block = { heading, rows: [] };
+      tableSeen = false;
+      continue;
+    }
+    line++;
+    const row = raw.trim();
+    if (!row || scopeHeading.test(row)) {
+      if (row) heading = row;
+      block = { heading, rows: [] };
+      tableSeen = false;
+      continue;
+    }
+    if (row.startsWith("|") && tableRule.test(lines[index + 1]?.trim() ?? "")) {
+      if (tableSeen) block = { heading, rows: [] };
+      tableSeen = true;
+    }
+    const declaration = meteringLabel(row, line);
+    if (declaration) block.rows.push(declaration);
+    // Match the two quote representations used by the deterministic row adapters.
+    const cells = officeSurvey ? raw.split("\t") : [];
+    const key = (officeSurvey ? cells.slice(0, cells.length === 3 ? 3 : 4).join(" ｜ ") : row).slice(0, 1000);
+    if (!quotes.has(key)) continue;
+    const sameQuote = locations.get(key) ?? [];
+    sameQuote.push({ block, line });
+    locations.set(key, sameQuote);
   }
-  const types: Record<string, SurveyEvidenceKind> = { "计量台账": "meter", "原始表计记录": "meter", "能源账单": "meter",
-    "能源审计报告": "audit", "现场调研表": "survey", "调研表": "survey", "估算资料": "estimate" };
-  const stated = label("资料类型|证据类型");
-  const kind = stated ? types[stated] : fallbackKind;
-  const scope = label("计量边界|统计边界|核算边界");
-  const periodStart = label("统计期开始日期|计量开始日期|账期开始日期");
-  const periodEnd = label("统计期结束日期|计量结束日期|账期结束日期");
-  const recordedOn = label("记录日期|出具日期");
+  return locations;
+}
+
+function sourceKind(rows: readonly MeteringLabel[], fallbackKind?: SurveyEvidenceKind) {
+  const types = [...new Set(rows.filter(({ label }) => /^(?:资料类型|证据类型)$/u.test(label)).map(({ value }) => value))];
+  return types.length === 0 ? fallbackKind : types.length === 1 ? sourceTypes.get(types[0]!) : undefined;
+}
+
+function sourceFieldFacts(facts: readonly EnergyFact[], text: string, id: string, officeSurvey: boolean, fallbackKind?: SurveyEvidenceKind): EnergyFact[] {
+  const quotes = new Set(facts.flatMap(({ evidence }) => evidence?.quote ? [evidence.quote] : []));
+  if (!quotes.size) return [...facts];
+  const locations = indexSourceCitations(text, officeSurvey, quotes);
   return facts.map(fact => {
     const unit = fieldById.get(fact.field)?.unit;
     const evidence = fact.evidence;
-    if (!kind || !evidence) return fact;
-    const classified = { ...evidence, sourceKind: kind };
-    if (!scope || !periodStart || !periodEnd || !unit ||
+    if (!evidence) return fact;
+    const citations = locations.get(evidence.quote) ?? [];
+    const location = citations.length === 1 ? citations[0] : undefined;
+    const rows = location?.block.rows ?? [];
+    const kind = sourceKind(rows, fallbackKind);
+    const estimated = estimateLabel.test(evidence.quote) || citations.some(({ block }) =>
+      estimateLabel.test(block.heading) || sourceKind(block.rows, fallbackKind) === "estimate");
+    const attributedKind = estimated ? "estimate" : kind;
+    const classified = attributedKind ? { ...evidence, sourceKind: attributedKind } : evidence;
+    if (!location || !kind || kind !== attributedKind || !unit ||
       (evidence.grade !== "direct_quote" && evidence.grade !== "table_location")) return { ...fact, evidence: classified };
+    const prefix = rows.filter(row => row.line < location.line);
+    const declared = readSurveyMeasurementContext(prefix);
+    const scope = readSurveyMeasurementContext(rows);
+    if (!declared || !scope || sourceKind(prefix, fallbackKind) !== kind || declared.scope !== scope.scope ||
+      declared.periodStart !== scope.periodStart || declared.periodEnd !== scope.periodEnd) {
+      return { ...fact, evidence: classified };
+    }
+    const start = rows[0]!.line, end = Math.max(location.line, rows.at(-1)!.line);
     return { ...fact, evidence: { ...classified, sourceClassification: {
-      kind, sourceId: id, reference: evidence.locator ?? fact.reference ?? evidence.quote, scope, periodStart, periodEnd, unit, recordedOn,
+      kind, sourceId: id, reference: `资料第 ${location.line} 行 · 计量口径第 ${start}–${end} 行`, unit, ...scope,
+      sourceLines: { start, end, quote: location.line },
     } } };
   });
 }
 
+function sameScope(a?: VerifiedSurveyEvidence, b?: VerifiedSurveyEvidence) {
+  return a?.kind === b?.kind && a?.scope === b?.scope && a?.periodStart === b?.periodStart &&
+    a?.periodEnd === b?.periodEnd && a?.recordedOn === b?.recordedOn;
+}
+
+function needsSourceRecheck(evidence?: VerifiedSurveyEvidence) {
+  // Direct upload IDs are content digests. Audit job UUIDs carry checked scope from their own review pipeline.
+  return Boolean(evidence && /^[a-f0-9]{64}$/u.test(evidence.sourceId) && !evidence.sourceLines);
+}
+
 function bestFacts(facts: EnergyFact[]) {
   const byValue = new Map<string, EnergyFact>();
+  const ambiguous = new Set<string>();
+  const rank = (item?: EnergyFact) => item?.evidence ? surveyEvidenceGradeRank[item.evidence.grade] : 0;
   for (const fact of facts) {
-    const key = `${fact.field}\0${fact.value}`;
+    const key = `${currentOfficeFieldId(fact.field)}\0${fact.value}`;
     const previous = byValue.get(key);
-    const rank = (item?: EnergyFact) => item?.evidence ? surveyEvidenceGradeRank[item.evidence.grade] : 0;
+    if (previous && rank(previous) >= surveyEvidenceGradeRank.table_location && rank(fact) >= surveyEvidenceGradeRank.table_location &&
+      !sameScope(previous.evidence?.sourceClassification, fact.evidence?.sourceClassification)) ambiguous.add(key);
     if (!previous || rank(fact) > rank(previous)) byValue.set(key, fact);
   }
-  return [...byValue.values()];
+  return [...byValue].map(([key, fact]) => {
+    if (ambiguous.has(key) && fact.evidence?.sourceClassification) delete fact.evidence.sourceClassification;
+    return fact;
+  });
 }
 
 function boundAuditSections(sections: AuditReportSection[]) {
@@ -161,7 +244,10 @@ export class OfficeSurveyImport {
     const selections = stored.surveyFieldSelections ??= {};
     let applied = 0;
     const countByField = new Map<string, number>();
-    for (const fact of facts) countByField.set(fact.field, (countByField.get(fact.field) ?? 0) + 1);
+    for (const fact of facts) {
+      const field = currentOfficeFieldId(fact.field);
+      countByField.set(field, (countByField.get(field) ?? 0) + 1);
+    }
     for (const { field: input, value, reference, evidence } of facts) {
       const source = reference ? `${incoming.name}（${reference}）` : incoming.name;
       const field = currentOfficeFieldId(input);
@@ -180,17 +266,21 @@ export class OfficeSurveyImport {
         apply();
         continue;
       }
+      let conflict = state.conflicts.find(item => item.field === field && item.resolved === undefined);
+      const existingOption = conflict?.options.find(item => item.sourceId === incoming.id && equivalent(item.value, value));
+      if (existingOption && needsSourceRecheck(existingOption.evidence?.sourceClassification)) existingOption.evidence = evidence;
       if (equivalent(existing, value)) {
         const priorRank = owned?.evidence ? surveyEvidenceGradeRank[owned.evidence.grade] : 0;
         const nextRank = evidence ? surveyEvidenceGradeRank[evidence.grade] : 0;
-        if (owned && (revisionOf && owned.sourceId === revisionOf.id || nextRank > priorRank)) {
+        if (owned?.sourceId === incoming.id && needsSourceRecheck(owned.evidence?.sourceClassification)) {
+          selections[field] = { ...option, source: owned.source };
+        } else if (owned && (revisionOf && owned.sourceId === revisionOf.id || nextRank > priorRank)) {
           selections[field] = option;
           provenance[field] = source;
         }
         continue;
       }
-      let conflict = state.conflicts.find(item => item.field === field && item.resolved === undefined);
-      if (conflict && conflict.options.some(item => item.sourceId === incoming.id && equivalent(item.value, value))) continue;
+      if (existingOption) continue;
       if (!conflict) {
         if (state.conflicts.length >= 250 || state.conflicts.some(item => item.field === field && equivalent(item.resolved ?? "", existing) &&
           item.options.some(item => item.sourceId === incoming.id && equivalent(item.value, value)))) continue;
@@ -200,12 +290,14 @@ export class OfficeSurveyImport {
       }
       if (conflict.options.length >= 10) continue;
       conflict.options.push(option);
-      const assessed = adjudicateSurveyConflict(conflict.options.map(item => ({
-        fieldId: field, value: /^[-+]?\d+(?:\.\d+)?$/u.test(item.value) ? Number(item.value) : Number.NaN, evidence: item.evidence?.sourceClassification,
-      })));
+      const assessed = adjudicateSurveyConflict(conflict.options.map(item => {
+        const scope = item.evidence?.sourceClassification;
+        return { fieldId: field, value: /^[-+]?\d+(?:\.\d+)?$/u.test(item.value) ? Number(item.value) : Number.NaN,
+          evidence: needsSourceRecheck(scope) ? undefined : scope };
+      }));
       const manualProtected = state.conflicts.some(item => item !== conflict && item.field === field && equivalent(item.resolved ?? "", existing)
         && (!item.adjudication || item.adjudication.rule === "manual"));
-      const canResolve = countByField.get(input) === 1 && !manualProtected && assessed.status === "resolved";
+      const canResolve = countByField.get(field) === 1 && !manualProtected && assessed.status === "resolved";
       if (assessed.status === "manual") conflict.reviewReason = assessed.reason;
       if (!canResolve) continue;
       const choice = conflict.options[assessed.selected.index]!;
@@ -270,7 +362,8 @@ export class OfficeSurveyImport {
         continue;
       }
       const cached = prior?.status === "processed" && !prior.detail ? await this.structuredSurvey(stored, id) : undefined;
-      if (prior && cached) {
+      const needsRecheck = cached?.facts.some(fact => needsSourceRecheck(fact.evidence?.sourceClassification));
+      if (prior && cached && !needsRecheck) {
         surveyDocuments[id] = cached;
         if (!surveyBatches[id]) {
           await this.surveyStaging.writeStructured(batch, id, cached);
@@ -283,11 +376,14 @@ export class OfficeSurveyImport {
         progress({ completedFiles: index + 1, filled });
         continue;
       }
-      const source: EnergySource = { id, name: file.name, kind: file.kind, status: "processed", ...(archivedToLibrary ? { archivedToLibrary: true } : {}) };
+      const retainedArchive = needsRecheck && prior?.archivedToLibrary && await this.library.get(id);
+      const source: EnergySource = { id, name: needsRecheck && prior ? prior.name : file.name, kind: file.kind, status: "processed",
+        ...(archivedToLibrary || retainedArchive ? { archivedToLibrary: true } : {}) };
       try {
-        const { text: extracted, officeSurveyText, sectionText } = await this.extract(file, ctx.signal);
+        const { text: extracted, officeSurveyText, sectionText, sourceTableText } = await this.extract(file, ctx.signal);
         const officeSurvey = officeSurveyText !== undefined;
         const text = officeSurveyText ?? stripSurveyInstructions(sectionText ?? extracted).trim();
+        const citationText = sourceTableText === undefined ? text : (officeSurvey ? sourceTableText : stripSurveyInstructions(sourceTableText)).trim();
         if (!text) throw new EnergyError("未找到已填写的调研内容，请填写后重新上传。");
         const auditSections = !officeSurvey && (file.extension === ".pdf" || file.extension === ".md")
           ? locateAuditReportSections(text, { knownAudit: auditReportName.test(file.name) }) : [];
@@ -348,7 +444,7 @@ export class OfficeSurveyImport {
         } else if (text.length > bounded.length) details.push("已处理前 60,000 字。其余内容可分段上传。");
         if (!officeSurvey && !ask && !facts.length) details.push("未找到已填写的标准字段，可配置主模型后重新提取。");
         ctx.signal.throwIfAborted();
-        const data = { facts: sourceFieldFacts(bestFacts(facts), text, id, officeSurvey ? "survey" : auditSections.length ? "audit" : undefined),
+        const data = { facts: bestFacts(sourceFieldFacts(facts, citationText, id, officeSurvey, officeSurvey ? "survey" : auditSections.length ? "audit" : undefined)),
           notes: officeSurvey ? [] : [...new Set(notes.length ? notes : surveyNotesFromText(bounded))].slice(0, 48),
           ...(extractedChunks.length && { chunks: extractedChunks }) };
         await this.surveyStaging.writeStructured(batch, id, data);
