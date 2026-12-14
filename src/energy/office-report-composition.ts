@@ -15,7 +15,8 @@ import { prepareAuditReport } from "./office-audit-report.js";
 import { buildOfficeReportAnchorPack, selectOfficeReportAnchors, type OfficeReportAnchorPack, type OfficeReportMetric } from "./office-report-anchors.js";
 import { renderOfficeReportBriefing } from "./office-report-briefing.js";
 import { generateOfficeReport, type OfficeReportNarrativeCheck } from "./office-report.js";
-import { officeReportBuildingTypes, officeReportVariantEdits, resolveOfficeBuildingType, resolveOfficeReportVariants, runOfficeReportVariants,
+import { effectiveOfficeReportBuilding, officeReportBuildingChecks, officeReportBuildingTypes, officeReportCalculationInputs, officeReportEdition,
+  officeReportTemplateForBuilding, resolveOfficeReportVariants, runOfficeReportVariants,
   type OfficeReportVariant, type OfficeReportVariantRequest } from "./office-report-variants.js";
 import { appendReportPreflightLog, buildReportChecklist, enforceReportValidation, ReportPreflightError, validateReport,
   type ReportChecklistQuality } from "./report-checklist.js";
@@ -50,7 +51,7 @@ type SharedTemplate = {
 };
 type CompositionDraft = { values: Record<string, string>; reportId?: string; anchorFingerprint?: string;
   renderCache?: EnergyWordFragments; narrative?: NarrativeDraft };
-type NarrativeDraft = { templateVersion: string; anchorFingerprint: string; edits: Record<string, EnergyParagraphEdit>;
+type NarrativeDraft = { templateVersion: string; anchorFingerprint: string; buildingType?: string; edits: Record<string, EnergyParagraphEdit>;
   evidence: EnergyState["reportEvidence"]; signatures: Record<string, string>; checks: OfficeReportNarrativeCheck[] };
 type OutputMetadata = { name: string; anchorFingerprint: string; formats: OfficeReportOutputFormat[] };
 type OutputFile = { format: OfficeReportOutputFormat; bytes: Uint8Array };
@@ -208,7 +209,7 @@ export class OfficeReportComposition {
   private readonly preflightLog: string;
 
   constructor(directory: string, private readonly templateFile: string, private readonly wordTemplate: string,
-    private readonly evaluate: EvaluateReport) {
+    private readonly evaluate: EvaluateReport, private readonly declaredBuildingType?: string) {
     this.draftFile = path.join(directory, "draft.json");
     this.outputDirectory = path.join(directory, "outputs");
     this.anchorDirectory = path.join(directory, "anchors");
@@ -233,12 +234,16 @@ export class OfficeReportComposition {
     const offset = request.offset ?? 0;
     if (!Number.isSafeInteger(offset) || offset < 0) throw new EnergyError("调研字段页码无效。");
     const values = study ? draft.values : mergeSurvey(survey, draft.values);
+    const building = effectiveOfficeReportBuilding(undefined, this.declaredBuildingType, values.facilityUse);
     const dependencies = new Map<string, Set<string>>();
-    const defaults: Record<string, EnergyProjectInputDefault> = study ? {} : this.evaluate(values, dependencies).projectDefaults;
-    const used = reportFields(selectedEntries(entries, request.section), template, dependencies);
+    const defaults: Record<string, EnergyProjectInputDefault> = study ? {} : this.evaluate(officeReportCalculationInputs(values, building), dependencies).projectDefaults;
+    const selected = selectedEntries(entries, request.section);
+    const used = reportFields(selected, template, dependencies);
+    if (selected.some(({ block }) => block.id === "p99")) for (const { id } of building?.fields ?? []) used.add(id);
     const fields = officeSurveyFields.filter(field => used.has(field.id));
     return { status: "inspected" as const, templateVersion: template.version, publishedAt: template.publishedAt,
       buildingTypes: officeReportBuildingTypes(),
+      declaredBuildingType: this.declaredBuildingType, effectiveBuildingType: building?.id,
       chapters: entries.flatMap(({ block, heading }) => heading ? [{ id: block.id, title: energyHeadingText(heading) }] : []),
       fields: fields.slice(offset, offset + pageSize).map(({ id, label, unit }) => ({
         id, label, unit, value: values[id]?.slice(0, 400) ?? "", defaultValue: defaults[id]?.value,
@@ -289,8 +294,10 @@ export class OfficeReportComposition {
       const renderAudit = study && prepareAuditReport(study);
       const audit = renderAudit && renderAudit(variants?.[0]);
       const values = audit ? audit.fields : mergeSurvey(survey, draft.values);
+      const building = effectiveOfficeReportBuilding(request.operation === "anchors" ? undefined : request.buildingType,
+        this.declaredBuildingType, values.facilityUse);
       const dependencies = new Map<string, Set<string>>();
-      const evaluated = study ? undefined : this.evaluate(values, dependencies, project?.stored.state.financeValues);
+      const evaluated = study ? undefined : this.evaluate(officeReportCalculationInputs(values, building), dependencies, project?.stored.state.financeValues);
       const calculations = evaluated?.calculations ?? {};
       const defaults = evaluated?.projectDefaults ?? {};
       const resolved = { ...values, ...evaluated?.linkedValues };
@@ -306,19 +313,21 @@ export class OfficeReportComposition {
         archive: study?.input.sources.map(source => ({ documentId: source.id, name: study.audit!.fileName,
           locator: source.id, quote: source.title, scope: "p92" })) });
       if (request.operation === "anchors") return this.anchorReceipt(anchors, request.factIds);
-      const building = resolveOfficeBuildingType(request.buildingType, values.facilityUse);
-      const checklist = buildReportChecklist(officeTemplate, { profile: study ? "audit" : "proposal" });
-      const preflight = { checklist, projectDefaults: defaults, inputValues: values };
+      const wordTemplate = officeReportTemplateForBuilding(building);
+      const checklist = buildReportChecklist(officeReportTemplateForBuilding(building, true), { profile: study ? "audit" : "proposal" });
+      const preflight = { checklist, projectDefaults: defaults, inputValues: values, checks: officeReportBuildingChecks(values, building) };
       if (request.operation === "preflight") {
-        const previous = draft.narrative?.anchorFingerprint === anchors.fingerprint && draft.narrative.templateVersion === template.version
+        const previous = draft.narrative?.anchorFingerprint === anchors.fingerprint && draft.narrative.templateVersion === template.version &&
+          draft.narrative.buildingType === building?.id
           ? draft.narrative : undefined;
-        const draftState = { ...state, reportEvidence: previous?.evidence,
-          edits: { ...state.edits, ...previous?.edits, ...officeReportVariantEdits(state, undefined, building, { audit: Boolean(study), anchors }) } };
+        const draftState = officeReportEdition({ ...state, reportEvidence: previous?.evidence,
+          edits: { ...state.edits, ...previous?.edits } }, undefined, building, { audit: Boolean(study), anchors });
         return { status: "preflight" as const, templateVersion: template.version, anchorFingerprint: anchors.fingerprint,
-          ...validateReport({ template: officeTemplate, state: draftState, calculations, ...preflight,
+          effectiveBuildingType: building?.id, ...validateReport({ template: wordTemplate, state: draftState, calculations, ...preflight,
             problemEvidence: problemEvidence(draftState, anchors) }) };
       }
       const used = reportFields(reportEntries(template), template, dependencies);
+      for (const { id } of building?.fields ?? []) used.add(id);
       const hasSources = [...used].some(id => values[id]?.trim());
       if (!audit && !hasSources && request.mode !== "formal") {
         throw new EnergyError("请上传调研资料或填写报告编排参数后再生成报告。", 400, "ENERGY_REPORT_SOURCES");
@@ -332,17 +341,15 @@ export class OfficeReportComposition {
       let baseState = state;
       if (request.narrative && !study && hasSources) {
         if (!ctx.ask) throw new EnergyError("请先在 CCAGENT 设置中配置可用的主模型。", 400, "ENERGY_MODEL_REQUIRED");
-        const previous = narrative?.templateVersion === template.version ? narrative : undefined;
+        const previous = narrative?.templateVersion === template.version && narrative.buildingType === building?.id ? narrative : undefined;
         const modelState = { ...state, reportEvidence: previous?.evidence, edits: { ...state.edits, ...previous?.edits } };
-        const instruction = "按当前项目事实撰写报告，说明现场问题与证据。" +
-          (building ? `按${building.label}参数包组织核验项，具体用途按资料填写。` : "");
-        const result = await generateOfficeReport({ request: instruction, state: modelState,
+        const result = await generateOfficeReport({ request: "按当前项目事实撰写报告，说明现场问题与证据。", state: modelState, building,
           anchorPack: anchors, ask: ctx.ask, signal: ctx.signal, regenerate: new Set(Object.keys(previous?.edits ?? {})),
           previousSignatures: previous?.signatures });
         const edits = { ...previous?.edits };
         for (const id of result.reset) delete edits[id];
         Object.assign(edits, result.edits);
-        narrative = { templateVersion: template.version, anchorFingerprint: anchors.fingerprint, edits,
+        narrative = { templateVersion: template.version, anchorFingerprint: anchors.fingerprint, buildingType: building?.id, edits,
           evidence: result.evidence, signatures: result.signatures, checks: result.checks };
         baseState = { ...state, edits: { ...state.edits, ...edits }, reportEvidence: result.evidence };
       }
@@ -351,14 +358,13 @@ export class OfficeReportComposition {
         ctx.signal.throwIfAborted();
         const selection = renderAudit && variant && variant !== variants?.[0] ? renderAudit(variant) : audit;
         const variantState = selection?.state ?? baseState;
-        const edition = { ...variantState, edits: { ...variantState.edits,
-          ...officeReportVariantEdits(variantState, variant, building, { audit: Boolean(study), anchors: pack }) } };
+        const edition = officeReportEdition(variantState, variant, building, { audit: Boolean(study), anchors: pack });
         const editionPreflight = { ...preflight, problemEvidence: problemEvidence(edition, pack),
-          checks: (request.narrative ? narrative?.checks ?? [] : []).map(item => ({
+          checks: [...preflight.checks, ...(request.narrative ? narrative?.checks ?? [] : []).map(item => ({
             code: item.code === "grounding" ? "NARRATIVE_GROUNDING" : "NARRATIVE_STRUCTURE", itemId: item.paragraphId,
             location: item.paragraphId, message: "生成文本曾触发核验，已重试或保留模板内容。", required: false,
-          })) };
-        const check = { template: officeTemplate, state: edition, calculations, ...editionPreflight };
+          }))] };
+        const check = { template: wordTemplate, state: edition, calculations, ...editionPreflight };
         const validation = validateReport(check);
         await appendReportPreflightLog(this.preflightLog, { validation, quality, phase: "assembly", variantId: variant?.id });
         enforceReportValidation(validation, quality, "assembly");
@@ -374,7 +380,7 @@ export class OfficeReportComposition {
               enforceReportValidation(validation, quality, "export", "pptx");
               bytes = await renderOfficeReportBriefing(pack, { name, quality, variant, candidateId: selection?.candidateId, building });
             } else {
-              const word = await exportEnergyProposal({ templatePath: this.wordTemplate, template: officeTemplate, calculations,
+              const word = await exportEnergyProposal({ templatePath: this.wordTemplate, template: wordTemplate, calculations,
                 state: edition, renderCache: cache, preflight: { quality, ...editionPreflight },
                 loadImage: async () => { throw new EnergyError("编排模板的图片不可用。"); }, signal: ctx.signal }, format);
               bytes = word.bytes;
@@ -398,7 +404,7 @@ export class OfficeReportComposition {
       const receipt = (output: typeof prepared[number]) => ({
         id: output.id, name: `${output.metadata.name}.${formats[0]}`, artifacts: formats.map(format => ({
           id: output.id, format, name: `${output.metadata.name}.${format}`,
-        })), variant: output.variant, candidateId: output.candidateId, missingFields, quality,
+        })), variant: output.variant, candidateId: output.candidateId, missingFields, quality, effectiveBuildingType: building?.id,
         preflight: { passed: output.validation.passed, missingCount: output.validation.missing.length, warningCount: output.validation.warnings.length },
         compilation: output.compilation, anchorFingerprint: anchors.fingerprint, generatedAt, templateVersion: template.version,
       });

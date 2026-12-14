@@ -8,10 +8,11 @@ import { exportEnergyProposal } from "./documents.js";
 import { sampleAuditPages } from "./office-audit-fixture.js";
 import { buildAuditReport } from "./office-audit-report.js";
 import { auditDiagnoses, auditFees, readAuditStudy } from "./office-audit-study.js";
+import { effectiveOfficeReportBuilding, officeReportEdition, officeReportTemplateForBuilding } from "./office-report-variants.js";
 import { evaluateStudy } from "./office-study-evaluation.js";
 import { appendReportPreflightLog, assertReportPreflight, buildReportChecklist, readReportPreflightLog, reportPreflightMetrics,
   ReportPreflightError, validateNamedReportTables, validateReport } from "./report-checklist.js";
-import { parseEnergyXml, WORD_NS, wordChildren } from "./sourceDocuments.js";
+import { parseEnergyXml, WORD_NS, wordChildren, wordParagraphText } from "./sourceDocuments.js";
 import { officeTemplate } from "./template.js";
 import type { EnergyCalculation, EnergyState } from "./types.js";
 
@@ -43,6 +44,30 @@ test("the serializable checklist follows the bundled heading, table and field de
   assert.deepEqual(view.fields.find(field => field.id === "projectName"), {
     id: "projectName", label: "项目名称", type: "text", required: true, nonEmpty: true, locations: ["p3", "p96", "t0-r1-c1-p0"],
   });
+});
+
+test("formal non-office exports retain both numbered project comparison tables without the office reference matrices", async () => {
+  const fixture = completeReport();
+  const building = effectiveOfficeReportBuilding(undefined, "healthcare", "医院");
+  const template = officeReportTemplateForBuilding(building);
+  const checklist = buildReportChecklist(officeReportTemplateForBuilding(building, true));
+  const state = officeReportEdition({ ...fixture.state, values: { ...fixture.state.values, facilityUse: "医院" } }, undefined, building);
+  const report = { ...fixture, template, checklist, state };
+  for (const [id, number] of [["t9", "表1-10"], ["t10", "表1-11"]]) {
+    const required = checklist.tables.find(table => table.id === id);
+    assert.equal(required?.required, true);
+    assert.equal(required?.number, number);
+  }
+  assert(!checklist.tables.some(table => table.id.startsWith("tBenchmark")));
+  assert.deepEqual(validateReport(report).missing, []);
+  const formal = await exportEnergyProposal({ ...report, templatePath: wordTemplate, preflight: { quality: "formal", checklist },
+    loadImage: async () => new Uint8Array() }, "docx");
+  const document = parseEnergyXml(strFromU8(unzipSync(formal.bytes)["word/document.xml"]!));
+  assert.equal(formal.filename, "医疗建筑合同能源管理方案.docx");
+  const text = Array.from(document.getElementsByTagNameNS(WORD_NS, "p")).map(wordParagraphText);
+  const captions = text.flatMap(line => /^表1-(\d+)\s/u.exec(line)?.[1] ?? []);
+  assert.deepEqual(captions, Array.from({ length: 11 }, (_, i) => String(i + 1)));
+  assert.doesNotMatch(text.join("\n"), /大型党政机关|DB41\/T 1960\.1|非办公时段/u);
 });
 
 test("formal DOCX checks identify deleted tables, empty required fields, and altered totals before the writer", async () => {

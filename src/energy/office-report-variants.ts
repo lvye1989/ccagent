@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { energyBuildingTypes, type EnergyBuildingType } from "./energy-building-fields.js";
 import { EnergyError } from "./energy-error.js";
+import { isOfficeBenchmarkStandard } from "./office-benchmark.js";
 import { officeContractLabels, officeContractTypeSchema } from "./office-contract-type.js";
 import type { OfficeReportAnchorPack } from "./office-report-anchors.js";
+import type { ReportReviewCheck } from "./report-checklist.js";
 import { officeTemplate } from "./template.js";
 import type { EnergyParagraphEdit, EnergyParagraphPart, EnergyState } from "./types.js";
 
@@ -63,6 +65,41 @@ export function resolveOfficeBuildingType(requested?: string, usage?: string): O
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+export function effectiveOfficeReportBuilding(requested?: string, declared?: string, usage?: string) {
+  if (requested !== undefined) return resolveOfficeBuildingType(requested);
+  return buildingPacks.find(pack => pack.id === declared) ?? resolveOfficeBuildingType(undefined, usage);
+}
+
+const officeBenchmarkReferenceTables = new Set(["tBenchmarkNonHeating", "tBenchmarkPerPerson"]);
+const isNonOffice = (pack?: OfficeBuildingTypePack): pack is OfficeBuildingTypePack => Boolean(pack && !pack.retainsOfficeTerms);
+
+export function officeReportTemplateForBuilding(pack?: OfficeBuildingTypePack, checklist = false) {
+  if (!isNonOffice(pack)) return officeTemplate;
+  return { ...officeTemplate, title: `${pack.label}合同能源管理方案`,
+    blocks: checklist ? officeTemplate.blocks.filter(block => !officeBenchmarkReferenceTables.has(block.id)) : officeTemplate.blocks };
+}
+
+function incompatibleOfficeBenchmark(values: Record<string, string>, pack?: OfficeBuildingTypePack) {
+  return isNonOffice(pack) && isOfficeBenchmarkStandard(values.applicableBenchmark ?? "");
+}
+
+/** Keep the submitted benchmark in the survey; do not use its office-only thresholds in this report. */
+export function officeReportCalculationInputs(values: Record<string, string>, pack?: OfficeBuildingTypePack) {
+  return incompatibleOfficeBenchmark(values, pack) ? { ...values, applicableBenchmark: "" } : values;
+}
+
+export function officeReportBuildingChecks(values: Record<string, string>, pack?: OfficeBuildingTypePack): ReportReviewCheck[] {
+  if (!pack) return [];
+  const checks: ReportReviewCheck[] = [];
+  const recorded = resolveOfficeBuildingType(undefined, values.facilityUse);
+  if (recorded && recorded.id !== pack.id) checks.push({ code: "BUILDING_TYPE_CONFLICT", itemId: "facilityUse",
+    location: "项目概况 · 建筑用途", message: "报告参数包与调研登记的建筑用途不一致，请核对后再正式交付。",
+    expected: pack.label, actual: recorded.label });
+  if (incompatibleOfficeBenchmark(values, pack)) checks.push({ code: "BUILDING_BENCHMARK_CONFLICT", itemId: "applicableBenchmark",
+    location: "能耗定额对标 · 适用标准", message: "登记的党政机关定额与报告参数包不适用，请核定适用标准后再正式交付。" });
+  return checks;
+}
+
 const contractSections = {
   entrusted: {
     summary: "本版按能源费用托管口径比较。托管范围、服务费及调价条件待双方确认。",
@@ -95,6 +132,9 @@ const compactSections = {
 
 const neutralBuildingText = {
   "保障院区日常办公": "保障项目正常使用",
+  "保障日常办公": "保障项目正常使用",
+  "办公及会议设备": "通用设备",
+  "与办公网、涉密系统隔离": "与业务网、敏感系统隔离",
   "维持正常办公条件": "维持正常使用条件",
   "白天办公及空调用电": "日间主要用能设备",
   "办公照明质量": "照明质量",
@@ -112,9 +152,15 @@ const neutralBuildingText = {
   "加班可申请延时": "延时使用按项目管理规则执行",
   "避开会议和值班时段": "避开需保障连续使用的时段",
   "作业干扰办公": "作业干扰正常使用",
+  "结合业主单位实际情况，我方将协助开展节约型公共机构示范单位创建，参与绿色低碳公共机构遴选，并结合主管部门有关要求，推进零碳公共机构建设。": "可结合业主单位实际情况和适用主管部门要求，完善节能运行评价及持续改进安排。",
 } as const;
-const adaptableSections = ["p142", "p147", "p170", "p188", "p197", "p202", "p232", "p257", "p275", "p277", "p279", "p283",
-  "t13-r3-c1-p0", "t13-r5-c1-p0", "t18-r2-c1-p0"];
+const adaptableSections = new Set(["p121", "p142", "p147", "p155", "p170", "p188", "p197", "p202", "p224", "p232", "p257", "p275", "p277", "p279", "p283",
+  "t4-r3-c0-p0", "t13-r3-c1-p0", "t13-r5-c1-p0", "t18-r2-c1-p0"]);
+
+export function officeBuildingProse(id: string, text: string, pack?: OfficeBuildingTypePack) {
+  return isNonOffice(pack) && adaptableSections.has(id) ? Object.entries(neutralBuildingText)
+    .reduce((value, [old, replacement]) => value.replaceAll(old, replacement), text) : text;
+}
 
 export function officeReportVariantEdits(state: Pick<EnergyState, "values" | "edits" | "outline">,
   variant?: OfficeReportVariant, pack?: OfficeBuildingTypePack, options: { audit?: boolean; anchors?: OfficeReportAnchorPack } = {}): Record<string, EnergyParagraphEdit> {
@@ -160,16 +206,28 @@ export function officeReportVariantEdits(state: Pick<EnergyState, "values" | "ed
       }
     }
   }
-  if (pack && !pack.retainsOfficeTerms) {
-    const neutralize = (part: string) => Object.entries(neutralBuildingText).reduce((text, [old, replacement]) => text.replaceAll(old, replacement), part);
+  if (isNonOffice(pack)) {
+    if (!removed.has("p4") && state.edits.p4 === undefined) changes.p4 = `${pack.label}合同能源管理项目技术服务方案`;
     for (const id of adaptableSections) {
       const existing = read(id);
       if (removed.has(id) || existing === undefined) continue;
-      const revised = typeof existing === "string" ? neutralize(existing) : existing.map(part => typeof part === "string" ? neutralize(part) : part);
+      const revised = typeof existing === "string" ? officeBuildingProse(id, existing, pack) : existing.map(part =>
+        typeof part === "string" ? officeBuildingProse(id, part, pack) : part);
       if (typeof existing === "string" ? revised !== existing : !existing.every((part, index) => part === revised[index])) changes[id] = revised;
+    }
+    if (!options.audit) {
+      if (state.edits.p160 === undefined) changes.p160 = ["本项目位于", { field: "projectAddress" }, "，总建筑面积", { field: "buildingArea" }, "㎡。按项目所在地、实际建筑用途和适用标准确定定额口径。",
+        ...(!incompatibleOfficeBenchmark(state.values, pack) ? ["适用标准及条文为", { field: "applicableBenchmark" } as const, "。"] : []), "定额值与现状值对比见表1-10、表1-11。"];
+      if (state.edits.p162 === undefined) changes.p162 = "注：比较阈值依核定的适用标准填写。气候区、供暖类型、用能边界及修正口径须与所用标准一致。";
+      if (state.edits.p163 === undefined) changes.p163 = ["现状按", { field: "baselineYearUsed" }, "年、同口径建筑面积", { field: "buildingArea" }, "㎡和用能人数", { field: "occupants" },
+        "人计算。人均综合能耗为", { field: "perPersonEnergy" }, "kgce/人，单位面积非供暖能耗为", { field: "noHeatEnergyIntensity" },
+        "kgce/㎡。如适用标准规定修正，按项目核定的参数计算后再作比较。"];
+      if (state.edits.p165 === undefined) changes.p165 = "注：人均指标的用量边界、人数和修正方法按适用标准执行。供热量按费用估算时按表1-7列明依据，并在实施前建立实测基线。";
     }
   }
   for (const [id, note] of Object.entries(pack?.sectionNotes ?? {})) append(id, note);
+  const pendingBuildingChecks = officeReportBuildingChecks(state.values, pack);
+  if (pendingBuildingChecks.length) append("p99", pendingBuildingChecks.map(issue => issue.message).join(""));
   const specialty = [...pack?.fields ?? [], ...pack?.ratios ?? []].flatMap(({ id, label, unit }): EnergyParagraphPart[] => {
     const fact = options.anchors?.facts[id];
     if (!fact || fact.value === null || fact.status === "conflict") return [];
@@ -177,6 +235,19 @@ export function officeReportVariantEdits(state: Pick<EnergyState, "values" | "ed
   });
   if (specialty.length) append("p99", specialty);
   return changes;
+}
+
+export function officeReportEdition(state: EnergyState, variant?: OfficeReportVariant, pack?: OfficeBuildingTypePack,
+  options: { audit?: boolean; anchors?: OfficeReportAnchorPack } = {}): EnergyState {
+  if (!variant && !pack) return state;
+  const edits = { ...state.edits, ...officeReportVariantEdits(state, variant, pack, options) };
+  const outline = isNonOffice(pack) ? { added: state.outline?.added ?? [],
+    removed: [...new Set([...(state.outline?.removed ?? []), ...officeBenchmarkReferenceTables])] } : state.outline;
+  return { ...state, edits, outline };
+}
+
+export function officeReportBuildingInstruction(request: string, pack?: OfficeBuildingTypePack) {
+  return !pack ? request : request + `按${pack.label}参数包组织核验项，具体用途按资料填写。没有资料依据时，参数包类别不作为项目现状。`;
 }
 
 export async function runOfficeReportVariants<Facts, Output>(variants: readonly OfficeReportVariant[], anchors: Facts,

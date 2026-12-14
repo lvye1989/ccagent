@@ -118,6 +118,7 @@ import { getDesignImageConfig, saveDesignImageConfig, DesignImageError } from ".
 import { bootstrapWorkfriendScheduler, clearWorkfriendTimers } from "../workfriend/scheduler.js";
 import { sanitizeToolProgress, toolProgressSummary } from "../tools/toolProgress.js";
 import { ENERGY_DRAFT_LIMIT, ENERGY_IMPORT_REQUEST_TIMEOUT_MS, ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS, ENERGY_REQUEST_LIMIT, EnergyError, OfficeEnergyTasks, publicEnergySnapshot, type EnergyWorkbench, type ProjectRainfallOffer } from "../energy/workbench.js";
+import { energyBuildingTypeEntries } from "../energy/energy-building-fields.js";
 import type { CompletedEnergyMeasurement, EnergySnapshot } from "../energy/types.js";
 import type { EnergyWorkbenchRequest, EnergyWorkbenchResponse } from "../tools/energyWorkbenchRequest.js";
 import { routeOfficeToolRequest, officeToolPreparationQuestion, type OfficeToolRoute, officeChatMode } from "../energy/office-chat-intent.js";
@@ -889,7 +890,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
 
   async function composeEnergyReport(session: WebSession, request: EnergyReportComposeRequest, signal = new AbortController().signal) {
     const scope = session.energyScope;
-    if (!scope) throw new EnergyError("请打开办公楼合同能源管理的任务对话，再编排合同能源报告。");
+    if (!scope) throw new EnergyError("请打开合同能源管理任务对话，再编排合同能源报告。");
     if (scope.projectMode) throw retiredEnergyProject();
     const context = energyToolTurn(session, signal);
     await context.assertCurrent();
@@ -1729,16 +1730,21 @@ export async function runWebWorker(args: string[]): Promise<void> {
           throw retiredEnergyProject();
         }
         if (action === "workflow") throw new EnergyError("请在当前对话中调用调研数据核验工具。", 410, "ENERGY_WORKFLOW_MOVED");
+        if (action === "building-types") {
+          if (req.method !== "GET") return json(res, 405, { error: "不支持此建筑类型操作。" });
+          res.setHeader("cache-control", "no-store");
+          return json(res, 200, { items: energyBuildingTypeEntries() });
+        }
         if (action === "tasks") {
           if (req.method === "GET") return json(res, 200, await energyTasks.list());
           if (req.method !== "POST") return json(res, 405, { error: "不支持此任务操作。" });
           const controller = new AbortController();
           res.once("close", () => controller.abort());
-          await readJson(req, 2048);
+          const { buildingType } = await readJson(req, 2048);
           const created = await energyTasks.create(async () => {
             await requirePlatformScope(0);
             if (energyTurn) throw new EnergyError("请等待当前合同能源任务完成后再新建任务。", 409, "ENERGY_BUSY");
-          }, controller.signal);
+          }, controller.signal, { buildingType });
           return json(res, 200, created);
         }
         if (req.method === "GET" && action === "survey-conflict-metrics") {

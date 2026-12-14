@@ -21,6 +21,54 @@ async function fixture(webRoot = "") {
   return { account, folder, open };
 }
 
+test("task declarations use canonical building packs, survive rename and reopen, and stay separate from survey evidence", async hooks => {
+  const { account, folder, open } = await fixture();
+  hooks.after(() => rm(account, { recursive: true, force: true }));
+  const catalog = open();
+  const legacy = { id: "default", title: "原有任务" };
+  for (const buildingType of [null, "", "not-a-building-pack", ["school"]]) {
+    await assert.rejects(catalog.create(context.assertCurrent, context.signal, { buildingType }),
+      { code: "ENERGY_TASK_BUILDING_TYPE", status: 422 });
+  }
+  assert.deepEqual((await catalog.list()).tasks, [legacy]);
+  const { taskId, tasks } = await catalog.create(context.assertCurrent, context.signal, {
+    buildingType: "医院", title: "基线任务", async initialize(workbench) {
+      assert.equal(workbench.declaredBuildingType, "healthcare");
+      const view = await workbench.view();
+      assert.equal(view.state.values.facilityUse, undefined);
+      assert.equal(view.surveySources.facilityUse, undefined);
+    },
+  });
+  assert.deepEqual(tasks, [legacy, { id: taskId, title: "基线任务 1", buildingType: "healthcare" }]);
+  const second = open();
+  const renamed = await second.rename(taskId, "门诊改造", context.assertCurrent, context.signal);
+  assert.deepEqual(renamed.tasks, [legacy, { id: taskId, title: "门诊改造", buildingType: "healthcare" }]);
+  const third = open();
+  assert.deepEqual(await third.list(), renamed);
+  await third.use(taskId, false, async workbench => {
+    assert.equal(workbench.declaredBuildingType, "healthcare");
+    const view = await workbench.view();
+    assert.equal(view.state.values.facilityUse, undefined);
+    assert.equal(view.surveySources.facilityUse, undefined);
+  });
+  const office = await third.create(context.assertCurrent, context.signal, { buildingType: "office" });
+  const unspecified = await third.create(context.assertCurrent, context.signal);
+  assert.equal(office.tasks.find(row => row.id === office.taskId)?.buildingType, "office");
+  assert.equal(unspecified.tasks.find(row => row.id === unspecified.taskId)?.buildingType, undefined);
+  await third.use(null, false, async workbench => {
+    assert.equal(workbench.declaredBuildingType, undefined);
+    assert.deepEqual((await workbench.view()).state.values, {});
+  });
+
+  const file = path.join(folder(), "tasks.json");
+  const stored = JSON.parse(await readFile(file, "utf8"));
+  stored.tasks.find((row: { id: string }) => row.id === taskId).buildingType = "future-pack";
+  await writeFile(file, JSON.stringify(stored));
+  assert.equal((await third.list()).tasks.find(row => row.id === taskId)?.buildingType, "future-pack");
+  await third.use(taskId, false, async workbench => assert.equal(workbench.declaredBuildingType, "future-pack"));
+  await third.use(office.taskId, false, async workbench => assert.equal(workbench.declaredBuildingType, "office"));
+});
+
 test("survey readiness learns default errors only from distinct signed projects in the same account and workspace", async hooks => {
   const { account, folder, open } = await fixture();
   hooks.after(() => rm(account, { recursive: true, force: true }));

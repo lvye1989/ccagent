@@ -55,7 +55,7 @@ export class EnergyWorkbench {
   private latestChat?: { id: string; progress: EnergyChatProgress };
 
   constructor(accountHome: string, workspace: string, webRoot: string, taskId?: string,
-    profilesFor?: ConstructorParameters<typeof OfficeSurveyEvidence>[2]) {
+    profilesFor?: ConstructorParameters<typeof OfficeSurveyEvidence>[2], readonly declaredBuildingType?: string) {
     if (taskId !== undefined && !progressId.test(taskId)) throw new EnergyError("合同能源任务编号无效。");
     const folder = energyWorkspaceFolder(accountHome, workspace, taskId);
     const workspaceFolder = energyWorkspaceFolder(accountHome, workspace);
@@ -75,17 +75,17 @@ export class EnergyWorkbench {
       path.join(workspaceFolder, "customer-outcomes.json"));
     this.projectRainfall = new OfficeProjectRainfall(folder, this.rainfall, read);
     const survey = new OfficeSurveyImport(workspace, this.surveyStaging, library);
-    this.draftCommands = new OfficeDraftCommands(new OfficeProposalEditor(webRoot, library, this.products, survey), survey);
+    this.draftCommands = new OfficeDraftCommands(new OfficeProposalEditor(webRoot, library, this.products, survey, declaredBuildingType), survey);
     this.measurements = new OfficeMeasurementService(file, this.rainfall, read, stored => this.snapshot(stored));
     const templateKey = path.basename(workspaceFolder);
     const reportComposition = new OfficeReportComposition(path.join(folder, "report-composition"),
       path.join(getPlatformHome(), "energy-report-templates", `${templateKey}.json`),
       path.join(webRoot, "energy", "office-template.docx"),
-      (values, dependencies, financeValues) => evaluateEnergy(values, financeValues, dependencies, false));
+      (values, dependencies, financeValues) => evaluateEnergy(values, financeValues, dependencies, false), declaredBuildingType);
     this.projectLibrary = new OfficeProjectLibrary(folder, library, reportComposition, survey, read);
     this.reportDelivery = new OfficeReportDelivery({
       file, webRoot, read, imagePath: id => this.draft.imagePath(id), study: this.study,
-      library, survey, projectLibrary: this.projectLibrary, reportComposition,
+      library, survey, projectLibrary: this.projectLibrary, reportComposition, declaredBuildingType,
     });
   }
 

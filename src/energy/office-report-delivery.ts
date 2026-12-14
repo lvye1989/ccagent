@@ -11,12 +11,14 @@ import type { OfficeProjectLibrary } from "./office-project-library.js";
 import { evaluateAuditedProposal, requireConsistentProposal } from "./office-proposal-audit.js";
 import { unavailableReportSources } from "./office-proposal-editor.js";
 import { evaluateEnergy } from "./office-proposal-evaluation.js";
+import { buildOfficeReportAnchorPack } from "./office-report-anchors.js";
 import type { OfficeReportComposition, OfficeReportCompositionRequest } from "./office-report-composition.js";
+import { effectiveOfficeReportBuilding, officeReportBuildingChecks, officeReportCalculationInputs, officeReportEdition,
+  officeReportTemplateForBuilding } from "./office-report-variants.js";
 import type { OfficeStudy } from "./office-study.js";
 import type { OfficeSurveyImport } from "./office-survey-import.js";
 import { checkRevision, retiredProjectMode, type Context } from "./office-workbench-input.js";
-import { enforceReportValidation, validateNamedReportTables, type ReportChecklistQuality, type ReportReviewCheck } from "./report-checklist.js";
-import { officeTemplate } from "./template.js";
+import { buildReportChecklist, enforceReportValidation, validateNamedReportTables, type ReportChecklistQuality, type ReportReviewCheck } from "./report-checklist.js";
 
 type DeliveryServices = {
   file: string;
@@ -28,6 +30,7 @@ type DeliveryServices = {
   survey: OfficeSurveyImport;
   projectLibrary: OfficeProjectLibrary;
   reportComposition: OfficeReportComposition;
+  declaredBuildingType?: string;
 };
 
 export class OfficeReportDelivery {
@@ -119,7 +122,7 @@ export class OfficeReportDelivery {
     await projectLibrary.archiveGeneratedReport(projectLibrary.proposalArchive, { ...file, name: file.filename }, stored.state.values.projectName, ctx);
   }
 
-  private proposalDocument({ state, provenance }: StoredEnergy, format: "doc" | "docx" | "pdf", signal: AbortSignal, quality?: ReportChecklistQuality) {
+  private proposalDocument({ state, provenance, surveyFieldSelections: selections }: StoredEnergy, format: "doc" | "docx" | "pdf", signal: AbortSignal, quality?: ReportChecklistQuality) {
     // Archived evidence is published only through the reviewed chapter citations.
     // A disabled or deleted file must not reappear through draft provenance.
     const archived = state.sources.filter(source => source.archivedToLibrary);
@@ -127,12 +130,19 @@ export class OfficeReportDelivery {
       const file = archived.find(item => label === item.name || label.startsWith(item.name + "（"));
       return [key, file ? "调研抽取 · 资料编号 " + file.id.slice(0, 12) : label];
     }));
-    const { calculations, finance, linkedValues, projectDefaults, audit } = evaluateAuditedProposal(state.values, state.financeValues, printable);
+    const building = effectiveOfficeReportBuilding(undefined, this.services.declaredBuildingType, state.values.facilityUse);
+    const template = officeReportTemplateForBuilding(building);
+    const inputs = officeReportCalculationInputs(state.values, building);
+    const { calculations, finance, linkedValues, projectDefaults, audit } = evaluateAuditedProposal(inputs, state.financeValues, printable);
+    const anchors = building && buildOfficeReportAnchorPack({ values: state.values, calculations, linkedValues, provenance, selections,
+      conflicts: state.conflicts, sources: state.sources, defaultedFields: new Set(Object.keys(projectDefaults).filter(id => !inputs[id]?.trim())) });
+    const edition = officeReportEdition({ ...state, values: { ...state.values, ...linkedValues } }, undefined, building, { anchors });
     if (quality !== "formal") requireConsistentProposal(audit);
     const templatePath = path.join(this.services.webRoot, "energy", "office-template.docx");
     const loadImage = (id: string) => readFile(this.services.imagePath(id));
-    return exportEnergyProposal({ templatePath, template: officeTemplate, audit,
-      preflight: quality ? { quality, projectDefaults, inputValues: state.values } : undefined,
-      state: { ...state, values: { ...state.values, ...linkedValues } }, calculations, finance, loadImage, signal }, format);
+    return exportEnergyProposal({ templatePath, template, audit,
+      preflight: quality ? { quality, projectDefaults, inputValues: state.values,
+        checklist: buildReportChecklist(officeReportTemplateForBuilding(building, true)), checks: officeReportBuildingChecks(state.values, building) } : undefined,
+      state: edition, calculations, finance, loadImage, signal }, format);
   }
 }

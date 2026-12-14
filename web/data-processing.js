@@ -121,7 +121,8 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
   const title = element("header", "dp-heading");
   title.append(element("h1", "", "数据处理"), element("p", "dp-muted", "按调研报告所需字段，从能源审计报告等资料中提取数据并核对来源。"));
   const upload = element("section", "dp-panel dp-upload");
-  upload.append(element("h2", "", "导入办公楼资料"));
+  const uploadTitle = element("h2", "", "导入办公楼资料");
+  upload.append(uploadTitle);
   const fileInput = element("input");
   fileInput.type = "file";
   fileInput.accept = ".pdf,.md,.markdown,application/pdf,text/markdown";
@@ -219,6 +220,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
 
   function updateControls() {
     const record = getRecord();
+    uploadTitle.textContent = record?.buildingType && record.buildingType !== "office" ? "导入项目资料" : "导入办公楼资料";
     chooseFile.disabled = !state.workspace || !!state.mutation;
     study.disabled = chooseFile.disabled || !record || (state.file && !/\.pdf$/iu.test(state.file.name));
     study.title = state.file ? "从当前 PDF 提取、诊断并生成比选草案" : "选择工作区 PDF 进行本地分析";

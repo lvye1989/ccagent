@@ -12,12 +12,9 @@ import { createEnergySolarPvCard } from "./energy-solar-pv.js";
 import { createEnergyTransformerEfficiencyCard } from "./energy-transformer-efficiency.js";
 import { showWeatherDownload } from "./energy-weather.js";
 
-const TYPES = [
-  { id: "office", label: "办公楼合同能源管理", icon: "office" },
-  { id: "hospital", label: "医院合同能源管理", icon: "hospital" },
-  { id: "school", label: "学校合同能源管理", icon: "school" },
-  { id: "factory", label: "工业厂房合同能源管理", icon: "factory" },
-];
+const OFFICE_BUILDING = { id: "office", entryLabel: "办公楼合同能源管理" };
+const BUILDING_ICONS = new Map([["healthcare", "hospital"], ["education", "school"], ["industrial", "factory"]]);
+const BUILDING_TYPE_ID = /^[a-z][a-z0-9-]{0,39}$/u;
 const ICONS = {
   office: '<path d="M3 21h18M6 21V4h12v17M9 8h1m4 0h1m-6 4h1m4 0h1m-6 4h1m4 0h1m-4 5v-2h2v2"/>',
   hospital: '<rect x="4" y="5" width="16" height="16" rx="2"/><path d="M12 8v7m-3.5-3.5h7M9 21v-3h6v3"/>',
@@ -35,7 +32,6 @@ const ICONS = {
   trash: '<path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>',
 };
-const DRAFT_TITLE = "办公楼合同能源管理";
 const REPORT_SUGGESTION = "请根据调研资料生成报告";
 const STUDY_PROMPT = "请根据项目资料分析用能现状和问题，提出改造措施。在相同约束下开展多目标方案比选，分别比较全投资和资本金 NPV、IRR、静态和动态回收期、总投资、年减碳量及综合评分。说明取舍和待核数据，生成改造报告。";
 const SURVEY_SEARCH_SUGGESTION = "请联网搜索补齐调研报告中的项目地点和区域";
@@ -289,27 +285,23 @@ function renderChart(exhibit) {
 export function createEnergyUI({ root, api, getWorkspace, getModels, getSelectedModel, agent }) {
   const drafts = new Map();
   const taskCatalogs = new Map();
+  let buildingTypes = new Map([[OFFICE_BUILDING.id, OFFICE_BUILDING]]);
+  let buildingTypesLoading, buildingTypesLoaded = false, activeBuildingType = OFFICE_BUILDING.id;
   const category = element("div", "energy-category");
   const picks = element("div", "energy-category-grid");
-  category.append(element("h1", "", "彩云间合同能源管理"), element("h2", "", "选择项目类型"), picks);
-  for (const type of TYPES) {
-    const entry = button("", "energy-type", () => void startOffice());
-    const badge = element("span", `energy-type-icon energy-type-${type.id}`);
-    badge.append(icon(type.icon));
-    entry.append(badge, element("span", "energy-type-label", type.label), icon("forward"));
-    entry.disabled = type.id !== "office";
-    if (entry.disabled) entry.title = "暂未开放";
-    entry.dataset.energyType = type.id;
-    picks.append(entry);
-  }
+  const categoryError = element("p", "energy-category-status");
+  categoryError.setAttribute("role", "status");
+  categoryError.hidden = true;
+  category.append(element("h1", "", "彩云间合同能源管理"), element("h2", "", "选择项目类型"), picks, categoryError);
+  renderBuildingTypes();
 
   const office = element("div", "energy-workbench hidden");
   const bar = element("header", "energy-bar");
   const heading = element("div", "energy-workspace-heading");
-  const back = button("", "energy-icon-button", showCategory, "back");
+  const back = button("", "energy-icon-button", () => void openCategory(), "back");
   back.setAttribute("aria-label", "返回项目类型");
   const newTask = button("新任务", "energy-button energy-new-task", () => void changeTask(), "plus");
-  newTask.title = "新建办公楼合同能源管理任务";
+  newTask.title = `新建${OFFICE_BUILDING.entryLabel}任务`;
   const taskPicker = element("div", "energy-task-picker");
   const taskToggle = button("", "energy-button energy-task-select", () => {
     if (taskList.hidden) openTaskList();
@@ -317,19 +309,20 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   });
   const taskLabel = element("span");
   taskToggle.append(taskLabel, icon("down"));
-  taskToggle.setAttribute("aria-label", "切换办公楼合同能源管理任务");
+  taskToggle.setAttribute("aria-label", `切换${OFFICE_BUILDING.entryLabel}任务`);
   taskToggle.setAttribute("aria-expanded", "false");
   const taskList = element("div", "energy-task-list");
   taskList.id = "energy-task-list";
   taskList.hidden = true;
   taskList.setAttribute("role", "group");
-  taskList.setAttribute("aria-label", "办公楼合同能源管理任务列表");
+  taskList.setAttribute("aria-label", `${OFFICE_BUILDING.entryLabel}任务列表`);
   taskToggle.setAttribute("aria-controls", taskList.id);
   const taskContext = element("div", "energy-context energy-task-context hidden");
   taskContext.setAttribute("role", "menu");
   taskContext.setAttribute("aria-label", "任务操作");
   taskPicker.append(taskToggle, taskList);
-  heading.append(back, element("h1", "", DRAFT_TITLE), newTask, taskPicker);
+  const draftTitle = element("h1", "", OFFICE_BUILDING.entryLabel);
+  heading.append(back, draftTitle, newTask, taskPicker);
   const openDrawer = button("编辑方案", "energy-button", () => void openAdminPanel("proposal"), "panel");
   openDrawer.setAttribute("aria-controls", "energy-drawer");
   const openDatabase = button("数据库", "energy-button", () => setDatabase(databasePage ? null : "survey"));
@@ -669,7 +662,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     },
   });
 
-  let draft, view = "category", imagePlacement, lastAnchor, contextOrigin, taskContextOrigin, agentRecord;
+  let draft, view = "closed", imagePlacement, lastAnchor, contextOrigin, taskContextOrigin, agentRecord;
+  let taskEntry = 0;
   let drawerOpen = false, financeOpen = false, databasePage = null, productPlacement;
   let lastAdminRequest;
   let composing = false;
@@ -680,7 +674,60 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const fieldNodes = new Map();
   const formulaNodes = new Map();
   let editorsEnabled;
+
+  function renderBuildingTypes() {
+    const focused = picks.contains(document.activeElement) ? document.activeElement.dataset.energyType : null;
+    const retired = buildingTypesLoaded ? [...new Set(tasksFor(getWorkspace() || "").entries.map(buildingTypeFor)
+      .filter(id => BUILDING_TYPE_ID.test(id) && !buildingTypes.has(id)))].map(id => ({ id, entryLabel: buildingEntryLabel(id) })) : [];
+    const entries = [...buildingTypes.values(), ...retired].map(type => {
+      const entry = button("", "energy-type", () => void startOffice(null, type.id));
+      const badge = element("span", `energy-type-icon energy-type-${type.id}`);
+      badge.append(icon(BUILDING_ICONS.get(type.id) ?? "office"));
+      entry.append(badge, element("span", "energy-type-label", type.entryLabel), icon("forward"));
+      entry.dataset.energyType = type.id;
+      return entry;
+    });
+    picks.replaceChildren(...entries);
+    if (focused) entries.find(entry => entry.dataset.energyType === focused)?.focus({ preventScroll: true });
+  }
+
+  function loadBuildingTypes() {
+    if (buildingTypesLoaded || buildingTypesLoading) return buildingTypesLoading;
+    categoryError.hidden = true;
+    buildingTypesLoading = api("/api/energy/building-types").then(({ items }) => {
+      const packs = items.filter(item => item && typeof item.id === "string" && BUILDING_TYPE_ID.test(item.id)
+        && typeof item.entryLabel === "string" && item.entryLabel.trim());
+      if (!packs.length) throw new Error("项目类型目录为空。");
+      buildingTypes = new Map([[OFFICE_BUILDING.id, OFFICE_BUILDING], ...packs.map(item => [item.id, item])]);
+      buildingTypesLoaded = true;
+      renderBuildingTypes();
+      if (view === "office" && draft) syncTaskControls(Boolean(draft.snapshot && !draft.loading && !draft.pending));
+    }).catch(() => {
+      categoryError.replaceChildren("暂时无法读取其他项目类型。", button("重试", "energy-button", () => void loadBuildingTypes()));
+      categoryError.hidden = false;
+    }).finally(() => { buildingTypesLoading = undefined; });
+    return buildingTypesLoading;
+  }
+
+  function openCategory() {
+    showCategory();
+    renderBuildingTypes();
+    return Promise.all([loadBuildingTypes(), loadCategoryTasks()]);
+  }
+
+  async function loadCategoryTasks() {
+    const workspace = getWorkspace() || "";
+    if (!workspace) return;
+    const catalog = tasksFor(workspace);
+    if (catalog.changing) return;
+    try {
+      await refreshTaskCatalog(catalog);
+      if (view === "category" && (getWorkspace() || "") === workspace) renderBuildingTypes();
+    } catch { /* The selected category can retry loading its task list. */ }
+  }
+
   function showCategory() {
+    taskEntry++;
     disconnectAgent();
     dismissContext();
     closeTaskList();
@@ -697,8 +744,35 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   }
 
   function tasksFor(workspace) {
-    if (!taskCatalogs.has(workspace)) taskCatalogs.set(workspace, { entries: [DEFAULT_ENERGY_TASK], active: "default", loading: false, changing: false });
+    if (!taskCatalogs.has(workspace)) taskCatalogs.set(workspace, { entries: [DEFAULT_ENERGY_TASK], active: "default", activeByType: new Map(), loading: false, changing: false });
     return taskCatalogs.get(workspace);
+  }
+
+  function buildingTypeFor(task) {
+    return task?.buildingType ?? OFFICE_BUILDING.id;
+  }
+
+  function buildingEntryLabel(buildingType) {
+    return buildingTypes.get(buildingType)?.entryLabel ?? (buildingTypesLoaded ? `历史类型任务（${buildingType}）` : "合同能源管理");
+  }
+
+  function refreshTaskCatalog(catalog) {
+    if (!catalog.listRequest) catalog.listRequest = api("/api/energy/tasks").then(({ tasks }) => {
+      catalog.entries = tasks;
+    }).finally(() => { catalog.listRequest = undefined; });
+    return catalog.listRequest;
+  }
+
+  function tasksOfType(catalog, buildingType) {
+    return catalog.entries.filter(task => buildingTypeFor(task) === buildingType);
+  }
+
+  function preferredTask(workspace, catalog, buildingType) {
+    const entries = buildingType ? tasksOfType(catalog, buildingType) : catalog.entries;
+    let lastTask = catalog.active;
+    try { lastTask = window.localStorage.getItem(taskStorageKey(workspace)) ?? lastTask; } catch { /* Use the live selection. */ }
+    return entries.find(task => task.id === catalog.activeByType.get(buildingType))
+      ?? entries.find(task => task.id === lastTask) ?? entries[0];
   }
 
   function taskStorageKey(workspace) {
@@ -723,6 +797,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       prompt.value = draft.prompt;
       archiveChoice.checked = !!draft.archiveUploads;
     }
+    draft.buildingType = activeBuildingType;
   }
 
   function openToolMenu(last = false) {
@@ -776,7 +851,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   function syncTaskControls(ready) {
     if (!draft) return;
     const catalog = tasksFor(draft.workspace);
-    const entries = catalog.entries;
+    const entries = tasksOfType(catalog, activeBuildingType);
+    const entryLabel = buildingEntryLabel(activeBuildingType);
     const active = entries.find(task => task.id === draft.taskId);
     const signature = JSON.stringify([active?.id, entries]);
     if (taskList.dataset.entries !== signature) {
@@ -809,18 +885,28 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     taskPicker.hidden = entries.length === 0;
     taskToggle.dataset.activeTaskId = active?.id ?? "";
     taskToggle.title = taskLabel.textContent = active?.title ?? "切换任务";
-    taskToggle.setAttribute("aria-label", active ? `切换办公楼合同能源管理任务，当前 ${active.title}` : "切换办公楼合同能源管理任务");
+    draftTitle.textContent = entryLabel;
+    const canCreate = buildingTypes.has(activeBuildingType);
+    newTask.title = canCreate ? `新建${entryLabel}任务` : "此项目类型已停用，仍可打开已有任务";
+    taskList.setAttribute("aria-label", `${entryLabel}任务列表`);
+    taskToggle.setAttribute("aria-label", active ? `切换${entryLabel}任务，当前 ${active.title}` : `切换${entryLabel}任务`);
     const busy = catalog.loading || catalog.changing || Boolean(draft.pending || draft.loading || draft.library?.loading);
-    newTask.disabled = busy || (entries.length > 0 && !ready);
+    newTask.disabled = !canCreate || busy || (entries.length > 0 && !ready);
     taskToggle.disabled = busy || taskPicker.hidden;
     if (taskToggle.disabled) closeTaskList();
   }
 
-  function rememberTask(workspace, taskId) {
-    tasksFor(workspace).active = taskId;
+  function rememberTask(workspace, taskId, buildingType) {
+    const catalog = tasksFor(workspace);
+    catalog.active = taskId;
+    catalog.activeByType.set(buildingType, taskId);
     try {
-      if (taskId === null) window.localStorage.removeItem(taskStorageKey(workspace));
-      else window.localStorage.setItem(taskStorageKey(workspace), taskId);
+      const key = taskStorageKey(workspace);
+      if (taskId !== null) window.localStorage.setItem(key, taskId);
+      else {
+        const remembered = window.localStorage.getItem(key);
+        if (!catalog.entries.some(task => task.id === remembered)) window.localStorage.removeItem(key);
+      }
     } catch { /* The live task selection still works. */ }
   }
 
@@ -903,6 +989,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   async function changeTask(taskId) {
     const record = draft;
     if (!record || (taskId ? taskToggle.disabled : newTask.disabled)) return;
+    const { buildingType } = record;
     closeTaskList();
     if (taskId === record.taskId) { taskToggle.focus({ preventScroll: true }); return; }
     const catalog = tasksFor(record.workspace);
@@ -912,12 +999,13 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (record.dirty && !await mutate(record.adminSurface ? "save" : "survey-save", {}, "正在保存当前资料…")) return;
       if (!currentOffice(record)) return;
       if (!taskId) {
-        const created = await api("/api/energy/tasks", { method: "POST", body: "{}" });
+        const created = await api("/api/energy/tasks", { method: "POST", body: JSON.stringify({ buildingType }) });
         catalog.entries = created.tasks;
         taskId = created.taskId;
       }
-      if (!catalog.entries.some(task => task.id === taskId) || !currentOffice(record)) return;
-      rememberTask(record.workspace, taskId);
+      if (!currentOffice(record)) return;
+      if (!tasksOfType(catalog, buildingType).some(task => task.id === taskId)) throw new Error("未找到该项目类型的合同能源任务。");
+      rememberTask(record.workspace, taskId, buildingType);
       await activateTask(taskId);
       if (draft.taskId === taskId && draft.workspace === record.workspace && view === "office") {
         if (agent) agent.focus();
@@ -975,7 +1063,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       catalog.entries = response.tasks;
       if (deleting) drafts.delete(JSON.stringify([record.workspace, taskId]));
       if (!catalog.entries.some(task => task.id === catalog.active)) {
-        rememberTask(record.workspace, catalog.entries[0]?.id ?? null);
+        const { buildingType } = record;
+        rememberTask(record.workspace, tasksOfType(catalog, buildingType)[0]?.id ?? null, buildingType);
         if (currentOffice(record)) await activateTask(catalog.active);
       }
     } catch (error) {
@@ -1181,7 +1270,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     }
   }
 
-  async function startOffice(requestedTask = null) {
+  async function startOffice(requestedTask = null, requestedBuildingType) {
     if (requestedTask !== null && !isEnergyTaskLinkId(requestedTask)) {
       showCategory();
       throw new Error("合同能源任务链接无效。");
@@ -1193,39 +1282,45 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       return;
     }
     closeTaskList();
+    const entry = ++taskEntry;
+    const currentEntry = () => taskEntry === entry && view === "office" && (getWorkspace() || "") === workspace;
+    let selected = requestedTask === null ? preferredTask(workspace, catalog, requestedBuildingType) : undefined;
+    activeBuildingType = requestedBuildingType ?? buildingTypeFor(selected);
     view = "office";
     category.classList.add("hidden");
     office.classList.remove("hidden");
-    selectDraft(requestedTask === null ? catalog.active : null);
-    render();
+    selectDraft(selected?.id ?? null);
     catalog.loading = true;
-    syncControls();
-    let handoffError;
+    render();
+    let catalogError;
     try {
-      const response = await api("/api/energy/tasks");
-      catalog.entries = response.tasks;
-      let preferred = requestedTask ?? catalog.active;
-      if (requestedTask !== null && !catalog.entries.some(task => task.id === requestedTask)) throw new Error("未找到链接对应的合同能源任务。");
-      if (requestedTask === null) {
-        try { preferred = window.localStorage.getItem(taskStorageKey(workspace)) ?? preferred; } catch { /* Use the current selection. */ }
-      }
-      rememberTask(workspace, catalog.entries.some(task => task.id === preferred) ? preferred : catalog.entries[0]?.id ?? null);
+      await refreshTaskCatalog(catalog);
+      if (!currentEntry()) return;
+      selected = requestedTask === null ? preferredTask(workspace, catalog, requestedBuildingType)
+        : catalog.entries.find(task => task.id === requestedTask);
+      if (requestedTask !== null && !selected) throw new Error("未找到链接对应的合同能源任务。");
+      const buildingType = requestedBuildingType ?? buildingTypeFor(selected);
+      rememberTask(workspace, selected?.id ?? null, buildingType);
     } catch (error) {
-      if (requestedTask !== null) handoffError = error;
+      catalogError = error;
       // The workspace draft remains accessible if the task list is unavailable.
     } finally {
       catalog.loading = false;
     }
-    if (view !== "office" || (getWorkspace() || "") !== workspace) return;
-    if (handoffError) {
+    if (!currentEntry()) return;
+    if (requestedTask !== null && catalogError) {
       showCategory();
-      throw handoffError;
+      throw catalogError;
     }
-    if (draft.taskId !== catalog.active) {
-      selectDraft(catalog.active);
+    activeBuildingType = requestedBuildingType ?? buildingTypeFor(selected);
+    if (!buildingTypes.has(activeBuildingType)) void loadBuildingTypes();
+    if (draft.taskId !== (selected?.id ?? null) || draft.buildingType !== activeBuildingType) {
+      selectDraft(selected?.id ?? null);
       render();
     }
+    if (draft.taskId === null && catalogError) draft.error = catalogError.message;
     if (!draft.pending) await load(draft, true);
+    if (!currentEntry()) return;
     syncControls();
     refreshDatabase();
   }
@@ -3247,8 +3342,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   setDrawer(false);
 
   return {
-    open(taskId = null) { return taskId === null ? showCategory() : startOffice(taskId); },
-    close: showCategory,
+    open(taskId = null) { return taskId === null ? openCategory() : startOffice(taskId); },
+    close() { showCategory(); view = "closed"; },
     composerTools() {
       if (!agent || !draft?.snapshot || !currentOffice(draft)) return [];
       return [
@@ -3270,7 +3365,10 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     workspaceChanged() {
       const workspace = getWorkspace() || "";
       databasePanels.workspaceChanged(workspace);
-      if (view === "office" && draft?.workspace !== workspace) {
+      if (view === "category") {
+        renderBuildingTypes();
+        void loadCategoryTasks();
+      } else if (view === "office" && draft?.workspace !== workspace) {
         if (modal.open) modal.close();
         if (financeOpen) setFinance(false);
         if (databasePage) setDatabase(null);

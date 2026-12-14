@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { Window } from "happy-dom";
 import { createEnergyUI } from "../web/energy.js";
@@ -47,6 +49,9 @@ const products = [{ id: "EX-L01", type: "LED 筒灯", image: "/energy/product-ex
 const snapshots = new Map();
 const archivedDocuments = new Map();
 const taskCatalogs = new Map();
+const buildingPacks = JSON.parse(await readFile(new URL("../src/energy/office-building-type-packs.json", import.meta.url), "utf8"));
+const buildingEntries = Object.entries(buildingPacks).map(([id, pack]) => ({ id, label: pack.label,
+  entryLabel: pack.entryLabel ?? `${pack.label}合同能源管理` }));
 const productCatalogs = new Map();
 const rainfallCatalog = [];
 const rainfallOffer = { locality: "福建省宁德市", token: "fixture-rainfall-offer" };
@@ -160,10 +165,13 @@ function projectCalculation(values, projectDefaults = {}) {
 
 function snapshot(taskId = "default") {
   const scope = taskScope(taskId);
+  const buildingType = taskCatalogs.get(workspace)?.find(task => task.id === taskId)?.buildingType;
+  const typeFields = (buildingPacks[buildingType]?.fields ?? []).map(field => ({ ...field, group: "项目概况" }));
   if (!snapshots.has(scope)) snapshots.set(scope, {
     template, products, surveyFields: [
       { id: "area", label: "建筑面积", unit: "㎡", group: "项目概况", description: "填报与用电统计边界一致的建筑面积。" },
       { id: "factor", label: "单位面积耗电量", unit: "kWh/㎡", group: "能耗参数", description: "按同一统计期的用电量和面积核定。" },
+      ...typeFields,
     ], surveySources: {},
     state: { revision: 0, values: {}, edits: {}, exhibits: [], messages: [], conflicts: [], sources: [], savedAt: null },
   });
@@ -188,12 +196,17 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       if (workspace === processingWorkspace) return url.searchParams.get("id") === auditRun.id ? { run: auditRun } : { runs: [auditRun] };
       return { runs: [] };
     }
+    if (pathname === "/api/energy/building-types") {
+      assert.equal(method, "GET");
+      return { items: structuredClone(buildingEntries) };
+    }
     if (pathname === "/api/energy/tasks") {
       if (!taskCatalogs.has(workspace)) taskCatalogs.set(workspace, [{ id: "default", title: "原有任务" }]);
       const tasks = taskCatalogs.get(workspace);
       if (method !== "POST") return { tasks: structuredClone(tasks) };
-      const id = tasks.length ? addedTask : freshTask;
-      tasks.push({ id, title: "任务 1" });
+      const id = !tasks.length ? freshTask : tasks.some(task => task.id === addedTask) ? randomUUID() : addedTask;
+      if (body?.buildingType) assert(Object.hasOwn(buildingPacks, body.buildingType), "A new task must use an available building type.");
+      tasks.push({ id, title: "任务 1", ...(body?.buildingType && { buildingType: body.buildingType }) });
       return { tasks: structuredClone(tasks), taskId: id };
     }
     if (pathname.startsWith("/api/energy/tasks/")) {
@@ -733,8 +746,9 @@ const addFile = (selector, file) => {
   input.dispatchEvent(new Event("change", { bubbles: true }));
 };
 
-energy.open();
-assert.deepEqual([...root.querySelectorAll("[data-energy-type]")].map(node => [node.dataset.energyType, node.disabled]), [["office", false], ["hospital", true], ["school", true], ["factory", true]]);
+await energy.open();
+assert.deepEqual([...root.querySelectorAll("[data-energy-type]")].map(node => [node.dataset.energyType, node.disabled]),
+  buildingEntries.map(({ id }) => [id, false]));
 button("办公楼合同能源管理").click();
 await wait(1);
 const input = root.querySelector(".energy-prompt");
@@ -2625,5 +2639,94 @@ assert.match(taskModal().textContent, /人工复核入队量减少\s+75%/u);
 taskModal().close();
 
 energy.close();
+workspace = "C:\\多建筑类型验收";
+const hospitalTask = "6ca7391d-4d4a-4f3b-985d-ee99e848e912";
+const schoolTask = "d1722aed-785a-444c-acf9-60df4fe71135";
+const retiredTask = "5325fdb1-6205-490a-84b9-a73d8c970312";
+taskCatalogs.set(workspace, [
+  { id: "default", title: "原有办公任务" },
+  { id: hospitalTask, title: "医院改造任务", buildingType: "healthcare" },
+  { id: schoolTask, title: "教学楼改造任务", buildingType: "education" },
+  { id: retiredTask, title: "旧类型历史任务", buildingType: "retired-care" },
+]);
+const workbenchHeading = () => root.querySelector(".energy-workspace-heading h1").textContent;
+const typeTile = id => root.querySelector(`[data-energy-type="${id}"]`);
+const taskWrites = () => calls.filter(call => call.route === "/api/energy/tasks" && call.method === "POST");
+const startTasks = taskWrites().length;
+async function openBuildingType(id) {
+  await energy.open();
+  assert(!typeTile(id).disabled);
+  typeTile(id).click();
+  await wait(1);
+}
+
+await openBuildingType("healthcare");
+assert.equal(taskPicker.dataset.activeTaskId, hospitalTask);
+assert.equal(workbenchHeading(), "医院合同能源管理");
+assert.equal(taskWrites().length, startTasks);
+assert(taskOption(hospitalTask));
+assert(!taskOption(schoolTask) && !taskOption("default") && !taskOption(retiredTask));
+openDatabasePage("调研报告");
+await wait(1);
+assert.match(root.querySelector("#energy-survey").textContent, /实际开放床位数/);
+openDatabasePage("数据处理");
+await wait(1);
+assert.match(root.querySelector("#energy-database-processing").textContent, /导入项目资料/);
+closeDatabase();
+button("编辑方案").click();
+await wait(1);
+setField(field("area"), "333");
+assert.equal(snapshot(hospitalTask).state.values.area, undefined);
+
+await openBuildingType("education");
+assert.equal(taskPicker.dataset.activeTaskId, schoolTask);
+assert.equal(workbenchHeading(), "学校合同能源管理");
+assert(taskOption(schoolTask));
+assert(!taskOption(hospitalTask));
+openDatabasePage("调研报告");
+await wait(1);
+assert.match(root.querySelector("#energy-survey").textContent, /在校学生人数/);
+assert.doesNotMatch(root.querySelector("#energy-survey").textContent, /实际开放床位数/);
+
+await openBuildingType("healthcare");
+button("编辑方案").click();
+await wait(1);
+assert.equal(field("area").textContent, "333", "Switching building types preserves the same task's unsaved draft");
+assert.equal(snapshot(hospitalTask).state.values.area, undefined, "Returning to a category does not write a project");
+newTask.click();
+await wait(1);
+assert.deepEqual(taskWrites().at(-1).body, { buildingType: "healthcare" });
+assert.equal(workbenchHeading(), "医院合同能源管理");
+assert.equal(snapshot(taskPicker.dataset.activeTaskId).state.values.facilityUse, undefined);
+
+const beforeIndustrial = taskWrites().length;
+await openBuildingType("industrial");
+assert.equal(workbenchHeading(), "工业厂房合同能源管理");
+assert.match(root.querySelector(".energy-timeline").textContent, /暂无任务/);
+assert.equal(taskWrites().length, beforeIndustrial);
+assert(!newTask.disabled);
+newTask.click();
+await wait(1);
+assert.deepEqual(taskWrites().at(-1).body, { buildingType: "industrial" });
+assert.equal(snapshot(taskPicker.dataset.activeTaskId).state.values.facilityUse, undefined);
+openDatabasePage("调研报告");
+await wait(1);
+assert.match(root.querySelector("#energy-survey").textContent, /同边界年度工业产值/);
+
+await openBuildingType("office");
+assert.equal(taskPicker.dataset.activeTaskId, "default");
+assert.equal(workbenchHeading(), "办公楼合同能源管理");
+assert(!taskOption(schoolTask) && !taskOption(retiredTask));
+await energy.open(hospitalTask);
+assert.equal(taskPicker.dataset.activeTaskId, hospitalTask);
+assert.equal(workbenchHeading(), "医院合同能源管理");
+await openBuildingType("retired-care");
+assert.equal(taskPicker.dataset.activeTaskId, retiredTask);
+assert.match(workbenchHeading(), /历史类型任务.*retired-care/);
+assert(taskOption(retiredTask));
+assert(!taskOption("default"));
+assert(newTask.disabled);
+
+energy.close();
 await window.happyDOM.close();
-console.log("Energy UI passed: office tasks and proposal editing, database navigation, survey field alignment and audit transfer, audit archive and data retrieval, product CRUD, baseline approval, rainfall upload and lookup, permissions, and lighting, monitoring and photovoltaic card reviews.");
+console.log("Energy UI passed: building-specific tasks and proposal editing, database navigation, survey field alignment and audit transfer, audit archive and data retrieval, product CRUD, baseline approval, rainfall upload and lookup, permissions, and lighting, monitoring and photovoltaic card reviews.");

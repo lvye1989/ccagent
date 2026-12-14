@@ -4,6 +4,7 @@ import { EnergyModelOutputError, energyNumbers, type EnergyAsk, type StagedOffic
 import { officeChatParagraphText, validateOfficeChatEdit } from "./office-chat-edits.js";
 import { buildOfficeReportAnchorPack, officeReportFingerprint, selectOfficeReportAnchors, type OfficeReportAnchorPack, type OfficeReportMetric,
   type OfficeReportSourceEvidence } from "./office-report-anchors.js";
+import { officeBuildingProse, officeReportBuildingInstruction, type OfficeBuildingTypePack } from "./office-report-variants.js";
 import { officeTemplate } from "./template.js";
 import type { EnergyCalculations, EnergyChatProgress, EnergyOption, EnergyParagraph, EnergyParagraphEdit, EnergyReportCitation, EnergyReportEvidence, EnergyState } from "./types.js";
 
@@ -60,6 +61,7 @@ type OfficeReportInput = {
   dependencies?: ReadonlyMap<string, ReadonlySet<string>>;
   metrics?: readonly OfficeReportMetric[];
   anchorPack?: OfficeReportAnchorPack;
+  building?: OfficeBuildingTypePack;
   ask: EnergyAsk;
   signal: AbortSignal;
   maxParallel?: number;
@@ -253,6 +255,7 @@ export async function generateOfficeReport(input: OfficeReportInput) {
   const pack = input.anchorPack ?? buildOfficeReportAnchorPack({ values: input.state.values, calculations: input.calculations,
     linkedValues: input.linkedValues, defaultedFields: input.defaultedFields, provenance: input.provenance, conflicts: input.state.conflicts,
     sources: input.state.sources, selections: input.selections, survey: input.survey, dependencies: input.dependencies, metrics: input.metrics, archive });
+  const request = officeReportBuildingInstruction(input.request, input.building);
   const signatures: Record<string, string> = {};
   const reset = new Set<string>();
   const chapterEvidence = new Map<string, Citation[]>();
@@ -266,11 +269,11 @@ export async function generateOfficeReport(input: OfficeReportInput) {
       const { id } = paragraph;
       const rule = narrativeRules[id];
       if (!rule || paragraph.fixedText || (input.state.edits[id] !== undefined && !input.regenerate?.has(id))) return [];
-      const original = officeChatParagraphText(paragraph);
+      const original = officeBuildingProse(id, officeChatParagraphText(paragraph), input.building);
       const fieldIds = paragraph.parts.flatMap(part => typeof part === "string" ? [] : [part.field]);
       const selection = selectOfficeReportAnchors(pack, { fields: new Set([...fieldIds, ...(rule.fields ?? []), "projectName"]),
         terms: rule.terms, scope: chapter.id, evidenceLimit: 8 });
-      const signature = officeReportFingerprint([4, input.request.trim(), chapter.id, section, original, selection.fingerprint]);
+      const signature = officeReportFingerprint([4, request.trim(), chapter.id, section, original, selection.fingerprint]);
       const oldMarkers = [...officeChatParagraphText(paragraph, input.state.edits[id]).matchAll(markerPattern)].map(([marker]) => marker);
       const inactiveCitation = oldMarkers.some(marker => !citations.some(citation => citation.marker === marker));
       if (input.previousSignatures?.[id] === signature && !inactiveCitation) {
@@ -289,7 +292,7 @@ export async function generateOfficeReport(input: OfficeReportInput) {
         .map(({ evidenceId: id, marker, name, locator, quote: text, grade, estimatedSource }) => ({ id, marker, name, locator, text, grade, estimatedSource }));
       const allowedReferences = new Set([...referenceIds, ...reportReferences(original)]);
       const context = {
-        request: input.request, anchorFingerprint: pack.fingerprint, chapter: { id: chapter.id, title: chapter.title },
+        request, anchorFingerprint: pack.fingerprint, chapter: { id: chapter.id, title: chapter.title },
         paragraphs: [{ id, section, text: original, fieldIds }], reference: [],
         fields: selection.facts.map(({ status, value, ...fact }) => ({ ...fact, status, value: value ?? (status === "conflict" ? "待核（资料存在冲突）" : "待核"),
           calculated: status === "calculated", estimatedDefault: status === "estimated" })),
