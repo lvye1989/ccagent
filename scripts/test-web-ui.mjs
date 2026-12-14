@@ -1835,12 +1835,28 @@ try {
   const inlineMonitor = () => $("timeline").querySelector(".chat-monitoring-platform-card .energy-monitoring-platform-card");
   assert.equal($("timeline").querySelectorAll(".chat-monitoring-platform-card").length, 1);
   assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "choose");
+  const monitoringButton = label => [...inlineMonitor().querySelectorAll("button")].find(button => button.textContent === label);
   inlineMonitor().querySelector("form").requestSubmit();
   await settle();
   assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "review");
-  await click([...inlineMonitor().querySelectorAll("button")].find(button => button.textContent === "确认并测算"));
+  monitoringBasisChanged = true;
+  await click(monitoringButton("确认并测算"));
+  assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "review");
+  const monitorWrapper = inlineMonitor().closest(".chat-monitoring-platform-card");
+  assert.match(monitorWrapper.textContent, /项目数据库已更新/u);
+  const monitorRequests = () => calls.filter(call => call.route.startsWith("/api/energy/monitoring-platform?") && call.payload);
+  assert.equal(monitorRequests().at(-1).payload.op, "confirm");
+  await click([...monitorWrapper.querySelectorAll("button")].find(button => button.textContent === "重新读取项目数据"));
+  assert.equal(monitorRequests().at(-1).payload.op, "refresh");
+  assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "choose");
+  assert.equal(inlineMonitor().querySelector('[name="meter1Target"]').value, "5");
+  assert.match(inlineMonitor().textContent, /最新用能点位清单/u);
+  inlineMonitor().querySelector("form").requestSubmit();
+  await settle();
+  await click(monitoringButton("确认并测算"));
+  assert.deepEqual(monitorRequests().slice(-5).map(call => call.payload.op), ["review", "confirm", "refresh", "review", "confirm"]);
   assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "done");
-  assert.match(inlineMonitor().textContent, /核定投资总额1,800.00 元.*分户电表4250%2/u);
+  assert.match(inlineMonitor().textContent, /核定投资总额1,800.00 元.*分户电表5240%3/u);
   assert(energyActivity().classList.contains("hidden"));
   const solarOperationId = "82ae0f0c-e29e-4bed-aef6-f92d8ae07a58";
   solarCards.set("default", { id: solarOperationId, revision: 0, status: "choose", sources: { solarRoofCapacityKw: "当前任务调查表" },
@@ -2003,5 +2019,41 @@ try {
   energyButton("原有任务").click();
   await settle();
   assert.equal(new URL(reportLink().href).searchParams.get("id"), reportId, "Reopening the conversation restores the report link");
+  const sessionMessages = route => route === `/api/sessions/${energyAgentId}/messages`;
+  const inspectRouting = async (text, { send = false, audit = false, study = false } = {}) => {
+    const start = calls.length;
+    sendEnergy(text);
+    await settle();
+    const requests = calls.slice(start);
+    const preflight = requests.find(({ route }) => route.startsWith("/api/energy/database/portfolio/intent"));
+    assert.deepEqual(preflight?.payload, { message: text, localStudy: false });
+    assert.equal(requests.some(({ route }) => sessionMessages(route)), send, text);
+    assert.equal(requests.some(({ route }) => route.startsWith("/api/files?") && new URL(route, location.origin).searchParams.get("query") === ".pdf"), audit, text);
+    const panel = $("energy-view").querySelector(".energy-study");
+    assert.equal(Boolean(panel && !panel.closest("[hidden]")), study, text);
+    if (study) {
+      $("energy-view").querySelector('[aria-label="关闭数据库"]').click();
+      await settle();
+    }
+  };
+  await inspectRouting("只查看能源审计报告里的比选测算结果", { send: true });
+  await inspectRouting("总输入功率怎么计算？", { send: true });
+  await inspectRouting("请形成供热气候补偿分档工具", { send: true });
+  await inspectRouting("开始执行组合比选与敏感性分析", { send: true });
+  await inspectRouting("按内部报酬率排名");
+  assert.match(document.body.textContent, /请选择全投资 IRR 或资本金 IRR/u);
+  await inspectRouting("请选出按年减排排序的组合", { study: true });
+  await inspectRouting("根据能源审计报告测算并按资本金 IRR 比选组合", { study: true, audit: true });
+  const attachmentOnly = new window.DataTransfer();
+  attachmentOnly.items.add(new window.File(["pdf bytes"], "能源审计报告.pdf", { type: "application/pdf" }));
+  assert(drag("thread-input", "drop", attachmentOnly).defaultPrevented);
+  await settle();
+  const beforeAttachmentOnly = calls.length;
+  sendEnergy("");
+  await settle();
+  const attachmentRoute = calls.slice(beforeAttachmentOnly);
+  assert.deepEqual(attachmentRoute.find(({ route }) => sessionMessages(route))?.payload.energySurveyFiles,
+    [".ccagent/attachments/id/能源审计报告.pdf"]);
+  assert(!attachmentRoute.some(({ route }) => route.includes("database/portfolio")), "Attachment-only chat does not start a comparison");
   console.log("Energy agent DOM: native composer and tool menu, lighting, monitoring, photovoltaic and transformer tool card review and confirmation, survey signoff, report download and draft isolation passed.");
 } finally { await window.happyDOM.close(); }

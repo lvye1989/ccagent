@@ -5,13 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { EnergyError, RetryableEnergyError } from "./energy-error.js";
 import { calculateLightingOptimization, reviewLightingOptimizationInputs } from "./lighting-optimization.js";
 import { calculateMonitoringPlatform, reviewMonitoringPlatformInputs } from "./monitoring-platform.js";
 import type { StoredEnergy } from "./office-draft-migration.js";
 import { monitoringPlatformTool } from "./office-measurement-inputs.js";
 import { OfficeMeasurementService } from "./office-measurement-service.js";
 import { evaluateEnergy } from "./office-proposal-evaluation.js";
-import { officeToolMetrics, recordToolOutcome, validateOfficeToolResult } from "./office-tool-runtime.js";
+import { officeToolMetrics, recordToolOutcome, runOfficeToolCalculation, validateOfficeToolResult } from "./office-tool-runtime.js";
 import type { Context } from "./office-workbench-input.js";
 import { RainfallDatabase } from "./rainfall-database.js";
 import { calculateRainwater, reviewRainwaterInputs } from "./rainwater.js";
@@ -152,6 +153,103 @@ test("a failed output check prevents commit, preserves the review and counts as 
   const metrics = officeToolMetrics().find(row => row.tool === "monitoring-platform");
   assert.equal(metrics?.executed, 1);
   assert.equal(metrics.successRate, 0);
+});
+
+test("a confirmation retries a transient calculation before its only commit", async t => {
+  const { service, read, write } = await measurement(t);
+  const stored = await read();
+  const inputs = reviewMonitoringPlatformInputs({ meterRows: [{ id: "meter1", target: 10, installed: 7 }] });
+  stored.state.monitoringPlatform = { id: "retry-card", revision: 1, status: "review", inputs, sources: {} };
+  await write(stored);
+
+  let attempts = 0;
+  let commits = 0;
+  t.mock.method(monitoringPlatformTool, "calculate", () => {
+    if (++attempts === 1) throw new RetryableEnergyError("队列繁忙", 503, "ENERGY_SOLVER_BUSY");
+    return calculateMonitoringPlatform(inputs);
+  });
+  const request = { op: "confirm", id: "retry-card", monitoringPlatformRevision: 1 };
+  const ctx: Context = { ...active, commitMeasurement: async commit => {
+    assert.deepEqual(await read(), stored);
+    commits++;
+    return commit();
+  } };
+  const confirmed = await service.dispatch("monitoring-platform", request, ctx);
+  assert.equal(confirmed?.state.monitoringPlatform?.status, "done");
+  assert.deepEqual(await service.dispatch("monitoring-platform", request, ctx), confirmed);
+  assert.equal(attempts, 2);
+  assert.equal(commits, 1);
+});
+
+test("a cancelled confirmation cannot commit even if the calculation returns later", async t => {
+  const { service, read, write } = await measurement(t);
+  const stored = await read();
+  const inputs = reviewMonitoringPlatformInputs({ meterRows: [{ id: "meter1", target: 10, installed: 7 }] });
+  stored.state.monitoringPlatform = { id: "late-card", revision: 1, status: "review", inputs, sources: {} };
+  await write(stored);
+
+  const controller = new AbortController();
+  let begin!: (signal: AbortSignal) => void;
+  let finish!: (value: ReturnType<typeof calculateMonitoringPlatform>) => void;
+  const started = new Promise<AbortSignal>(resolve => { begin = resolve; });
+  const calculation = new Promise<ReturnType<typeof calculateMonitoringPlatform>>(resolve => { finish = resolve; });
+  t.mock.method(monitoringPlatformTool, "calculate", (_inputs: typeof inputs, signal: AbortSignal) => {
+    begin(signal);
+    return calculation;
+  });
+  const pending = service.dispatch("monitoring-platform", {
+    op: "confirm", id: "late-card", monitoringPlatformRevision: 1,
+  }, { ...active, signal: controller.signal, commitMeasurement: async () => assert.fail("Cancelled calculation reached commit") });
+  const childSignal = await started;
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(childSignal.aborted, true);
+  finish(calculateMonitoringPlatform(inputs));
+  assert.deepEqual(await read(), stored);
+});
+
+test("the execution deadline bounds the wait and aborts unfinished calculations", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let childSignal: AbortSignal | undefined;
+  let finish!: () => void;
+  const calculation = new Promise<void>(resolve => { finish = resolve; });
+  const pending = runOfficeToolCalculation(signal => {
+    childSignal = signal;
+    return calculation;
+  }, { timeoutMs: 1000 });
+  t.mock.timers.tick(1001);
+  await assert.rejects(pending, { code: "ENERGY_TOOL_TIMEOUT", status: 504 });
+  assert.equal(childSignal?.aborted, true);
+  finish();
+});
+
+test("bounded retries honor the execution deadline and ordinary failures never retry", async t => {
+  let attempts = 0;
+  const busy = new RetryableEnergyError("队列繁忙", 503, "ENERGY_SOLVER_BUSY");
+  await assert.rejects(runOfficeToolCalculation(() => {
+    attempts++;
+    throw busy;
+  }), { code: "ENERGY_SOLVER_BUSY" });
+  assert.equal(attempts, 3);
+
+  attempts = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = runOfficeToolCalculation(() => {
+    attempts++;
+    throw busy;
+  }, { timeoutMs: 20 });
+  t.mock.timers.tick(21);
+  await assert.rejects(pending, { code: "ENERGY_TOOL_TIMEOUT" });
+  t.mock.timers.reset();
+  assert.equal(attempts, 1);
+
+  attempts = 0;
+  const failed = new EnergyError("模型无效", 503, "ENERGY_SOLVER_FAILED");
+  await assert.rejects(runOfficeToolCalculation(() => {
+    attempts++;
+    throw failed;
+  }), { code: "ENERGY_SOLVER_FAILED" });
+  assert.equal(attempts, 1);
 });
 
 test("all six tools validate physical bounds, non-negative costs and finite nested outputs", async () => {

@@ -1,4 +1,6 @@
 import type { EnergyField } from "./types.js";
+import { buildingFieldDefinitions } from "./energy-building-fields.js";
+import { coreProjectFields, type ProjectFieldDefinition } from "./energy-project-fields.js";
 
 export const officeFields = new Map<string, EnergyField>();
 export const noMeteringPoint = (input: string) => /^(?:[-—–]+|不适用|无适用计量点)$/u.test(input);
@@ -9,17 +11,8 @@ export function officeField(id: string, label: string, unit?: string, aliases?: 
   return id;
 }
 
-const inputs: [id: string, label: string, unit?: string, aliases?: string[]][] = [
-  ["projectName", "项目名称", undefined, ["项目全称"]], ["projectAddress", "项目地址", undefined, ["详细地址", "项目所在地"]],
-  ["owner", "业主单位", undefined, ["用能单位", "委托方名称", "建设单位"]], ["author", "编制单位"], ["issueDate", "编制日期"],
-  ["facilityUse", "项目功能", undefined, ["项目类型", "建筑用途"]], ["buildingCount", "建筑栋数", "栋", ["建筑总栋数"]],
-  ["buildingArea", "总建筑面积", "㎡", ["建筑总面积", "建筑面积"]], ["heatingArea", "供暖面积", "㎡", ["供热面积", "供暖（空调）面积"]],
-  ["occupants", "用能人数", "人", ["日常用能人数", "日平均用能人数"]],
-  ["staffOccupants", "在编人员", "人"], ["residentOccupants", "常驻服务人员", "人"], ["visitorOccupants", "日均流动人员", "人"],
-  ["buildingComposition", "建筑组成"], ["structure", "建筑结构"], ["roofType", "屋顶类型", undefined, ["屋面结构"]],
-  ["powerCompany", "供电公司"], ["powerLine", "供电线路"], ["waterCompany", "供水公司"], ["waterUse", "用水用途"],
-  ["fuelTypes", "其他用能品种"], ["fuelUse", "燃料用途"], ["meteringMethod", "计量数据采集方式"],
-  ["electricMeterCount", "电表数量", "块"], ["waterMeterCount", "水表数量", "块"], ["heatMeterCount", "热量表数量", "块"],
+const inputs: ProjectFieldDefinition[] = [
+  ...coreProjectFields,
   ["baselineYear", "基准年", "年", ["改造前基准年"]], ["targetYear", "目标年", "年"], ["energyPolicy", "政策文件名称"],
   ["policyOtherBaselineYear", "其他适用政策基期", "年"], ["policyEnergyIntensityTargetPct", "政策能耗强度降幅", "%"],
   ["policyCarbonIntensityTargetPct", "政策碳排放强度降幅", "%"],
@@ -181,6 +174,7 @@ const inputs: [id: string, label: string, unit?: string, aliases?: string[]][] =
   ["policy2025WaterPerPerson", "2025年政策基准人均用水量", "m³/人"],
 ];
 for (const input of inputs) officeField(...input);
+for (const { id, label, unit, aliases } of buildingFieldDefinitions) officeField(id, label, unit, aliases);
 for (const id of ["transformerInputKw", "transformerOutputKw", "transformerActiveKw", "transformerApparentKva"]) {
   officeFields.get(id)!.placeholder = "待实测（同一台设备、同一工况）";
 }

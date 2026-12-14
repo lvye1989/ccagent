@@ -6,7 +6,10 @@ import { z } from "zod";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { EnergyError } from "./energy-error.js";
 import type { OfficeDatabaseBaselineVersion } from "./office-database-baseline.js";
+import { officeContractTypeSchema } from "./office-contract-type.js";
 import { OfficePortfolioReview, officeDecisionBackendSchema, type OfficePortfolioContext } from "./office-portfolio-review.js";
+import { OfficeCustomerOutcomes, signedFeedbackProjectKey } from "./office-project-feedback.js";
+import { officeProjectCompletionFeedback, type OfficeProjectCompletionFeedback } from "./office-project-completion-feedback.js";
 import { objectiveSchema } from "./office-objectives.js";
 import { portfolioFinanceReviewSchema } from "./office-portfolio-finance.js";
 import { calculateMvSettlement, MAX_MV_METER_BYTES, parseMvMeterFile, type MvSettlementResult } from "./mv-settlement.js";
@@ -23,6 +26,7 @@ export const officePortfolioPreparationSchema = z.strictObject({
   baselineVersion: version,
   baselineFingerprint: fingerprint,
   finance: portfolioOptions.finance,
+  contractType: officeContractTypeSchema.optional(),
   financialReview: portfolioFinanceReviewSchema.optional(),
   constraints: portfolioOptions.constraints,
   tiers: coefficientFields.tiers,
@@ -72,7 +76,9 @@ type MvRecord = {
   approval?: { reviewer: string; approvedAt: string; reason: string };
 };
 
-function seal(record: Omit<MvRecord, "recordFingerprint">): MvRecord {
+type StoredMvRecord = MvRecord & { completionFeedback?: OfficeProjectCompletionFeedback };
+
+function seal(record: Omit<StoredMvRecord, "recordFingerprint">): StoredMvRecord {
   return { ...record, recordFingerprint: createHash("sha256").update(JSON.stringify(record)).digest("hex") };
 }
 
@@ -84,11 +90,13 @@ async function guard(context: OfficePortfolioContext) {
 
 export class OfficeProjectExecution {
   readonly review: OfficePortfolioReview;
+  readonly outcomes: OfficeCustomerOutcomes;
   private readonly meterFolder: string;
 
   constructor(folder: string, private readonly workspace: string, private readonly currentBaseline: CurrentBaseline,
-    private readonly rainfall?: RainfallReader) {
-    this.review = new OfficePortfolioReview(path.join(folder, "schemes"));
+    private readonly rainfall?: RainfallReader, feedbackFile = path.join(folder, "customer-outcomes.json")) {
+    this.outcomes = new OfficeCustomerOutcomes(feedbackFile);
+    this.review = new OfficePortfolioReview(path.join(folder, "schemes"), this.outcomes);
     this.meterFolder = path.join(folder, "mv");
   }
 
@@ -115,7 +123,7 @@ export class OfficeProjectExecution {
   }
 
   async prepare(value: unknown, context: OfficePortfolioContext) {
-    const { baselineVersion, baselineFingerprint, finance, financialReview, tiers, assumptions, risks, preference, decisionBackend, ...options } = parse(officePortfolioPreparationSchema, value);
+    const { baselineVersion, baselineFingerprint, finance, contractType, financialReview, tiers, assumptions, risks, preference, decisionBackend, ...options } = parse(officePortfolioPreparationSchema, value);
     await guard(context);
     const baseline = await this.activeBaseline();
     if (baseline.version !== baselineVersion || baseline.fingerprint !== baselineFingerprint) {
@@ -123,7 +131,8 @@ export class OfficeProjectExecution {
     }
     const disabled = tiers.filter(tier => !baseline.enabledDirections?.includes(tier.measureId));
     if (disabled.length) throw new EnergyError(`以下档位的措施方向未经启用：${disabled.map(tier => tier.id).join("、")}。`, 409, "ENERGY_EXECUTION_DIRECTION");
-    const coefficientTable = await this.previewTiers({ baseline, finance, tiers, assumptions }, context.signal);
+    const coefficientTable = await this.previewTiers({ baseline, finance, tiers, assumptions,
+      contractType: financialReview?.contract.type ?? contractType }, context.signal);
     // A new product must not bypass exclusions, site risks or a quote-specific cost split.
     const children = (id: string) => coefficientTable.rows.filter(row => row.parentTierId === id).map(row => row.id);
     const mutualExclusions = options.mutualExclusions?.map(group => ({ ...group,
@@ -141,7 +150,7 @@ export class OfficeProjectExecution {
       if (!declared) financialReview.costs.push({ tierId: row.id, construction: split.amount, sourceId: split.sourceId });
     }
     const portfolio = parse(energyPortfolioInputSchema, { ...options, mutualExclusions, finance, tiers: coefficientTable.portfolioTiers });
-    return this.review.create({ portfolio, financialReview, risks: inheritedRisks, preference, decisionBackend }, baseline, this.forBaseline(baseline, context), coefficientTable);
+    return this.review.create({ portfolio, contractType, financialReview, risks: inheritedRisks, preference, decisionBackend }, baseline, this.forBaseline(baseline, context), coefficientTable);
   }
 
   async currentReport(id: string, fingerprint: string) {
@@ -164,13 +173,18 @@ export class OfficeProjectExecution {
   private meterPath(id: string) { return path.join(this.meterFolder, `${parse(recordId, id)}.json`); }
 
   async readSettlement(id: string) {
+    const { completionFeedback: _, ...record } = await this.readStoredSettlement(id);
+    return record;
+  }
+
+  private async readStoredSettlement(id: string) {
     const file = this.meterPath(id);
     const info = await lstat(file).catch(error => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new EnergyError("未找到实施核验记录。", 404, "ENERGY_MV_NOT_FOUND");
       throw error;
     });
     if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > maxRecordBytes) throw new EnergyError("实施核验记录格式无效。", 409);
-    const saved = JSON.parse(await readFile(file, "utf8")) as MvRecord;
+    const saved = JSON.parse(await readFile(file, "utf8")) as StoredMvRecord;
     const { recordFingerprint, ...body } = saved;
     if (saved.id !== id || seal(body).recordFingerprint !== recordFingerprint) throw new EnergyError("实施核验记录校验失败。", 409);
     return saved;
@@ -211,7 +225,31 @@ export class OfficeProjectExecution {
     return { versions };
   }
 
-  private async persistMv(record: MvRecord) {
+  async learningFeedback() {
+    const [portfolios, settlements] = await Promise.all([this.review.list(), this.listSettlements()]);
+    const engineering = [];
+    for (const item of portfolios) {
+      if (item.status !== "approved") continue;
+      const run = await this.review.read(item.id);
+      const decision = run.review.decision?.status === "evaluated" ? run.review.decision.result : undefined;
+      engineering.push({ kind: "engineer_selection", id: run.id, fingerprint: run.fingerprint,
+        project: signedFeedbackProjectKey(run),
+        baseline: { version: run.baseline.version, projectDataFingerprint: run.baseline.projectData.fingerprint,
+          approvalFingerprint: run.baseline.approvalFingerprint, fields: run.baseline.projectData.fields, findings: run.baseline.findings ?? [] },
+        objective: run.review.preference.orientation, approval: run.approval, decision,
+        customer: await this.outcomes.get(run.id, run.fingerprint) });
+    }
+    const measured = [];
+    for (const item of settlements) {
+      if (!item.approval) continue;
+      const record = await this.readStoredSettlement(item.id);
+      measured.push(record.completionFeedback ?? officeProjectCompletionFeedback(await this.review.read(record.schemeId),
+        { ...record, approval: record.approval! }));
+    }
+    return { schemaVersion: 1, engineering, measured };
+  }
+
+  private async persistMv(record: StoredMvRecord) {
     if (Buffer.byteLength(JSON.stringify(record, null, 2)) + 1 > maxRecordBytes) throw new EnergyError("实施核验记录超过大小限制。", 413);
     await writeJsonAtomically(this.meterPath(record.id), record);
   }
@@ -270,12 +308,15 @@ export class OfficeProjectExecution {
         && item.periodStart <= existing.result.periodEnd && item.periodEnd >= existing.result.periodStart);
       if (overlapping) throw new EnergyError("当前合同能源任务的统计期已有签认结算，时间范围重叠。", 409, "ENERGY_MV_OVERLAP");
       const { recordFingerprint: _, ...body } = existing;
-      const record = seal({ ...body, revision: existing.revision + 1, approval: {
+      const signed = { ...body, revision: existing.revision + 1, approval: {
         reviewer: context.actor, approvedAt: new Date().toISOString(), reason: request.reason,
-      } });
+      } };
+      const scheme = await this.review.read(existing.schemeId);
+      const record = seal({ ...signed, completionFeedback: officeProjectCompletionFeedback(scheme, signed) });
       await guard(context);
       await this.persistMv(record);
-      return record;
+      const { completionFeedback: _feedback, ...view } = record;
+      return view;
     });
   }
 }

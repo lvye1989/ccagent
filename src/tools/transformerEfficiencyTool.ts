@@ -1,4 +1,7 @@
+import { energyToolFailure } from "./energy-tool-result.js";
+import { EnergyError } from "../energy/energy-error.js";
 import { officeFields } from "../energy/office-fields.js";
+import { runOfficeToolCalculation, validateOfficeToolNumbers } from "../energy/office-tool-runtime.js";
 import { calculateTransformerEfficiency, reviewTransformerEfficiencyInputs, transformerEfficiencyInputFields,
   type TransformerEfficiencyResult } from "../energy/transformer-efficiency.js";
 import type { Tool } from "./Tool.js";
@@ -45,9 +48,19 @@ export const transformerEfficiencyTool: Tool = {
       try {
         const reported = Object.fromEntries(Object.entries(values).map(([key, value]) =>
           [key, typeof value === "number" && key !== "transformerOldModel" && key !== "transformerNewModel" ? String(value) : value]));
-        return { content: JSON.stringify(calculateTransformerEfficiency(reviewTransformerEfficiencyInputs(reported))) };
+        const parameters = reviewTransformerEfficiencyInputs(reported);
+        const result = await runOfficeToolCalculation(() => {
+          const output = calculateTransformerEfficiency(parameters);
+          validateOfficeToolNumbers(output);
+          return output;
+        }, { signal: context.abortSignal, metricTool: "transformer-efficiency" });
+        return { content: JSON.stringify(result) };
       } catch (error) {
-        return { content: error instanceof Error ? error.message : "请核对变压器测算参数。", isError: true };
+        context.abortSignal?.throwIfAborted();
+        if (error instanceof EnergyError && error.code.startsWith("ENERGY_TOOL_")) {
+          return energyToolFailure(`${error.message}（${error.code}）`, error);
+        }
+        return energyToolFailure(error instanceof Error ? error.message : "请核对变压器测算参数。", error);
       }
     }
     const request = parseEnergyWorkbenchRequest(input);
@@ -57,7 +70,7 @@ export const transformerEfficiencyTool: Tool = {
       return { content: JSON.stringify(await context.runTransformerEfficiencyWorkbench(request, context.abortSignal)) };
     } catch (error) {
       context.abortSignal?.throwIfAborted();
-      return { content: error instanceof Error ? error.message : "暂时无法执行变压器能效提升测算，请重试。", isError: true };
+      return energyToolFailure(error instanceof Error ? error.message : "暂时无法执行变压器能效提升测算，请重试。", error);
     }
   },
 };

@@ -393,6 +393,17 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     if (accepted.length) {
       const section = detailSection("已入库", accepted.length);
       section.append(resultTable(accepted));
+      const eligible = accepted.filter(row => !row.reviewedAt && row.reviewable && row.evidence?.quote);
+      if (eligible.length) {
+        const sample = element("details", "dp-result-group");
+        sample.append(element("summary", "", "抽检自动入库字段"));
+        sample.addEventListener("toggle", () => {
+          if (!sample.open || sample.childElementCount > 1) return;
+          for (const row of eligible) sample.append(reviewCard(run, row, true));
+          updateControls();
+        });
+        section.append(sample);
+      }
       detail.append(section);
     }
     if (rejected.length) {
@@ -409,7 +420,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     return section;
   }
 
-  function reviewCard(run, row) {
+  function reviewCard(run, row, verifyAccepted = false) {
     const card = element("article", "dp-review");
     const header = element("div", "dp-section-head");
     header.append(element("h4", "", row.label));
@@ -442,8 +453,10 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
       list.append(option);
     }
     const actions = element("div", "dp-review-actions");
-    const approval = button("确认入库", () => void review(run, row, "approve", candidates.length ? selected?.id : undefined), "dp-button dp-small dp-primary");
-    const reject = button("不采纳", () => void review(run, row, "reject"), "dp-button dp-small");
+    const approval = button(verifyAccepted ? "抽检通过" : "确认入库",
+      () => void review(run, row, "approve", candidates.length ? selected?.id : undefined, verifyAccepted), "dp-button dp-small dp-primary");
+    const reject = button(verifyAccepted ? "抽检不采纳" : "不采纳",
+      () => void review(run, row, "reject", undefined, verifyAccepted), "dp-button dp-small");
     reject.dataset.dpReview = "enabled";
     function configureApproval() {
       approval.dataset.dpReview = selected?.reviewable && selected.evidence?.quote
@@ -625,7 +638,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     }
   }
 
-  async function review(run, row, decision, candidateId) {
+  async function review(run, row, decision, candidateId, verifyAccepted) {
     if (state.mutation || state.run?.revision !== run.revision || state.runId !== run.id) return;
     const epoch = state.epoch;
     state.mutation = "review";
@@ -633,7 +646,8 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     showNotice("");
     showTransferError();
     try {
-      const result = await api(url(run.id), { method: "PUT", body: JSON.stringify({ revision: run.revision, fieldId: row.fieldId, decision, candidateId }) });
+      const result = await api(url(run.id), { method: "PUT", body: JSON.stringify({ revision: run.revision, fieldId: row.fieldId,
+        decision, candidateId, ...(verifyAccepted && { verifyAccepted }) }) });
       if (!sameWorkspace(epoch)) return;
       applyRun(result.run);
       showNotice(decision === "approve" ? "复核通过，字段已入库。" : "已记录未采纳结果。");

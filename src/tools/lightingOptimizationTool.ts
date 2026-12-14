@@ -1,3 +1,4 @@
+import { energyToolFailure } from "./energy-tool-result.js";
 import type { LightingOptimizationResult } from "../energy/lighting-optimization.js";
 import type { Tool } from "./Tool.js";
 import { parseEnergyWorkbenchRequest, type EnergyWorkbenchRequest, type EnergyWorkbenchResponse } from "./energyWorkbenchRequest.js";
@@ -35,7 +36,7 @@ export const lightingOptimizationTool: Tool = {
       return { content: JSON.stringify(await context.runLightingOptimizationWorkbench(request, context.abortSignal)) };
     } catch (error) {
       context.abortSignal?.throwIfAborted();
-      return { content: error instanceof Error ? error.message : "暂时无法打开照明系统优化工具，请重试。", isError: true };
+      return energyToolFailure(error instanceof Error ? error.message : "暂时无法打开照明系统优化工具，请重试。", error);
     }
   },
 };

@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { solveHighs } from "./highs.js";
+import { prewarmHighs, solveHighs } from "./highs.js";
 
 function solve(bound: number, signal?: AbortSignal) {
   const model = `Maximize\n obj: x\nSubject To\n limit: x <= ${bound}\nEnd`;
   return solveHighs(model, { output_flag: false, time_limit: 2 }, signal);
 }
+
+test("prewarming accepts work immediately and repeat calls keep the bounded pool", async () => {
+  prewarmHighs();
+  prewarmHighs();
+  assert.equal((await solve(5)).ObjectiveValue, 5);
+});
 
 test("cancelling an active solve and a queued solve leaves the remaining requests isolated", async () => {
   const active = new AbortController();

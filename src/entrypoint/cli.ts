@@ -43,6 +43,12 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (process.argv[2] === "energy-backup") {
+    const { runOfficeWorkspaceBackupCommand } = await import("../energy/office-workspace-backup-cli.js");
+    process.exitCode = await runOfficeWorkspaceBackupCommand(process.argv.slice(3));
+    return;
+  }
+
   if (process.argv[2] === "web-worker") {
     if (!process.send || !/^[a-f0-9]{64}$/.test(process.env.CCAGENT_WEB_WORKER_TOKEN ?? "")) throw new Error("This is a private account worker.");
     const { requirePlatformScope } = await import("../platform/account.js");
@@ -62,6 +68,7 @@ Usage:
   ccagent account             Email login, registration and account settings
   ccagent web [--port 4173]   Start the local web interface
   ccagent rainwater          Calculate rainwater reuse without opening the energy workbench
+  ccagent energy-backup      Back up, verify or stage a restore for one energy workspace
 
 Options:
   -v, --version               Print version and exit

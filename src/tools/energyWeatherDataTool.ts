@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { energyToolFailure } from "./energy-tool-result.js";
 import { EnergyError } from "../energy/energy-error.js";
 import { calculateHeatingDegreeDays, calculateWeatherTemperatureBins, weatherPeriodBounds } from "../energy/weather-calculations.js";
 import type { WeatherData, WeatherRequest } from "../energy/weather-database.js";
@@ -25,7 +26,7 @@ export const heatingDegreeDayInputs = {
 };
 export const temperatureBinWidth = z.number().min(0.5).max(20).optional().describe("分档宽度（℃），默认 1℃。各档中心温度为分档宽度的整数倍。");
 
-const weatherDataSchema = z.strictObject({
+export const weatherDataSchema = z.strictObject({
   ...projectWeatherDates,
   operation: z.enum(["coverage", "daily", "hourly", "hdd", "temperature_bins"]).default("coverage"),
   baseTemperatureC: heatingDegreeDayInputs.baseTemperatureC.optional(),
@@ -106,7 +107,7 @@ export const energyWeatherDataTool: Tool = {
       const detail = error instanceof z.ZodError
         ? error.issues.slice(0, 6).map(issue => `${issue.path.join(".") || "输入"} ${issue.message}`).join("\n")
         : error.message;
-      return { content: `请核对气象数据和热表计量周期。\n${detail}`, isError: true };
+      return energyToolFailure(`请核对气象数据和热表计量周期。\n${detail}`, error);
     }
   },
 };

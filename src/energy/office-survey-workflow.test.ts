@@ -464,12 +464,14 @@ type ReportPrompt = {
 
 function reportModel(observe?: (prompt: ReportPrompt) => void): EnergyAsk {
   return async (system, payload) => {
-    assert.match(system, /办公楼合同能源管理整稿/u);
+    assert.match(system, /合同能源管理整稿/u);
     const context = payload as ReportPrompt;
+    assert.equal(context.paragraphs.length, 1);
     assert(!context.paragraphs.some(paragraph => paragraph.id === "p155"));
     observe?.(context);
-    const paragraph = context.paragraphs.find(item => item.id === paragraphIds.get(context.chapter.id));
-    assert(paragraph, `Missing known paragraph in ${context.chapter.id}`);
+    const [paragraph] = context.paragraphs;
+    assert(paragraph);
+    if (paragraph.id !== paragraphIds.get(context.chapter.id)) return { paragraphs: [], missing: [] };
     return { paragraphs: [{ id: paragraph.id, text: reviewed + paragraph.text }], missing: [] };
   };
 }
@@ -584,7 +586,7 @@ test("saves manually entered survey values independently, generates a report wit
       const progress = workbench.chatProgress(chatId);
       assert.equal(progress?.phase, "model");
       assert.equal(progress.totalChapters, 4);
-      if (chapter.id === "p182") {
+      if (paragraphs[0]?.id === "p217") {
         assert.equal(String(fields.find(field => field.id === "rainSavedWater")?.value), "42");
         assert.match(paragraphs.find(paragraph => paragraph.id === "p217")?.text ?? "", /\{\{field:rainSavedWater\}\}/u);
       }
@@ -678,7 +680,7 @@ test("keeps generated report figures linked when the same quote changes in propo
     ...context,
     ask: async (system, payload, limit) => {
       const chapter = payload as ReportPrompt;
-      if (chapter.chapter.id !== "p182") return generate(system, payload, limit);
+      if (chapter.paragraphs[0]?.id !== "p217") return generate(system, payload, limit);
       const paragraph = chapter.paragraphs.find(({ id }) => id === "p217")!;
       assert.match(paragraph.text, /\{\{field:waterInvestmentUsed\}\}/u);
       assert.equal(chapter.fields.find(({ id }) => id === "waterInvestmentUsed")?.value, 11539);
@@ -735,8 +737,8 @@ test("generates directly from a structured survey uploaded through the chat path
 
   const report = await workbench.mutate("chat", { revision: imported.state.revision, message: reportCommand }, {
     ...context,
-    ask: reportModel(({ chapter, fields }) => {
-      if (chapter.id === "p182") assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 42);
+    ask: reportModel(({ paragraphs, fields }) => {
+      if (paragraphs[0]?.id === "p217") assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 42);
     }),
   });
   assert.equal(report.calculations.rainSavedWater?.value, 42);
@@ -849,8 +851,8 @@ test("imports and archives the three-column survey by full field label without i
   assert(priceGraph.parameters.find(parameter => parameter.id === "historyElectricityKwh1")?.sources.some(source => source.name === file.name));
   const report = await workbench.mutate("chat", { revision: imported.state.revision, message: reportCommand }, {
     ...context,
-    ask: reportModel(({ chapter, fields }) => {
-      if (chapter.id === "p182") assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 42);
+    ask: reportModel(({ paragraphs, fields }) => {
+      if (paragraphs[0]?.id === "p217") assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 42);
     }),
   });
   assert.equal(report.calculations.rainWaterValue?.value, 168);

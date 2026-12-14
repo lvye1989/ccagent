@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { XMLSerializer } from "@xmldom/xmldom";
 import { strFromU8, strToU8, unzipSync, zipSync, type Unzipped } from "fflate";
@@ -7,12 +8,15 @@ import type { EnergyFinance } from "./finance.js";
 import { financePageProperties, financeReviewFields, renderFinanceWordBlocks } from "./finance-export.js";
 import { parseFinanceNumber } from "./finance-math.js";
 import { CHART_NS, DRAW_NS, PACKAGE_REL_NS, REL_NS, createOfficeChart, officeText, xmlText } from "./officeChart.js";
-import { WORD_NS, parseEnergyXml, wordChildren } from "./sourceDocuments.js";
+import { WORD_NS, parseEnergyXml, wordChildren, wordParagraphText } from "./sourceDocuments.js";
 import { paragraphFormulas } from "./office-mapping.js";
 import { officeCooperationFeeRows, officePhotovoltaicInvestmentParagraph, retiredOfficeProposalParagraphs,
   reviseOfficeProposalText } from "./office-proposal-revision.js";
 import { proposalSourceNotes, type ProposalAudit } from "./office-proposal-audit.js";
+import { assertReportPreflight, buildReportChecklist, enforceReportValidation, type ReportChecklistIssue, type ReportChecklistQuality, type ReportPreflightOptions } from "./report-checklist.js";
 import { officeDraftNoteIds } from "./template.js";
+import { verifyOfficeOutputPackage } from "./office-output-package.js";
+import { surveyEvidenceGradeLabel } from "./survey-evidence-metadata.js";
 import type { EnergyCalculations, EnergyExhibit, EnergyGraphic, EnergyParagraph, EnergyParagraphEdit, EnergyParagraphPart, EnergyState, EnergyTemplate } from "./types.js";
 
 export { extractEnergySource, rasterizeEnergyPdf } from "./sourceDocuments.js";
@@ -25,13 +29,23 @@ const DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingm
 const templateFieldColor = "1F3864";
 
 export type EnergyExportFormat = "doc" | "docx" | "pdf";
+export type EnergyWordFragments = Record<string, string[]>;
+export type EnergyWordRenderCache = {
+  previous: Readonly<EnergyWordFragments>;
+  rendered: EnergyWordFragments;
+  dependencies?: ReadonlyMap<string, ReadonlySet<string>>;
+  compiled: string[];
+  reused: string[];
+};
 export interface ExportEnergyProposalInput {
   audit?: ProposalAudit;
+  preflight?: ReportPreflightOptions & { quality: ReportChecklistQuality };
   templatePath: string;
   template: EnergyTemplate;
   state: EnergyState;
   calculations: EnergyCalculations;
   finance?: EnergyFinance;
+  renderCache?: EnergyWordRenderCache;
   loadImage(assetId: string): Promise<Uint8Array>;
   signal?: AbortSignal;
 }
@@ -98,10 +112,10 @@ function stripFieldEmphasis(paragraph: Element, keepBold: boolean) {
   }
 }
 
-function cleanExportText(document: Document) {
+function cleanExportText(document: Document, formal = false) {
   for (const part of textElements(document.documentElement!)) {
     const text = part.textContent ?? "";
-    const cleaned = text.replace(/【待核】|[【】]/gu, token => token === "【待核】" ? token : "");
+    const cleaned = text.replace(/【待核】|[【】]/gu, token => token === "【待核】" ? formal ? "待核" : token : "");
     if (text !== cleaned) part.textContent = cleaned;
   }
 }
@@ -467,12 +481,37 @@ function formatFieldNumber(value: number, unit: string | undefined, matchPreview
 }
 
 async function renderWordTemplate(input: ExportEnergyProposalInput) {
-  const files = unzipSync(await readFile(input.templatePath));
+  const templateBytes = await readFile(input.templatePath);
+  const files = unzipSync(templateBytes);
   const doc = xmlPart(files, "word/document.xml"), relationships = xmlPart(files, "word/_rels/document.xml.rels"), contentTypes = xmlPart(files, "[Content_Types].xml");
   const body = doc.getElementsByTagNameNS(WORD_NS, "body")[0];
   if (!body) throw new Error("方案模版没有正文。");
   const anchors = anchorMap(body), following = new Map<string, Element>();
   const { template, state, calculations } = input;
+  if (input.preflight?.quality === "formal") {
+    const checklist = input.preflight.checklist ?? buildReportChecklist(template);
+    const missing: ReportChecklistIssue[] = [];
+    const normalize = (value: string) => value.normalize("NFKC").replace(/\s+/gu, "");
+    for (const item of checklist.tables) {
+      if (!item.required) continue;
+      const table = anchors.get(item.id);
+      const rows = table ? wordChildren(table, "tr").filter((_, index) => item.id !== "t11" || officeCooperationFeeRows.has(index)) : [];
+      if (rows.length !== item.rowWidths.length || rows.some((row, index) => wordChildren(row, "tc").length !== item.rowWidths[index])) {
+        missing.push({ code: "WORD_TABLE_STRUCTURE", itemId: item.id, location: item.title, message: "Word 模板缺少此表或其行列结构已变化。" });
+        continue;
+      }
+      const header = rows[0] ? wordChildren(rows[0], "tc") : [];
+      item.columns.forEach(({ fixed, label }, index) => {
+        const cell = header[index];
+        if (!fixed || !cell) return;
+        const actual = wordChildren(cell, "p").map((paragraph, paragraphIndex) =>
+          reviseOfficeProposalText(`${item.id}-r0-c${index}-p${paragraphIndex}`, wordParagraphText(paragraph))).join("");
+        if (normalize(actual) !== normalize(label)) missing.push({ code: "WORD_TABLE_STRUCTURE", itemId: item.id,
+          location: `${item.title} 第${index + 1}列`, message: "Word 模板表头与必备列不一致。" });
+      });
+    }
+    if (missing.length) enforceReportValidation({ passed: false, missing, warnings: [] }, "formal", "export");
+  }
   const entries = energyOutlineEntries(template.blocks, state.outline, state.edits);
   const imageTitles = energyImageCaptions(entries, state.exhibits);
   const isProjectExport = Boolean(state.savedAt) || Object.values(state.values).some(value => value.trim()) || Object.keys(state.edits).length > 0 ||
@@ -513,24 +552,51 @@ async function renderWordTemplate(input: ExportEnergyProposalInput) {
     }
     previousBlock = anchors.get(block.id) ?? previousBlock;
   }
-  const structuralHeadings = new Map(entries.flatMap(entry => entry.heading ? [[entry.block.id, entry.heading] as const] : []));
-  const paragraphs = entries.flatMap(({ block }) => block.kind === "paragraph" ? [block] : block.rows.flat(2));
-  for (const paragraph of paragraphs) {
-    const source = anchors.get(paragraph.id);
-    if (!source) throw new Error("方案模版与当前字段定义不匹配。");
-    const heading = structuralHeadings.get(paragraph.id);
-    if (isProjectExport) stripFieldEmphasis(source, paragraph.style === "title");
-    editParagraph(source, paragraph, values, heading ? energyHeadingText(heading) : paragraph.fixedText ? undefined : state.edits[paragraph.id]);
-    if (heading) headingStyle(source)?.setAttributeNS(WORD_NS, "w:val", String(heading.level));
-    const notes = formulaNotes(doc, paragraph, calculations);
-    if (notes.length) following.set(paragraph.id, after(source, notes));
+  const cache = state.exhibits.some(exhibit => /-r\d+-c\d+-p\d+$/u.test(exhibit.after)) ? undefined : input.renderCache;
+  const templateDigest = cache && createHash("sha256").update(templateBytes).digest("hex");
+  const serializer = cache && new XMLSerializer();
+  for (const { block, heading, removed } of entries) {
+    if (removed) continue;
+    const paragraphs = block.kind === "paragraph" ? [block] : block.rows.flat(2);
+    const headingText = heading && energyHeadingText(heading);
+    const blockSource = anchors.get(block.id);
+    if (!blockSource) throw new Error("方案模版与当前字段定义不匹配。");
+    const key = cache && wordBlockKey(templateDigest!, block.id, paragraphs, headingText, heading?.level, state,
+      values, calculations, cache.dependencies, isProjectExport);
+    if (cache && key) {
+      const fragment = cache.rendered[key] ?? cache.previous[key];
+      if (fragment?.length) {
+        const [replacement, ...notes] = fragment.map(xml => snippet(doc, xml));
+        blockSource.parentNode!.replaceChild(replacement!, blockSource);
+        anchors.set(block.id, replacement!);
+        if (notes.length) following.set(block.id, after(replacement!, notes));
+        cache.rendered[key] = fragment;
+        cache.reused.push(block.id);
+        continue;
+      }
+    }
+    const blockNotes: Element[] = [];
+    for (const paragraph of paragraphs) {
+      const source = anchors.get(paragraph.id);
+      if (!source) throw new Error("方案模版与当前字段定义不匹配。");
+      if (isProjectExport) stripFieldEmphasis(source, paragraph.style === "title");
+      editParagraph(source, paragraph, values, headingText ?? (paragraph.fixedText ? undefined : state.edits[paragraph.id]));
+      if (heading) headingStyle(source)?.setAttributeNS(WORD_NS, "w:val", String(heading.level));
+      const notes = formulaNotes(doc, paragraph, calculations);
+      if (notes.length) following.set(paragraph.id, after(source, notes));
+      if (block.kind === "paragraph") blockNotes.push(...notes);
+    }
+    if (cache && key && serializer) {
+      cache.rendered[key] = [blockSource, ...blockNotes].map(node => serializer.serializeToString(node));
+      cache.compiled.push(block.id);
+    }
   }
   const headerPart = "word/header1.xml";
   const cover = template.blocks.find((block): block is EnergyParagraph => block.kind === "paragraph" && block.id === "p3");
   if (cover && files[headerPart]) {
     const header = xmlPart(files, headerPart);
     for (const paragraph of wordChildren(header.documentElement!, "p")) editParagraph(paragraph, cover, values);
-    if (isProjectExport) cleanExportText(header);
+    if (isProjectExport) cleanExportText(header, input.preflight?.quality === "formal");
     files[headerPart] = xmlBytes(header);
   }
   for (const id of [...officeDraftNoteIds, ...retiredOfficeProposalParagraphs]) {
@@ -560,7 +626,7 @@ async function renderWordTemplate(input: ExportEnergyProposalInput) {
     const first = anchors.get(chapter.chapterId);
     if (!first?.parentNode || !chapter.sources.length) continue;
     const blocks = [caption(doc, "本章资料依据", false), ...chapter.sources.map(source => {
-      const locator = [source.marker, source.name, source.locator].filter(Boolean).join("　");
+      const locator = [source.marker, source.name, source.locator, source.grade && surveyEvidenceGradeLabel[source.grade]].filter(Boolean).join("　");
       return snippet(doc, `<w:p><w:pPr><w:spacing w:after="55"/></w:pPr><w:r><w:rPr><w:sz w:val="19"/></w:rPr><w:t xml:space="preserve">${xmlText(locator)}</w:t></w:r></w:p>`);
     })];
     after(following.get(chapter.chapterId) ?? first, blocks);
@@ -586,8 +652,39 @@ async function renderWordTemplate(input: ExportEnergyProposalInput) {
   }
   const financeHeading = input.finance?.sections.length ? appendFinanceAnnex(doc, body, input.finance) : undefined;
   rebuildHeadingIndex(doc, body, anchors, entries, financeHeading);
-  if (isProjectExport) cleanExportText(doc);
+  if (input.preflight?.quality === "draft") {
+    const coverAnchor = anchors.get("p5") ?? anchors.get(template.blocks[0]?.id ?? "");
+    if (coverAnchor?.parentNode) after(coverAnchor, [caption(doc, "编排草稿 · 待复核", false)]);
+  }
+  if (isProjectExport) cleanExportText(doc, input.preflight?.quality === "formal");
   return saveWordTemplate(files, doc, relationships, contentTypes);
+}
+
+function wordBlockKey(templateDigest: string, id: string, paragraphs: EnergyParagraph[], heading: string | undefined,
+  level: number | undefined, state: EnergyState, values: WordFieldValues, calculations: EnergyCalculations,
+  dependencies: EnergyWordRenderCache["dependencies"], isProjectExport: boolean) {
+  const fields = new Set<string>();
+  function addField(field: string) {
+    if (fields.has(field)) return;
+    fields.add(field);
+    for (const dependency of dependencies?.get(field) ?? []) addField(dependency);
+  }
+  const definitions = paragraphs.map(paragraph => {
+    const edit = paragraph.fixedText ? undefined : state.edits[paragraph.id];
+    for (const part of [...paragraph.parts, ...(Array.isArray(edit) ? edit : [])]) {
+      if (typeof part !== "string") addField(part.field);
+    }
+    for (const id of Object.keys(paragraph.inputFallbacks ?? {})) addField(id);
+    const notes = paragraph.formulas?.filter(id => !paragraphFormulas[paragraph.id]?.includes(id)).map(id => {
+      addField(id);
+      const formula = calculations[id];
+      return formula && [id, formula.label, formula.expression, formula.unit, formula.displayValue ?? formula.value];
+    });
+    return [paragraph, edit, notes];
+  });
+  const fieldValues = [...fields].sort().map(field => [field, values.get(field)]);
+  return createHash("sha256").update(JSON.stringify([1, templateDigest, id, heading, level, isProjectExport,
+    definitions, fieldValues])).digest("hex");
 }
 
 function saveWordTemplate(files: Unzipped, doc: Document, relationships: Document, contentTypes: Document) {
@@ -608,10 +705,12 @@ function saveWordTemplate(files: Unzipped, doc: Document, relationships: Documen
     if (!keepSpacing.parentNode) compat.insertBefore(keepSpacing, wordChildren(compat, "compatSetting")[0] ?? null);
   }
   files[settingsPart] = xmlBytes(settings);
-  return zipSync(files, { level: 5 });
+  return verifyOfficeOutputPackage(zipSync(files, { level: 5 }), "docx");
 }
 
 export async function exportEnergyProposal(input: ExportEnergyProposalInput, format: EnergyExportFormat) {
+  input.signal?.throwIfAborted();
+  if (input.preflight) assertReportPreflight({ ...input, ...input.preflight }, input.preflight.quality, "export");
   return exportWordDocument(await renderWordTemplate(input), input, format);
 }
 

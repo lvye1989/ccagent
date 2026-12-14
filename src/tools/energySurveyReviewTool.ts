@@ -1,3 +1,4 @@
+import { energyToolFailure } from "./energy-tool-result.js";
 import type { evaluateOfficeAgentWorkflow } from "../energy/office-agent-workflow.js";
 import type { Tool } from "./Tool.js";
 
@@ -37,7 +38,7 @@ export const energySurveyReviewTool: Tool = {
       return { content: JSON.stringify(result) };
     } catch (error) {
       context.abortSignal?.throwIfAborted();
-      return { content: error instanceof Error ? error.message : "调研数据暂时无法核验。", isError: true };
+      return energyToolFailure(error instanceof Error ? error.message : "调研数据暂时无法核验。", error);
     }
   },
 };

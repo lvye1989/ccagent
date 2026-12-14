@@ -5,14 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { strFromU8, unzipSync } from "fflate";
+import { energyReportComposeTool } from "../tools/energyReportComposeTool.js";
+import type { ToolContext } from "../tools/Tool.js";
 import { sampleAuditPages } from "./office-audit-fixture.js";
-import { buildAuditReport } from "./office-audit-report.js";
+import { buildAuditReport, prepareAuditReport } from "./office-audit-report.js";
 import { auditDiagnoses, auditFees, readAuditStudy } from "./office-audit-study.js";
+import { buildOfficeReportAnchorPack } from "./office-report-anchors.js";
+import { officeReportVariantEdits, resolveOfficeBuildingType, resolveOfficeReportVariants, runOfficeReportVariants } from "./office-report-variants.js";
 import { evaluateStudy } from "./office-study-evaluation.js";
 import { verifyStudy, type StudyRun } from "./office-study.js";
 import { energyWorkspaceFolder } from "./office-workbench-input.js";
+import { ReportPreflightError } from "./report-checklist.js";
 import { parseEnergyXml, WORD_NS, wordParagraphText } from "./sourceDocuments.js";
-import { officeTemplate } from "./template.js";
+import { calculateOfficeFields, officeTemplate } from "./template.js";
 import { EnergyWorkbench } from "./workbench.js";
 
 // Three independently selectable measures. The best NPV, best IRR and balanced
@@ -133,6 +138,96 @@ test("a missing balanced result or missing audit cannot fall back to a different
   assert.throws(() => buildAuditReport({ ...valid, input: { ...valid.input, projectName: "另一项目" } }), { status: 409 });
 });
 
+test("report editions assemble concurrently from the same input and keep contract scenarios on the same audit figures", { timeout: 2000 }, async () => {
+  const run = await study();
+  const requests = resolveOfficeReportVariants([
+    { contractType: "entrusted", focus: "npv" }, { contractType: "shared", focus: "npv", detail: "concise" },
+    { contractType: "shared", focus: "carbon" },
+  ])!;
+  const anchors = Object.freeze({ renderReport: prepareAuditReport(run) });
+  const reached: string[] = [];
+  let release!: () => void;
+  const allStarted = new Promise<void>(done => { release = done; });
+  const results = await runOfficeReportVariants(requests, anchors, async (variant, sameAnchors) => {
+    assert.equal(sameAnchors, anchors);
+    reached.push(variant.id);
+    if (reached.length === requests.length) release();
+    await allStarted;
+    const report = sameAnchors.renderReport(variant);
+    return { report, edits: officeReportVariantEdits(report.state, variant, undefined, { audit: true }) };
+  });
+  assert.deepEqual(reached, requests.map(variant => variant.id));
+  const [entrusted, shared, carbon] = results;
+  assert.equal(entrusted.report.candidateId, run.objectives.find(goal => goal.code === "npv")?.candidateId);
+  assert.equal(carbon.report.candidateId, run.objectives.find(goal => goal.code === "carbon")?.candidateId);
+  assert.equal(entrusted.report.candidateId, shared.report.candidateId);
+  assert.deepEqual(entrusted.report.state.exhibits, shared.report.state.exhibits);
+  assert.deepEqual(entrusted.report.state.outline, shared.report.state.outline);
+  const tableCells = ({ report }: typeof entrusted) => Object.entries(report.state.edits).filter(([id]) => /^t\d/u.test(id));
+  assert.deepEqual(tableCells(entrusted), tableCells(shared));
+  assert.match(String(entrusted.edits.p169), /能源费用托管口径/u);
+  assert.match(String(shared.edits.p169), /节能效益分享口径.*待双方确认/u);
+  assert.match(String(carbon.report.state.edits.p97), /预计年减碳量最高/u);
+  assert.match(String(shared.edits.p265), /沿用业主自投测算假设/u);
+  assert.ok(String(shared.report.state.edits.p102).length < String(entrusted.report.state.edits.p102).length);
+  assert.throws(() => resolveOfficeReportVariants([{ contractType: "shared" }, { contractType: "shared", detail: "full" }]),
+    { code: "ENERGY_REPORT_VARIANTS" });
+});
+
+test("building type packs change the operational notes while preserving facts and field references", () => {
+  const usage = "设有医院、行政办公两类建筑";
+  const values = { facilityUse: usage, projectName: "样例项目" };
+  const edits = { p99: ["设备清单以", { field: "facilityUse" }, "的核验记录为准。"] };
+  const state = { values, edits };
+  assert.equal(resolveOfficeBuildingType(undefined, usage), undefined);
+  const school = officeReportVariantEdits(state, undefined, resolveOfficeBuildingType("学校", usage));
+  const hospital = officeReportVariantEdits(state, undefined, resolveOfficeBuildingType("healthcare", usage));
+  assert.deepEqual((school.p99 as typeof edits.p99).slice(0, 3), edits.p99);
+  assert.match(String(school.p99), /校历/u);
+  assert.match(String(hospital.p279), /医疗业务连续性/u);
+  assert.doesNotMatch(String(hospital.p279), /非办公时段/u);
+  assert.equal(state.values.facilityUse, usage);
+  assert.throws(() => resolveOfficeBuildingType("../unknown"), { code: "ENERGY_REPORT_BUILDING_TYPE" });
+});
+
+test("shared-benefits financial copy stays linked to confirmed inputs and reusable calculations", () => {
+  const values = { sharedBenefit: "18000", companySharePct: "40" };
+  const variant = resolveOfficeReportVariants([{ contractType: "shared" }])![0]!;
+  const calculations = calculateOfficeFields(values);
+  const options = { anchors: buildOfficeReportAnchorPack({ values, calculations }) };
+  const paragraphs = officeReportVariantEdits({ values, edits: {} }, variant, undefined, options);
+  assert.ok(Array.isArray(paragraphs.p175));
+  assert.deepEqual(paragraphs.p175.filter(part => typeof part !== "string").map(part => part.field),
+    ["sharedBenefit", "companySharePct", "serviceCompanyBenefit", "ownerBenefit"]);
+  assert.equal(options.anchors.facts.serviceCompanyBenefit?.value, 7200);
+  assert.equal(options.anchors.facts.ownerBenefit?.value, 10800);
+  assert.equal(typeof officeReportVariantEdits({ values, edits: {} }, variant).p175, "string");
+});
+
+test("report tool delivers variant requests and structured formal preflight failures", async () => {
+  const requests: unknown[] = [];
+  const preflight = new ReportPreflightError({ passed: false,
+    missing: [{ code: "MISSING_TABLE", itemId: "t1", location: "表1-2", message: "缺少计量设施表" }], warnings: [] });
+  const context = { abortSignal: new AbortController().signal,
+    composeEnergyReport: async (request: { operation: string; mode?: string }) => {
+      requests.push(request);
+      if (request.mode === "formal") throw preflight;
+      return { operation: request.operation };
+    },
+  } as ToolContext;
+  const input = { operation: "compose", buildingType: "venue", studyFingerprint: "a".repeat(64),
+    narrative: true, formats: ["docx", "pptx"], variants: [{ contractType: "entrusted" }, { contractType: "shared", focus: "carbon" }] };
+  assert.equal((await energyReportComposeTool.call(input, context)).isError, undefined);
+  assert.deepEqual(requests[0], { ...input, mode: undefined, fields: undefined });
+  const blocked = await energyReportComposeTool.call({ ...input, mode: "formal" }, context);
+  assert.equal(blocked.isError, true);
+  assert.deepEqual(JSON.parse(blocked.content as string), { code: preflight.code, error: preflight.message, ...preflight.validation });
+  assert.equal((await energyReportComposeTool.call({ operation: "anchors", factIds: ["comparison.C1.investment"] }, context)).isError, undefined);
+  assert.equal((await energyReportComposeTool.call({ operation: "anchors", factIds: ["projectName", "projectName"] }, context)).isError, true);
+  assert.equal((await energyReportComposeTool.call({ operation: "set_fields", fields: [], formats: ["pptx"] }, context)).isError, true);
+  assert.equal(requests.length, 3);
+});
+
 test("the workbench composes and archives a verified study snapshot independently of a manual report draft", async hooks => {
   const root = await mkdtemp(path.join(os.tmpdir(), "cca-audit-"));
   const previousHome = process.env.CCAGENT_PLATFORM_HOME;
@@ -188,7 +283,30 @@ test("the workbench composes and archives a verified study snapshot independentl
   assert.equal(items[0].id, result.projectDocumentId);
   assert.ok(items[0].name.includes(run.input.projectName));
   await assert.rejects(other.exportComposedReport(result.id, context.signal), { code: "ENERGY_REPORT_NOT_FOUND" });
+
+  const batch = await bench.composeReport({ operation: "compose", studyFingerprint: run.fingerprint, formats: ["docx", "pptx"],
+    variants: [{ contractType: "entrusted", focus: "npv" }, { contractType: "shared", detail: "concise", focus: "npv" }] }, context);
+  assert.equal(batch.status, "variants_completed");
+  assert.equal(batch.reports.length, 2);
+  const [entrusted, shared] = batch.reports;
+  assert.equal(shared.anchorFingerprint, entrusted.anchorFingerprint);
+  const npvCandidate = run.objectives.find(goal => goal.code === "npv")?.candidateId;
+  assert.equal(entrusted.candidateId, npvCandidate);
+  assert.equal(shared.candidateId, npvCandidate);
+  const entrustedDoc = wordText((await bench.exportComposedReport(entrusted.id, context.signal)).bytes);
+  const sharedDoc = wordText((await bench.exportComposedReport(shared.id, context.signal)).bytes);
+  assert.match(entrustedDoc, /能源费用托管口径/u);
+  assert.match(sharedDoc, /节能效益分享口径/u);
+  const slides = unzipSync((await bench.exportComposedReport(shared.id, context.signal, "pptx")).bytes);
+  assert.ok(slides["ppt/slides/slide1.xml"]);
+  const anchorId = `comparison.${npvCandidate}.projectNpv`;
+  const receipt = await bench.composeReport({ operation: "anchors", reportId: shared.id, factIds: [anchorId] }, context);
+  assert.equal(receipt.status, "anchors");
+  assert.equal(receipt.anchorFingerprint, batch.anchorFingerprint);
+  assert.equal(receipt.facts.find(fact => fact.id === anchorId)?.value,
+    run.candidates.find(candidate => candidate.id === npvCandidate)?.financialReview.projectNpv);
+  assert.equal((await bench.libraryList()).items.length, 3);
   await writeFile(file, JSON.stringify({ ...run, digest: "0".repeat(64) }));
   await assert.rejects(bench.composeStudyReport(run.fingerprint, context), { code: "ENERGY_STUDY_INTEGRITY" });
-  assert.equal((await bench.libraryList()).items.length, 1);
+  assert.equal((await bench.libraryList()).items.length, 3);
 });

@@ -6,6 +6,7 @@ import { netPresentValue, parseFinanceNumber } from "./finance-math.js";
 import { calculateHeatingClimateCompensation } from "./heating-climate-compensation.js";
 import { calculateLightingOptimization, reviewLightingOptimizationInputs } from "./lighting-optimization.js";
 import { calculateMonitoringPlatform, reviewMonitoringPlatformInputs } from "./monitoring-platform.js";
+import { officeContractTypeSchema, officeContractView, resolveOfficeContractType } from "./office-contract-type.js";
 import { officePvPlacements } from "./office-pv.js";
 import type { PortfolioBenefit, PortfolioTier } from "./portfolio-input.js";
 import { calculateRainwater, RainwaterInputError, reviewRainwaterInputs, type RainwaterResult } from "./rainwater.js";
@@ -86,6 +87,7 @@ const tierSchema = z.strictObject({
 
 export const energyTierCoefficientTableSchema = z.strictObject({
   baseline: baselineSchema.optional().describe("项目数据库签认的原始基线版本和已启用方向。不传时系数只能预览。"),
+  contractType: officeContractTypeSchema.optional(),
   finance: financeSchema.optional(), assumptions: assumptionsSchema.optional(),
   tiers: z.array(tierSchema).min(1).max(120),
 }).refine(({ tiers }) => new Set(tiers.map(tier => tier.id)).size === tiers.length, { path: ["tiers"], message: "档位编号不得重复。" });
@@ -481,6 +483,7 @@ async function calculateTiers(request: Request, context: Context) {
 export async function buildEnergyTierCoefficientTable(valueToReview: unknown, context: Context = {}) {
   context.signal?.throwIfAborted();
   const request = energyTierCoefficientTableSchema.parse(valueToReview);
+  const contractType = resolveOfficeContractType(request.baseline?.projectData?.fields, request.contractType);
   const baseline = request.baseline && {
     version: request.baseline.version, fingerprint: request.baseline.fingerprint, approvalFingerprint: request.baseline.approvalFingerprint, inputRevision: request.baseline.inputRevision,
     boundary: request.baseline.boundary, periodStart: request.baseline.periodStart, periodEnd: request.baseline.periodEnd,
@@ -561,6 +564,7 @@ export async function buildEnergyTierCoefficientTable(valueToReview: unknown, co
     };
     portfolioTiers.push(canonical);
     rows.push({ id: tier.id, measureId: tier.measureId, name, status, investment, annualOperatingCost, annualGrossBenefit, annualNetBenefit,
+      ...(contractType && { contractType }),
       annualElectricitySavingKwh: aggregate(calculated.benefits, quantities[0]!), annualWaterSavingM3: aggregate(calculated.benefits, quantities[1]!),
       annualGasSavingM3: aggregate(calculated.benefits, quantities[2]!), annualHeatSavingGj: aggregate(calculated.benefits, quantities[3]!),
       associatedEnergySavingKwh: calculated.associatedEnergySavingKwh ?? null,
@@ -573,7 +577,8 @@ export async function buildEnergyTierCoefficientTable(valueToReview: unknown, co
       annualCarbonReductionTons, npv, paybackYears, paybackStatus, sourceIds,
       ...(tierSources.length && { tierSourceIds: tierSources }), missing: [...new Set(missing)] });
   }
-  const data = { schemaVersion: 1 as const, baseline: baseline ?? null, finance: request.finance ?? null, rows, portfolioTiers, sourceCatalog };
+  const data = { schemaVersion: 1 as const, baseline: baseline ?? null, finance: request.finance ?? null,
+    ...(contractType && { contractType, viewpoint: officeContractView[contractType] }), rows, portfolioTiers, sourceCatalog };
   return { ...data, fingerprint: createHash("sha256").update(JSON.stringify(data)).digest("hex") };
 }
 

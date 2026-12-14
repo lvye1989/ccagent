@@ -1,3 +1,4 @@
+import { energyToolFailure } from "./energy-tool-result.js";
 import { realpath } from "node:fs/promises";
 import { requirePlatformScope } from "../platform/account.js";
 import { getCCAgentPath } from "../utils/paths.js";
@@ -71,7 +72,7 @@ export const energyProjectContextTool: Tool = {
       return { content: JSON.stringify(data) };
     } catch (error) {
       context.abortSignal?.throwIfAborted();
-      return { content: error instanceof Error ? error.message : "暂时无法读取当前合同能源任务。", isError: true };
+      return energyToolFailure(error instanceof Error ? error.message : "暂时无法读取当前合同能源任务。", error);
     }
   },
 };

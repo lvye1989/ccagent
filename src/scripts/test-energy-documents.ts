@@ -139,7 +139,8 @@ if (output) {
   assert.match(docText, /市政办公楼演示项目/);
   assert.match(pdfText, /市政办公楼演示项目/);
   for (const exportedText of [docText, pdfText]) {
-    assert.doesNotMatch(exportedText.replaceAll("【待核】", ""), /[【】]/u);
+    // Real PDF extraction can split the visible pending-review mark at a line wrap.
+    assert.doesNotMatch(exportedText.replace(/【\s*待\s*核\s*】/gu, ""), /[【】]/u);
     assert.match(exportedText, /2\.2\.1\s+现场核验/);
     assert.doesNotMatch(exportedText, /建筑与设备现状/);
     assert.match(exportedText, /图\s*1\s*-\s*勘查记录[\s\S]*图\s*2\s*-\s*现场图片/);

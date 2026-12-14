@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import type { LegacyHighsOptions, LegacyHighsSolution } from "highs";
-import { EnergyError } from "./energy-error.js";
+import { EnergyError, RetryableEnergyError } from "./energy-error.js";
 
 declare const __CCAGENT_HIGHS_WORKER__: string;
 declare const __CCAGENT_HIGHS_WASM__: string;
@@ -68,6 +68,15 @@ function startWorker(): SolverSlot {
   return slot;
 }
 
+export function prewarmHighs(): void {
+  if (workers.size) return;
+  try { startWorker().worker.unref(); }
+  catch {
+    // Card preparation must remain usable if the worker cannot start.
+    // The next solve will report the error if the problem persists.
+  }
+}
+
 function dispatch() {
   while (waiting.length) {
     let slot = [...workers].find(worker => !worker.running && !worker.stopping);
@@ -92,7 +101,7 @@ function dispatch() {
 export async function solveHighs(model: string, options: LegacyHighsOptions, signal?: AbortSignal): Promise<LegacyHighsSolution> {
   signal?.throwIfAborted();
   if (waiting.length >= maxWaiting) {
-    throw new EnergyError("正在处理的测算过多，请稍后重试。", 503, "ENERGY_SOLVER_BUSY");
+    throw new RetryableEnergyError("正在处理的测算过多，请稍后重试。", 503, "ENERGY_SOLVER_BUSY");
   }
   return new Promise((resolve, reject) => {
     function cancel(reason: unknown) {

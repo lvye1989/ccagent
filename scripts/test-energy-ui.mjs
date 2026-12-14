@@ -67,6 +67,7 @@ let failAuditRefresh = false;
 let formulaVersion = 1;
 let isAdmin = true;
 let cloudLoginExpired = false;
+let monitoringBasisChanged = false;
 const importRead = Promise.withResolvers();
 const importModel = Promise.withResolvers();
 const finishImport = Promise.withResolvers();
@@ -419,8 +420,19 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         const card = current.monitoringPlatform;
         assert.equal(body.id, card.id);
         assert.equal(body.monitoringPlatformRevision, card.revision);
+        if (body.op === "review" && monitoringBasisChanged) {
+          throw Object.assign(new Error("项目数据库已更新，请重新读取项目数据。"), {
+            status: 409, code: "ENERGY_TOOL_INPUTS_CHANGED",
+          });
+        }
         card.revision++;
-        if (body.op === "review") {
+        if (body.op === "refresh") {
+          assert.equal(body.inputs, undefined);
+          assert.equal(body.useDefaults, undefined);
+          card.inputs.meterRows[0].target = 10;
+          card.sources["meterRows.meter1.target"] = "更新后的计量点位清单";
+          monitoringBasisChanged = false;
+        } else if (body.op === "review") {
           assert.equal(card.status, "choose");
           const direct = body.inputs.investment.mode === "direct";
           Object.assign(card, { status: "review", inputs: body.inputs, preview: {
@@ -2359,6 +2371,26 @@ await wait(1);
 assert.equal(monitorCard().dataset.monitoringPlatformStatus, "done");
 assert.match(monitorCard().textContent, /拟接入既有电表5.*核定投资总额1,200.00 元/u);
 assert.deepEqual(monitorCalls().map(call => call.body.op), ["start", "review", "edit", "review", "confirm"]);
+
+chooseTool("能源监测平台系统");
+await wait(1);
+monitoringBasisChanged = true;
+setInput(monitorField("meter1Target"), "9");
+monitorCard().querySelector("form").requestSubmit();
+await wait(1);
+assert.equal(monitorCard().dataset.monitoringPlatformStatus, "choose");
+assert.equal(monitorField("meter1Target").value, "9", "An outdated database basis does not discard the form before refresh.");
+assert.match(root.querySelector(".energy-status").textContent, /项目数据库已更新/u);
+const readUpdatedMonitoring = [...root.querySelectorAll(".energy-status button")]
+  .find(control => control.textContent === "重新读取项目数据");
+assert(readUpdatedMonitoring);
+assert.equal(monitorCalls().at(-1).body.op, "review");
+readUpdatedMonitoring.click();
+await wait(1);
+assert.deepEqual(monitorCalls().slice(-3).map(call => call.body.op), ["start", "review", "refresh"]);
+assert.equal(monitorCard().dataset.monitoringPlatformStatus, "choose");
+assert.equal(monitorField("meter1Target").value, "10");
+assert.match(monitorField("meter1Target").parentElement.textContent, /更新后的计量点位清单/u);
 
 chooseTool("分布式光伏测算");
 await wait(1);

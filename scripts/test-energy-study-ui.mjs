@@ -4,11 +4,12 @@ import { Window } from "happy-dom";
 import { createStudyPanel } from "../web/energy-study.js";
 
 const window = new Window({ url: "http://ccagent.test/" });
-const original = globalThis.document;
+const original = globalThis.document, originalFetch = globalThis.fetch;
 globalThis.document = window.document;
 const record = {};
 const input = {
   projectName: "办公楼 <img src=x>", boundary: "含电、水及运维", year: 2025, electricityKwh: 136451, waterM3: 4025,
+  financialReview: { contract: { type: "entrusted", sourceId: "合同测算页" } },
   portfolio: { finance: { analysisYears: 2, discountRatePct: 4.2 }, constraints: { budget: 419958, minElectricitySavingKwh: 6822.55 },
     tiers: [{ id: "led", name: "照明", investment: 74000, capacity: 1413, capacityUnit: "盏", sourceIds: ["报价"] }] },
   sources: [{ id: "报价", title: "设备估算", kind: "estimate" }], notes: ["测试假设"],
@@ -28,6 +29,10 @@ let saved = null, hold = false, release, body, active;
 const downloads = [];
 const options = {
   getWorkspace: () => record.workspace,
+  async api(route) {
+    assert.equal(new URL(route, window.location.origin).searchParams.get("query"), ".pdf");
+    return { entries: [{ name: "已保存审计报告.pdf", path: "能源/已保存审计报告.pdf" }] };
+  },
   async request(current, route, params, payload, signal) {
     assert.equal(current, record);
     assert.equal(route, "database/portfolio/study");
@@ -88,6 +93,7 @@ try {
   await select("测算.xlsx");
   assert.equal(find("img"), null);
   assert.match(root.textContent, /测试假设/);
+  assert.match(root.textContent, /合同试算口径 · 能源费用托管 · 依据 合同测算页/u);
   const budget = find("input[type=number]");
   assert.equal(budget.value, "419958");
   budget.value = "400000";
@@ -181,11 +187,31 @@ try {
   await unavailable.refresh();
   assert.equal(unavailable.panel.querySelector("input[type=radio]:checked"), null);
   assert.match(unavailable.panel.textContent, /IRR 多解/);
+  record.workspace = "测试项目";
+  globalThis.fetch = async route => {
+    const path = new URL(route, window.location.origin).searchParams.get("path");
+    assert.match(path, /\.(?:pdf|xlsx)$/u);
+    return new Response("fixture data");
+  };
+  view.update({ audit: true, objective: "equity_irr" });
+  await waitFor(() => root.textContent.includes("已保存审计报告.pdf"));
+  click("已保存审计报告.pdf");
+  await waitFor(() => find("input[type=radio]:checked")?.value === "equity_irr");
+  assert.equal(body.name, "已保存审计报告.pdf");
+  view.update({ audit: true, path: "能源/已上传审计报告.pdf", objective: "project_irr" });
+  await waitFor(() => find("input[type=radio]:checked")?.value === "project_irr");
+  assert.equal(body.name, "已上传审计报告.pdf");
+  view.update({ workbook: true, path: "能源/已上传测算.xlsx", objective: "carbon" });
+  await waitFor(() => find("input[type=number]") && root.getAttribute("aria-busy") === "false");
+  click("开始比选");
+  await waitFor(() => find("input[type=radio]:checked")?.value === "carbon");
+  assert.equal(body.name, "已上传测算.xlsx");
   assert.ok([...unavailable.panel.querySelectorAll("button")].find(item => item.textContent === "生成所选报告").hidden);
   unavailable.update("all");
   assert.equal(unavailable.panel.querySelector("input[type=radio]:checked").value, "balanced");
   console.log("Study UI passed import, progress, cancellation, nine objectives, reports, stale constraints, saved runs and large-list pagination.");
 } finally {
   globalThis.document = original;
+  globalThis.fetch = originalFetch;
   await window.happyDOM.close();
 }

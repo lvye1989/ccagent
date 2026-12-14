@@ -8,7 +8,8 @@ import { officeToolExamples } from "./office-tool-eval.js";
 import { officeChatMode } from "./office-chat-intent.js";
 import { EnergyWorkbench } from "./workbench.js";
 import {
-  applyOfficeToolParameters, officeToolPreparationQuestion, routeOfficeToolRequest,
+  applyOfficeToolParameters, chooseOfficeToolFromClarification, classifyOfficeToolRequest, needsOfficeToolClassification,
+  officeToolPreparationQuestion, routeOfficeToolRequest, withOfficeRoutingFallback,
 } from "./office-tool-routing.js";
 
 test("office tool evaluation separates route selection, exact draft values and false starts", t => {
@@ -133,6 +134,55 @@ test("only explicit values populate a fresh matching card and conflicts require 
   }
 });
 
+test("semantic classification is isolated from the agent, bounded by the catalogue and checked before opening a card", async () => {
+  const paraphrase = "给管井的低损耗配变替换估一笔电账，额定容量800 kVA。";
+  const open = { intent: "open", confidence: "high", tools: ["transformer-efficiency"] };
+  assert.equal(needsOfficeToolClassification(paraphrase), true);
+  assert.deepEqual(await classifyOfficeToolRequest(paraphrase, async (_, payload) => {
+    assert.deepEqual(Object.keys(payload).sort(), ["request", "tools"]);
+    return open;
+  }), { kind: "open", tool: "transformer-efficiency", parameters: { transformerCapacity: "800" } });
+  const failed = [
+    { ...open, confidence: "low" }, { ...open, tools: ["solar-pv"] },
+    { ...open, tools: ["unknown"] }, { ...open, parameters: { transformerCapacity: "999" } },
+  ];
+  for (const decision of failed) {
+    const route = await classifyOfficeToolRequest(paraphrase, async () => decision);
+    assert.equal(route.kind, "clarify");
+    assert.ok(officeToolPreparationQuestion(route, "transformer-efficiency"));
+  }
+  const confirmed = chooseOfficeToolFromClarification("transformer-efficiency", paraphrase);
+  assert.equal(officeToolPreparationQuestion(confirmed, "transformer-efficiency"), undefined);
+  assert.ok(officeToolPreparationQuestion(confirmed, "monitoring-platform"));
+  const invalid = await classifyOfficeToolRequest("按130%自用率试算屋面铺发电板。",
+    async () => ({ ...open, tools: ["solar-pv"] }));
+  assert.equal(invalid.kind, "clarify");
+  if (invalid.kind === "clarify") assert.equal(invalid.reason, "parameters");
+  const unavailable = await classifyOfficeToolRequest(paraphrase, async () => { throw new TypeError("service unavailable"); });
+  assert.equal(unavailable.kind, "clarify");
+  const abort = AbortSignal.abort(new Error("取消测算"));
+  await assert.rejects(classifyOfficeToolRequest(paraphrase, async () => open, abort), /取消测算/u);
+  for (const readOnly of ["只查阅上次配变更新的收益结果。", "请解释电表远传平台如何计费。"]) {
+    const query = await classifyOfficeToolRequest(readOnly, async () => { assert.fail("只读请求无需模型分类"); });
+    assert.equal(query.kind, "query");
+  }
+  const card = await classifyOfficeToolRequest("打开照明优化工具", async () => { assert.fail("显式入口无需模型分类"); });
+  assert.deepEqual(card, { kind: "open", tool: "lighting-optimization", parameters: {} });
+});
+
+test("an enabled routing backup retries transient failure without overriding denial or cancellation", async () => {
+  const signal = new AbortController().signal;
+  const failure = (status: number) => async () => { throw Object.assign(new Error("provider response"), { status }); };
+  const expected = { intent: "open", confidence: "high", tools: ["rainwater"] };
+  let fallbacks = 0;
+  const backup = async () => { fallbacks++; return expected; };
+  assert.deepEqual(await withOfficeRoutingFallback(failure(429), backup, signal)!("", {}), expected);
+  await assert.rejects(withOfficeRoutingFallback(failure(403), backup, signal)!("", {}), { status: 403 });
+  const cancelled = AbortSignal.abort(new Error("cancelled"));
+  await assert.rejects(withOfficeRoutingFallback(failure(503), backup, cancelled)!("", {}), /cancelled/u);
+  assert.equal(fallbacks, 1);
+});
+
 test("chat and agent starts prepare persisted drafts without confirming or overwriting a task on ambiguity", async t => {
   const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-office-routing-")));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -161,6 +211,14 @@ test("chat and agent starts prepare persisted drafts without confirming or overw
   assert.equal(agent.monitoringPlatform.inputs.existingMeters.electric, 30);
   assert.equal(agent.monitoringPlatform.inputs.connectedMeters.water, 5);
   assert.equal(agent.monitoringPlatform.sources.existingMeters, "本次对话 · 请核对");
+  assert.equal(agent.monitoringPlatform.sources["existingMeters.electric"], "本次对话 · 请核对");
+  assert.equal(agent.monitoringPlatform.sources["connectedMeters.water"], "本次对话 · 请核对");
   assert.equal(agent.monitoringPlatform.result, undefined);
   assert.equal(agent.solarPv?.id, started.solarPv.id);
+  const paraphrase = "园区的配变要换，先做损耗电量试算。";
+  const classified = await classifyOfficeToolRequest(paraphrase,
+    async () => ({ intent: "open", confidence: "high", tools: ["transformer-efficiency"] }));
+  const fromChat = await workbench.mutate("chat", { revision: agent.state.revision, message: paraphrase }, { ...context, officeToolRoute: classified });
+  assert.equal(fromChat.transformerEfficiency?.status, "choose");
+  assert.equal(fromChat.transformerEfficiency?.result, undefined);
 });

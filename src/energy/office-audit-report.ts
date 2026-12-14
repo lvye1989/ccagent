@@ -2,6 +2,7 @@ import { EnergyError } from "./energy-error.js";
 import { auditBaselineTables, auditQuota } from "./office-audit-report-baseline.js";
 import { auditReportFields } from "./office-audit-report-fields.js";
 import { auditImplementation } from "./office-audit-report-implementation.js";
+import type { OfficeReportVariant } from "./office-report-variants.js";
 import type { StudyRun } from "./office-study.js";
 import { officeTemplate } from "./template.js";
 import type { EnergyGraphic, EnergyState } from "./types.js";
@@ -31,14 +32,33 @@ function fillTemplate(edits: Record<string, string>, tables: Record<string, stri
   return { added: [], removed };
 }
 
-export function buildAuditReport(run: StudyRun) {
-  const goal = run.objectives.find(o => o.code === "balanced");
-  const choice = run.candidates.find(c => c.id === goal?.candidateId);
+type AuditEdition = Pick<OfficeReportVariant, "focus" | "detail">;
+type AuditReportBasis = { fields: Record<string, string>; baselineTables: ReturnType<typeof auditBaselineTables>; quota: ReturnType<typeof auditQuota> };
+
+export function prepareAuditReport(run: StudyRun) {
+  const audit = run.audit;
   const fields = auditReportFields(run);
-  if (!run.audit || run.input.reference || !goal || !choice || !fields.projectName) {
-    throw new EnergyError("请先上传审计 PDF，完成多目标比选并确认有可比的综合方案。", 409);
+  if (!audit || run.input.reference || !fields.projectName) {
+    throw new EnergyError("请先上传审计 PDF 并完成多目标比选。", 409);
   }
-  const { evidence: e, siteFacts: site, analysis } = run.audit;
+  const basis = { fields, baselineTables: auditBaselineTables(run, fields), quota: auditQuota(run) };
+  return (variant?: AuditEdition) => renderAuditReport(run, audit, basis, variant);
+}
+
+export function buildAuditReport(run: StudyRun, variant?: AuditEdition) {
+  return prepareAuditReport(run)(variant);
+}
+
+function renderAuditReport(run: StudyRun, audit: NonNullable<StudyRun["audit"]>, basis: AuditReportBasis, variant?: AuditEdition) {
+  const focus = variant?.focus ?? "balanced";
+  const concise = variant?.detail === "concise";
+  const goal = run.objectives.find(o => o.code === focus);
+  const choice = run.candidates.find(c => c.id === goal?.candidateId);
+  const fields = { ...basis.fields };
+  if (!goal || !choice) {
+    throw new EnergyError(`当前比选中缺少可核定的${{ balanced: "综合", npv: "净现值导向", carbon: "减碳导向" }[focus]}方案。`, 409);
+  }
+  const { evidence: e, siteFacts: site, analysis } = audit;
   const { finance, tiers } = run.input.portfolio;
   const { analysisYears, discountRatePct } = finance;
   const { financialReview: f, metrics: m, id } = choice;
@@ -54,7 +74,7 @@ export function buildAuditReport(run: StudyRun) {
   const carbon = e.gridKgPerKwh ? e.electricityKwh * e.gridKgPerKwh / 1000 : undefined;
   const intensity = (v: number, d?: number) => d ? n(v / d) : "—";
   const area = e.areaM2, people = e.people;
-  const quota = auditQuota(run);
+  const { quota, baselineTables } = basis;
   const implementation = auditImplementation(run, choice);
   const fees = run.fees?.filter(x => x.id === id) ?? [];
   const light = tiers.filter(t => t.measureId.startsWith("lighting-"));
@@ -67,17 +87,19 @@ export function buildAuditReport(run: StudyRun) {
   const { npv, payback, investment, carbon: co2 } = run.weights;
   const issueDate = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "long" }).format(new Date(run.createdAt));
   const positive = f.projectNpv > 0;
+  const siteOverview = [e.buildings && "院内共有" + e.buildings + "栋建筑", area && "总建筑面积" + n(area) + "㎡", people && "用能人数" + n(people) + "人"].filter(Boolean).join("，");
+  const selectedMetric = { balanced: "综合得分最高", npv: "全投资净现值最高", carbon: "预计年减碳量最高" }[focus];
   const edits: Record<string, string> = {
     p3: e.projectName, p5: "（节能改造前期方案）", p12: acOnly ? "分体空调控制与组网" : chosen, p13: issueDate,
-    p96: e.projectName + "以行政办公为主。" + [e.buildings && "院内共有" + e.buildings + "栋建筑", area && "总建筑面积" + n(area) + "㎡", people && "用能人数" + n(people) + "人"].filter(Boolean).join("，")
-      + "。本方案以" + e.year + "年为基准年，依据《能源审计报告》的账单、分项平衡表和设备台账评价改造潜力。",
-    p97: "在" + run.candidates.length + "个可行组合中，" + id + "（" + chosen + "）综合得分最高。"
+    p96: e.projectName + "的建筑和设备现状见表1-1。" + (siteOverview ? siteOverview + "。" : "")
+      + "本方案以" + e.year + "年为基准年，依据《能源审计报告》的账单、分项平衡表和设备台账评价改造潜力。",
+    p97: "在" + goal.comparable + "个可比组合中，" + id + "（" + chosen + "）" + selectedMetric + "。"
       + (positive ? "建议先试点验证，估算投资" : "当前净现值未达正值，暂缓实施。估算投资") + n(f.totalInvestment) + "元，预计年节电" + n(saving) + " kWh，年节约电费" + n(m.annualGrossBenefit) + "元。比选依据见第3.8节。",
     p99: (site?.buildingComposition ? "院内建筑包括" + site.buildingComposition + "。" : "") + [site?.structure && "建筑以" + site.structure.replace(/结构$/u, "") + "结构为主", site?.coolingType && "制冷采用" + site.coolingType, e.acCount && "分体空调共" + e.acCount + "台",
       e.lamps.length && "台账合计灯具" + n(e.lamps.reduce((s,l) => s + l.count, 0)) + "盏（支）"].filter(Boolean).join("，") + "。空调与照明按各自分项用电核算。",
     p101: (site?.powerSupplier ? "供电单位为" + site.powerSupplier + "。" : "") + (site?.waterSupplier ? "供水单位为" + site.waterSupplier + "。" : "")
       + "电、水以进线总表和实付账单核定，设备用量按审计分项表分解。",
-    p102: "供热与车辆燃料单独列示。表计按分户、分区和主要用能设备分层统计，未列出的读数不按零处理。",
+    p102: concise ? "供热、车辆燃料及表计分层单列，缺值待核。" : "供热与车辆燃料单独列示。表计按分户、分区和主要用能设备分层统计，未列出的读数不按零处理。",
     p106: "注：建筑情况取自审计正文及摘要。签约前应以权属资料核定地址、业主名称和实际服务面积。",
     p108: "注：配备率按实装数除以应装数计算。应装数为零时不计算配备率。",
     p112: "按" + e.bills.length + "条月度水电账单逐年汇总，电量、电费与水量、水费分别核对。" + (e.issues.find(t => t.includes("三年均值")) ?? ""),
@@ -126,8 +148,10 @@ export function buildAuditReport(run: StudyRun) {
     p258: "建设投资、节能减碳与方案比选",
     p259: "本期按" + id + "（" + chosen + "）估算投资" + n(f.totalInvestment) + "元。年节电" + n(saving) + " kWh，对应购电减排" + n(m.annualCarbonReductionTons) + " tCO₂。其余措施不计入该组合。各组合共用相同的电价和比较期。",
     p261: "注：投资和净现值以元计，减排以吨二氧化碳每年计。空调控制采用异地采购限价，照明只含材料费。各组合均需以当地全费用报价复核。",
-    p262: "综合评分权重为净现值" + pct(npv) + "、回收期" + pct(payback) + "、投资" + pct(investment) + "、减碳" + pct(co2) + "。具备完整指标的组合共" + goal.comparable + "个，" + id + "得" + n(goal.value) + "分。比较期内未收回投资的组合不参与回收期及综合评分排名。",
-    p264: [least && "首期资金受限时，" + least.id + "的投资最低，其净现值为" + n(least.financialReview.projectNpv) + "元。",
+    p262: focus === "balanced"
+      ? "综合评分权重为净现值" + pct(npv) + "、回收期" + pct(payback) + "、投资" + pct(investment) + "、减碳" + pct(co2) + "。具备完整指标的组合共" + goal.comparable + "个，" + id + "得" + n(goal.value) + "分。比较期内未收回投资的组合不参与回收期及综合评分排名。"
+      : `本版按${goal.label}比较${goal.comparable}个同口径组合，${id}的指标为${n(goal.value)}${focus === "npv" ? "元" : " tCO₂"}。各目标的并列结果见表3-4。`,
+    p264: concise ? "投资、回收指标和减碳目标对应的候选编号见表3-4。" : [least && "首期资金受限时，" + least.id + "的投资最低，其净现值为" + n(least.financialReview.projectNpv) + "元。",
       green && "若优先减碳，" + green.id + "可年减排" + n(green.metrics.annualCarbonReductionTons) + " tCO₂，需投资" + n(green.financialReview.totalInvestment) + "元。"].filter(Boolean).join(""),
     p265: note(/^业主自投/u) + note(/^未计新增/u),
     p266: "按" + analysisYears + "年现金流计算，" + id + "的净现值为" + n(f.projectNpv) + "元，资本金内部收益率为" + pct(f.equityIrr)
@@ -136,11 +160,11 @@ export function buildAuditReport(run: StudyRun) {
     p271: threshold != null ? "在当前投资、电价和比较期下，空调分项节电率需达到约" + pct(threshold * 100) + "才能使净现值不低于零。建议先试装并实测，若新增运维支出或设备报价上升，应重新计算门槛。" : "实施前以试点实测结果及含安装报价重新计算净现值，确认投资边界。",
     ...implementation.paragraphs,
     p302: "附录  编制依据与签约前核查清单",
-    p304: "项目依据为《" + run.audit.fileName.replace(/\.pdf$/iu, "") + "》，共" + run.audit.pages + "页。文中页号按 PDF 文件顺序计。下表列出关键取值依据及其适用范围。",
+    p304: "项目依据为《" + audit.fileName.replace(/\.pdf$/iu, "") + "》，共" + audit.pages + "页。文中页号按 PDF 文件顺序计。下表列出关键取值依据及其适用范围。",
     p306: "建议由业主、服务单位和运维人员共同签认基线、设备清单、全费用报价、监测方案和结算条款，再确定实施范围。"
   };
   const tables: Record<string, string[][]> = {
-    ...auditBaselineTables(run, fields), ...quota.tables, ...implementation.tables,
+    ...baselineTables, ...quota.tables, ...implementation.tables,
     t8: [["指标", "单位", "基准年", "改造后", "变化说明"],
       ["年购电量", "kWh", n(e.electricityKwh), n(after), "下降" + rate],
       ["年电费", "元", n(e.electricityCost), n(e.electricityCost - m.annualGrossBenefit), "按均价估算"],

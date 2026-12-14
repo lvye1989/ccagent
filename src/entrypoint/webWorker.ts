@@ -86,7 +86,7 @@ import { listWorkspaceDocuments, resolveWorkspaceDocument } from "./webLibrary.j
 import { loadMemoryHeaders } from "../context/memory/memdir.js";
 import { WebScheduleStore, type WebScheduledTask } from "./webSchedules.js";
 import { handleCustomization, readSessionTeam, saveSessionTeam, sessionTeamInstructions } from "./webCustomization.js";
-import { generateNextPrompt, nextPromptReply, nextPromptUserText, type NextPromptContext } from "./webNextPrompt.js";
+import { generateNextPrompt, nextPromptReply, nextPromptUserText, webUserInstruction, type NextPromptContext } from "./webNextPrompt.js";
 import { getActiveTeam } from "../state/teamContext.js";
 import { clearPendingNotifications } from "../state/notificationStore.js";
 import { createWebNotificationDispatcher } from "./webNotifications.js";
@@ -121,6 +121,8 @@ import { ENERGY_DRAFT_LIMIT, ENERGY_IMPORT_REQUEST_TIMEOUT_MS, ENERGY_LOCAL_IMPO
 import type { CompletedEnergyMeasurement, EnergySnapshot } from "../energy/types.js";
 import type { EnergyWorkbenchRequest, EnergyWorkbenchResponse } from "../tools/energyWorkbenchRequest.js";
 import { routeOfficeToolRequest, officeToolPreparationQuestion, type OfficeToolRoute, officeChatMode } from "../energy/office-chat-intent.js";
+import { chooseOfficeToolFromClarification, classifyOfficeToolRequest, needsOfficeToolClassification,
+  withOfficeRoutingFallback } from "../energy/office-tool-routing.js";
 import { isOfficeSurveySearchRequest } from "../energy/office-survey-search.js";
 import { enableWaterSavingRetrofitTool } from "../tools/waterSavingRetrofitTool.js";
 import { enableRainwaterReuseTool } from "../tools/rainwaterReuseTool.js";
@@ -131,8 +133,13 @@ import { enableEnergyProjectContextTool, type EnergyProjectContextRequest } from
 import type { EnergyPortfolioWorkflowRequest } from "../tools/energyPortfolioWorkflowTool.js";
 import { objectiveSchema } from "../energy/office-objectives.js";
 import { exportStudyForWeb } from "../energy/office-study-export.js";
-import { studyIntent } from "../energy/office-study-intent.js";
+import { portfolioPreparationIntent, studyIntent } from "../energy/office-study-intent.js";
 import { exportOfficePortfolioBundle } from "../energy/office-portfolio-export.js";
+import { buildReportChecklist, reportPreflightMetrics, ReportPreflightError } from "../energy/report-checklist.js";
+import { officeFeedbackSignals } from "../energy/office-feedback-signals.js";
+import { getToolExecutionMetrics } from "../tools/tool-execution-observability.js";
+import { officeToolMetrics } from "../energy/office-tool-runtime.js";
+import { officeTemplate } from "../energy/template.js";
 import { MAX_MV_UPLOAD_REQUEST } from "../energy/office-project-execution.js";
 import { enableEnergyReportComposeTool, type EnergyReportComposeRequest } from "../tools/energyReportComposeTool.js";
 import { enableEnergySurveyReviewTool, type EnergySurveyReviewRequest } from "../tools/energySurveyReviewTool.js";
@@ -678,6 +685,23 @@ export async function runWebWorker(args: string[]): Promise<void> {
       : { ask: energyAsk(selected, signal), model: selected };
   }
 
+  async function classifyEnergyIntake(request: unknown, selected: string, signal: AbortSignal) {
+    if (!needsOfficeToolClassification(request)) return classifyOfficeToolRequest(request);
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+    const primary = effectiveModelHandle(selected);
+    const local = localModelRuntime();
+    // Explicit local-services selection is the only source of an automatic backup profile.
+    const backup = primary === envMain && local?.deepseek && !local.deepseekIsMain ? envDeepSeek : undefined;
+    const [available, backupContext] = await Promise.all([
+      energyModelContext(primary, false, deadline),
+      backup ? energyModelContext(backup, false, deadline) : undefined,
+    ]);
+    const primaryDeadline = backupContext ? AbortSignal.timeout(5_000) : undefined;
+    const primaryAsk = available?.ask && primaryDeadline
+      ? energyAsk(primary, AbortSignal.any([deadline, primaryDeadline])) : available?.ask;
+    return classifyOfficeToolRequest(request, withOfficeRoutingFallback(primaryAsk, backupContext?.ask, signal, primaryDeadline), signal);
+  }
+
   async function importEnergyAttachments(scope: EnergySessionScope, paths: unknown, selected: string, signal: AbortSignal) {
     if (!Array.isArray(paths) || paths.length < 1 || paths.length > 10 || paths.some(file => typeof file !== "string"
       || !/^\.ccagent\/attachments\/[\da-f-]{36}\/[^/\\]+$/iu.test(file))) {
@@ -810,6 +834,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
     if (scope.projectMode) throw retiredEnergyProject();
     const context = energyToolTurn(session, signal);
     await context.assertCurrent();
+    const preparation = request.operation === "prepare" ? portfolioPreparationIntent(energyTurnRoutes.get(session)?.text ?? "") : undefined;
+    if (preparation?.question) throw new EnergyError(preparation.question, 400, "ENERGY_PORTFOLIO_INTENT");
     const { user } = await requirePlatformScope(0);
     return await energyTasks.use(scope.taskId, request.operation === "prepare", async workbench => {
       const execution = workbench.execution;
@@ -819,6 +845,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         const objectives = study.objectives.filter(o => !request.objective || o.code === request.objective);
         await context.assertCurrent();
         return { taskId: scope.taskId, status: study.status, fingerprint: study.fingerprint, projectName: study.input.projectName,
+          contractType: study.audit ? null : study.input.financialReview.contract.type,
           stages: study.stages, audit: study.audit && { fileName: study.audit.fileName, analysis: study.audit.analysis,
             issues: study.audit.evidence.issues, missing: study.audit.evidence.missing, sources: study.input.sources }, notes: study.input.notes, diagnoses: study.diagnoses, constraints: study.input.portfolio.constraints, objectives,
           candidates: study.candidates.filter(c => objectives.some(o => o.candidateId === c.id)) };
@@ -829,12 +856,15 @@ export async function runWebWorker(args: string[]): Promise<void> {
         return { taskId: scope.taskId, items };
       }
       const run = request.operation === "read" ? await execution.review.read(request.id)
-        : await execution.prepare(request.input, { ...context, actor: user.email || user.id });
+        : await execution.prepare(preparation?.objective ? { ...request.input, preference: { ...request.input.preference, orientation: preparation.objective } }
+          : request.input, { ...context, actor: user.email || user.id });
       await context.assertCurrent();
       const decision = run.review.decision;
       return {
         taskId: scope.taskId, id: run.id, revision: run.revision, fingerprint: run.fingerprint, baselineVersion: run.baseline.version,
         coefficientFingerprint: run.coefficientTable.fingerprint, status: run.approval ? "approved" : run.result.status,
+        contractType: run.contractType ?? run.financialReview?.contract.type ?? (run.approval?.contract ? "shared" : null),
+        viewpoint: run.coefficientTable.viewpoint, preference: run.review.preference,
         objectives: run.review.objectives, decision, candidateCount: run.review.ranking.length,
         candidates: run.review.ranking.filter((c, i) => i < 12 || run.review.objectives?.some(o => o.candidateId === c.id)
           || c.id === run.approval?.candidateId || decision?.status === "evaluated" && c.id === decision.result.choice)
@@ -852,13 +882,21 @@ export async function runWebWorker(args: string[]): Promise<void> {
     if (scope.projectMode) throw retiredEnergyProject();
     const context = energyToolTurn(session, signal);
     await context.assertCurrent();
-    const result = await energyTasks.use(scope.taskId, request.operation !== "inspect", workbench => workbench.composeReport(request, context));
+    const modelContext = request.operation === "compose" && request.narrative && !request.studyFingerprint
+      ? await energyModelContext(effectiveModelHandle(session.model), false, signal) : undefined;
+    const result = await energyTasks.use(scope.taskId, request.operation === "compose" || request.operation === "set_fields",
+      workbench => workbench.composeReport(request, { ...context, ask: modelContext?.ask }));
     await context.assertCurrent();
-    if (result.status !== "completed") return result;
-    const query = new URLSearchParams({ task: scope.taskId, id: result.id });
-    return { status: "completed", taskId: scope.taskId, reportId: result.id, name: result.name,
-      generatedAt: result.generatedAt, templateVersion: result.templateVersion, missingFields: result.missingFields,
-      projectDocumentId: result.projectDocumentId, downloadUrl: `/api/energy/database/projects/report-output?${query}` };
+    const handoff = <T extends { id: string; artifacts: { id: string; name: string; format: string }[] }>(report: T) => {
+      const artifacts = report.artifacts.map(artifact => {
+        const query = new URLSearchParams({ task: scope.taskId, id: artifact.id, format: artifact.format });
+        return { ...artifact, downloadUrl: `/api/energy/database/projects/report-output?${query}` };
+      });
+      return { ...report, reportId: report.id, artifacts, downloadUrl: artifacts[0]?.downloadUrl };
+    };
+    if (result.status === "completed") return { ...handoff(result), taskId: scope.taskId };
+    if (result.status === "variants_completed") return { ...result, taskId: scope.taskId, reports: result.reports.map(handoff) };
+    return result;
   }
 
   const pendingSurveyReviews = new WeakMap<WebSession, Promise<unknown>>();
@@ -1077,6 +1115,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runDistributedPhotovoltaicWorkbench: (request, signal) => runEnergyWorkbench(session, "solar-pv", request, snapshot => snapshot.solarPv, signal),
         runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         hasEnergyTask: () => Boolean(session.energyScope || session.energyWorkbenchCards?.length),
+        assertEnergyExecutionCurrent: signal => energyToolTurn(session, signal).assertCurrent(),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
         readProjectWeather: (request, signal) => readProjectWeather(session, request, signal),
         runEnergyPortfolioWorkflow: (request, signal) => runEnergyPortfolioWorkflow(session, request, signal),
@@ -1154,6 +1193,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         runDistributedPhotovoltaicWorkbench: (request, signal) => runEnergyWorkbench(session, "solar-pv", request, snapshot => snapshot.solarPv, signal),
         runTransformerEfficiencyWorkbench: (request, signal) => runEnergyWorkbench(session, "transformer-efficiency", request, snapshot => snapshot.transformerEfficiency, signal),
         hasEnergyTask: () => Boolean(session.energyScope || session.energyWorkbenchCards?.length),
+        assertEnergyExecutionCurrent: signal => energyToolTurn(session, signal).assertCurrent(),
         readEnergyProject: (request, signal) => readEnergyProject(session, request, signal),
         readProjectWeather: (request, signal) => readProjectWeather(session, request, signal),
         runEnergyPortfolioWorkflow: (request, signal) => runEnergyPortfolioWorkflow(session, request, signal),
@@ -1343,7 +1383,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
   async function runTurn(session: WebSession, input: string, queueMs = 0, canvas?: { token: string; accountId: string },
     rainfallOffer?: ProjectRainfallOffer, weatherOffer?: ProjectWeatherOffer): Promise<boolean> {
     const isPrompt = classifyUserInput(input).isLlmTriggering;
-    energyTurnRoutes.set(session, { route: routeOfficeToolRequest(input), text: input });
+    const instruction = webUserInstruction(input);
+    energyTurnRoutes.set(session, { route: routeOfficeToolRequest(instruction), text: instruction });
     const liveTurn = isPrompt || rainfallOffer || weatherOffer ? new LiveTurnInput() : undefined;
     let settleTurn!: () => void;
     session.liveTurn = liveTurn;
@@ -1410,6 +1451,38 @@ export async function runWebWorker(args: string[]): Promise<void> {
       if (liveTurn?.stopSignal.aborted) {
         await finishTurn("stopped_before_request");
         return false;
+      }
+      if (isPrompt && liveTurn && session.energyScope && !session.energyScope.projectMode && !session.scheduled &&
+        studyIntent(instruction).kind === "none") {
+        const signal = liveTurn.stopSignal;
+        const direct = energyTurnRoutes.get(session)?.route;
+        let route = await classifyEnergyIntake(instruction, session.model, signal);
+        if (signal.aborted) {
+          await finishTurn("stopped_before_request");
+          return false;
+        }
+        if (route.kind === "clarify" && route.reason === "intent" && route.choices?.length) {
+          const choices = route.choices.slice(0, 3);
+          const question = route.question;
+          const response = await waitForQuestion(session, { questions: [{ header: "选择测算", question,
+            options: [...choices.map(id => ({ label: workbenchToolTitles[id] })), { label: "暂不开卡" }] }] });
+          const choice = choices.find(id => workbenchToolTitles[id] === response?.answers[question]);
+          if (!choice || signal.aborted) {
+            await finishTurn("stopped_before_request");
+            return false;
+          }
+          route = chooseOfficeToolFromClarification(choice, instruction);
+        }
+        if (route.kind === "clarify" && route.reason) {
+          publish(session, { type: "notice", tone: "info", message: route.question });
+          await finishTurn("completed");
+          return true;
+        }
+        if (route.kind === "open" && (direct?.kind !== "open" || direct.tool !== route.tool)) {
+          const guidance = `本轮专项测算方向为「${workbenchToolTitles[route.tool]}」。使用对应工具准备参数卡，并保留正常参数复核与确认流程。`;
+          session.engine.selectSessionTeam(session.team !== "off", [turnInstructions, guidance].filter(Boolean).join("\n\n"));
+        }
+        energyTurnRoutes.set(session, { route, text: instruction });
       }
       const run = session.engine.submitMessage(input, queueMs, liveTurn);
       measured = isTimedTurn(input);
@@ -1689,7 +1762,17 @@ export async function runWebWorker(args: string[]): Promise<void> {
             await requireEnergyAdmin(surface);
             const snapshot = await energy.view();
             await requireEnergyAdmin(surface);
-            return json(res, 200, { ...snapshot, canAdmin: true });
+            return json(res, 200, { ...snapshot, canAdmin: true, reportPreflight: reportPreflightMetrics() });
+          }
+          if (req.method === "GET" && action === "report-checklist") {
+            await requireEnergyAdmin("proposal");
+            res.setHeader("cache-control", "no-store");
+            res.setHeader("content-disposition", 'attachment; filename="report-checklist.json"');
+            return json(res, 200, buildReportChecklist(officeTemplate));
+          }
+          if (req.method === "GET" && action === "tool-metrics") {
+            await requireEnergyAdmin("proposal");
+            return json(res, 200, { scope: "process-local", items: getToolExecutionMetrics(), confirmedOperations: officeToolMetrics() });
           }
           if (action === "agent" && (req.method === "GET" || req.method === "POST")) {
             const taskId = url.searchParams.get("task") ?? "default";
@@ -1802,7 +1885,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
             if (action === "database/portfolio/intent" && req.method === "POST") {
               const { message, localStudy } = await readJson(req, 8192);
               const intent = typeof message === "string" ? studyIntent(message) : { kind: "none" as const };
-              if (localStudy !== true && intent.kind === "study" && !(await energy.study.read()) && (await execution.review.list()).length) {
+              if (localStudy !== true && intent.kind === "study" && !intent.audit && !(await energy.study.read()) && (await execution.review.list()).length) {
                 return json(res, 200, { kind: "formal", objective: intent.objective });
               }
               return json(res, 200, intent);
@@ -1841,6 +1924,53 @@ export async function runWebWorker(args: string[]): Promise<void> {
                 r.approvalScope === "financial" && r.baselineVersion === baseline.approved?.version) : [];
               await assertCurrent();
               return json(res, 200, { items });
+            }
+            if (req.method === "GET" && action === "database/portfolio/samples") {
+              await requireEnergyAdmin("proposal");
+              res.setHeader("cache-control", "no-store");
+              const samples = await execution.learningFeedback();
+              await assertCurrent();
+              await requireEnergyAdmin("proposal");
+              return json(res, 200, samples);
+            }
+            if (req.method === "GET" && action === "database/portfolio/feedback-signals") {
+              await requireEnergyAdmin("proposal");
+              res.setHeader("cache-control", "no-store");
+              const { tasks } = await energyTasks.list();
+              const samples = [];
+              for (const task of tasks) {
+                signal.throwIfAborted();
+                samples.push(await energyTasks.use(task.id, false, project => project.execution.learningFeedback()));
+              }
+              const feedback = officeFeedbackSignals(samples);
+              const { inputCompleteness } = await energy.agentWorkflow(feedback.fallbackErrorProfiles);
+              await assertCurrent();
+              await requireEnergyAdmin("proposal");
+              return json(res, 200, { ...feedback, inputCompleteness });
+            }
+            if (req.method === "GET" && action === "database/portfolio/calibration") {
+              await requireEnergyAdmin("proposal");
+              res.setHeader("cache-control", "no-store");
+              const { groups } = await execution.outcomes.calibration();
+              await assertCurrent();
+              await requireEnergyAdmin("proposal");
+              return json(res, 200, { groups });
+            }
+            if (req.method === "GET" && action === "database/portfolio/customer-outcome" && id) {
+              await requireEnergyAdmin("proposal");
+              res.setHeader("cache-control", "no-store");
+              const run = await execution.review.read(id);
+              const outcome = await execution.outcomes.get(run.id, run.fingerprint);
+              await assertCurrent();
+              await requireEnergyAdmin("proposal");
+              return json(res, 200, { outcome });
+            }
+            if (req.method === "POST" && action === "database/portfolio/customer-outcome") {
+              const authorize = async () => { await assertCurrent(); await requireEnergyAdmin("proposal"); };
+              await authorize();
+              const record = await execution.outcomes.record(await readJson(req, 4096), { ...context, assertCurrent: authorize },
+                runId => execution.review.read(runId));
+              return json(res, 200, record);
             }
             if (req.method === "GET" && action === "database/portfolio") return json(res, 200, id ? await execution.review.read(id) : { items: await execution.review.list() });
             if (req.method === "POST" && action === "database/portfolio/prepare") {
@@ -1922,7 +2052,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
             return json(res, 200, await energy.publishReportTemplate(body.revision as number, { signal, assertCurrent: authorize }));
           }
           if (req.method === "GET" && action === "report-output") {
-            const file = await energy.exportComposedReport(url.searchParams.get("id") ?? "", signal);
+            const file = await energy.exportComposedReport(url.searchParams.get("id") ?? "", signal, url.searchParams.get("format") ?? undefined);
             await assertCurrent();
             signal.throwIfAborted();
             res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length,
@@ -1977,8 +2107,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
           if (req.method === "GET" && (action === "export" || action === "finance/export" || action === "image")) {
             const target = action === "finance/export" ? "finance" : "proposal";
             await requireEnergyAdmin(target);
+            const quality = url.searchParams.get("quality");
+            if (quality !== null && quality !== "draft" && quality !== "formal") throw new EnergyError("请选择报告草稿或正式出件。");
             const file = action === "image" ? await energy.imageAsset(url.searchParams.get("id") ?? "")
-              : await energy.export(url.searchParams.get("format") ?? "", signal, target);
+              : await energy.export(url.searchParams.get("format") ?? "", signal, target, false, quality ?? undefined);
             await requireEnergyAdmin(target);
             signal.throwIfAborted();
             const disposition = "filename" in file && typeof file.filename === "string" ? `attachment; filename*=UTF-8''${encodeURIComponent(file.filename).replaceAll("'", "%27")}` : "inline";
@@ -2001,7 +2133,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
           }
           if (action === "chat" && body.quick !== undefined) throw retiredEnergyProject();
           const chat = action === "chat" || action === "survey-search";
-          const officeToolRoute = chat ? routeOfficeToolRequest(body.message) : undefined;
+          const selectedModel = typeof body.model === "string" && body.model ? body.model : model;
+          const officeToolRoute = action === "chat" ? await classifyEnergyIntake(body.message, selectedModel, signal)
+            : chat ? routeOfficeToolRequest(body.message) : undefined;
           if (officeToolRoute?.kind === "clarify" || officeToolRoute?.kind === "multiple") {
             throw new EnergyError(officeToolRoute.question, 400, "ENERGY_TOOL_CLARIFICATION");
           }
@@ -2027,7 +2161,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
           try {
             const selected = effectiveModelHandle(typeof body.model === "string" && body.model ? body.model : model);
             const modelContext = await energyModelContext(selected, action === "import", signal);
-            return sendSnapshot(await energy.mutate(operation, body, { signal, assertCurrent: authorize, ...modelContext }));
+            return sendSnapshot(await energy.mutate(operation, body, { signal, assertCurrent: authorize, officeToolRoute, ...modelContext }));
           } catch (error) {
             if (action === "import" && deadline.aborted && !controller.signal.aborted) throw new EnergyError("读取调研资料超时，请分批上传后重试。", 504, "ENERGY_IMPORT_TIMEOUT");
             throw error;
@@ -2086,6 +2220,12 @@ export async function runWebWorker(args: string[]): Promise<void> {
         const id = url.searchParams.get("id");
         if (req.method === "GET") {
           if (!id) return json(res, 200, { runs: await dataProcessing.list(scope) });
+          if (url.searchParams.get("samples") === "1") {
+            const samples = await dataProcessing.extractionSamples(scope, id);
+            if ((await requirePlatformScope(0)).user.id !== scope.accountId) throw new AuditProcessingError("处理报告的账号已切换。", 403);
+            res.setHeader("cache-control", "no-store");
+            return json(res, 200, samples);
+          }
           if (url.searchParams.get("source") !== "1") return json(res, 200, { run: await dataProcessing.get(scope, id) });
           const { name, bytes } = await dataProcessing.source(scope, id);
           res.writeHead(200, { "content-type": "application/octet-stream", "content-length": bytes.length, "cache-control": "no-store",
@@ -2097,7 +2237,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
           if (!id || url.searchParams.getAll("id").length !== 1) throw new AuditProcessingError("请指定一条要删除的报告记录。");
           return json(res, 200, await dataProcessing.remove(scope, id));
         }
-        if (req.method === "PUT" && id) return json(res, 200, { run: await dataProcessing.review(scope, id, await readJson(req, 4096)) });
+        if (req.method === "PUT" && id) return json(res, 200, { run: await dataProcessing.review(scope, id, await readJson(req, 4096), async () => {
+          if ((await requirePlatformScope(0)).user.id !== scope.accountId) throw new AuditProcessingError("处理报告的账号已切换。", 403);
+        }) });
         if (req.method === "POST" && (!id || url.searchParams.get("retry") === "1")) {
           const context = await energyModelContext(effectiveModelHandle(model), true, new AbortController().signal);
           if (!context?.importModel) return json(res, 409, { error: "当前没有可用的主模型，请在设置中选择主模型后重试。" });
@@ -2918,6 +3060,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     } catch (error) {
       if (res.destroyed) return;
       if (error instanceof CadcraftError || error instanceof GisPoiError || error instanceof AmapError) return json(res, error.status, { error: error.message });
+      if (error instanceof ReportPreflightError) return json(res, error.status, { error: error.message, code: error.code, ...error.validation });
       if (error instanceof EnergyError || error instanceof WhiteboardDesignError || error instanceof DesignImageError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof WhiteboardAIError) return json(res, error.status, { error: error.message, code: error.code });
       if (error instanceof AuditProcessingError) return json(res, error.status, { error: error.message, code: error.code });

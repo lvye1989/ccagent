@@ -6,6 +6,7 @@ import { internalRateReview } from "./finance-math.js";
 export const objectiveCodes = ["npv", "equity_npv", "project_irr", "equity_irr", "fast_payback", "discounted_payback", "economy", "carbon", "balanced"] as const;
 export const objectiveSchema = z.enum(objectiveCodes);
 export type Objective = typeof objectiveCodes[number];
+export function isIrrObjective(code: Objective) { return code === "project_irr" || code === "equity_irr"; }
 export const objectiveLabels: Record<Objective, string> = {
   npv: "全投资 NPV 最大", equity_npv: "资本金 NPV 最大", project_irr: "全投资 IRR 最高", equity_irr: "资本金 IRR 最高",
   fast_payback: "静态回收期最短", discounted_payback: "动态回收期最短", economy: "总投资最低", carbon: "年减碳量最大", balanced: "综合评分最高",
@@ -76,7 +77,7 @@ export function evaluateObjectives(entries: ObjectiveEntry[], weights: Objective
     const first = ranking[0];
     const ties = ranking.filter(r => r.value === first?.value).map(r => r.id);
     const reason = !eligible.length ? "没有通过约束、风险和财务复核的候选"
-      : !first ? code.endsWith("_irr") ? "无唯一可核定的 IRR" : code === "balanced" ? "综合评分所需指标不完整" : "测算期内未回收"
+      : !first ? isIrrObjective(code) ? "无唯一可核定的 IRR" : code === "balanced" ? "综合评分所需指标不完整" : "测算期内未回收"
       : objectiveLabels[code] + (ties.length > 1 ? "，同值依次按全投资 NPV、总投资和候选编号排序" : "");
     return { code, label: objectiveLabels[code], candidateId: first?.id ?? null, value: first?.value ?? null, ties, reason,
       eligible: eligible.length, comparable: ranking.length, ranking };

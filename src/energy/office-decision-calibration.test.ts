@@ -1,0 +1,143 @@
+import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { test } from "node:test";
+import { buildDecisionCalibration, type DecisionCalibrationSample } from "./office-decision-calibration.js";
+import { decideScheme, type DecisionBackend } from "./decision-layer.js";
+import { matchingOfficeFallbackErrors, officeFeedbackSignals } from "./office-feedback-signals.js";
+import { OfficeCustomerOutcomes } from "./office-project-feedback.js";
+import type { OfficePortfolioRun } from "./office-portfolio-review.js";
+import { officeProjectInputDefaults } from "./office-project-defaults.js";
+
+const key = { scope: "financial", backend: "rule", model: "test-fixture", policyVersion: "energy-scheme-v1" } as const;
+const synthetic = Array.from({ length: 60 }, (_, index): DecisionCalibrationSample => {
+  const outcome = index % 4 > 0;
+  return { ...key, id: "run" + index, project: "project" + index, observedAt: new Date(Date.UTC(2025, 0, 1 + index)).toISOString(),
+    choiceProbability: outcome ? 0.85 : 0.55, acceptanceProbability: outcome ? 0.79 : 0.21,
+    engineerAgreed: outcome, customerAccepted: outcome };
+});
+
+test("requires a chronological holdout across unique projects and rejects a failed holdout", () => {
+  const duplicates = synthetic.map(row => ({ ...row, project: "same" }));
+  assert.equal(buildDecisionCalibration(duplicates).groups[0]?.status, "insufficient_projects");
+  assert.equal(buildDecisionCalibration(synthetic.slice(0, -1)).groups[0]?.status, "insufficient_projects");
+  const changed = synthetic.map((row, index) => index < 40 ? row : { ...row,
+    engineerAgreed: !row.engineerAgreed, customerAccepted: !row.customerAccepted });
+  assert.equal(buildDecisionCalibration(changed).groups[0]?.status, "holdout_failed");
+  assert.equal(buildDecisionCalibration(changed).score(key, 0.85, 0.79), undefined);
+});
+
+test("calibrates a synthetic test gate only for the matching backend, policy and observed score support", async () => {
+  const calibration = buildDecisionCalibration(synthetic);
+  const group = calibration.groups[0]!;
+  assert.equal(group.status, "validated");
+  assert.equal(group.trainingProjects, 40);
+  assert.equal(group.holdoutProjects, 20);
+  assert.equal("acceptance" in group ? group.acceptance?.calibrated.brier : undefined, 0);
+  assert.equal("choice" in group ? group.choice?.calibrated.bins.at(-1)?.observedRate : undefined, 1);
+  assert.equal(calibration.score({ ...key, model: "different" }, 0.85, 0.79), undefined);
+  assert.equal(calibration.score(key, 0.99, 0.79), undefined);
+  const backend: DecisionBackend = { kind: "rule", calibrated: false, decide: async () => ({ model: key.model, answers: {
+    best_scheme: { type: "choice", choice: "A", probabilities: { A: 0.85, B: 0.15 } },
+    accepts_A: { type: "noul", noul: 0.79 }, score_A: { type: "score", score: 8 }, score_B: { type: "score", score: 5 },
+  } }) };
+  const candidates = ["A", "B"].map(id => ({ id, name: id, investment: 100, npvYuan: 8, paybackYears: 4, riskLevel: 0.3 }));
+  const gate = { calibrate: ({ choiceProbability, acceptanceProbability }: { choiceProbability: number; acceptanceProbability: number }) =>
+    calibration.score(key, choiceProbability, acceptanceProbability) };
+  const result = await decideScheme(candidates, undefined, backend, gate);
+  assert.equal(result.gate.autoRecommend, true);
+  assert.equal(result.rawAcceptanceProbability, 0.79);
+  assert.equal(result.acceptanceProbability, 1);
+  assert.equal((await decideScheme(candidates, undefined, { ...backend, calibrated: true }, { calibrate: () => undefined })).gate.autoRecommend, false);
+  assert.equal((await decideScheme([{ ...candidates[0]!, riskLevel: undefined }, candidates[1]!], undefined, backend, gate)).gate.autoRecommend, false);
+});
+
+test("records verified customer choices independently and idempotently, with no calibration from lone labels", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-customer-outcome-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "samples.json");
+  const outcomes = new OfficeCustomerOutcomes(file);
+  const id = "00000000-0000-4000-8000-000000000001", fingerprint = "c".repeat(64);
+  const run = { id, fingerprint, baseline: { approvalFingerprint: "d".repeat(64), projectData: { fields: [{ id: "projectName", value: "PRIVATE TEST" }] } },
+    review: { decision: { status: "evaluated", scope: "financial", result: { ...key, choice: "C1", acceptanceProbability: 0.9,
+      rawAcceptanceProbability: 0.63, rows: [{ candidateId: "C1", probability: 0.76 }, { candidateId: "C2", probability: 0.24 }] } },
+      ranking: [{ id: "C1" }, { id: "C2" }] }, approval: { candidateId: "C1", scope: "financial", approvedAt: "2025-06-03T04:00:00Z" } } as unknown as OfficePortfolioRun;
+  const input = { id, fingerprint, candidateId: "C1", accepted: false, selectedCandidateId: "C2",
+    observedAt: "2025-06-04T04:00:00Z", sourceRef: "客户书面拒绝记录 A-2" };
+  assert.deepEqual((await outcomes.calibration()).groups, []);
+  await assert.rejects(outcomes.record({ ...input, fingerprint: "0".repeat(64) }, { actor: "Reviewer" }, async () => run), { code: "ENERGY_PROJECT_FEEDBACK" });
+  await assert.rejects(outcomes.record({ ...input, accepted: true }, { actor: "Reviewer" }, async () => run), { status: 400 });
+  await assert.rejects(outcomes.record(input, { actor: "Reviewer", assertCurrent: async () => { throw Error("revoked"); } }, async () => run), /revoked/);
+  assert.equal(await outcomes.get(id, fingerprint), null);
+  const [saved, replayed] = await Promise.all([outcomes, new OfficeCustomerOutcomes(file)]
+    .map(store => store.record(input, { actor: "Reviewer" }, async () => run)));
+  assert.deepEqual(saved, replayed);
+  assert.equal(saved.acceptanceProbability, 0.63);
+  assert.equal(saved.engineerAgreed, true);
+  assert.equal(saved.accepted, false);
+  assert.doesNotMatch(JSON.stringify(saved), /PRIVATE TEST/u);
+  const report = await outcomes.calibration();
+  assert.equal(report.groups[0]?.status, "insufficient_projects");
+  assert.equal(report.score(key, 0.76, 0.63), undefined);
+});
+
+test("feedback signals use signed actual values once per project and publish measured diagnosis links", () => {
+  const approval = { approvedAt: "2026-01-03T04:00:00Z" };
+  const engineering = [5, 6, 7, 8, 9].map((amount, index) => ({ project: "p" + index, id: "run" + index, approval,
+    baseline: { approvalFingerprint: "baseline" + index, fields: [
+      { id: "facilityUse", value: "学校", evidenceSource: "用途证明", sourceDate: "2026-01-01", kind: "actual" },
+      { id: "solarTargetDaytimeCoveragePct", value: String(amount * 10), unit: "%", evidenceSource: "meter", sourceDate: "2026-01-01", kind: "actual" },
+    ], findings: [{ id: "water", evidence: { kind: "actual", sourceDate: "2026-01-01" } }] } }));
+  const duplicate = { ...engineering[0], approval: { approvedAt: "2026-01-02T04:00:00Z" },
+    baseline: { ...engineering[0]!.baseline, fields: [{ ...engineering[0]!.baseline.fields[1], value: "10" }] } };
+  const measured = [{ completion: { id: "sample", periodStart: "2026-01-01", periodEnd: "2026-12-31" },
+    comparison: { schemeId: "run0" }, measuredOutcome: { savings: [{ commodity: "water", savings: 100, unit: "m³", sourceIds: ["meter"] }] } }];
+  const inputs = [{ engineering: [...engineering, duplicate], measured }] as unknown as Parameters<typeof officeFeedbackSignals>[0];
+  const report = officeFeedbackSignals(inputs);
+  assert.equal(report.projectCount, 5);
+  assert.equal(report.defaultDistributions[0]?.median, 70);
+  assert.equal(report.defaultDistributions[0]?.buildingType, "education");
+  assert.equal(report.diagnosisCases[0]?.measured[0]?.savings, 100);
+  const target = { id: "solarTargetDaytimeCoveragePct", unit: "%" };
+  const defaults = officeProjectInputDefaults({});
+  const first = report.defaultDistributions[0]?.fallbackError;
+  assert.deepEqual(first, { status: "quantified", projectCount: 5, unit: "百分点", medianSignedError: 8,
+    p10SignedError: -8, p90SignedError: 24, medianAbsoluteError: 12, p90AbsoluteError: 24 });
+  const errors = matchingOfficeFallbackErrors(report.fallbackErrorProfiles, "education", [target], defaults);
+  assert.equal(errors[target.id]?.medianAbsoluteError, 12);
+  assert.deepEqual(matchingOfficeFallbackErrors(report.fallbackErrorProfiles, "healthcare", [target], defaults), {});
+  assert.deepEqual(matchingOfficeFallbackErrors(report.fallbackErrorProfiles, "education", [target], {
+    [target.id]: { ...defaults[target.id]!, value: "79" },
+  }), {});
+});
+
+test("fallback errors remove target aliases and future, estimated, same-evidence or memorized predictors", () => {
+  const actual = (id: string, value: string, unit?: string) => ({ id, value, unit, evidenceSource: id,
+    sourceDate: "2026-01-02", kind: "actual" });
+  const roof = actual("rainConnectedRoofM2", "1000", "㎡");
+  const facility = actual("facilityUse", "学校");
+  const firstFlush = actual("rainFirstFlushM3", "3.5", "m³");
+  const valid = Array.from({ length: 4 }, () => [facility, firstFlush, roof]);
+  const rows = [...valid, [facility, firstFlush, { ...roof, sourceDate: "2026-01-03" }],
+    [facility, firstFlush, { ...roof, kind: "estimate" }],
+    [facility, firstFlush, { ...roof, evidenceSource: firstFlush.evidenceSource }],
+    [actual("facilityUse", "办公"), actual("projectName", "辉县市委市政府大院"), actual("transformerLoadPct", "60", "%"),
+      actual("transformerActualKva", "60", "kVA"), actual("transformerCapacity", "100", "kVA")]];
+  const engineering = rows.map((fields, index) => ({ project: "project" + index, id: "run" + index,
+    approval: { approvedAt: "2026-02-01T00:00:00Z" }, baseline: { approvalFingerprint: "proof" + index, fields, findings: [] } }));
+  const input = [{ engineering, measured: [] }] as unknown as Parameters<typeof officeFeedbackSignals>[0];
+  const first = officeFeedbackSignals(input);
+  assert.deepEqual(first.defaultDistributions.find(row => row.field === "rainFirstFlushM3")?.fallbackError, {
+    status: "insufficient_data", projectCount: 4, unit: "m³",
+  });
+  assert.equal(first.defaultDistributions.find(row => row.field === "transformerLoadPct")?.projectCount, 1);
+  assert.equal(first.fallbackErrorProfiles.some(profile => profile.field === "transformerLoadPct"), false);
+  const additional = { ...engineering[0]!, project: "another", id: "another" };
+  const nextInput = [{ engineering: [...engineering, additional], measured: [] }] as unknown as Parameters<typeof officeFeedbackSignals>[0];
+  const second = officeFeedbackSignals(nextInput);
+  const error = second.defaultDistributions.find(row => row.field === "rainFirstFlushM3")?.fallbackError;
+  assert.equal(error?.status, "quantified");
+  assert.equal(error?.status === "quantified" && error.medianSignedError, -1);
+  assert.equal(error?.projectCount, 5);
+});

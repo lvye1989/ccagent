@@ -1154,7 +1154,7 @@ function showChatEnergyToolCard(tool, receipt, native = true) {
         if (error.code === type.revisionError) await load();
         else {
           status.textContent = error.message;
-          if (error.code === "ENERGY_TOOL_INPUTS_CHANGED") {
+          if (error.code === "ENERGY_TOOL_INPUTS_CHANGED" || op === "refresh") {
             const readLatest = document.createElement("button");
             readLatest.type = "button";
             readLatest.className = "energy-button";
@@ -1236,20 +1236,62 @@ function showEnergyToolHandoff(handoff, live = false) {
 
 function showEnergyReportHandoff(row, content) {
   if (row.querySelector(".tool-name")?.textContent !== "EnergyReportCompose" || typeof content !== "string" ||
-      content.length > 16000 || row.querySelector(".energy-report-handoff")) return;
+      content.length > 100000 || row.querySelector(".energy-report-handoff")) return;
   let receipt;
   try { receipt = JSON.parse(content); } catch { return; }
-  if (receipt?.status !== "completed" || receipt.reportId === "default" || !isEnergyTaskLinkId(receipt.reportId) ||
-      !isEnergyTaskLinkId(receipt.taskId)) return;
+  if (!receipt || !isEnergyTaskLinkId(receipt.taskId)) return;
   if (energyThread && energyThread.sessionId === state.sessionId && energyThread.taskId !== receipt.taskId) return;
-  const query = new URLSearchParams({ task: receipt.taskId, id: receipt.reportId });
-  if (state.workspace) query.set("workspace", state.workspace);
-  const link = document.createElement("a");
-  link.className = "message-link energy-report-handoff";
-  link.href = `/api/energy/database/projects/report-output?${query}`;
-  link.download = "";
-  link.textContent = "下载合同能源报告（Word）";
-  row.append(link);
+  const reports = receipt.status === "completed" ? [receipt]
+    : receipt.status === "variants_completed" && Array.isArray(receipt.reports) ? receipt.reports.slice(0, 12) : [];
+  for (const report of reports) {
+    if (!report || report.reportId === "default" || !isEnergyTaskLinkId(report.reportId)) continue;
+    const artifacts = Array.isArray(report.artifacts) ? report.artifacts.slice(0, 2) : [{ format: "docx" }];
+    for (const artifact of artifacts) {
+      if (artifact?.format !== "docx" && artifact?.format !== "pptx") continue;
+      const query = new URLSearchParams({ task: receipt.taskId, id: report.reportId });
+      if (artifact.format === "pptx") query.set("format", artifact.format);
+      if (state.workspace) query.set("workspace", state.workspace);
+      const link = document.createElement("a");
+      link.className = "message-link energy-report-handoff";
+      link.href = `/api/energy/database/projects/report-output?${query}`;
+      link.download = "";
+      const title = typeof report.variant?.title === "string" ? report.variant.title.slice(0, 80)
+        : artifact.format === "pptx" ? "合同能源汇报" : "合同能源报告";
+      link.textContent = `下载${title}（${artifact.format === "pptx" ? "PPT" : "Word"}）`;
+      row.append(link);
+    }
+  }
+}
+
+function showEnergyReportPreflight(row, content) {
+  if (row.querySelector(".tool-name")?.textContent !== "EnergyReportCompose" ||
+      row.querySelector(".energy-report-preflight") || typeof content !== "string" || content.length > 100000) return false;
+  let result;
+  try { result = JSON.parse(content); } catch { return false; }
+  if (result?.status !== "preflight" && result?.code !== "ENERGY_REPORT_PREFLIGHT") return false;
+  const missing = Array.isArray(result.missing) ? result.missing : [];
+  const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+  const details = document.createElement("details");
+  details.className = "energy-report-preflight";
+  details.open = result.code === "ENERGY_REPORT_PREFLIGHT";
+  const heading = document.createElement("summary");
+  heading.textContent = missing.length ? `报告预检 · ${missing.length} 项待补齐`
+    : warnings.length ? `报告预检通过 · ${warnings.length} 项提醒` : "报告预检通过";
+  details.append(heading);
+  for (const [label, items] of [["待补齐", missing], ["提醒", warnings]]) {
+    if (!items.length) continue;
+    const list = document.createElement("ul");
+    list.setAttribute("aria-label", label);
+    for (const issue of items) {
+      if (typeof issue?.location !== "string" || typeof issue?.message !== "string") continue;
+      const item = document.createElement("li");
+      item.textContent = `${issue.location} · ${issue.message}`;
+      list.append(item);
+    }
+    details.append(list);
+  }
+  row.append(details);
+  return true;
 }
 
 function refreshReviewedEnergySurvey(row, content) {
@@ -1527,8 +1569,10 @@ function renderStoredMessages(messages, energyWorkbenchCards = []) {
             }
             row.querySelector(".tool-state").textContent = handoff ? "已暂停" : block.is_error ? "失败" : "已完成";
             row.classList.toggle("error", Boolean(block.is_error) && !handoff);
-            if (block.is_error) toolResultDetail(row, detail);
-            else {
+            const reportReview = showEnergyReportPreflight(row, block.content);
+            if (block.is_error) {
+              if (!reportReview) toolResultDetail(row, detail);
+            } else {
               const handoff = energyToolHandoff(row, block.content);
               if (handoff) energyHandoffs.push(handoff);
               showEnergyReportHandoff(row, block.content);
@@ -2009,8 +2053,10 @@ function handleEvent(event) {
     }
     case "tool_result": {
       if (Array.isArray(event.message?.content)) for (const block of event.message.content) {
-        if (block.type !== "tool_result" || block.is_error) continue;
+        if (block.type !== "tool_result") continue;
         const row = state.toolNodes.get(block.tool_use_id);
+        if (row) showEnergyReportPreflight(row, block.content);
+        if (block.is_error) continue;
         if (row?.querySelector(".tool-name")?.textContent === "GenerateImage") addGeneratedImages(block.content);
         if (row) {
           showEnergyToolHandoff(energyToolHandoff(row, block.content), true);
@@ -2367,8 +2413,7 @@ async function submit(text, mode) {
       const attachment = prepared.filePaths.length === 1 && /\.(pdf|xlsx)$/iu.test(prepared.filePaths[0]) ? prepared.filePaths[0] : undefined;
       // Classify only the user's instruction. Workbook excerpts can contain unrelated text or instructions.
       const instruction = text.trim();
-      if (!state.busy && !loadedSteering.length && instruction.length <= 1200 && embedded.onStudy &&
-          /比选|比较|优化|方案|IRR|NPV|NVP|回本|回收期|回款|减碳|投资最/iu.test(instruction) &&
+      if (instruction && !state.busy && !loadedSteering.length && instruction.length <= 1200 && embedded.onStudy &&
           (!prepared.filePaths.length || attachment || instruction === embedded.suggestedPrompt)) {
         if (prepared.filePaths.length && !attachment) { toast("本地比选请一次选择一份测算工作簿或审计 PDF。"); return false; }
         const intent = await embedded.onStudy(instruction, attachment);

@@ -4,6 +4,7 @@ import {
   type JevDecisionResponse,
   type OpenRouterJevOptions,
 } from "../services/jev/openRouterJev.js";
+import { officeDecisionThresholds } from "./office-decision-calibration.js";
 
 /**
  * 合同能源方案比选的决策层（Jev 式类型化决策）。
@@ -52,6 +53,9 @@ export interface DecisionGateOptions {
   minAcceptance?: number;
   /** 第一名与第二名的最小分差（0..1），缺省 0.05。 */
   minMargin?: number;
+  /** Verified office-project calibrators can override the backend's self-reported state. */
+  calibrate?: (input: { backend: DecisionBackendKind; model: string; policyVersion: string;
+    choiceProbability: number; acceptanceProbability: number }) => { version: string; confidence: number; acceptanceProbability: number } | undefined;
 }
 
 export type DecisionBackendKind = "rule" | "jev";
@@ -78,6 +82,8 @@ export interface SchemeDecisionResult {
   choice: string;
   confidence: number;
   acceptanceProbability: number;
+  rawAcceptanceProbability?: number;
+  calibrationVersion?: string;
   rows: SchemeDecisionRow[];
   gate: {
     autoRecommend: boolean;
@@ -270,22 +276,22 @@ export function createJevDecisionBackend(options: OpenRouterJevOptions): Decisio
 }
 
 function gateDecision(
-  backend: DecisionBackend,
+  calibrated: boolean,
   confidence: number,
   acceptanceProbability: number,
   margin: number,
   options: DecisionGateOptions,
   evidenceGaps: string[],
 ): { autoRecommend: boolean; reasons: string[] } {
-  const minConfidence = options.minConfidence ?? 0.8;
-  const minAcceptance = options.minAcceptance ?? 0.5;
-  const minMargin = options.minMargin ?? 0.05;
+  const minConfidence = options.minConfidence ?? officeDecisionThresholds.minConfidence;
+  const minAcceptance = options.minAcceptance ?? officeDecisionThresholds.minAcceptance;
+  const minMargin = options.minMargin ?? officeDecisionThresholds.minMargin;
   const reasons = [...evidenceGaps];
-  if (!backend.calibrated) reasons.push("当前决策后端概率未经真实数据校准，正式定案需人工确认。");
+  if (!calibrated) reasons.push("当前决策后端概率未经真实数据校准，正式定案需人工确认。");
   if (confidence < minConfidence) reasons.push(`置信度 ${confidence.toFixed(2)} 低于自动推荐门槛 ${minConfidence}。`);
   if (acceptanceProbability < minAcceptance) reasons.push(`用户接受概率 ${acceptanceProbability.toFixed(2)} 低于门槛 ${minAcceptance}。`);
   if (margin < minMargin) reasons.push(`第一名与第二名概率差 ${margin.toFixed(2)} 小于最小分差 ${minMargin}，候选接近，需人工取舍。`);
-  const autoRecommend = backend.calibrated && evidenceGaps.length === 0
+  const autoRecommend = calibrated && evidenceGaps.length === 0
     && confidence >= minConfidence && acceptanceProbability >= minAcceptance && margin >= minMargin;
   if (autoRecommend) reasons.push("置信度、接受概率与分差均过闸门，可自动推荐。");
   return { autoRecommend, reasons };
@@ -342,7 +348,11 @@ export async function decideScheme(
   }).sort((a, b) => b.probability - a.probability
     || Number(b.candidateId === choiceAnswer.choice) - Number(a.candidateId === choiceAnswer.choice)
     || (b.score ?? -1) - (a.score ?? -1));
-  const confidence = validProbability(choiceAnswer.confidence) ? choiceAnswer.confidence : rows[0]!.probability;
+  const calibration = gateOptions.calibrate?.({ backend: backend.kind, model: response.model, policyVersion,
+    choiceProbability: rows[0]!.probability, acceptanceProbability: noulAnswer.noul });
+  const calibrated = gateOptions.calibrate ? calibration !== undefined : backend.calibrated;
+  const confidence = calibration?.confidence ?? (validProbability(choiceAnswer.confidence) ? choiceAnswer.confidence : rows[0]!.probability);
+  const acceptanceProbability = calibration?.acceptanceProbability ?? noulAnswer.noul;
   const margin = (rows[0]?.probability ?? 0) - (rows[1]?.probability ?? 0);
   const evidenceGaps = [];
   if (rows.length < 2) evidenceGaps.push("可比较的候选不足两个。");
@@ -353,11 +363,12 @@ export async function decideScheme(
     backend: backend.kind,
     model: response.model,
     policyVersion,
-    calibrated: backend.calibrated,
+    calibrated,
     choice: choiceAnswer.choice,
     confidence,
-    acceptanceProbability: noulAnswer.noul,
+    acceptanceProbability,
+    ...(calibration && { calibrationVersion: calibration.version, rawAcceptanceProbability: noulAnswer.noul }),
     rows,
-    gate: gateDecision(backend, confidence, noulAnswer.noul, margin, gateOptions, evidenceGaps),
+    gate: gateDecision(calibrated, confidence, acceptanceProbability, margin, gateOptions, evidenceGaps),
   };
 }

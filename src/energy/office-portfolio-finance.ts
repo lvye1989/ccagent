@@ -32,14 +32,23 @@ export const portfolioFinanceReviewSchema = z.strictObject({
   projectMaintenance: money.optional().describe("项目公共运维费（首年含税，元/年），不含各档位新增运维费。"),
   contract: z.discriminatedUnion("type", [
     z.strictObject({ type: z.literal("shared"), sourceId: source, companySharePct: z.number().min(0).max(100) }),
-    z.strictObject({ type: z.literal("entrusted"), sourceId: source, annualServiceFee: money,
+    z.strictObject({ type: z.literal("entrusted"), sourceId: source, annualServiceFee: money.optional(),
+      costPlus: z.strictObject({ annualCostBasis: money, markupPct: z.number().min(0).max(100) }).optional()
+        .describe("托管合同核定的年成本基数和加成比例，按年成本×（1＋加成率）计算年托管费。"),
       baselinePowerCost: money, baselineUtilitiesCost: money }),
-  ]).describe("效益分享按去重后的年毛收益分成。托管按签认的年服务费、电费和其他能源费测算。金额用元。"),
+  ]).describe("效益分享按去重后的年毛收益分成。托管填写签认年服务费或成本加成条款，以及基准能源费。金额用元。"),
   costs: z.array(z.strictObject({ tierId: source, construction: money, sourceId: source })).max(120)
     .describe("每档含税建安费和对应的报价来源编号。设备费由该档投资扣除建安费取得。"),
   values: z.record(z.string(), z.string().trim().min(1).max(1000))
     .describe("经核定的投资运营测算字段，金额用元，明确为零时填 0。必填 " + requiredFinanceFields.join("、")),
-}).superRefine(({ costs, values }, ctx) => {
+}).superRefine(({ contract, costs, values }, ctx) => {
+  if (contract.type === "entrusted") {
+    const fee = entrustedAnnualServiceFee(contract);
+    if (!Number.isFinite(fee) || fee > 1e12 || contract.annualServiceFee !== undefined && contract.costPlus &&
+      Math.abs(contract.annualServiceFee - fee) > 0.005) {
+      ctx.addIssue({ code: "custom", path: ["contract", "annualServiceFee"], message: "请填写签认年服务费或成本加成条款。两项并填时金额须一致。" });
+    }
+  }
   if (new Set(costs.map(item => item.tierId)).size !== costs.length) {
     ctx.addIssue({ code: "custom", path: ["costs"], message: "档位建安费不可重复。" });
   }
@@ -50,6 +59,12 @@ export const portfolioFinanceReviewSchema = z.strictObject({
   }
 });
 export type PortfolioFinanceInputs = z.infer<typeof portfolioFinanceReviewSchema>;
+type EntrustedTerms = Extract<PortfolioFinanceInputs["contract"], { type: "entrusted" }>;
+export function entrustedAnnualServiceFee(contract: EntrustedTerms): number {
+  if (!contract.costPlus) return contract.annualServiceFee ?? NaN;
+  const { annualCostBasis, markupPct } = contract.costPlus;
+  return Number((annualCostBasis * (1 + markupPct / 100)).toFixed(2));
+}
 export type PortfolioFinanceReview = { status: "pending"; issues: string[] } | {
   status: "verified"; projectNpv: number; equityNpv: number; totalInvestment: number;
   projectIrr: number | null; equityIrr: number | null; staticPayback: number | null; discountedPayback: number | null;
@@ -119,7 +134,7 @@ function calculateCandidateFinance(candidate: PortfolioCandidate, portfolio: Por
   const sources = new Set([input.sourceId, contract.sourceId, ...candidate.sourceIds]);
   for (const field of signed?.baseline.projectData.fields ?? []) {
     if (field.kind !== "actual" || !field.evidenceSource) continue;
-    if (field.id === "companySharePct" && (contract.type !== "shared" || parseFinanceNumber(field.value, "%") !== contract.companySharePct)) {
+    if (field.id === "companySharePct" && contract.type === "shared" && parseFinanceNumber(field.value, "%") !== contract.companySharePct) {
       issues.push("服务方分享比例与签认基线不一致。");
     }
     if (field.id === "contractYears" && parseFinanceNumber(field.value, "年") !== analysisYears) issues.push("测算期与签认合同期不一致。");
@@ -144,10 +159,10 @@ function calculateCandidateFinance(candidate: PortfolioCandidate, portfolio: Por
   }
   if (Math.abs(avoidedPower + avoidedUtilities - candidate.annualGrossBenefit) > 0.005) issues.push("组合收益与分项合计不一致。");
   if (issues.length) return { status: "pending", issues };
-  const income = contract.type === "shared" ? candidate.annualGrossBenefit * contract.companySharePct / 100 : contract.annualServiceFee;
+  const income = contract.type === "shared" ? candidate.annualGrossBenefit * contract.companySharePct / 100 : entrustedAnnualServiceFee(contract);
   const power = contract.type === "entrusted" ? contract.baselinePowerCost - avoidedPower : 0;
   const utilities = contract.type === "entrusted" ? contract.baselineUtilitiesCost - avoidedUtilities : 0;
-  if ([power, utilities, income].some(amount => amount < 0)) return { status: "pending", issues: ["请核对节约费用与签认托管范围或分享收益。"] };
+  if ([power, utilities, income].some(amount => !Number.isFinite(amount) || amount < 0)) return { status: "pending", issues: ["请核对节约费用与签认托管范围或分享收益。"] };
   const modelInputs = {
     ...values, contractYears: String(analysisYears), discountPct: String(discountRatePct),
     financeEngineering: String(candidate.investment), financeConstruction: String(construction),
@@ -179,6 +194,7 @@ function calculateCandidateFinance(candidate: PortfolioCandidate, portfolio: Por
   }
   if (issues.length) return { status: "pending", issues };
   const assumptions = [];
+  if (contract.type === "entrusted" && contract.costPlus) assumptions.push("年托管费按签认年成本和加成比例计列。");
   if (!signed) assumptions.push("情景试算，未核验签认基线及档位系数表");
   if (!values.financeDepreciationYears) assumptions.push("摊销期默认与运营期一致");
   if (!values.financeInvestmentSchedule && parseFinanceNumber(values.financeConstructionMonths, "月") > 1) {

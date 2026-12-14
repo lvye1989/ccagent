@@ -51,8 +51,8 @@ const ENERGY_TOOLS = [
 ];
 const ENERGY_REPORT_TOOL = {
   name: "合同能源报告编排工具",
-  description: "读取当前任务的调研资料，按报告模板生成方案并提供 Word 下载。",
-  command: "请调用合同能源报告编排工具（EnergyReportCompose），根据当前任务的调研资料生成完整报告。",
+  description: "根据调研资料生成报告草稿，核对预检清单后可正式出件。",
+  command: "请调用合同能源报告编排工具（EnergyReportCompose），根据当前任务的调研资料生成 Word 草稿。请启用项目叙事（narrative=true），并说明预检中仍需补齐的项目。",
 };
 const ATTACHMENT_LIMIT = 16 * 1024 * 1024;
 const IMAGE_LIMIT = 8 * 1024 * 1024;
@@ -571,6 +571,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     openModal,
     closeModal: form => { if (modalBody.contains(form)) modal.close(); },
     canInteract: record => currentOffice(record) && !record.pending && !record.loading,
+    canRecordCustomerOutcome: record => Boolean(record.adminSurface),
     getTaskTitle: record => tasksFor(record.workspace).entries.find(task => task.id === record.taskId)?.title,
     async afterProcessingSend(record, result) {
       const stillProcessing = () => currentOffice(record) && databasePage === "processing";
@@ -864,19 +865,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       },
       async onStudy(message, attachment) {
         const pdfPath = attachment && /\.pdf$/iu.test(attachment) ? attachment : undefined;
-        if (!attachment && /能源审计报告/u.test(message) && /比选|比较方案/u.test(message)
-          && /测算|诊断|提取|改造报告/u.test(message)
-          && !/暂停|取消|不要.{0,5}(?:分析|比选|生成|报告|测算)|不(?:用|必|需要|想)|如何|能否|是否|为什么|怎么|[?？]|[0-9]+(?:万|元|%|年)|修改|签署|签认|删除/u.test(message)) {
-          if (!currentOffice(record)) return { kind: "cancelled" };
-          setDatabase("study", { audit: true, path: pdfPath });
-          return { kind: "study" };
-        }
         const result = await api(taskURL(record, "database/portfolio/intent"), { method: "POST",
           body: JSON.stringify({ message, localStudy: Boolean(attachment || message === STUDY_PROMPT) }) });
         if (!currentOffice(record)) return { kind: "cancelled" };
         if (result.kind === "study") setDatabase("study", attachment
           ? { audit: Boolean(pdfPath), workbook: !pdfPath, path: attachment, objective: result.objective }
-          : result.objective);
+          : result.audit ? { audit: true, objective: result.objective } : result.objective);
         return result;
       },
       onSubmit: () => { if (currentOffice(record)) syncActivity(); },
@@ -1725,7 +1719,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       record.error = adminAction ? adminErrorMessage(error, surface) : error.message;
       record.saveFailed = action === "save";
       record.refreshNeeded = error.status === 409;
-      if (parameterTool && error.code === "ENERGY_TOOL_INPUTS_CHANGED") {
+      if (parameterTool && (error.code === "ENERGY_TOOL_INPUTS_CHANGED" || (input.op === "refresh" && error.status !== 409))) {
         const { inputs: _inputs, useDefaults: _useDefaults, ...cardRequest } = input;
         record.parameterRefresh = { action, input: { ...cardRequest, op: "refresh" } };
       }
