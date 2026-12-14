@@ -143,7 +143,7 @@ test("heating calculation tools reject non-finite evidence before serialization"
       },
     });
     assert.equal(result.isError, true);
-    assert.match(toolResultText(result.content), /ENERGY_TOOL_OUTPUT/u);
+    assert.equal(JSON.parse(toolResultText(result.content)).error.code, "OUTPUT_INVALID");
     assert.equal(lookups, 1);
   }
 });

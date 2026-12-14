@@ -149,7 +149,9 @@ export async function executeTool<Input, Output>(
   const start = performance.now();
   const timeoutMs = Math.max(1, Math.min(tool.timeoutMs, context.timeoutMs ?? tool.timeoutMs));
   const controller = new AbortController();
-  const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
+  const signal = context.signal && Number.isFinite(timeoutMs)
+    ? AbortSignal.any([context.signal, controller.signal])
+    : context.signal ?? controller.signal;
   const expire = () => controller.abort(new ToolExecutionError("TIMEOUT"));
   const timer = Number.isFinite(timeoutMs) ? setTimeout(expire, timeoutMs) : undefined;
   const checkDeadline = () => {

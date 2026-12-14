@@ -333,6 +333,7 @@ function register(
           ...(idempotencyKey && !selected.idempotencyManagedByRun
             && { idempotencyDirectory: getCCAgentPath("energy", "tool-execution", "agent-receipts") }) }),
       });
+      context.abortSignal?.throwIfAborted();
       if (result.ok) return result.value;
       if (preflightFailure) return { ...preflightFailure, ...(result.executionOutcome && { executionOutcome: result.executionOutcome }) };
       return {
