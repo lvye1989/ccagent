@@ -1736,7 +1736,9 @@ try {
   $("energy-entry").click();
   await settle();
   const energyButton = label => [...$("energy-view").querySelectorAll("button")].find(button => button.textContent.trim() === label);
-  energyButton("办公楼合同能源管理").click();
+  const officeEntry = $("energy-view").querySelector('button[data-energy-type="office"]');
+  assert.equal(officeEntry?.getAttribute("aria-label"), "办公楼合同能源管理");
+  officeEntry.click();
   await settle();
   assert.equal(energyButton("合同能源 Agent"), undefined);
   const energyComposer = $("thread-form");
