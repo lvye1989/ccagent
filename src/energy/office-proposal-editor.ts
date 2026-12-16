@@ -6,6 +6,7 @@ import { officeTemplate } from "./template.js";
 import { officeChatScope } from "./office-chat-intent.js";
 import { officeChatParagraphText, validateOfficeChatEdit } from "./office-chat-edits.js";
 import { generateOfficeReport } from "./office-report.js";
+import { buildOfficeReportAnchorPack, selectOfficeReportAnchors } from "./office-report-anchors.js";
 import { EnergyError } from "./energy-error.js";
 import { searchOfficeSurvey } from "./office-survey-search.js";
 import { OfficeLibrary, type OfficeLibraryHit } from "./office-library.js";
@@ -31,6 +32,13 @@ function proposalDocuments(state: EnergyState, survey: Readonly<Record<string, S
 
 export function archiveCitation({ documentId, name, locator, page, text }: OfficeLibraryHit) {
   return { documentId, name, locator, page, quote: text.trim().slice(0, 1000) };
+}
+
+export function unavailableReportSources(sources: EnergyState["sources"], libraryItems: readonly { id: string; enabled: boolean }[]) {
+  const disabled = new Set(libraryItems.filter(item => !item.enabled).map(item => item.id));
+  const known = new Set(libraryItems.map(item => item.id));
+  for (const source of sources) if (source.supersededBy || source.archivedToLibrary && !known.has(source.id)) disabled.add(source.id);
+  return disabled;
 }
 
 export class OfficeProposalEditor {
@@ -111,26 +119,27 @@ export class OfficeProposalEditor {
   async chat(stored: StoredEnergy, message: string, mode: OfficeChatMode, selected: string | undefined, ctx: Context, staged: Map<string, Buffer>, progress?: ChatProgressUpdate): Promise<string> {
     const { state, provenance } = stored;
     const ask = this.askRequired(ctx);
-    const { calculations, finance, linkedValues, projectDefaults } = evaluateEnergy(state.values, state.financeValues);
+    const dependencies = new Map<string, Set<string>>();
+    const { calculations, finance, linkedValues, projectDefaults } = evaluateEnergy(state.values, state.financeValues, dependencies);
+    const defaultedFields = new Set(Object.keys(projectDefaults).filter(id => !state.values[id]?.trim()));
+    const metrics = finance.metrics.map(metric => ({ ...metric, id: `finance.${metric.id}`, source: "投资运营测算" }));
     const libraryItems = await this.library.list();
-    const disabled = new Set(libraryItems.filter(item => !item.enabled).map(item => item.id));
-    const knownArchives = new Set(libraryItems.map(item => item.id));
-    for (const source of state.sources) if (source.archivedToLibrary && !knownArchives.has(source.id)) disabled.add(source.id);
+    const disabled = unavailableReportSources(state.sources, libraryItems);
     if (mode === "report") {
       const searchable = libraryItems.some(item => item.enabled && item.sectionCount > 0);
-      const availableArchives = new Set(libraryItems.filter(item => item.enabled).map(item => item.id));
       if (!searchable && !state.sources.some(source => source.status === "processed") && !importFields.some(field => state.values[field.id]?.trim())) {
         throw new EnergyError("请先填写调研报告或上传本项目的调研资料，再生成报告。", 400, "ENERGY_REPORT_SOURCES");
       }
       const hashes = Object.fromEntries(Object.entries(stored.reportParagraphHashes ?? {}).filter(([id, hash]) =>
         state.edits[id] !== undefined && officeEditHash(state.edits[id]) === hash));
       const regenerate = new Set(Object.keys(hashes));
-      const resetChapters = new Set((state.reportEvidence ?? []).filter(chapter =>
-        chapter.sources.some(source => !availableArchives.has(source.documentId))).map(chapter => chapter.chapterId));
+      const previousSignatures = Object.fromEntries(Object.entries(stored.reportNarrativeSignatures ?? {}).filter(([id]) =>
+        !stored.reportParagraphHashes?.[id] || regenerate.has(id)));
       const survey = await this.survey.loadSurvey(stored, disabled);
-      const defaultedFields = new Set(Object.keys(projectDefaults).filter(id => !state.values[id]?.trim()));
-      const result = await generateOfficeReport({ request: message, state, survey, calculations, linkedValues, defaultedFields, regenerate, resetChapters, ask, signal: ctx.signal,
-        searchLibrary: searchable ? async terms => (await this.library.search(terms, { limit: 6, enabledOnly: true })).map(archiveCitation) : undefined,
+      const result = await generateOfficeReport({ request: message, state, survey, calculations, linkedValues, defaultedFields, provenance,
+        selections: stored.surveyFieldSelections, dependencies, metrics, regenerate, previousSignatures, ask, signal: ctx.signal,
+        searchLibrary: searchable ? async terms => (await this.library.search(terms, { limit: 6, enabledOnly: true }))
+          .filter(hit => !disabled.has(hit.documentId)).map(archiveCitation) : undefined,
         onProgress: details => progress?.({ phase: "model", ...details }) })
         .catch((error: unknown) => {
           ctx.signal.throwIfAborted();
@@ -146,6 +155,10 @@ export class OfficeProposalEditor {
         state.savedAt = null;
       }
       stored.reportParagraphHashes = { ...hashes, ...Object.fromEntries(Object.entries(result.edits).map(([id, edit]) => [id, officeEditHash(edit)])) };
+      stored.reportNarrativeSignatures = result.signatures;
+      if (result.checks.length) {
+        stored.reportNarrativeChecks = [...(stored.reportNarrativeChecks ?? []).slice(-29), { generatedAt: new Date().toISOString(), checks: result.checks }];
+      }
       for (const id of new Set([...Object.keys(survey), ...disabled])) {
         if (survey[id]) (stored.surveyDocuments ??= {})[id] = survey[id]!;
         if (stored.surveyBatches) delete stored.surveyBatches[id];
@@ -153,7 +166,7 @@ export class OfficeProposalEditor {
       }
       return `${result.reply}\n\n${financeReportNote(finance)}`;
     }
-    const documents = proposalDocuments(state, await this.survey.loadSurvey(stored, disabled));
+    const survey = await this.survey.loadSurvey(stored, disabled);
     const values = { ...state.values, ...linkedValues };
     for (const [id, result] of Object.entries(calculations)) {
       delete values[id];
@@ -162,17 +175,24 @@ export class OfficeProposalEditor {
     }
     const scope = officeChatScope(officeTemplate, state, message, selected);
     const calcEntries = Object.entries(calculations);
-    const context = { request: message, selected, recent: state.messages.slice(-8), documents };
+    const context = { request: message, selected, recent: state.messages.slice(-8) };
     if (mode === "query") {
       progress?.({ phase: "model" });
+      const pack = buildOfficeReportAnchorPack({ values: state.values, calculations, linkedValues, defaultedFields, provenance,
+        conflicts: state.conflicts, sources: state.sources, selections: stored.surveyFieldSelections, survey, dependencies, metrics });
+      const anchors = selectOfficeReportAnchors(pack, { fields: [...importFields.map(({ id }) => id), ...metrics.map(({ id }) => id)], evidenceLimit: 12 });
+      const anchoredValues = Object.fromEntries(Object.values(pack.facts).flatMap(({ id, value }) => value == null ? [] : [[id, String(value)]]));
       const answer = await ask(
-        "你是办公楼合同能源管理只读查询助手。结合当前模板、参数和调研资料回答问题，输出 {reply}。说明核算依据、公式、当前结果与缺少的输入，缺少依据时说明待核。仅回答问题。",
-        { ...context, paragraphs: (scope?.title ? scope.paragraphs : []).map(paragraph => ({ id: paragraph.id, text: paragraphText(paragraph, { ...state, values }) })),
-          fields: importFields.map(field => [field.id, field.label, field.unit, values[field.id]]), calculations: calcEntries },
+        "你是办公楼合同能源管理只读查询助手。以 anchors 中的项目事实、计算依据和调研摘录回答问题，输出 {reply}。说明核算依据、公式、当前结果与缺少的输入；冲突或缺少依据的结论列为待核。仅回答问题。",
+        { ...context, anchors,
+          paragraphs: (scope?.title ? scope.paragraphs : []).map(paragraph => ({ id: paragraph.id,
+            text: paragraphText(paragraph, { ...state, values: anchoredValues }) })),
+          calculations: calcEntries.map(([id, calculation]) => [id, pack.facts[id]?.status === "conflict" ? { ...calculation, value: null, displayValue: undefined } : calculation]) },
       );
       return proposalAgentResult.pick({ reply: true }).parse(answer).reply;
     }
     if (!scope) throw new EnergyError("未定位到要修改的内容，请指定章节、表格，或先在侧栏选中段落。", 400, "ENERGY_CHAT_SCOPE");
+    const documents = proposalDocuments(state, survey);
     const allowedFields = scope.title ? new Set(scope.paragraphs.flatMap(paragraph => paragraph.parts.flatMap(part => typeof part === "string" ? []
       : [part.field, ...(calculations[part.field]?.missing ?? [])]))) : undefined;
     const writableFields = importFields.filter(field => !allowedFields || allowedFields.has(field.id));
@@ -183,7 +203,7 @@ export class OfficeProposalEditor {
     progress?.({ phase: "model" });
     const response = proposalAgentResult.parse(await ask(
       "你是办公楼合同能源管理方案助手。仅修改本次请求明确指定的内容。输出 {reply,fields:[{id,value}],paragraphs:[{id,text}],products:[{after,productId}],graphics:[{after,kind,title,columns,rows}]}。资料须可核验，缺项列为待核。优先填现有输入字段，自动计算通过输入值联动。修改段落时原样保留每个 {{field:字段ID}} 及其原有顺序，相关结果由模块显示，避免写死数字。只返回实际有修改的段落、字段和插图。产品仅用库 ID，按报告的现场条件筛选并保留来源。参考条目只用于选型或估价，投资须有项目确认报价。图表使用已有数字。",
-      { ...context, scope: { title: scope.title, selected }, fields: writableFields.map(field => [field.id, field.label, field.unit, values[field.id]]), paragraphs: draft,
+      { ...context, documents, scope: { title: scope.title, selected }, fields: writableFields.map(field => [field.id, field.label, field.unit, values[field.id]]), paragraphs: draft,
         calculations: calcEntries.filter(([, value]) => value.value !== null), products: catalog }, 6500,
     ));
     const calculatedValues = Object.values(calculations).flatMap(result => result.value === null ? [] : [result.value]);

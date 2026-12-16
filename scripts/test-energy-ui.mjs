@@ -67,6 +67,7 @@ let failAuditRefresh = false;
 let formulaVersion = 1;
 let isAdmin = true;
 let cloudLoginExpired = false;
+let monitoringBasisChanged = false;
 const importRead = Promise.withResolvers();
 const importModel = Promise.withResolvers();
 const finishImport = Promise.withResolvers();
@@ -296,9 +297,10 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
     if (pathname === "/api/energy/database/rainfall") {
       const id = url.searchParams.get("id");
       if (body) {
-        assert.match(body.csv, /2025-08-01,10/);
+        assert.equal(body.fileName, "雨量.csv");
+        assert.equal(Buffer.from(body.fileData, "base64").toString(), "date,mm\n2025-08-01,10\n");
         const item = { id: "test-rainfall", city: body.city, location: body.location, label: body.label, kind: "uploaded",
-          startDate: "2025-08-01", endDate: "2025-08-01", years: [2025], days: 1, completeYears: [] };
+          startDate: "2025-08-01", endDate: "2025-08-01", years: [2025], days: 1, completeYears: [], hasOriginal: true };
         rainfallCatalog.push(item);
         return { item };
       }
@@ -419,8 +421,19 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         const card = current.monitoringPlatform;
         assert.equal(body.id, card.id);
         assert.equal(body.monitoringPlatformRevision, card.revision);
+        if (body.op === "review" && monitoringBasisChanged) {
+          throw Object.assign(new Error("项目数据库已更新，请重新读取项目数据。"), {
+            status: 409, code: "ENERGY_TOOL_INPUTS_CHANGED",
+          });
+        }
         card.revision++;
-        if (body.op === "review") {
+        if (body.op === "refresh") {
+          assert.equal(body.inputs, undefined);
+          assert.equal(body.useDefaults, undefined);
+          card.inputs.meterRows[0].target = 10;
+          card.sources["meterRows.meter1.target"] = "更新后的计量点位清单";
+          monitoringBasisChanged = false;
+        } else if (body.op === "review") {
           assert.equal(card.status, "choose");
           const direct = body.inputs.investment.mode === "direct";
           Object.assign(card, { status: "review", inputs: body.inputs, preview: {
@@ -516,11 +529,35 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       }
       return structuredClone(current);
     }
-    if (pathname === "/api/energy/database/projects") return { items: structuredClone(archives(taskId)) };
-    if (pathname === "/api/energy/database/projects/search") return { results: archives(taskId).map(archiveHit) };
+    if (pathname === "/api/energy/database/coefficients") {
+      return { revision: 0, taskRevision: current.state.revision, items: [
+        { id: "CF-waterTargetPct", field: "waterTargetPct", label: "雨水回收目标节水率", group: "雨水回收", value: "3",
+          unit: "%", scope: "项目初算", source: "总技术方案" },
+        { id: "CF-policy", field: "", label: "人均用水量降幅目标", group: "政策", value: "3",
+          unit: "%", scope: "公共机构", source: "政策文件", blocked: "仅供参考" },
+      ] };
+    }
+    if (pathname === "/api/energy/database/projects") {
+      return { items: structuredClone(archives(taskId)),
+        retrieval: { mode: "hybrid", model: "text-embedding-v4", indexedChunks: 0, totalChunks: 0 } };
+    }
+    if (pathname === "/api/energy/database/retrieval/search") {
+      const query = url.searchParams.get("q");
+      const catalogHits = {
+        "办公走廊的筒灯": { collection: "products", sourceId: "EX-L01", name: "LED 筒灯", locator: "EX-L01", text: "办公走廊，10 W" },
+        "办公楼站点八月降雨": { collection: "rainfall", sourceId: "test-rainfall", name: "办公楼站点", locator: "逐日降水量", text: "气象站台账", date: "2025-08-01" },
+        "采暖期室外气温": { collection: "weather", sourceId: "weather-download", name: "河南省辉县市", locator: "逐小时气温", text: "日平均气温", date: "2025-11-18" },
+        "核对提取的耗电数据": { collection: "processing", sourceId: auditRun.id, name: auditRun.name, locator: "用电统计 · 第 20 页", text: auditEvidence.quote },
+      };
+      if (Object.hasOwn(catalogHits, query)) return { results: [catalogHits[query]], retrieval: { mode: "hybrid", model: "text-embedding-v4" },
+        catalogRetrieval: { mode: "hybrid", model: "text-embedding-v4" } };
+      const retrieval = query === "备用关键词" ? { mode: "keyword" } : { mode: "hybrid", model: "text-embedding-v4" };
+      return { results: archives(taskId).map(archiveHit), retrieval };
+    }
     if (pathname === "/api/energy/database/projects/add") {
       archives(taskId).push(...body.files.map(file => ({ id: "new-archive", name: file.name, size: 100, sectionCount: 2, enabled: true })));
-      return { items: structuredClone(archives(taskId)), errors: [] };
+      return { items: structuredClone(archives(taskId)), errors: [],
+        retrieval: { mode: "hybrid", model: "text-embedding-v4", indexedChunks: 1, totalChunks: 2 } };
     }
     if (pathname === "/api/energy/database/projects/delete") {
       archivedDocuments.set(taskScope(taskId), archives(taskId).filter(item => item.id !== body.id));
@@ -666,11 +703,12 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
 
 const byText = (selector, text) => [...root.querySelectorAll(selector)].find(node => node.textContent.trim() === text);
 const button = text => byText("button", text);
-const databaseTab = label => byText(".energy-database-nav button", label);
+const databaseTab = label => byText(".energy-database-nav button, .energy-data-search-nav button", label);
 function openDatabasePage(label) {
   if (root.querySelector("#energy-database").classList.contains("hidden")) button("数据库").click();
   const tab = databaseTab(label);
-  if (tab.getAttribute("aria-current") !== "page") tab.click();
+  if (tab.closest(".energy-data-search-nav") && root.querySelector("#energy-database-library").hidden) databaseTab("数据检索").click();
+  if (tab.getAttribute("aria-current") !== "page" || label === "数据检索" && root.querySelector("#energy-database-archive").hidden) tab.click();
 }
 function closeDatabase() {
   if (!root.querySelector("#energy-database").classList.contains("hidden")) root.querySelector('[aria-label="关闭数据库"]').click();
@@ -1084,7 +1122,19 @@ openDatabasePage("调研报告");
 const survey = root.querySelector("#energy-survey");
 assert(survey && root.querySelector(".energy-work").classList.contains("hidden"));
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-  ["调研报告", "数据检索", "产品库", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算", "数据处理", "降水数据", "气象数据"]);
+  ["调研报告", "数据检索", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算"]);
+assert.deepEqual([...root.querySelectorAll("#energy-database-library .energy-data-search-nav button")].map(item => item.textContent),
+  ["资料检索", "数据处理", "产品库", "通用系数参数库", "气象数据", "降水数据"]);
+openDatabasePage("通用系数参数库");
+await wait(5);
+const coefficientHost = root.querySelector("#energy-database-coefficients");
+assert.match(coefficientHost.textContent, /雨水回收目标节水率.*总技术方案/u);
+assert(coefficientHost.querySelectorAll('.energy-coefficient-row input')[1].disabled);
+coefficientHost.querySelector(".energy-coefficient-row input").click();
+button("填入调研报告（1）").click();
+const coefficientModal = root.querySelector("dialog.energy-modal[open]");
+assert.match(coefficientModal.textContent, /雨水回收目标节水率.*3 %/u);
+coefficientModal.querySelector(".energy-modal-actions button").click();
 openDatabasePage("热源比选");
 await wait(1);
 const heatSourceHost = root.querySelector("#energy-database-heatSource");
@@ -1100,6 +1150,8 @@ openDatabasePage("数据处理");
 await wait(1);
 const processingHost = root.querySelector("#energy-database-processing");
 assert.equal(databaseTab("数据处理").getAttribute("aria-current"), "page");
+assert.equal(databaseTab("数据检索").getAttribute("aria-current"), "page");
+assert.equal(processingHost.parentElement.id, "energy-database-library");
 assert.equal(processingHost.hidden, false);
 assert.equal(survey.closest(".energy-database-host").hidden, true);
 assert.match(processingHost.textContent, /导入办公楼资料.*暂无处理记录/su);
@@ -1152,19 +1204,29 @@ const libraryAction = label => byText("#energy-library button", label);
 assert.equal(libraryButton.getAttribute("aria-current"), "page");
 assert.equal(library.getAttribute("aria-label"), "数据检索");
 assert.match(library.querySelector(".energy-library-count").textContent, /暂无归档资料/);
+const retrievalStatus = library.querySelector(".energy-library-retrieval-status");
+assert.equal(retrievalStatus.textContent, "关键词 + 语义检索 · text-embedding-v4");
 addFile('#energy-library input[type="file"]', new File(["内容"], "核验台账.pdf", { type: "application/pdf" }));
 await wait(1);
 assert.equal(calls.findLast(call => call.route === "/api/energy/database/projects/add").body.files[0].name, "核验台账.pdf");
 assert.match(library.querySelector(".energy-library-card").textContent, /核验台账.pdf.*Markdown/);
 assert.match(library.querySelector(".energy-library-card a").href, /kind=original/);
 assert.match(library.querySelectorAll(".energy-library-card a")[1].href, /kind=markdown/);
+assert.match(byText("#energy-library a", "保存原件").href, /download=1/);
 assert.equal(library.querySelector('[role="switch"]').checked, true);
+assert.equal(retrievalStatus.textContent, "关键词 + 语义检索 · text-embedding-v4 · 已向量化 1/2 段");
 
 setInput(library.querySelector(".energy-library-search input"), "建筑面积");
 library.querySelector(".energy-library-search").requestSubmit();
 await wait(1);
 assert.match(library.querySelector(".energy-library-locator").textContent, /第 4 页.*表 2/);
 assert.match(library.querySelector(".energy-library-card a").href, /#page=4$/);
+assert(!byText("#energy-library a", "保存原件").hash, "Saving the entire original omits the result page fragment.");
+assert.equal(retrievalStatus.textContent, "关键词 + 语义检索 · text-embedding-v4");
+setInput(library.querySelector(".energy-library-search input"), "备用关键词");
+library.querySelector(".energy-library-search").requestSubmit();
+await wait(1);
+assert.equal(retrievalStatus.textContent, "本次回退到关键词检索");
 library.querySelector('[role="switch"]').click();
 await wait(1);
 assert.equal(calls.findLast(call => call.route === "/api/energy/database/projects/toggle").body.enabled, false);
@@ -1198,6 +1260,15 @@ libraryAction("确认删除").click();
 await wait(1);
 assert.equal(calls.findLast(call => call.route === "/api/energy/database/projects/delete").body.id, "new-archive");
 assert.match(library.querySelector(".energy-library-count").textContent, /暂无归档资料/);
+setInput(library.querySelector(".energy-library-search input"), "办公走廊的筒灯");
+library.querySelector(".energy-library-search").requestSubmit();
+await wait(1);
+assert.match(library.querySelector(".energy-library-card").textContent, /LED 筒灯.*办公走廊/u);
+libraryAction("定位来源").click();
+await wait(1);
+assert.equal(libraryButton.getAttribute("aria-current"), "page");
+assert.equal(databaseTab("产品库").getAttribute("aria-current"), "page");
+assert.match(root.querySelector("#energy-database-products .energy-product").textContent, /LED 筒灯.*EX-L01/u);
 
 const newTask = button("新任务");
 const taskPicker = root.querySelector(".energy-task-select");
@@ -2360,6 +2431,26 @@ assert.equal(monitorCard().dataset.monitoringPlatformStatus, "done");
 assert.match(monitorCard().textContent, /拟接入既有电表5.*核定投资总额1,200.00 元/u);
 assert.deepEqual(monitorCalls().map(call => call.body.op), ["start", "review", "edit", "review", "confirm"]);
 
+chooseTool("能源监测平台系统");
+await wait(1);
+monitoringBasisChanged = true;
+setInput(monitorField("meter1Target"), "9");
+monitorCard().querySelector("form").requestSubmit();
+await wait(1);
+assert.equal(monitorCard().dataset.monitoringPlatformStatus, "choose");
+assert.equal(monitorField("meter1Target").value, "9", "An outdated database basis does not discard the form before refresh.");
+assert.match(root.querySelector(".energy-status").textContent, /项目数据库已更新/u);
+const readUpdatedMonitoring = [...root.querySelectorAll(".energy-status button")]
+  .find(control => control.textContent === "重新读取项目数据");
+assert(readUpdatedMonitoring);
+assert.equal(monitorCalls().at(-1).body.op, "review");
+readUpdatedMonitoring.click();
+await wait(1);
+assert.deepEqual(monitorCalls().slice(-3).map(call => call.body.op), ["start", "review", "refresh"]);
+assert.equal(monitorCard().dataset.monitoringPlatformStatus, "choose");
+assert.equal(monitorField("meter1Target").value, "10");
+assert.match(monitorField("meter1Target").parentElement.textContent, /更新后的计量点位清单/u);
+
 chooseTool("分布式光伏测算");
 await wait(1);
 const solarCard = () => root.querySelector(".energy-solar-pv-card");
@@ -2479,10 +2570,20 @@ setInput(databaseField(taskModal(), "站点或覆盖地点"), "办公楼站点")
 setInput(databaseField(taskModal(), "数据来源名称"), "气象站台账");
 addFile('dialog.energy-modal[open] input[type="file"]', new File(["date,mm\n2025-08-01,10\n"], "雨量.csv", { type: "text/csv" }));
 taskModal().querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-await wait(6);
 const rainfallPanel = root.querySelector("#energy-database-rainfall");
+for (let i = 0; i < 50 && !rainfallPanel.textContent.includes("气象站台账"); i++) await wait(5);
 assert.match(rainfallPanel.textContent, /办公楼站点.*气象站台账.*2025-08-01/u);
 assert.equal(calls.findLast(call => call.route === "/api/energy/database/rainfall" && call.method === "POST").body.city, "辉县");
+assert.match(byText("#energy-database-rainfall a", "保存原件").href, /\/database\/rainfall\/file\?[^#]*id=test-rainfall/u);
+openDatabasePage("资料检索");
+await wait(1);
+setInput(root.querySelector(".energy-library-search input"), "办公楼站点八月降雨");
+root.querySelector(".energy-library-search").requestSubmit();
+await wait(1);
+libraryAction("定位来源").click();
+await wait(1);
+assert.equal(databaseTab("降水数据").getAttribute("aria-current"), "page");
+assert.match(rainfallPanel.querySelector(".energy-database-located-row").textContent, /2025-08-01.*10/u);
 for (let i = 0; i < 50; i++) rainfallCatalog.push({ ...rainfallCatalog[0], id: "test-" + i, city: "分页城市" + i });
 const rainSearch = rainfallPanel.querySelector('input[type="search"]');
 rainSearch.value = "分页城市";
@@ -2525,6 +2626,15 @@ assert.match(weatherPanel.textContent, /本地已有完整气温数据。.*Open-
 byText("#energy-database-weather button", "查看记录").click();
 await wait(1);
 assert.match(weatherPanel.textContent, /2025-11-16 日平均气温 -3.1 ℃.*2025-11-16T00:00-5.2/u);
+openDatabasePage("资料检索");
+await wait(1);
+setInput(root.querySelector(".energy-library-search input"), "采暖期室外气温");
+root.querySelector(".energy-library-search").requestSubmit();
+await wait(1);
+libraryAction("定位来源").click();
+await wait(1);
+assert.equal(databaseTab("气象数据").getAttribute("aria-current"), "page");
+assert.match(weatherPanel.textContent, /2025-11-18 日平均气温 -3.1 ℃/u);
 closeDatabase();
 
 workspace = processingWorkspace;
@@ -2558,6 +2668,13 @@ assert.equal(databaseTab("数据检索").getAttribute("aria-current"), "page");
 assert.equal(document.activeElement, databaseTab("数据检索"));
 assert.match(root.querySelector("#energy-library .energy-library-card").textContent, /能源审计报告\.pdf.*已启用/u);
 assert.match(root.querySelector("#energy-library .energy-library-status").textContent, /已将「能源审计报告\.pdf」导入当前任务的数据检索/u);
+setInput(root.querySelector(".energy-library-search input"), "核对提取的耗电数据");
+root.querySelector(".energy-library-search").requestSubmit();
+await wait(1);
+libraryAction("定位来源").click();
+await wait(1);
+assert.equal(databaseTab("数据处理").getAttribute("aria-current"), "page");
+assert.equal(root.querySelector("#energy-database-processing .dp-run-selected").dataset.runId, auditRun.id);
 
 energy.close();
 await window.happyDOM.close();

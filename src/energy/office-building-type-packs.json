@@ -1,0 +1,74 @@
+{
+  "office": {
+    "label": "办公建筑",
+    "retainsOfficeTerms": true,
+    "aliases": ["办公", "机关", "office"],
+    "evidenceFields": ["facilityUse", "buildingComposition", "occupants", "lightingHours", "benchmarkAnnualUseHours"],
+    "sectionNotes": {}
+  },
+  "education": {
+    "label": "教育建筑",
+    "aliases": ["学校", "校园", "教学", "幼儿园", "education"],
+    "evidenceFields": ["facilityUse", "buildingComposition", "schoolStudentCount", "occupants", "lightingHours", "domesticWaterM3", "benchmarkAnnualUseHours"],
+    "fields": [
+      { "id": "schoolStudentCount", "label": "在校学生人数", "unit": "人", "aliases": ["学生人数", "在校生人数"],
+        "description": "从对应学年在校名册核定在校学生数量，注明校区范围、学期和统计日期。" }
+    ],
+    "sectionNotes": {
+      "p99": "按教学区、宿舍及其他实际功能区分别核对校历、开放时间、设备台账及计量边界。",
+      "p279": "施工窗口按校历、考试安排及住宿区实际运行要求确认。"
+    }
+  },
+  "healthcare": {
+    "label": "医疗建筑",
+    "aliases": ["医院", "医疗", "诊所", "healthcare"],
+    "evidenceFields": ["facilityUse", "buildingComposition", "healthcareBedCount", "healthcarePatientDays", "mainEnergySystems", "coolingType", "meteringMethod", "benchmarkAnnualUseHours"],
+    "fields": [
+      { "id": "healthcareBedCount", "label": "实际开放床位数", "unit": "张", "aliases": ["床位数", "开放床位数"],
+        "description": "按纳入计量边界的住院病区统计实际开放床位，注明统计日和临时停用范围。" },
+      { "id": "healthcarePatientDays", "label": "统计期住院床日数", "unit": "床日", "aliases": ["实际占用床日数", "住院总床日"],
+        "description": "取院区医疗统计台账合计的实际占用床日数，明确是否含日间诊疗和边界外病区。" }
+    ],
+    "sectionNotes": {
+      "p99": "按临床与保障功能划分运行边界，核实连续运行区、新风要求和独立计量记录。",
+      "p279": "与院方按医疗业务连续性、感染控制和备用供能要求确认施工窗口。"
+    }
+  },
+  "commercial": {
+    "label": "商业建筑",
+    "aliases": ["商业", "商场", "购物中心", "商业综合体", "commercial"],
+    "evidenceFields": ["facilityUse", "buildingComposition", "visitorOccupants", "lightingHours", "meteringMethod", "benchmarkAnnualUseHours"],
+    "sectionNotes": {
+      "p99": "分别核对公共区域及租户的营业时间、分项负荷和能源账单归属，再划定改造边界。",
+      "p279": "按营业安排与租户用能边界协调施工，预留设备恢复和运营确认时间。"
+    }
+  },
+  "venue": {
+    "label": "场馆建筑",
+    "aliases": ["场馆", "展馆", "体育馆", "博物馆", "venue"],
+    "evidenceFields": ["facilityUse", "buildingComposition", "visitorOccupants", "mainEnergySystems", "lightingHours", "benchmarkAnnualUseHours"],
+    "sectionNotes": {
+      "p99": "按活动日历区分布展、开放和空置等工况，核实大空间空调、照明及活动配套负荷。",
+      "p279": "按开放及活动安排确认进场、调试和恢复使用的窗口。"
+    }
+  },
+  "industrial": {
+    "label": "工业建筑",
+    "aliases": ["工业", "工厂", "生产厂房", "industrial"],
+    "evidenceFields": ["facilityUse", "buildingComposition", "industrialAnnualOutputYuan", "industrialEnergyUsedTce", "industrialEnergyIntensityPerOutput", "meteringMethod"],
+    "fields": [
+      { "id": "industrialAnnualOutputYuan", "label": "同边界年度工业产值", "unit": "元", "aliases": ["工业总产值", "年度工业产值"],
+        "description": "按核定的生产范围和年度取工业产值，注明价格口径并与综合能耗使用相同的统计边界。" },
+      { "id": "industrialEnergyUsedTce", "label": "同边界生产综合能耗", "unit": "tce", "aliases": ["生产综合能耗", "工业综合能耗"],
+        "description": "记录同年度生产及公辅系统的综合能耗，注明纳入的能源品种、来源和折算依据。" }
+    ],
+    "ratios": [
+      { "id": "industrialEnergyIntensityPerOutput", "label": "单位工业产值综合能耗", "unit": "tce/万元",
+        "numerator": "industrialEnergyUsedTce", "denominator": "industrialAnnualOutputYuan", "scale": 10000 }
+    ],
+    "sectionNotes": {
+      "p99": "分别核对生产和公辅系统边界，以同统计期的计量数据与产值记录计算单位产值综合能耗。",
+      "p279": "按实际生产计划核定停线、备机切换和恢复窗口。"
+    }
+  }
+}

@@ -176,10 +176,13 @@ export type StoredEnergy = {
   evidence: Record<string, string>;
   surveyBatches?: Record<string, string>;
   surveyDocuments?: Record<string, StagedOfficeSurvey>;
+  surveyFieldSelections?: Record<string, import("./types.js").EnergyOption>;
   provenance: Record<string, string>;
   templateVersion?: number;
   retiredTemplateData?: DraftArchive;
   reportParagraphHashes?: Record<string, string>;
+  reportNarrativeSignatures?: Record<string, string>;
+  reportNarrativeChecks?: { generatedAt: string; checks: import("./office-report.js").OfficeReportNarrativeCheck[] }[];
 };
 
 const measureFields = ["lighting", "solar", "water", "monitor", "heating", "transformer"];

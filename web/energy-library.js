@@ -1,5 +1,6 @@
 const panels = new WeakMap();
 const displayDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeZone: "Asia/Shanghai" });
+const sources = { archive: "归档资料", processing: "数据处理", products: "产品库", coefficients: "通用系数参数库", weather: "气象数据", rainfall: "降水数据" };
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -29,16 +30,19 @@ function fileDetails(item) {
   ].filter(Boolean).join(" · ");
 }
 
-function assetLink(sourceUrl, id, kind, label, location) {
+function assetLink(sourceUrl, id, kind, label, location, downloadName) {
   if (!sourceUrl || !id) return null;
-  const href = sourceUrl(id, kind, location?.locator, location?.page);
+  const href = sourceUrl(id, kind, location?.locator, location?.page, Boolean(downloadName));
   if (!href) return null;
   const url = URL.parse(href, window.location.href);
   if (url?.origin !== window.location.origin || !["http:", "https:"].includes(url?.protocol)) return null;
   const link = element("a", "energy-library-link", label);
   link.href = url.href;
-  link.target = "_blank";
-  link.rel = "noopener noreferrer";
+  if (downloadName) link.download = downloadName;
+  else {
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+  }
   return link;
 }
 
@@ -46,6 +50,18 @@ function graphValue(value, unit) {
   if (value === undefined || value === null || value === "") return "待核";
   if (value === "待核" || value === "—") return value;
   return unit ? `${value} ${unit}` : String(value);
+}
+
+function retrievalLabel(index, search) {
+  const retrieval = search ?? index;
+  if (retrieval?.mode === "keyword") {
+    return search && index?.mode === "hybrid" ? "本次回退到关键词检索" : "关键词检索";
+  }
+  if (retrieval?.mode !== "hybrid") return "";
+  const model = retrieval.model || index?.model;
+  const coverage = Number.isInteger(retrieval.indexedChunks) && Number.isInteger(retrieval.totalChunks) && retrieval.totalChunks > 0
+    ? `已向量化 ${retrieval.indexedChunks}/${retrieval.totalChunks} 段` : "";
+  return ["关键词 + 语义检索", model, coverage].filter(Boolean).join(" · ");
 }
 
 function createPanel(initialOptions) {
@@ -94,8 +110,8 @@ function createPanel(initialOptions) {
   const searchForm = element("form", "energy-library-search");
   const search = element("input", "energy-library-input");
   search.type = "search";
-  search.maxLength = 180;
-  search.placeholder = "检索文件名、内容或参数";
+  search.maxLength = 300;
+  search.placeholder = "按名称、数据内容或用途检索";
   search.setAttribute("aria-label", "检索项目资料");
   const submitSearch = element("button", "energy-button", "搜索");
   submitSearch.type = "submit";
@@ -111,10 +127,23 @@ function createPanel(initialOptions) {
   });
   searchForm.append(search, submitSearch, resetSearch);
   const content = element("div", "energy-library-content");
+  const retrievalStatus = element("p", "energy-library-file-meta energy-library-retrieval-status");
+  retrievalStatus.setAttribute("role", "status");
+  const sourceFilter = element("select", "energy-library-input energy-library-source-filter");
+  sourceFilter.setAttribute("aria-label", "筛选数据来源");
+  for (const [value, label] of [["", "全部来源"], ...Object.entries(sources)]) {
+    const option = element("option", "", label);
+    option.value = value;
+    sourceFilter.append(option);
+  }
+  sourceFilter.addEventListener("change", () => {
+    const { items = [], results } = options.record.library ?? {};
+    renderDocuments(items, results);
+  });
   const resultSummary = element("p", "energy-library-count");
   const rows = element("ul", "energy-library-list");
   rows.setAttribute("aria-label", "项目归档资料");
-  content.append(resultSummary, rows);
+  content.append(retrievalStatus, sourceFilter, resultSummary, rows);
   archive.append(searchForm, content);
 
   const graphPage = element("div", "energy-library-page");
@@ -179,6 +208,13 @@ function createPanel(initialOptions) {
     confirm.showModal();
   }
 
+  function originalRemoval(item) {
+    const remove = button("删除原件", () => markForDeletion(item), "energy-button energy-quiet energy-library-delete energy-library-remove");
+    remove.setAttribute("aria-label", `删除${item.name}`);
+    remove.disabled = Boolean(options.record.library?.loading || options.record.library?.pending || options.record.pending);
+    return remove;
+  }
+
   function usageSwitch(id, name, enabled = true) {
     if (!options.onToggle) return undefined;
     const label = element("label", "energy-library-switch");
@@ -202,19 +238,29 @@ function createPanel(initialOptions) {
   function renderDocuments(items, results) {
     rows.replaceChildren();
     rows.setAttribute("aria-label", results ? "数据检索结果" : "项目归档资料");
+    sourceFilter.hidden = !results;
     if (results) {
-      resultSummary.textContent = results.length ? `找到 ${results.length} 个资料片段` : "未找到匹配的资料。";
-      for (const hit of results) {
+      const selected = sourceFilter.value;
+      const matches = selected ? results.filter(hit => (hit.collection ?? "archive") === selected) : results;
+      resultSummary.textContent = matches.length ? `找到 ${matches.length} 条结果` : "未找到匹配的资料。";
+      for (const hit of matches) {
         const row = element("li", "energy-library-card");
         const head = element("div", "energy-library-card-header");
         const title = element("h3", "", hit.name);
         const locator = element("p", "energy-library-locator", hit.locator);
         const excerpt = element("blockquote", "energy-library-excerpt", hit.text);
         const hitActions = element("div", "energy-library-actions");
-        const original = assetLink(options.sourceUrl, hit.documentId, "original", "核对原文", hit);
-        const toggle = usageSwitch(hit.documentId, hit.name, hit.enabled);
-        if (toggle) hitActions.append(toggle);
-        if (original) hitActions.append(original);
+        if (hit.collection && hit.collection !== "archive") {
+          if (options.onOpenSource) hitActions.append(button("定位来源", () => options.onOpenSource(hit)));
+        } else {
+          const original = assetLink(options.sourceUrl, hit.documentId, "original", "核对原文", hit);
+          const save = assetLink(options.sourceUrl, hit.documentId, "original", "保存原件", undefined, hit.name);
+          const toggle = usageSwitch(hit.documentId, hit.name, hit.enabled);
+          if (toggle) hitActions.append(toggle);
+          if (original) hitActions.append(original);
+          if (save) hitActions.append(save);
+          hitActions.append(originalRemoval({ id: hit.documentId, name: hit.name }));
+        }
         head.append(title, hitActions);
         row.append(head, locator, excerpt);
         rows.append(row);
@@ -229,13 +275,13 @@ function createPanel(initialOptions) {
       const itemActions = element("div", "energy-library-actions");
       const original = assetLink(options.sourceUrl, item.id, "original", "原件");
       const markdown = assetLink(options.sourceUrl, item.id, "markdown", "Markdown");
+      const save = assetLink(options.sourceUrl, item.id, "original", "保存原件", undefined, item.name);
       const toggle = usageSwitch(item.id, item.name, item.enabled);
       if (toggle) itemActions.append(toggle);
       if (original) itemActions.append(original);
       if (markdown) itemActions.append(markdown);
-      const remove = button("删除", () => markForDeletion(item), "energy-button energy-quiet energy-library-delete energy-library-remove");
-      remove.setAttribute("aria-label", `删除${item.name}`);
-      itemActions.append(remove);
+      if (save) itemActions.append(save);
+      itemActions.append(originalRemoval(item));
       head.append(title, itemActions);
       row.append(head, element("p", "energy-library-file-meta", fileDetails(item)));
       if (item.warnings?.length) {
@@ -315,7 +361,8 @@ function createPanel(initialOptions) {
   function update(nextOptions) {
     options = nextOptions;
     const { record } = options;
-    const { items, results, query = "", formulaId, graph: graphData, error, loading, pending, notice } = record.library ?? {};
+    const { items, results, retrieval, searchRetrieval, catalogRetrieval, searchUnavailable, query = "", formulaId,
+      graph: graphData, error, loading, pending, notice } = record.library ?? {};
     const busy = Boolean(loading || pending || record.pending);
     const updates = error || pending || (loading ? "正在加载数据检索…" : notice ?? "");
     if (status.textContent !== updates) status.textContent = updates;
@@ -326,10 +373,18 @@ function createPanel(initialOptions) {
     if (queryChanged) {
       lastArchiveQuery = query;
       search.value = query;
+      sourceFilter.value = "";
     }
     submitSearch.disabled = busy;
     resetSearch.hidden = !query;
     resetSearch.disabled = busy;
+    const archiveMethod = retrievalLabel(retrieval, results ? searchRetrieval : undefined);
+    const catalogMethod = results && retrievalLabel(undefined, catalogRetrieval);
+    const method = [archiveMethod && (catalogMethod ? `归档资料 ${archiveMethod}` : archiveMethod),
+      catalogMethod && `数据目录 ${catalogMethod}`, results && searchUnavailable?.length && `${searchUnavailable.join("、")}暂不可检索`]
+      .filter(Boolean).join(" · ");
+    if (retrievalStatus.textContent !== method) retrievalStatus.textContent = method;
+    retrievalStatus.hidden = !method;
     if (items !== lastItems || results !== lastResults || queryChanged) {
       lastItems = items;
       lastResults = results;

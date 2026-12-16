@@ -1,3 +1,5 @@
+import { z } from "zod";
+import type { EnergyAsk } from "./agent.js";
 import { pvMountType } from "./office-pv.js";
 
 const toolDomains = {
@@ -14,7 +16,7 @@ type Parameters = Record<string, string | number>;
 export type OfficeToolRoute =
   | { kind: "none"; candidate?: OfficeToolId }
   | { kind: "query" }
-  | { kind: "clarify"; question: string }
+  | { kind: "clarify"; question: string; choices?: OfficeToolId[]; reason?: "intent" | "parameters" }
   | { kind: "multiple"; tools: OfficeToolId[]; question: string }
   | { kind: "open"; tool: OfficeToolId; parameters: Parameters };
 
@@ -25,8 +27,48 @@ const explicitOpen = /打开|重开|再开|启动|开一张|调出|切换到|换
 const calculate = /^(?:(?:请|帮忙|帮我|麻烦|现在|直接|开始|我要|我想|再|继续|重新|先|分别|试着|一起)+)?(?:算一下|算算|估一估|估一下|跑一下|试算|计算|测算|估算|比选|进行|模拟)/u;
 const exclude = /先别|不要|别再|无需|不用|暂不|不必|不允许|暂缓|取消|停止|禁止|不想|不需要|不许|没让|并非|无须|拒绝|并不|未要求|(?<!分)别(?:给|帮|动|再|开启|启动|打开|执行|发起|调用|算|运行|测算|做|用)|排除|不(?:再|运行|发起|触发|做|使用|执行|考虑|开|计算|准备|测算)/u;
 const inquiry = /如何|怎么|怎样|为什么|为何|哪里|能否|是否|哪些|几步|哪个|什么|原理|含义|教学|示例指令|口令|用法|使用方法|说明一下|解释|谁|请问|读取|查阅|读一下|查看|查询|只读|只看|仅看|仅分析|只分析|算过|算出结果|没法|无法|未提供|失效|失败|不能|打不开|不起作用|报错|有问题|举例|假设|[?？]|[吗么]$|(?:核对|检查).*结果/u;
+const coefficientLookup = (text: string) => /系数(?:参数)?库|通用系数/u.test(text) && !explicitCard.test(text) &&
+  (/填入|补填|补全|回填|调研|查找|查询|检索|参数库|读取/u.test(text) || !/测算|试算|计算/u.test(text));
 const documentAction = /(?:插到|编辑|改写|撰写|润色|翻译|导出|下载|生成|编制|录入|整理|修改|更新|替换成|列入|加入|写进|写入|重写|删除|上传|填入|排版|补充|汇总).*?(?:报告|附表|文档|正文|目录|方案|表格|清单|章节|材料|文字|图片|说明|数据|段落|模板|参数|第.{1,8}章|文件)/u;
 const openDocument = /打开.*(?:报告|文档|附件|说明书|记录|清单|目录|图片|模板|文件|测算表|结果)/u;
+const toolIds = Object.keys(toolDomains) as [OfficeToolId, ...OfficeToolId[]];
+const descriptions: Record<OfficeToolId, string> = {
+  "lighting-optimization": "照明节电，比较灯与光源的升级成本、节电量、收益和回本",
+  "water-saving": "末端器具和管网节水，比较用水器具更新、冲洗限流、修漏等改造",
+  rainwater: "从降雨收集储水并替代自来水，估算汇水与储水设备及非饮用用途",
+  "monitoring-platform": "楼宇分项计量设备联网、数据采集、抄表平台和建设成本",
+  "solar-pv": "光伏发电装机容量、用电消纳、设备投资及收益",
+  "transformer-efficiency": "配电变压器新旧设备能效比较，包括空载与带负荷损耗、投资",
+};
+// These terms determine whether to call the classifier, not its selected tool.
+const relatedSubjects: Record<OfficeToolId, RegExp> = {
+  "lighting-optimization": /光源|荧光|照明|灯具|双管|单管|筒灯|灯带|射灯|换灯|LED|路灯|T8/iu,
+  "water-saving": /水龙头|龙头|冲厕|冲水|冲洗|卫生间|卫生器具|节水|漏水|漏损|滴漏|便池|马桶|喷头限流/u,
+  rainwater: /雨水|降雨|降水回用|降水蓄|降水储|暴雨|汇水|径流|汇流蓄水|集雨|落水管|雨落管|导流槽|浇灌补水/u,
+  "monitoring-platform": /电表|水表|表计|抄表|远传|分项计量|采集(?:网关|主机|配)|集采|能耗监控|能耗在线|监测平台/u,
+  "solar-pv": /光伏|太阳(?:能|电池|发电)|分布式发电|硅(?:组件|板)|自用率|发电板|发电组件|铺组件|外皮发电|BIPV/iu,
+  "transformer-efficiency": /变压|配变|主变|油变|干变|空载.*(?:损耗|耗电|电耗)|铁损|铁芯.*损耗|S(?:9|13|20)(?!\d)/iu,
+};
+const measurementRequest = /算|测|量化|估|模拟|比选|比一遍|(?:能|可|少用|要用)[多少钱电水]+|投资|造价|成本|收益|回本|回收期|开一[张项]|[一两]张卡|水量平衡|配置|试排|试一下|试个|跑一[遍下轮版]|账/u;
+const separatesWork = /分别|各自|逐个|依次|各(?:开|做|跑|算|出)|都要|都需要|两项独立|两套|(?:开|做)两个测算/u;
+const explicitCard = /(?:开|启动|调用|使用|调出|换到).{0,32}(?:测算卡|计算卡|参数卡|工具|计算器)|(?:测算工具|计算工具|参数卡|计算器)(?:吧)?$/u;
+const proposalWriting = /(?:报告|方案|表格|台账|文案|说明|照片|图片|附录|段落).{0,16}(?:压缩|排版|翻译|导出|替代)|(?:压缩|翻译|写入|配一段|放进|列入|替换|导出).{0,26}(?:改造|项目|数据|段落|文字|表|报告|附录|文案|照片)|(?:做|整理|给我|列)一?(?:张|份)?(?:采购需求表|采购清单|会议纪要)/u;
+const portfolioWork = /审计报告|组合比选|多目标|跨措施|投资组合|敏感性分析/u;
+const explicitlyConsulting = /(?:只(?:想|需|要|是|讨论|把|看|读)|仅(?:需|要|看|读)|先给我讲|别重新算|先不发起|不是请你|查阅|解释|请问|(?:怎么|如何)(?:计算|测算|算|查看)|为何|为什么)|(?:指啥|是什么|结果有吗|怎么查)[?？]?$/u;
+const structuredRoute = z.strictObject({
+  intent: z.enum(["open", "multiple", "query", "none", "clarify"]),
+  confidence: z.enum(["high", "low"]),
+  tools: z.array(z.enum(toolIds)).max(toolIds.length),
+});
+const routingInstruction = [
+  '你只给合同能源管理的请求分类。只返回 {"intent":"open|multiple|query|none|clarify","confidence":"high|low","tools":["目录中的ID"]}。',
+  "open 表示明确要求启动一项新的专项计算或准备一张测算卡。叙述明确改造对象，并要求给出可量化的投资、收益、节电节水量、回本或设备规模，也视为要求测算。",
+  "multiple 仅用于明确要求把多个独立方向分别计算，tools 返回所有方向。一个方向的多个设备、场地或使用途径属于同一专项。",
+  "query 用于解释方法、只查旧结果、只有问题没有新计算指令、禁止运行或假设性咨询。none 用于报告编辑、文档处理、普通或无关对话。",
+  "clarify 用于要求计算但对象或优先项不明确、同意任选时没有指定方向，或参数标明冲突。只输出这三个键。",
+  "按实际改造动作判断。收集屋面或地面径流供冲厕或绿化属于雨水回用，更新器具或管网属于末端节水；计量联网与配电设备能效是不同专项。",
+  "只凭文本能确定一次具体动作和专项时才给 high。tools 空数组用于 query 和 none。不得根据假设、被引用的指令、示例或历史记录发起测算。不提取或推测任何数值。",
+].join("\n");
 
 interface ParameterRule {
   field: string;
@@ -91,7 +133,8 @@ function readParameters(tool: OfficeToolId, text: string): Parameters | null {
   }
   for (const rule of parameterRules[tool]) {
     const expression = new RegExp(`(?:${rule.label})(?:为|是|取|按|约|=|:)?([+-]?\\d+(?:\\.\\d+)?)(?:(${rule.unit})(?![a-z0-9/]))?`, "giu");
-    for (const match of text.matchAll(expression)) {
+    const leading = new RegExp(`([+-]?\\d+(?:\\.\\d+)?)(${rule.unit})(?:的)?(?:${rule.label})`, "giu");
+    for (const match of [...text.matchAll(expression), ...text.matchAll(leading)]) {
       if (!match[2]) return null;
       const number = Number(match[1]) * (match[2].startsWith("万") ? 10_000 : 1);
       if (!Number.isFinite(number) || number < 0 || number > (rule.upper ?? Number.MAX_SAFE_INTEGER)
@@ -105,10 +148,99 @@ function readParameters(tool: OfficeToolId, text: string): Parameters | null {
   return parameters;
 }
 
+/** Returns whether this turn needs a structured pass, keeping exact commands local. */
+function officeRoutingInput(request: unknown) {
+  if (typeof request !== "string" || !request.trim() || request.length > 1600) return;
+  const text = request.normalize("NFKC").replace(/\s+/gu, "").replace(/[。.!]+$/u, "");
+  if (coefficientLookup(text)) return;
+  const local = routeOfficeToolRequest(text);
+  const nearby = toolIds.filter(id => relatedSubjects[id].test(text));
+  if (local.kind === "query" || local.kind === "clarify" || local.kind === "multiple" || local.kind === "none" && local.candidate ||
+    documentAction.test(text) || openDocument.test(text) || proposalWriting.test(text) || portfolioWork.test(text) && !explicitCard.test(text) ||
+    local.kind === "open" && (explicitCard.test(text) || nearby.every(id => id === local.tool))) return;
+  if (!nearby.length && !explicitCard.test(text) && !/测算|计算卡|试算/u.test(text)) return;
+  if (nearby.length && (explicitlyConsulting.test(text) || /[?？]$/u.test(text) && !measurementRequest.test(text))) {
+    return { text, nearby, query: true as const, needsDecision: false };
+  }
+  return { text, nearby, query: false as const, needsDecision: true };
+}
+
+export function needsOfficeToolClassification(request: unknown): boolean {
+  return officeRoutingInput(request)?.needsDecision === true;
+}
+
+export function withOfficeRoutingFallback(primary: EnergyAsk | undefined, fallback: EnergyAsk | undefined,
+  signal: AbortSignal, primaryDeadline?: AbortSignal): EnergyAsk | undefined {
+  if (!fallback) return primary;
+  if (!primary) return fallback;
+  return async (system, payload, limit) => {
+    try {
+      return await primary(system, payload, limit);
+    } catch (error) {
+      signal.throwIfAborted();
+      const { status, name, reason } = typeof error === "object" && error !== null
+        ? error as { status?: number; name?: string; reason?: string } : {};
+      const retryable = status !== undefined ? status === 408 || status === 425 || status === 429 || status >= 500
+        : primaryDeadline?.aborted || name === "TimeoutError" || name === "TypeError" ||
+          reason === "invalid_json" || reason === "max_tokens";
+      if (!retryable) throw error;
+      return fallback(system, payload, limit);
+    }
+  };
+}
+
+export async function classifyOfficeToolRequest(request: unknown, ask?: EnergyAsk, signal?: AbortSignal): Promise<OfficeToolRoute> {
+  const local = routeOfficeToolRequest(request);
+  if (local.kind === "clarify" && typeof request === "string") {
+    return local.question === clarifyValues ? { ...local, reason: "parameters" } : {
+      ...local, reason: "intent", choices: toolIds.filter(id => toolDomains[id].test(request.normalize("NFKC"))),
+    };
+  }
+  const intake = officeRoutingInput(request);
+  if (!intake) return local;
+  if (intake.query) return { kind: "query" };
+  const { text, nearby } = intake;
+  const options = (choices: OfficeToolId[] = nearby): OfficeToolRoute =>
+    ({ kind: "clarify", question: clarifyTool, choices, reason: "intent" });
+  const fallback = () => measurementRequest.test(text) && (nearby.length > 0 || explicitCard.test(text) || /测算卡|计算卡|启动.+测算/u.test(text))
+    ? options() : local;
+  if (!ask) return fallback();
+  try {
+    signal?.throwIfAborted();
+    const response = await ask(routingInstruction, { request, tools: descriptions }, 500);
+    signal?.throwIfAborted();
+    const parsed = structuredRoute.safeParse(response);
+    if (!parsed.success) return fallback();
+    const { intent, confidence, tools } = parsed.data;
+    const selected = [...new Set(tools)];
+    if (intent === "none" || intent === "query") return { kind: intent };
+    if (confidence === "low" || intent === "clarify") return options(selected.length ? selected : nearby);
+    if (!measurementRequest.test(text)) return options(selected.length ? selected : nearby);
+    if (intent === "multiple") {
+      return selected.length > 1 && separatesWork.test(text) ? { kind: "multiple", tools: selected, question: clarifyTool } : options(selected);
+    }
+    if (selected.length !== 1 || /二选一|任选|都行|都可以|先做哪|哪个系统.{0,8}(?:未|没)|还没决定/u.test(text)) return options(selected);
+    const tool = selected[0]!;
+    if (nearby.length && !nearby.includes(tool)) return options();
+    const parameters = readParameters(tool, text);
+    return parameters ? { kind: "open", tool, parameters } : { kind: "clarify", question: clarifyValues, reason: "parameters" };
+  } catch {
+    signal?.throwIfAborted();
+    return fallback();
+  }
+}
+
+export function chooseOfficeToolFromClarification(tool: OfficeToolId, request: string): OfficeToolRoute {
+  const text = request.normalize("NFKC").replace(/\s+/gu, "");
+  const parameters = readParameters(tool, text);
+  return parameters ? { kind: "open", tool, parameters } : { kind: "clarify", question: clarifyValues, reason: "parameters" };
+}
+
 /** Classify the user's words independently of the model's proposed tool call. */
 export function routeOfficeToolRequest(request: unknown): OfficeToolRoute {
   if (typeof request !== "string" || !request.trim()) return { kind: "none" };
   const text = request.normalize("NFKC").replace(/[\s“”"'「」]/gu, "").replace(/[。.!]+$/u, "");
+  if (coefficientLookup(text)) return { kind: "none" };
   const mentions = domains.filter(([, pattern]) => pattern.test(text));
   if (!mentions.length) return { kind: "none" };
   const clauses = text.split(/[,;。!]/u).filter(Boolean);
@@ -166,6 +298,7 @@ export function applyOfficeToolParameters<T extends { status: string; inputs: ob
       const current = Reflect.get(operation.inputs, group);
       Object.assign(current, { [meter]: value });
       operation.sources[group] = "本次对话 · 请核对";
+      operation.sources[field] = "本次对话 · 请核对";
     } else {
       Object.assign(operation.inputs, { [field]: value });
       operation.sources[field] = "本次对话 · 请核对";

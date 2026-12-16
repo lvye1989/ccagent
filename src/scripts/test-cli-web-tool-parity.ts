@@ -14,7 +14,7 @@ type ApiTool = { type: string; function: { name: string; description?: string; p
 type ModelCapture = { caseId: string; tools: ApiTool[]; results: string[] };
 type Policy = { name: string; decision_policy: string };
 const webWorkbenchTools = new Set([
-  "DistributedPhotovoltaic", "EnergyReportCompose", "EnergySurveyReview", "LightingOptimization",
+  "DistributedPhotovoltaic", "EnergyReportCompose", "EnergySurveyReview", "EnergySurveyComplete", "LightingOptimization",
   "MonitoringPlatform", "RainwaterReuse", "WaterSavingRetrofit",
 ]);
 const repository = path.resolve(import.meta.dirname, "../..");

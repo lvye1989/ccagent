@@ -21,12 +21,19 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
+export function auditProcessingScopeKey(accountId: string, canonicalWorkspace: string) {
+  return digest(JSON.stringify([accountId, process.platform === "win32" ? canonicalWorkspace.toLowerCase() : canonicalWorkspace]));
+}
+
 export class AuditProcessingError extends Error {
   constructor(message: string, readonly status = 400, readonly code = "audit_processing_error") { super(message); }
 }
 
 type FieldStatus = "accepted" | "review" | "rejected";
-export type AuditProcessingField = AuditReportField & { status: FieldStatus; candidates?: AuditReportField[]; reviewedAt?: string };
+type AuditSampleValue = Pick<AuditReportField, "id" | "value" | "unit" | "periodYear" | "confidence" | "evidence" | "reviewable">;
+type AuditHumanReview = { reviewerId: string; reviewedAt: string; inputRevision: number; inputStatus: "accepted" | "review"; outcome: "approve" | "reject";
+  proposed: AuditSampleValue; alternatives: AuditSampleValue[]; verified?: AuditSampleValue };
+export type AuditProcessingField = AuditReportField & { status: FieldStatus; candidates?: AuditReportField[]; reviewedAt?: string; humanReview?: AuditHumanReview };
 export type AuditProcessingRun = {
   id: string;
   name: string;
@@ -68,6 +75,10 @@ function inputReport(input: Record<string, unknown>) {
 }
 
 function isActive(run: AuditProcessingRun) { return ["queued", "parsing", "extracting"].includes(run.status); }
+
+function sampleValue({ id, value, unit, periodYear, confidence, evidence, reviewable }: AuditReportField): AuditSampleValue {
+  return { id, value, unit, periodYear, confidence, evidence, reviewable };
+}
 
 function summarize(run: AuditProcessingRun) {
   const { fields, ...metadata } = run;
@@ -168,7 +179,7 @@ export class AuditReportProcessing {
     const canonical = await realpath(workspace);
     await mkdir(this.home, { recursive: true, mode: 0o700 });
     const base = path.join(await realpath(this.home), "data-processing");
-    const directory = path.join(base, digest(JSON.stringify([accountId, process.platform === "win32" ? canonical.toLowerCase() : canonical])));
+    const directory = path.join(base, auditProcessingScopeKey(accountId, canonical));
     await safeDirectory(base);
     await safeDirectory(directory);
     return directory;
@@ -198,10 +209,10 @@ export class AuditReportProcessing {
     }
   }
 
-  async list(scope: Scope) {
+  private async runs(scope: Scope) {
     const directory = await this.directory(scope);
     const files = await readdir(directory, { withFileTypes: true });
-    const runs: ReturnType<typeof summarize>[] = [];
+    const runs: AuditProcessingRun[] = [];
     for (const file of files) {
       const staged = file.name.endsWith(stagedSuffix);
       if (!file.isFile() || (!staged && !file.name.endsWith(".json"))) continue;
@@ -209,7 +220,7 @@ export class AuditReportProcessing {
       if (!uuid.test(id)) continue;
       try {
         if (staged) await this.deleteRun(directory, id, true);
-        else runs.push(summarize(await this.readRun(directory, id)));
+        else runs.push(await this.readRun(directory, id));
       }
       catch (error) {
         // A concurrent deletion may have removed this record since readdir.
@@ -219,7 +230,31 @@ export class AuditReportProcessing {
     return runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  async list(scope: Scope) { return (await this.runs(scope)).map(summarize); }
+
+  async retrievalCatalog(scope: Scope) {
+    return (await this.runs(scope)).filter(run => run.status === "completed").map(run => ({
+      id: run.id, name: run.name, date: run.createdAt,
+      fields: [...new Set(run.fields.filter(field => field.status !== "rejected").map(field => field.label))],
+    }));
+  }
+
   async get(scope: Scope, id: string) { return this.readRun(await this.directory(scope), id); }
+
+  async extractionSamples(scope: Scope, id: string) {
+    const run = await this.get(scope, id);
+    const samples = run.fields.flatMap(field => field.humanReview ? [{ kind: "audit_extraction_review", reportId: run.id,
+      parser: run.parser, fieldId: field.fieldId, ...field.humanReview }] : []);
+    const agreement = (status: AuditHumanReview["inputStatus"]) => {
+      const rows = samples.filter(sample => sample.inputStatus === status);
+      const verified = rows.filter(sample => sample.verified);
+      const matched = verified.filter(({ proposed, verified }) => proposed.value === verified?.value
+        && proposed.unit === verified.unit && proposed.periodYear === verified.periodYear).length;
+      return { examined: rows.length, verified: verified.length, matched, rejected: rows.length - verified.length,
+        agreement: verified.length ? matched / verified.length : null };
+    };
+    return { schemaVersion: 1, reportId: run.id, samples, diagnostics: { accepted: agreement("accepted"), review: agreement("review") } };
+  }
 
   private async lockedRun<T>(directory: string, id: string, action: (run: AuditProcessingRun) => Promise<T>) {
     const file = runFile(directory, id);
@@ -310,17 +345,19 @@ export class AuditReportProcessing {
     });
   }
 
-  async review(scope: Scope, id: string, input: Record<string, unknown>) {
-    const { revision, fieldId, decision, candidateId } = input;
+  async review(scope: Scope, id: string, input: Record<string, unknown>, authorize?: () => Promise<void>) {
+    const { revision, fieldId, decision, candidateId, verifyAccepted } = input;
     if (typeof fieldId !== "string" || !fieldId || fieldId.length > 160 || !Number.isSafeInteger(revision)
-      || (decision !== "approve" && decision !== "reject") || (candidateId !== undefined && typeof candidateId !== "string")) {
+      || (decision !== "approve" && decision !== "reject") || (candidateId !== undefined && typeof candidateId !== "string")
+      || (verifyAccepted !== undefined && verifyAccepted !== true)) {
       throw new AuditProcessingError("复核参数无效。");
     }
     const directory = await this.directory(scope);
     return this.lockedRun(directory, id, async run => {
       if (run.revision !== revision) throw new AuditProcessingError("复核列表已有更新，请刷新后重试。", 409, "audit_review_conflict");
       if (run.status !== "completed") throw new AuditProcessingError("等待报告处理完成后再复核。", 409);
-      const field = run.fields.find(row => row.fieldId === fieldId && row.status === "review");
+      const inputStatus = verifyAccepted ? "accepted" : "review";
+      const field = run.fields.find(row => row.fieldId === fieldId && row.status === inputStatus && !row.humanReview && !row.reviewedAt);
       if (!field) throw new AuditProcessingError("该字段已处理或不在复核队列。", 409);
       const candidates = field.candidates ?? [field];
       const selected = typeof candidateId === "string" ? candidates.find(candidate => candidate.id === candidateId) : candidates.length === 1 ? candidates[0] : undefined;
@@ -328,14 +365,18 @@ export class AuditReportProcessing {
         throw new AuditProcessingError("请选择有原文证据、且通过类型、单位与范围校验的候选值。");
       }
       if (decision === "approve" && selected) {
-        const accepted = run.fields.filter(row => row.status === "accepted");
+        const accepted = run.fields.filter(row => row.status === "accepted" && row !== field);
         const violation = checkAuditFieldConsistency([...accepted, selected]).find(item => item.fieldIds.includes(fieldId));
         if (violation) throw new AuditProcessingError(violation.reason, 409, "audit_review_inconsistent");
       }
       const reviewedAt = new Date().toISOString();
+      const humanReview: AuditHumanReview = { reviewerId: scope.accountId, reviewedAt, inputRevision: run.revision, inputStatus, outcome: decision,
+        proposed: sampleValue(field), alternatives: candidates.map(sampleValue),
+        ...(decision === "approve" && selected && { verified: sampleValue(selected) }) };
       const reviewed: AuditProcessingField = decision === "approve" && selected
-        ? { ...field, ...selected, status: "accepted", reviewedAt }
-        : { ...field, status: "rejected", reviewedAt };
+        ? { ...field, ...selected, status: "accepted", reviewedAt, humanReview }
+        : { ...field, status: "rejected", reviewedAt, humanReview };
+      await authorize?.();
       run.fields = run.fields.map(row => row === field ? reviewed : row);
       run.revision++;
       run.updatedAt = reviewedAt;

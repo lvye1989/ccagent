@@ -2,6 +2,7 @@ const resource = "database/portfolio";
 const orientations = { npv: "NPV 优先", carbon: "减碳优先", fast_payback: "快速回本", economy: "省钱优先" };
 const risks = { low: "低", medium: "中", high: "高", blocking: "须处置" };
 const parameters = { electricity_price: "电价", discount_rate: "折现率", pv_unit_price: "光伏单价", peak_sunshine: "峰值日照" };
+const contractLabels = { entrusted: "能源费用托管", shared: "节能效益分享" };
 const transitions = { unchanged: "未翻转", tier_switch: "换档", measure_switch: "换措施", infeasible: "无解", unresolved: "待证明" };
 const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
 const currency = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -80,7 +81,7 @@ function showDecision(decision) {
   content.append(table(["候选", "决策评分（0–10）", "相对选择概率", "待核项"], result.rows.map(row => [
     row.candidateId, format(row.score), `${format(row.probability * 100)}%`, row.reasons.join("、") || "—",
   ])));
-  return block(`决策建议 ${result.choice} · ${source}`, content);
+  return block(`${result.gate.autoRecommend ? "自动推荐" : "决策建议"} ${result.choice} · ${source}`, content);
 }
 
 function conflictText(row) {
@@ -89,6 +90,10 @@ function conflictText(row) {
   if (relaxation?.status === "feasible") return "单独移除此项可得到组合。";
   if (relaxation?.status === "insufficient") return "仅放宽此项仍无解。";
   return "单项放宽值待核。";
+}
+
+function contractType(run) {
+  return run.financialReview?.contract.type ?? run.contractType ?? (run.approval?.contract ? "shared" : undefined);
 }
 
 export function createPortfolioPanel(options, record) {
@@ -170,16 +175,25 @@ export function createPortfolioPanel(options, record) {
       download.disabled = !canExport || !options.canInteract(record);
       if (!reviewed) download.title = "筛选草案 · 财务待核";
       heading.append(download);
+      if (run.approval.scope === review.decision?.scope && review.decision?.status === "evaluated" &&
+          options.canRecordCustomerOutcome?.(record)) {
+        const recordOutcome = button("客户选择记录", () => void openCustomerOutcome(run));
+        recordOutcome.disabled = !options.canInteract(record);
+        heading.append(recordOutcome);
+      }
     }
     detail.replaceChildren(heading, node("p", run.approval
       ? `已审定 ${run.approval.candidateId} · ${run.approval.reviewer} · ${run.approval.reason}` : "规则排序供工程师审定。", "energy-database-muted"));
     const basis = run.financialReview?.contract;
-    detail.append(node("p", basis ? `${basis.type === "entrusted" ? "托管型" : "效益分享型"} · 合同依据 ${basis.sourceId} · 按完整现金流复核入围方案` :
+    detail.append(node("p", `合同类型 · ${contractLabels[contractType(run)] ?? "待核"}`, "energy-database-muted"));
+    detail.append(node("p", basis ? `合同依据 ${basis.sourceId} · 按完整现金流复核入围方案` :
       "筛选草案 · 财务待核。初筛按年净收益估算，正式审定需补充合同与造价依据。", "energy-database-muted"));
-    if (run.approval && !canExport) detail.append(node("p", "该审定记录缺少签认的合同年数或效益分享依据，联合出件待核。", "energy-database-muted"));
+    if (run.approval && !canExport) detail.append(node("p", "该审定记录的适用合同条款待核，联合出件待核。", "energy-database-muted"));
     if (review.decision) detail.append(showDecision(review.decision));
 
     if (review.objectives?.length) {
+      const primary = review.objectives.find(goal => goal.code === review.preference?.orientation);
+      if (primary) detail.append(node("p", `本次排序目标 · ${primary.label}`, "energy-database-muted"));
       detail.append(table(["目标", "可比方案", "优选", "指标值", "并列", "取舍依据"], review.objectives.map(goal => {
         const unit = goal.code.endsWith("irr") ? "%" : goal.code.endsWith("payback") ? " 年" : goal.code === "carbon" ? " tCO₂e/年" : goal.code === "balanced" ? " 分" : " 元";
         return [goal.label, String(goal.comparable), goal.candidateId ?? "—", goal.value == null ? "—" : format(goal.value, unit === " 元") + unit,
@@ -200,7 +214,8 @@ export function createPortfolioPanel(options, record) {
           : finance?.issues?.join(" ") || "待核";
         return [candidate.id, `${row.orientations.map(key => orientations[key] ?? key).join("、")} · ${row.measures.map(item => item.name || item.id).join(" + ")}`, format(row.investment, true),
           format(row.annualOperatingCost, true), format(row.annualNetBenefit, true), [row.annualElectricitySavingKwh, row.annualWaterSavingM3, row.annualGasSavingM3, row.annualHeatSavingGj].map(value => format(value)).join(" / "),
-          format(row.annualCarbonReductionTons), format(row.npv, true), format(row.paybackYears), summary, `${candidate.rank} / ${format(candidate.score)}`, row.sourceIds.join("、"), sign];
+          format(row.annualCarbonReductionTons), format(row.npv, true), format(row.paybackYears), summary,
+          candidate.rank === null ? "未纳入目标排序" : `${candidate.rank} / ${format(candidate.score)}`, row.sourceIds.join("、"), sign];
       })));
     else detail.append(node("p", "当前记录没有达到约束的候选档位。", "energy-database-muted"));
 
@@ -268,11 +283,34 @@ export function createPortfolioPanel(options, record) {
     const investment = field("服务方合同投资（元）", { type: "number", min: 0, step: "any" });
     const years = field("合同年数", { type: "number", min: 1, max: 40, step: 1 });
     const proof = field("合同来源编号");
-    const contract = node("fieldset", undefined, "energy-database-block");
-    contract.append(node("legend", "效益分享合同"), node("p", "留空时沿用签认基线中的合同资料。缺少合同分享依据时，仅保存审定记录。", "energy-database-muted"),
+    const sharedTerms = node("fieldset", undefined, "energy-database-block");
+    sharedTerms.append(node("legend", "效益分享条款"), node("p", "留空时读取签认基线中的合同资料。缺少分享依据时，仅保存技术审定。", "energy-database-muted"),
       share.container, investment.container, years.container, proof.container);
-    if (!run.financialReview) form.append(contract);
-    else form.append(node("p", "沿用复算时签认的合同条件和报价。", "energy-database-muted"));
+    const recordedType = contractType(run);
+    const selection = node("select", undefined, "energy-modal-input");
+    selection.name = "contractType";
+    const account = node("div");
+    if (recordedType) form.append(node("p", `合同类型 · ${contractLabels[recordedType]}`, "energy-database-muted"));
+    else {
+      const label = node("label", "合同类型", "energy-database-field");
+      for (const [value, text] of [["", "待核"], ...Object.entries(contractLabels)]) {
+        const option = node("option", text);
+        option.value = value;
+        selection.append(option);
+      }
+      label.append(selection);
+      form.append(label);
+    }
+    const selectedType = () => recordedType ?? selection.value;
+    const showTerms = () => {
+      if (run.financialReview) account.replaceChildren(node("p", "沿用财务复算采用的签认合同与报价。", "energy-database-muted"));
+      else if (selectedType() === "shared") account.replaceChildren(sharedTerms);
+      else if (selectedType() === "entrusted") account.replaceChildren(node("p", "本次保存技术审定。财务复算需要签认托管费用、覆盖范围和原运维支出。", "energy-database-muted"));
+      else account.replaceChildren(node("p", "合同类型待核时，可先保存技术审定。", "energy-database-muted"));
+    };
+    selection.addEventListener("change", showTerms);
+    showTerms();
+    form.append(account);
     const submit = button("确认审定并保存", null, "energy-button energy-primary");
     submit.type = "submit";
     form.append(submit);
@@ -282,7 +320,8 @@ export function createPortfolioPanel(options, record) {
     form.append(error);
     form.addEventListener("submit", async event => {
       event.preventDefault();
-      const provideTerms = !run.financialReview && [share, investment, years, proof].some(item => item.input.value.trim());
+      const type = selectedType();
+      const provideTerms = !run.financialReview && type === "shared" && [share, investment, years, proof].some(item => item.input.value.trim());
       if (provideTerms && (!share.input.value.trim() || !proof.input.value.trim() || !years.input.value.trim())) {
         error.textContent = "填写合同年数、分享比例和来源编号后再审定。";
         error.hidden = false;
@@ -292,7 +331,7 @@ export function createPortfolioPanel(options, record) {
       error.hidden = true;
       try {
         await options.request(record, `${resource}/approve`, {}, { id: run.id, revision: run.revision, candidateId: candidate.id,
-          reason: reason.input.value.trim(), ...(economy && { acceptEconomyConstraints: accept.input.checked }),
+          reason: reason.input.value.trim(), ...(type && { contractType: type }), ...(economy && { acceptEconomyConstraints: accept.input.checked }),
           riskResolutions: resolutions.map(({ item, action, proof }) => ({ riskId: item.id, reason: action.input.value.trim(), sourceId: proof.input.value.trim() })),
           ...(provideTerms && { contract: { companySharePct: Number(share.input.value), sourceId: proof.input.value.trim(),
             ...(investment.input.value.trim() && { companyInvestment: Number(investment.input.value) }),
@@ -306,6 +345,72 @@ export function createPortfolioPanel(options, record) {
     });
     options.openModal("工程师审定", form);
     reason.input.focus();
+  }
+
+  async function openCustomerOutcome(run) {
+    const resourcePath = `${resource}/customer-outcome`;
+    const owner = sequence;
+    try {
+      const { outcome } = await options.request(record, resourcePath, { id: run.id });
+      if (owner !== sequence || !options.canInteract(record)) return;
+      if (outcome) {
+        options.openModal("客户选择记录", node("p",
+          `${outcome.accepted ? "接受" : "拒绝"} ${outcome.candidateId} · ${new Date(outcome.observedAt).toLocaleString("zh-CN")} · ${outcome.sourceRef}`));
+        return;
+      }
+      const form = node("form", undefined, "energy-database-form");
+      const candidate = run.review.decision.result.choice;
+      form.append(node("p", `记录客户对已呈交方案 ${candidate} 的明确答复。`));
+      const selectionLabel = node("label", "客户答复", "energy-database-field");
+      const selection = node("select", undefined, "energy-modal-input");
+      for (const [value, label] of [["", "请选择"], ["accepted", "接受"], ["rejected", "拒绝"]]) {
+        const option = node("option", label);
+        option.value = value;
+        selection.append(option);
+      }
+      selection.required = true;
+      selectionLabel.append(selection);
+      const selectedLabel = node("label", "另选候选（如已明确）", "energy-database-field");
+      const selected = node("select", undefined, "energy-modal-input");
+      for (const value of ["", ...run.review.ranking.map(item => item.id).filter(id => id !== candidate)]) {
+        const option = node("option", value || "未登记");
+        option.value = value;
+        selected.append(option);
+      }
+      selectedLabel.append(selected);
+      selectedLabel.hidden = true;
+      selection.addEventListener("change", () => { selectedLabel.hidden = selection.value !== "rejected"; });
+      const when = field("实际答复时间", { type: "datetime-local", required: true });
+      const source = field("核实的客户答复证据编号", { required: true, maxLength: 200 });
+      const submit = button("保存客户选择", null, "energy-button energy-primary");
+      submit.type = "submit";
+      const error = node("p", undefined, "energy-database-error");
+      error.setAttribute("role", "alert");
+      form.append(selectionLabel, selectedLabel, when.container, source.container, submit, error);
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        const observedAt = new Date(when.input.value);
+        if (!selection.value || !source.input.value.trim() || !Number.isFinite(observedAt.getTime())) {
+          error.textContent = "请填写客户答复、实际时间和证据编号。";
+          return;
+        }
+        submit.disabled = true;
+        error.textContent = "";
+        try {
+          await options.request(record, resourcePath, {}, { id: run.id, fingerprint: run.fingerprint, candidateId: candidate,
+            accepted: selection.value === "accepted", observedAt: observedAt.toISOString(), sourceRef: source.input.value.trim(),
+            ...(selection.value === "rejected" && selected.value && { selectedCandidateId: selected.value }) });
+          options.closeModal(form);
+          if (owner === sequence) notify("客户选择已登记。");
+        } catch (failure) {
+          error.textContent = failure.message;
+        } finally { submit.disabled = false; }
+      });
+      options.openModal("登记客户选择", form);
+      selection.focus();
+    } catch (failure) {
+      if (owner === sequence) notify(failure.message, true);
+    }
   }
 
   return { panel, refresh };

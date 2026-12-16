@@ -108,6 +108,12 @@ test("approved baseline flows through real tier computation, engineering approva
     const sign = (record: typeof meterRecord) => ({ id: record.id, revision: record.revision, fingerprint: record.recordFingerprint, reason: "同边界实测年度结算审核" });
     const approvedMeterRecord = await project.approveSettlement(sign(meterRecord), actor);
     assert.equal(approvedMeterRecord.approval?.reviewer, actor.actor);
+    const learning = await open().learningFeedback();
+    assert.equal(learning.engineering[0]?.approval?.candidateId, approved.approval?.candidateId);
+    assert.equal(learning.engineering[0]?.customer, null);
+    assert.equal(learning.measured[0]?.comparison.fingerprint, approved.fingerprint);
+    assert.equal(learning.measured[0]?.measuredOutcome.savings[0]?.savings, 20000);
+    assert.equal(learning.measured[0]?.manualCorrections.riskResolutions[0]?.sourceId, "LUX-ACCEPTED");
     await assert.rejects(project.approveSettlement(sign(meterRecord), actor), { code: "ENERGY_MV_STALE" });
     const duplicate = await project.prepareSettlement(settleRequest, actor);
     await assert.rejects(project.approveSettlement(sign(duplicate), actor), { code: "ENERGY_MV_OVERLAP" });
@@ -175,10 +181,24 @@ test("full after-tax cash flows drive approval and export for sharing and entrus
   const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-finance-review-")));
   try {
     const actor = { actor: "财务审核人" };
-    const project = new OfficeProjectExecution(folder, folder, async () => buildOfficeDatabaseBaseline({ ...survey, versions: [baseline] }));
-    for (const contract of [financialReview.contract, { type: "entrusted", sourceId: "SERVICE-AGREEMENT", annualServiceFee: 3000,
-      baselinePowerCost: 2000, baselineUtilitiesCost: 200 }]) {
-      const run = await project.prepare({ ...portfolioRequest, risks: [], financialReview: { ...financialReview, contract } }, actor);
+    for (const contract of [financialReview.contract, { type: "entrusted" as const, sourceId: "SERVICE-AGREEMENT",
+      costPlus: { annualCostBasis: 2500, markupPct: 20 }, baselinePowerCost: 2000, baselineUtilitiesCost: 200 }]) {
+      const contractName = contract.type === "shared" ? "节能效益分享" : "能源费用托管";
+      const selectedSurvey = { ...survey, values: { ...survey.values, contractMode: contractName,
+        ...(contract.type === "entrusted" && { companySharePct: "55" }) } };
+      const selectedBaseline = approveOfficeDatabaseBaseline(selectedSurvey,
+        { ...signed, evidence: { ...signed.evidence, contractMode: evidence(contract.sourceId),
+          ...(contract.type === "entrusted" && { companySharePct: evidence("旧合同留档") }) } }, "2026-01-05T12:00:00.000Z");
+      const project = new OfficeProjectExecution(folder, folder, async () => buildOfficeDatabaseBaseline({ ...selectedSurvey, versions: [selectedBaseline] }));
+      const request = { ...portfolioRequest, baselineFingerprint: selectedBaseline.fingerprint, risks: [], financialReview: { ...financialReview, contract } };
+      await assert.rejects(project.prepare({ ...request, financialReview: { ...financialReview,
+        contract: contract.type === "shared" ? { type: "entrusted", sourceId: "OTHER", annualServiceFee: 3000,
+          baselinePowerCost: 2000, baselineUtilitiesCost: 200 } : financialReview.contract } }, actor),
+        { code: "ENERGY_PORTFOLIO_REVIEW_CONTRACT", message: /签认基线的合同类型/u });
+      const run = await project.prepare(request, actor);
+      assert.equal(run.contractType, contract.type);
+      assert(run.coefficientTable.rows.every(row => row.contractType === contract.type));
+      assert.equal(run.review.preference.orientation, contract.type === "entrusted" ? "economy" : "npv");
       const ranked = run.review.ranking[0]!, review = ranked.financialReview;
       assert.ok(review?.status === "verified", JSON.stringify(review));
       assert.equal(review.modelInputs.financeIncome, contract.type === "shared" ? "192" : "3000");
@@ -194,9 +214,12 @@ test("full after-tax cash flows drive approval and export for sharing and entrus
       assert.equal(review.projectNpv, model.metrics.find(metric => metric.id === "projectNpv")?.value);
       assert.equal(review.equityIrr, model.metrics.find(metric => metric.id === "equityIrr")?.value);
       const decision = { id: run.id, revision: run.revision, candidateId: ranked.id, reason: "依据同版合同及报价签认" };
+      await assert.rejects(project.approve({ ...decision, contractType: contract.type === "shared" ? "entrusted" : "shared" }, actor),
+        { code: "ENERGY_PORTFOLIO_REVIEW_CONTRACT" });
       await assert.rejects(project.approve({ ...decision, contract: { companySharePct: 20, sourceId: "OTHER" } }, actor),
         { code: "ENERGY_PORTFOLIO_REVIEW_CONTRACT" });
       const approved = await project.approve(decision, actor);
+      assert.equal(approved.contractType, contract.type);
       assert.equal(approved.approval?.scope, "financial");
       assert.equal((await project.currentReport(approved.id, approved.fingerprint)).approval?.candidateId, ranked.id);
       await assert.rejects(project.currentReport(approved.id, run.fingerprint), { code: "ENERGY_REPORT_STALE" });
@@ -205,6 +228,8 @@ test("full after-tax cash flows drive approval and export for sharing and entrus
       const files = unzipSync(exportOfficePortfolioBundle(await project.review.read(run.id)).bytes);
       const part = (ext: string) => Object.entries(files).find(([name]) => name.endsWith(ext))![1];
       const workbook = read(part(".xlsx"), { type: "array" });
+      const candidateRows = utils.sheet_to_json<string[]>(workbook.Sheets["比选矩阵表"]!, { header: 1 });
+      assert.deepEqual(candidateRows.find(row => row[0] === "合同类型"), ["合同类型", contractName, "合同依据", contract.sourceId]);
       assert.equal(workbook.Sheets["逐年现金流"]!.A12.v, 10);
       assert.equal(workbook.Sheets["多目标比选"]!.C2.v, ranked.id);
       assert.equal(workbook.Sheets["多目标比选"]!.D2.v, review.projectNpv);
@@ -212,9 +237,12 @@ test("full after-tax cash flows drive approval and export for sharing and entrus
       assert.equal(workbook.Sheets["逐年现金流"]!.C12.v, Number(review.equityFlows[10]!.toFixed(2)));
       if (contract.type === "shared") assert.equal(workbook.Sheets["效益分享测算表"]!.I3.v, 195.84);
       const doc = strFromU8(unzipSync(part(".docx"))["word/document.xml"]!);
+      assert.ok(doc.includes("合同类型 " + contractName));
       assert.match(doc, /税后资本金 IRR/u);
       assert.match(doc, /摊销期默认与运营期一致/u);
       const manifest = JSON.parse(strFromU8(part(".json")));
+      assert.equal(manifest.contractType, contract.type);
+      assert.equal(manifest.viewpoint, contract.type === "entrusted" ? "compliance" : "value");
       assert.equal(manifest.npvBasis, "project_after_tax");
       assert.equal(manifest.investment, Number(review.totalInvestment.toFixed(2)));
       assert.equal(manifest.engineeringInvestment, 1200);
@@ -270,4 +298,69 @@ test("the after-tax result can reverse the flat annual screening order", async (
   } finally {
     await rm(folder, { recursive: true, force: true });
   }
+});
+
+test("the formal workflow ranks every eligible combination by the requested after-tax IRR", async t => {
+  const folder = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-irr-ranking-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const actor = { actor: "财务审核人" };
+  const project = new OfficeProjectExecution(folder, folder, async () => buildOfficeDatabaseBaseline({ ...survey, versions: [baseline] }));
+  const original = portfolioRequest.tiers[0]!;
+  const group = original.inputs.groups[0]!;
+  const tiers = [
+    { id: "LED-20", afterW: 20, unitCost: 40 },
+    { id: "LED-15", afterW: 15, unitCost: 60 },
+    { id: "LED-19", afterW: 19, unitCost: 50 },
+  ].map(({ id, afterW, unitCost }) => ({
+    ...original, id, sourceIds: [id], inputs: { ...original.inputs, baselineKwh: 2400,
+      groups: [{ ...group, candidates: [{ ...group.candidates[0], afterW, unitCost }] }] },
+  }));
+  const request = { ...portfolioRequest, risks: [], tiers,
+    financialReview: { ...financialReview, costs: tiers.map(({ id }) => ({ tierId: id, sourceId: id, construction: 400 })) } };
+  await assert.rejects(project.prepare({ ...request, financialReview: undefined, preference: { orientation: "project_irr" } }, actor),
+    { code: "ENERGY_OBJECTIVE_FINANCE_REQUIRED" });
+
+  const run = await project.prepare({ ...request, preference: { orientation: "project_irr" } }, actor);
+  const [first, second] = run.review.ranking;
+  assert.ok(first?.financialReview?.status === "verified" && second?.financialReview?.status === "verified");
+  assert.deepEqual(first.metrics.tierIds, ["LED-20"]);
+  assert.ok(first.financialReview.projectIrr !== null && second.financialReview.projectIrr !== null);
+  assert.ok(first.financialReview.projectIrr > second.financialReview.projectIrr);
+  assert.ok(first.financialReview.projectNpv < second.financialReview.projectNpv);
+  assert.equal(run.review.combinations, 3);
+  assert.equal(run.review.ranking.length, 3);
+  assert.ok(run.review.ranking.some(candidate => candidate.metrics.tierIds.includes("LED-19")));
+  assert.ok(run.result.candidates.every(candidate => !candidate.tierIds.includes("LED-19")));
+  const projectIrr = run.review.objectives?.find(goal => goal.code === "project_irr");
+  assert.equal(projectIrr?.candidateId, first.id);
+  assert.equal(projectIrr?.comparable, 3);
+  assert.ok(run.review.decision?.status === "evaluated");
+  assert.equal(run.review.decision.eligibleCount, 1);
+  assert.equal(run.review.decision.result.choice, first.id);
+
+  const equity = await project.prepare({ ...request, preference: { orientation: "equity_irr" } }, actor);
+  assert.equal(equity.review.ranking[0]?.id, equity.review.objectives?.find(goal => goal.code === "equity_irr")?.candidateId);
+  const equityRates = equity.review.ranking.map(candidate => {
+    assert.ok(candidate.financialReview?.status === "verified" && candidate.financialReview.equityIrr !== null);
+    return candidate.financialReview.equityIrr;
+  });
+  assert.deepEqual(equityRates, [...equityRates].sort((a, b) => b - a));
+
+  const approved = await project.approve({ id: run.id, revision: run.revision, candidateId: first.id, reason: "按税后全投资 IRR 审定" }, actor);
+  const files = unzipSync(exportOfficePortfolioBundle(approved).bytes);
+  const workbook = read(Object.entries(files).find(([name]) => name.endsWith(".xlsx"))![1], { type: "array" });
+  const [header, ...rows] = utils.sheet_to_json<unknown[]>(workbook.Sheets["比选矩阵表"]!, { header: 1 });
+  const row = rows.find(row => row[0] === first.id)!;
+  assert.equal(row[header.indexOf("税后全投资 IRR（%）")], first.financialReview.projectIrr);
+  assert.equal(row[header.indexOf("税后资本金 IRR（%）")], first.financialReview.equityIrr);
+  const doc = strFromU8(unzipSync(Object.entries(files).find(([name]) => name.endsWith(".docx"))![1])["word/document.xml"]!);
+  assert.match(doc, /税后全投资 IRR（%）/u);
+
+  const noRate = await project.prepare({ ...request, preference: { orientation: "project_irr" }, financialReview: {
+    ...request.financialReview, values: { ...financialReview.values, financePayroll: "10000" },
+  } }, actor);
+  assert.equal(noRate.review.ranking.length, 3);
+  assert.ok(noRate.review.ranking.every(candidate => candidate.financialReview?.status === "verified" && candidate.rank === null));
+  assert.equal(noRate.review.objectives?.find(goal => goal.code === "project_irr")?.candidateId, null);
+  assert.equal(noRate.review.decision?.status, "unavailable");
 });

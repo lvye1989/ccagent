@@ -51,8 +51,8 @@ const ENERGY_TOOLS = [
 ];
 const ENERGY_REPORT_TOOL = {
   name: "合同能源报告编排工具",
-  description: "读取当前任务的调研资料，按报告模板生成方案并提供 Word 下载。",
-  command: "请调用合同能源报告编排工具（EnergyReportCompose），根据当前任务的调研资料生成完整报告。",
+  description: "根据调研资料生成报告草稿，核对预检清单后可正式出件。",
+  command: "请调用合同能源报告编排工具（EnergyReportCompose），根据当前任务的调研资料生成 Word 草稿。请启用项目叙事（narrative=true），并说明预检中仍需补齐的项目。",
 };
 const ATTACHMENT_LIMIT = 16 * 1024 * 1024;
 const IMAGE_LIMIT = 8 * 1024 * 1024;
@@ -498,26 +498,37 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   databaseNav.setAttribute("aria-label", "数据库栏目");
   const databasePages = [
     ["survey", "调研报告", "energy-survey-host"],
-    ["library", "数据检索", "energy-library-host"],
-    ["products", "产品库", ""],
+    ["library", "数据检索", "energy-data-search"],
     ["baseline", "项目数据包与基线核定", ""],
     ["study", "多目标比选", ""],
     ["heatSource", "热源比选", ""],
     ["portfolio", "组合与方案审定", ""],
     ["mv", "实施核验与结算", ""],
-    ["processing", "数据处理", ""],
-    ["rainfall", "降水数据", ""],
-    ["weather", "气象数据", ""],
   ];
-  const databaseItems = new Map(databasePages.map(([key, label, className]) => {
-    const host = element("div", `energy-database-host ${className}`.trim());
-    host.id = `energy-database-${key}`;
-    host.hidden = true;
-    const tab = button(label, "energy-button energy-database-nav-item", () => setDatabase(key));
-    tab.setAttribute("aria-controls", host.id);
-    databaseNav.append(tab);
-    return [key, { host, tab }];
-  }));
+  const searchPages = [
+    ["library", "资料检索", "energy-library-host"],
+    ["processing", "数据处理", ""],
+    ["products", "产品库", ""],
+    ["coefficients", "通用系数参数库", ""],
+    ["weather", "气象数据", ""],
+    ["rainfall", "降水数据", ""],
+  ];
+  function routeTabs(pages, navigation, nested = false) {
+    return new Map(pages.map(([key, label, className]) => {
+      const host = element("div", `energy-database-host ${className}`.trim());
+      host.id = `energy-database-${nested && key === "library" ? "archive" : key}`;
+      host.hidden = true;
+      const tab = button(label, nested ? "energy-button" : "energy-button energy-database-nav-item", () => setDatabase(key));
+      tab.setAttribute("aria-controls", host.id);
+      navigation.append(tab);
+      return [key, { host, tab }];
+    }));
+  }
+  const databaseItems = routeTabs(databasePages, databaseNav);
+  const searchNav = element("nav", "energy-data-search-nav");
+  searchNav.setAttribute("aria-label", "数据检索栏目");
+  const searchItems = routeTabs(searchPages, searchNav, true);
+  databaseItems.get("library").host.append(searchNav, ...[...searchItems.values()].map(({ host }) => host));
   const closeDatabase = button("", "energy-icon-button", () => setDatabase(null), "close");
   closeDatabase.setAttribute("aria-label", "关闭数据库");
   const databaseHeader = element("header", "energy-database-header");
@@ -528,7 +539,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   databaseBody.append(databaseNav, databaseContent);
   database.append(databaseHeader, databaseBody);
   const surveyHost = databaseItems.get("survey").host;
-  const libraryHost = databaseItems.get("library").host;
+  const libraryHost = searchItems.get("library").host;
 
   const modal = element("dialog", "energy-modal");
   modal.setAttribute("aria-labelledby", "energy-modal-title");
@@ -571,7 +582,17 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     openModal,
     closeModal: form => { if (modalBody.contains(form)) modal.close(); },
     canInteract: record => currentOffice(record) && !record.pending && !record.loading,
+    canRecordCustomerOutcome: record => Boolean(record.adminSurface),
     getTaskTitle: record => tasksFor(record.workspace).entries.find(task => task.id === record.taskId)?.title,
+    async afterCoefficientFill(record, result) {
+      if (!currentOffice(record)) return;
+      await load(record, true);
+      if (!currentOffice(record) || databasePage !== "coefficients") return;
+      record.surveyTransferMessage = record.snapshot?.state.revision >= result.revision
+        ? "已从通用系数参数库填入 " + result.applied + " 项并更新公式。请核对后保存调研报告。"
+        : "系数已写入，请刷新工作台查看调研报告。";
+      setDatabase("survey", true);
+    },
     async afterProcessingSend(record, result) {
       const stillProcessing = () => currentOffice(record) && databasePage === "processing";
       const refreshed = () => !record.error && record.snapshot?.state.revision >= result.revision;
@@ -600,7 +621,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (state.request) await state.request.catch(() => {});
       if (!stillProcessing()) return;
       if (item) state.items = [item, ...state.items.filter(entry => entry.id !== item.id)];
-      Object.assign(state, { query: "", results: null, graph: null, notice: message });
+      Object.assign(state, { query: "", results: null, graph: null, notice: message,
+        searchRetrieval: undefined, catalogRetrieval: undefined, searchUnavailable: undefined });
       setDatabase("library", true);
     },
     afterBaseline: async record => { if (currentOffice(record)) await load(record, true); },
@@ -864,19 +886,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       },
       async onStudy(message, attachment) {
         const pdfPath = attachment && /\.pdf$/iu.test(attachment) ? attachment : undefined;
-        if (!attachment && /能源审计报告/u.test(message) && /比选|比较方案/u.test(message)
-          && /测算|诊断|提取|改造报告/u.test(message)
-          && !/暂停|取消|不要.{0,5}(?:分析|比选|生成|报告|测算)|不(?:用|必|需要|想)|如何|能否|是否|为什么|怎么|[?？]|[0-9]+(?:万|元|%|年)|修改|签署|签认|删除/u.test(message)) {
-          if (!currentOffice(record)) return { kind: "cancelled" };
-          setDatabase("study", { audit: true, path: pdfPath });
-          return { kind: "study" };
-        }
         const result = await api(taskURL(record, "database/portfolio/intent"), { method: "POST",
           body: JSON.stringify({ message, localStudy: Boolean(attachment || message === STUDY_PROMPT) }) });
         if (!currentOffice(record)) return { kind: "cancelled" };
         if (result.kind === "study") setDatabase("study", attachment
           ? { audit: Boolean(pdfPath), workbook: !pdfPath, path: attachment, objective: result.objective }
-          : result.objective);
+          : result.audit ? { audit: true, objective: result.objective } : result.objective);
         return result;
       },
       onSubmit: () => { if (currentOffice(record)) syncActivity(); },
@@ -1260,26 +1275,29 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (!financeOpen && !databasePage) refreshEditorSize();
   }
 
-  function setDatabase(page, after) {
-    if (page && (!databaseItems.has(page) || !draft?.snapshot || !currentOffice(draft))) return;
+  function setDatabase(page, after, location) {
+    if (page && (!(databaseItems.has(page) || searchItems.has(page)) || !draft?.snapshot || !currentOffice(draft))) return;
     if (page) lastAdminRequest = undefined;
     if (page && financeOpen) setFinance(false);
     const wasOpen = Boolean(databasePage);
     if (databasePage !== page) databasePanels.close(databasePage, draft);
     databasePage = page;
     productPlacement = page === "products" || page === "study" ? after : undefined;
-    for (const [key, { host, tab }] of databaseItems) {
-      host.hidden = key !== page;
-      tab.classList.toggle("selected", key === page);
-      if (key === page) tab.setAttribute("aria-current", "page");
-      else tab.removeAttribute("aria-current");
+    const section = searchItems.has(page) ? "library" : page;
+    for (const [items, active] of [[databaseItems, section], [searchItems, page]]) {
+      for (const [key, { host, tab }] of items) {
+        host.hidden = key !== active;
+        tab.classList.toggle("selected", key === active);
+        if (key === active) tab.setAttribute("aria-current", "page");
+        else tab.removeAttribute("aria-current");
+      }
     }
     syncWorkspaceSurface();
     dismissContext();
     if (page) {
       syncDatabase();
-      refreshDatabase();
-      if (!wasOpen || after) databaseItems.get(page).tab.focus();
+      refreshDatabase(location);
+      if (!wasOpen || after || location) (page === section ? databaseItems : searchItems).get(page).tab.focus();
     } else if (wasOpen) openDatabase.focus();
   }
 
@@ -1287,14 +1305,14 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (!draft || !databasePage) return;
     if (databasePage === "survey") syncSurvey();
     else if (databasePage === "library") syncLibrary();
-    else databasePanels.show(databasePage, databaseItems.get(databasePage).host, draft, productPlacement);
+    else databasePanels.show(databasePage, (searchItems.get(databasePage) ?? databaseItems.get(databasePage)).host, draft, productPlacement);
   }
 
-  function refreshDatabase() {
+  function refreshDatabase(location) {
     if (!draft?.snapshot || !currentOffice(draft) || !databasePage) return;
     if (databasePage === "survey") void refreshSurveySources(draft);
     else if (databasePage === "library") void refreshLibrary();
-    else void databasePanels.refresh(databasePage, draft);
+    else void databasePanels.refresh(databasePage, draft, location);
   }
 
   function syncSurvey() {
@@ -1366,9 +1384,9 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return record.library ??= { items: [], results: null, query: "", graph: null, loading: false, pending: "", error: "" };
   }
 
-  function archiveUrl(record, id, kind, page) {
-    const url = taskURL(record, "database/projects/asset", { id, kind }, true);
-    return kind === "original" && Number.isInteger(page) && page > 0 ? `${url}#page=${page}` : url;
+  function archiveUrl(record, id, kind, page, download = false) {
+    const url = taskURL(record, "database/projects/asset", { id, kind, ...(download && { download: "1" }) }, true);
+    return !download && kind === "original" && Number.isInteger(page) && page > 0 ? `${url}#page=${page}` : url;
   }
 
   function syncLibrary() {
@@ -1382,7 +1400,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       onDelete: id => void deleteArchive(id),
       onToggle: (id, enabled) => void toggleArchive(id, enabled),
       onGraph: id => void showLibraryGraph(id),
-      sourceUrl: (id, kind, _locator, page) => archiveUrl(record, id, kind, page),
+      onOpenSource(hit) {
+        if (currentOffice(record) && hit.collection !== "library" && searchItems.has(hit.collection)) {
+          setDatabase(hit.collection, undefined, hit);
+        }
+      },
+      sourceUrl: (id, kind, _locator, page, download) => archiveUrl(record, id, kind, page, download),
     });
     if (libraryHost.firstChild !== panel) libraryHost.replaceChildren(panel);
   }
@@ -1413,11 +1436,11 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (query !== undefined) state.notice = "";
       const term = query ?? state.query;
       if (term) {
-        const { results } = await api(taskURL(record, "database/projects/search", { q: term }, true));
-        state.results = results;
+        const { results, retrieval, catalogRetrieval, unavailable } = await api(taskURL(record, "database/retrieval/search", { q: term }, true));
+        Object.assign(state, { results, searchRetrieval: retrieval, catalogRetrieval, searchUnavailable: unavailable });
       } else {
-        const { items } = await api(taskURL(record, "database/projects", {}, true));
-        Object.assign(state, { items, results: null });
+        const { items, retrieval } = await api(taskURL(record, "database/projects", {}, true));
+        Object.assign(state, { items, retrieval, results: null, searchRetrieval: undefined, catalogRetrieval: undefined, searchUnavailable: undefined });
       }
       state.query = term;
     });
@@ -1430,7 +1453,9 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if ((getWorkspace() || "") !== record.workspace) return;
       const result = await api(taskURL(record, "database/projects/add"), { method: "POST", body: JSON.stringify({ files: packed }) });
       Object.assign(state, { items: result.items, query: "", results: null, graph: null,
+        searchRetrieval: undefined, catalogRetrieval: undefined, searchUnavailable: undefined,
         error: (result.errors || []).map(item => `${item.name} · ${item.detail}`).join("\n") });
+      if (result.retrieval) state.retrieval = result.retrieval;
     });
   }
 
@@ -1438,7 +1463,9 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return libraryRequest("正在删除归档资料…", async (record, state) => {
       state.notice = "";
       const result = await api(taskURL(record, "database/projects/delete"), { method: "POST", body: JSON.stringify({ id }) });
-      Object.assign(state, { items: result.items, query: "", results: null, graph: null });
+      Object.assign(state, { items: result.items, query: "", results: null, graph: null,
+        searchRetrieval: undefined, catalogRetrieval: undefined, searchUnavailable: undefined });
+      if (result.retrieval) state.retrieval = result.retrieval;
     });
   }
 
@@ -1447,6 +1474,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       state.notice = "";
       const result = await api(taskURL(record, "database/projects/toggle"), { method: "POST", body: JSON.stringify({ id, enabled }) });
       state.items = result.items;
+      if (result.retrieval) state.retrieval = result.retrieval;
       if (state.results) state.results = state.results.map(hit => hit.documentId === id ? { ...hit, enabled } : hit);
       state.graph = null;
     });
@@ -1725,7 +1753,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       record.error = adminAction ? adminErrorMessage(error, surface) : error.message;
       record.saveFailed = action === "save";
       record.refreshNeeded = error.status === 409;
-      if (parameterTool && error.code === "ENERGY_TOOL_INPUTS_CHANGED") {
+      if (parameterTool && (error.code === "ENERGY_TOOL_INPUTS_CHANGED" || (input.op === "refresh" && error.status !== 409))) {
         const { inputs: _inputs, useDefaults: _useDefaults, ...cardRequest } = input;
         record.parameterRefresh = { action, input: { ...cardRequest, op: "refresh" } };
       }
@@ -3256,6 +3284,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (!agent || !draft?.snapshot || !currentOffice(draft)) return [];
       return [
         { name: "填入比选提示词", description: "按九项目标比较方案，可编辑后发送。", run: () => agent.insertPrompt?.() },
+        { name: "调研报告智能补全工具", description: "从数据检索中寻找空白字段的依据，复核后填入调研报告。",
+          run: () => void agent.send("请调用调研报告智能补全工具（EnergySurveyComplete），从当前任务的数据检索中补齐缺失的调研字段。") },
         { ...ENERGY_REPORT_TOOL, run: () => void agent.send(ENERGY_REPORT_TOOL.command) },
         ...ENERGY_TOOLS.map(tool => ({ ...tool, run: () => {
           const current = draft?.snapshot?.[tool.field];

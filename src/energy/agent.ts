@@ -119,7 +119,7 @@ export function normalizeEnergyValue(value: string, field: EnergyField, unit = "
   return Number.isFinite(number) && Math.abs(number) < 1e16 ? String(Number(number.toPrecision(13))) : undefined;
 }
 
-export type EnergyFact = { field: string; value: string; reference?: string };
+export type EnergyFact = { field: string; value: string; reference?: string; evidence?: import("./survey-evidence-metadata.js").SurveyFactEvidence };
 export type StagedOfficeSurvey = { facts: EnergyFact[]; notes: string[] };
 
 function officeSurveyLabelKey(label: string): string {
@@ -136,7 +136,7 @@ function billingField(field: EnergyField, fields: Map<string, EnergyField>): Ene
   return fields.get(annualBillUsageAliases.get(field.id) ?? field.id) ?? field;
 }
 
-export function extractOfficeSurveyFacts(text: string, fields: EnergyField[]): { facts: EnergyFact[]; skipped: number } {
+export function extractOfficeSurveyFacts(text: string, fields: EnergyField[], grade = false): { facts: EnergyFact[]; skipped: number } {
   const byId = new Map(fields.map(field => [field.id, field]));
   const byLabel = new Map<string, EnergyField | null>();
   for (const field of fields) {
@@ -157,7 +157,7 @@ export function extractOfficeSurveyFacts(text: string, fields: EnergyField[]): {
   }
   const facts: EnergyFact[] = [];
   let skipped = 0;
-  for (const line of text.split(/\r?\n/)) {
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
     if (!line) continue;
     const columns = line.split("\t");
     const [label = "", input, unit, source, id = ""] = columns;
@@ -173,12 +173,14 @@ export function extractOfficeSurveyFacts(text: string, fields: EnergyField[]): {
       continue;
     }
     const reference = source?.slice(0, 240);
-    facts.push({ field: field.id, value, ...(reference ? { reference } : {}) });
+    facts.push({ field: field.id, value, ...(reference ? { reference } : {}),
+      ...(grade && { evidence: { grade: "table_location", quote: columns.slice(0, compact ? 3 : 4).join(" ｜ ").slice(0, 1000),
+        locator: `调研工作表第 ${index + 1} 条数据行` } }) });
   }
   return { facts, skipped };
 }
 
-export function extractLabeledFacts(text: string, fields: EnergyField[], auditHeading?: string): EnergyFact[] {
+export function extractLabeledFacts(text: string, fields: EnergyField[], auditHeading?: string, grade = false): EnergyFact[] {
   const byId = new Map(fields.map(field => [field.id, field]));
   const byLabel = new Map<string, EnergyField | undefined>();
   for (const field of fields) for (const alias of names(field)) {
@@ -188,7 +190,7 @@ export function extractLabeledFacts(text: string, fields: EnergyField[], auditHe
   }
   const found: EnergyFact[] = [];
   let unitColumn = -1;
-  for (const line of text.split(/\r?\n/)) {
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
     const trimmed = line.trim().replace(/^(?:#+|[*>-])\s+/, "");
     const table = trimmed.startsWith("|");
     const columns = table ? trimmed.split("|").slice(1, -1).map(value => value.trim()) : trimmed.split("\t");
@@ -206,7 +208,9 @@ export function extractLabeledFacts(text: string, fields: EnergyField[], auditHe
     const unit = auditHeading && table ? parts[unitColumn] || unitsInLabel
       : annualBillUsage.test(field.id) ? parts[2]?.trim() || unitsInLabel || source.unit : unitsInLabel;
     const value = normalizeEnergyValue(parts[1], field, unit);
-    if (value) found.push({ field: field.id, value, ...(auditHeading ? { reference: `${auditHeading} · ${trimmed.slice(0, 400)}` } : {}) });
+    if (value) found.push({ field: field.id, value, ...(auditHeading ? { reference: `${auditHeading} · ${trimmed.slice(0, 400)}` } : {}),
+      ...(grade && { evidence: { grade: table || columns.length > 1 ? "table_location" : "direct_quote", quote: line.trim().slice(0, 1000),
+        locator: [auditHeading, `第 ${index + 1} 行`].filter(Boolean).join(" · ").slice(0, 500) } }) });
   }
   return found;
 }
@@ -248,10 +252,10 @@ const surveyResult = z.object({
   notes: z.array(z.unknown()).catch([]).default([]),
 });
 
-export async function extractModelSurvey(ask: EnergyAsk, text: string, fields: EnergyField[], auditHeading?: string): Promise<StagedOfficeSurvey> {
+export async function extractModelSurvey(ask: EnergyAsk, text: string, fields: EnergyField[], auditHeading?: string, grade = false): Promise<StagedOfficeSurvey> {
   const auditInstructions = auditHeading ? "本次资料是能源审计报告的单个章节。结合表头、行项目和单位提取字段；目录页码、定额上限和节能目标不能当作现场实测值。" : "";
   const result = surveyResult.parse(await ask(
-    "你负责提取政府办公楼能源调研资料。返回 {facts:[{field,value,unit?,quote}],notes:[{quote}]}，field 必须是给出的字段 ID，quote 必须是可在资料中找到的逐字证据。看到空白、示例值或缺失时跳过。保留资料的原单位，分开返回同一字段的不同数据，不推测或计算。区分基准年份、实际计量、拟选参数和改造估算。若资料还提供了关键的项目现状、合作范围、技术路线或施工验收要求，在 notes 中选出最多 12 条简短的原文，每条不超过 240 字，保留适用条件，略去重复字段、文档说明和示例。" + auditInstructions,
+    "你负责提取能源调研资料。按资料记载的建筑用途识别适用字段。返回 {facts:[{field,value,unit?,quote}],notes:[{quote}]}，field 必须是给出的字段 ID，quote 必须是可在资料中找到的逐字证据。看到空白、示例值或缺失时跳过。保留资料的原单位，分开返回同一字段的不同数据，不推测或计算。区分基准年份、实际计量、拟选参数和改造估算。若资料还提供了关键的项目现状、合作范围、技术路线或施工验收要求，在 notes 中选出最多 12 条简短的原文，每条不超过 240 字，保留适用条件，略去重复字段、文档说明和示例。" + auditInstructions,
     { fields: fields.map(field => [field.id, field.label, field.unit, ...field.aliases ?? []]), evidence: text,
       ...(auditHeading ? { chapter: auditHeading } : {}) },
     6500,
@@ -259,6 +263,7 @@ export async function extractModelSurvey(ask: EnergyAsk, text: string, fields: E
   const byId = new Map(fields.map(field => [field.id, field]));
   const compact = (value: string) => value.normalize("NFKC").replace(/[\s,，]/g, "");
   const normalizedText = compact(text);
+  const directFacts = grade ? extractLabeledFacts(text, fields, auditHeading, true) : [];
   const factKeys = new Set<string>();
   const facts = result.facts.flatMap(raw => {
     const parsed = surveyFact.safeParse(raw);
@@ -274,7 +279,11 @@ export async function extractModelSurvey(ask: EnergyAsk, text: string, fields: E
     const key = `${field.id}\0${value}`;
     if (!value || factKeys.has(key)) return [];
     factKeys.add(key);
-    return [{ field: field.id, value, ...(auditHeading ? { reference: `${auditHeading} · ${item.quote.trim()}` } : {}) }];
+    const corroborated = directFacts.find(fact => fact.field === field.id && fact.value === value &&
+      compact(fact.evidence!.quote).includes(quote));
+    return [{ field: field.id, value, ...(auditHeading ? { reference: `${auditHeading} · ${item.quote.trim()}` } : {}),
+      ...(grade && { evidence: corroborated?.evidence ?? { grade: "model_inference" as const,
+        quote: item.quote.trim(), locator: auditHeading?.slice(0, 500) } }) }];
   });
   const original = text.normalize("NFKC").replace(/\s+/gu, " ");
   const notes = result.notes.slice(0, 24).flatMap(item => {

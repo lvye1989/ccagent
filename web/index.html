@@ -36,6 +36,16 @@
   <script src="/account-menu.js" type="module"></script>
 </head>
 <body>
+  <svg width="0" height="0" aria-hidden="true" focusable="false" class="energy-icon-defs">
+    <defs>
+      <filter id="energy-neon-green" color-interpolation-filters="sRGB">
+        <feColorMatrix type="matrix" values="0.17 0.83 0    0 0
+                                           1.24 -0.42 0.18 0 0
+                                           0.06 0.65 0.29 0 0
+                                           0    0    0    1 0"/>
+      </filter>
+    </defs>
+  </svg>
   <div class="app-shell">
     <nav class="icon-rail" aria-label="主要导航">
       <button class="rail-button selected" data-view="tasks" title="首页" aria-label="首页"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 21v-7h6v7"/></svg></button>
@@ -45,7 +55,7 @@
       <button class="rail-button" data-view="memory" title="记忆管理" aria-label="记忆管理"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 3v3m6-3v3M9 18v3m6-3v3M3 9h3m-3 6h3M18 9h3m-3 6h3M10 10h4v4h-4z"/></svg></button>
       <button class="rail-button" data-view="visualization" title="数据可视化" aria-label="数据可视化"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 3v17h17M8 16v-5m5 5V7m5 9v-3"/></svg></button>
       <button class="rail-button" data-view="cloudtv" title="cloudTV" aria-label="cloudTV"><img class="cloudtv-mark" src="/cloudtv-logo.jpg" alt=""></button>
-      <button class="rail-button" data-view="energy" title="彩云间合同能源管理" aria-label="彩云间合同能源管理"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m13 2-8 12h6l-1 8 9-12h-6z"/></svg></button>
+      <button class="rail-button" data-view="energy" title="彩云间合同能源管理" aria-label="彩云间合同能源管理"><img class="cloudtv-mark energy-entry-mark" src="/cloudtv-logo.jpg" alt=""></button>
       <button class="rail-button" data-view="whiteboard" title="画布 · Excalidraw" aria-label="画布 Excalidraw"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m7 16 1-4 7-7 4 4-7 7-5 1zM13 7l4 4"/></svg></button>
       <button class="rail-button" data-view="plugins" title="Plugins" aria-label="Plugins"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 3v4m8-4v4M6 7h12v5a6 6 0 0 1-12 0V7zM12 18v3"/></svg></button>
       <div class="rail-divider"></div>
@@ -65,7 +75,7 @@
       <button class="new-task" id="new-task"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="m16 3 5 5-9 9-5 1 1-5zM14 5l5 5"/></svg><span>新聊天</span></button>
       <button class="workspace-entry" id="workspace-entry"><span class="workspace-entry-mark" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></span><span>本地工作区</span><span class="workspace-entry-dot" aria-hidden="true"></span></button>
       <button class="cloudtv-entry" id="cloudtv-entry" type="button" aria-controls="cloudtv-view"><img class="cloudtv-mark" src="/cloudtv-logo.jpg" alt=""><span><strong>cloudTV</strong><small>cjai.pro</small></span><span class="cloudtv-entry-arrow" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 17 17 7M7 7h10v10"/></svg></span></button>
-      <button class="cloudtv-entry energy-entry" id="energy-entry" type="button" aria-controls="energy-view"><span class="energy-entry-mark" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" focusable="false"><path d="m13 2-8 12h6l-1 8 9-12h-6z"/></svg></span><strong>彩云间合同能源管理</strong></button>
+      <button class="cloudtv-entry energy-entry" id="energy-entry" type="button" aria-controls="energy-view"><img class="cloudtv-mark energy-entry-mark" src="/cloudtv-logo.jpg" alt=""><strong>彩云间合同能源管理</strong></button>
       <a class="cloudtv-entry city-renewal-entry" id="city-renewal-entry" href="https://cloud.cjai.pro/" title="打开彩云间城市更新主页" aria-label="彩云间城市更新（在新标签页打开）" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"><img class="cloudtv-mark" src="/caiyunjian-logo.jpg" alt=""><span><strong>彩云间城市更新</strong><small>cloud.cjai.pro</small></span><span class="cloudtv-entry-arrow" aria-hidden="true"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 17 17 7M7 7h10v10"/></svg></span></a>
       <div class="section-heading sidebar-project-heading"><span>项目</span><span id="task-count"></span><button type="button" id="workspace-project" class="sidebar-project-open" title="选择工作文件夹" aria-label="选择工作文件夹"><svg class="nav-line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></button></div>
       <div id="recent-list" class="recent-list" role="region" aria-label="项目聊天"><div class="sidebar-empty">正在载入项目…</div></div>

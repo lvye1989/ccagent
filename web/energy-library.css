@@ -57,6 +57,7 @@
   background: #fafafa;
 }
 .energy-library-count { color: var(--energy-muted); font-size: 12px; line-height: 1.6; }
+.energy-library .energy-library-source-filter { margin: 8px 0; max-width: 100%; }
 .energy-library-list, .energy-library-branches, .energy-library-graph-sources {
   display: grid;
   list-style: none;

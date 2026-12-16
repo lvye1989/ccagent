@@ -42,9 +42,9 @@ function suggestBaselineYear(
   };
 }
 
-export function extractVerifiedMonthlyBills(pages: readonly EnergyPdfPage[]): AuditReportField[] {
+export function extractVerifiedMonthlyBills(pages: readonly EnergyPdfPage[], verified?: ReturnType<typeof extractAuditEvidence>): AuditReportField[] {
   let audit: ReturnType<typeof extractAuditEvidence>;
-  try { audit = extractAuditEvidence(pages); }
+  try { audit = verified ?? extractAuditEvidence(pages); }
   catch { return []; }
 
   const correctedElectricityUnit = audit.issues.some(issue => issue.includes("表5-6电量列标成 m³"));

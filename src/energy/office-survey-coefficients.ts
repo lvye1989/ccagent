@@ -10,19 +10,19 @@ const coalStandard = {
 const carbonStandard = "https://www.ggj.gov.cn/tzgg/202603/P020260323391227168041.pdf";
 const fuelStandard = { label: "JS/T 303—2026《公共机构碳排放核算指南》表 A.1", url: `${carbonStandard}#page=9` };
 const heatingStandard = { label: "JS/T 303—2026《公共机构碳排放核算指南》第 8.3.3 条", url: `${carbonStandard}#page=8` };
-const henanStandard = {
+export const henanStandard = {
   label: "DB41/T 1960.1—2020《公共机构能耗定额 第1部分：党政机关》表 B.1",
   url: "https://std.samr.gov.cn/db/search/stdDBDetailedCNF?id=ADC1342B63E8B450E05397BE0A0A8CE6",
 };
 
-const gridFactorSources = [
+export const gridFactorSources = [
   { year: 2021, nationalFactor: 0.5568, url: "https://www.mee.gov.cn/xxgk2018/xxgk/xxgk01/202404/t20240412_1070565.html" },
   { year: 2022, nationalFactor: 0.5366, url: "https://www.mee.gov.cn/xxgk2018/xxgk/xxgk01/202412/t20241226_1099413.html" },
   { year: 2023, nationalFactor: 0.5306, url: "https://www.mee.gov.cn/xxgk2018/xxgk/xxgk01/202512/t20251231_1139517.html" },
 ] as const;
 // Annual provincial electricity factors from table 3, in 2021, 2022, 2023 order.
 // Tibet uses the southwest region values from table 2 per JS/T 303—2026 table A.2.
-const powerFactors: Readonly<Record<string, readonly [number, number, number]>> = {
+export const powerFactors: Readonly<Record<string, readonly [number, number, number]>> = {
   北京: [0.5688, 0.5580, 0.5554],
   天津: [0.7355, 0.7041, 0.6796],
   河北: [0.7901, 0.7252, 0.6516],

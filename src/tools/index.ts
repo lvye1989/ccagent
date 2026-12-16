@@ -66,21 +66,7 @@ import { rhinoSequenceTool } from "./rhinoSequence.js";
 import { mailTool } from "./mailTool.js";
 import { knowledgeSearchTool } from "./knowledgeSearchTool.js";
 import { cadcraftTools } from "./cadcraftTools.js";
-import { waterSavingRetrofitTool } from "./waterSavingRetrofitTool.js";
-import { rainwaterReuseTool } from "./rainwaterReuseTool.js";
-import { lightingOptimizationTool } from "./lightingOptimizationTool.js";
-import { monitoringPlatformTool } from "./monitoringPlatformTool.js";
-import { distributedPhotovoltaicTool } from "./distributedPhotovoltaicTool.js";
-import { transformerEfficiencyTool } from "./transformerEfficiencyTool.js";
-import { heatingClimateCompensationTool } from "./heatingClimateCompensationTool.js";
-import { heatSourceComparisonTool } from "./heatSourceComparisonTool.js";
-import { energyWeatherDataTool } from "./energyWeatherDataTool.js";
-import { energyPortfolioComparisonTool } from "./energyPortfolioComparisonTool.js";
-import { energyTierCoefficientTableTool } from "./energyTierCoefficientTableTool.js";
-import { energyPortfolioWorkflowTool } from "./energyPortfolioWorkflowTool.js";
-import { energyProjectContextTool } from "./energyProjectContextTool.js";
-import { energyReportComposeTool } from "./energyReportComposeTool.js";
-import { energySurveyReviewTool } from "./energySurveyReviewTool.js";
+import { energyToolRegistrations } from "./energy-tool-registry.js";
 import type { PermissionMode } from "../permissions/permissions.js";
 
 const BUILTIN_TOOLS: Tool[] = [
@@ -108,21 +94,7 @@ const BUILTIN_TOOLS: Tool[] = [
   rhinoActionTool,
   rhinoSequenceTool,
   ...cadcraftTools,
-  waterSavingRetrofitTool,
-  rainwaterReuseTool,
-  lightingOptimizationTool,
-  monitoringPlatformTool,
-  distributedPhotovoltaicTool,
-  transformerEfficiencyTool,
-  heatingClimateCompensationTool,
-  heatSourceComparisonTool,
-  energyWeatherDataTool,
-  energyPortfolioComparisonTool,
-  energyTierCoefficientTableTool,
-  energyPortfolioWorkflowTool,
-  energyProjectContextTool,
-  energyReportComposeTool,
-  energySurveyReviewTool,
+  ...energyToolRegistrations.map(registration => registration.tool),
   mailTool,
   knowledgeSearchTool,
   markdownToPdfTool,

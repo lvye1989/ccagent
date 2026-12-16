@@ -57,7 +57,7 @@ function checkArchive(bytes: Buffer) {
   }
 }
 
-export function parseData(bytes: Buffer, name: string, options: { sheet?: string; headerRow?: number } = {}): DataTable {
+export function parseData(bytes: Buffer, name: string, options: { sheet?: string; headerRow?: number; preservePercent?: boolean } = {}): DataTable {
   if (!bytes.length || bytes.length > MAX_DATA_BYTES) throw new Error("请选择非空且不超过 10 MB 的数据文件。");
   const ext = path.extname(name).toLowerCase();
   if (![".xlsx", ".xls", ".xlsm", ".ods", ".csv", ".tsv", ".json", ".txt"].includes(ext)) throw new Error("支持 Excel（xlsx/xls/xlsm）、ODS、CSV、TSV 或 JSON 数据。");
@@ -81,6 +81,13 @@ export function parseData(bytes: Buffer, name: string, options: { sheet?: string
     const range = XLSX.utils.decode_range(ws["!fullref"] || ws["!ref"] || "A1");
     if (range.e.r > MAX_ROWS || range.e.c >= MAX_COLUMNS || (range.e.r + 1) * (range.e.c + 1) > MAX_CELLS) throw new Error("每张表最多 50,000 行、200 列、1,000,000 个单元格，请拆分数据。");
     matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null, blankrows: true, raw: true, range: 0 });
+    if (options.preservePercent && !isText) {
+      for (const [key, cell] of Object.entries(ws)) {
+        if (key.startsWith("!") || typeof cell?.v !== "number" || !cell.w?.trim().endsWith("%")) continue;
+        const { r, c } = XLSX.utils.decode_cell(key);
+        if (matrix[r]) matrix[r]![c] = Number((cell.v * 100).toPrecision(14)) + "%";
+      }
+    }
     let uncached = 0;
     for (const [key, cell] of Object.entries(ws)) if (!key.startsWith("!") && cell && typeof cell === "object" && cell.f && cell.v === undefined) uncached++;
     if (uncached) warnings.push(`${uncached} 个公式没有缓存结果，按空值处理；请用 Excel 重算并保存后重新导入。`);

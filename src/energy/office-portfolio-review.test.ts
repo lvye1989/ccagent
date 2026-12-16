@@ -30,10 +30,12 @@ const lock = { revision: source.revision, enabledDirections: ["lighting"], revie
     companySharePct: actual("SIGNED-CONTRACT"), contractYears: actual("SIGNED-CONTRACT"), companyInvestment: actual("SIGNED-CONTRACT"),
   } };
 
-async function setup(secondTierWatts = 28) {
+async function setup(secondTierWatts = 28, contractMode?: string) {
   const workspace = await mkdtemp(path.join(await realpath(os.tmpdir()), "ccagent-scheme-review-"));
   const service = new OfficePortfolioReview(workspace);
-  const baseline = approveOfficeDatabaseBaseline(source, lock, "2026-02-01T00:00:00.000Z");
+  const baseline = approveOfficeDatabaseBaseline(
+    contractMode ? { ...source, values: { ...source.values, contractMode } } : source,
+    contractMode ? { ...lock, evidence: { ...lock.evidence, contractMode: actual("SIGNED-CONTRACT-TYPE") } } : lock, "2026-02-01T00:00:00.000Z");
   const coefficientTable = await buildEnergyTierCoefficientTable({ baseline, finance, tiers: [
     { id: "LIGHT-1", name: "走廊照明", measureId: "lighting", basis: "approved_design", sourceIds: ["QUOTE-LIGHT-1"], annualOperatingCost: 10,
       inputs: { baselineKwh: 2000, installationUnitCost: 35, groups: [{ id: "g1", name: "走廊", beforeW: 40, count: 10, candidates: [
@@ -63,6 +65,50 @@ test("signed review checks positive gas savings against the approved gas meter",
     assert.deepEqual(baselineConsumptionIssues(claim, gasBaseline(40)), []);
     assert.deepEqual(baselineConsumptionIssues({ ...claim, annualGasSavingM3: -1 }, baseline), []);
   } finally { await dispose(); }
+});
+
+test("signed entrusted contracts use the entrusted approval path even when an old sharing percentage remains", async () => {
+  const { service, baseline, coefficientTable, portfolio, dispose } = await setup(28, "定额能源费用托管模式");
+  try {
+    const run = await service.create({ portfolio }, baseline, ctx, coefficientTable);
+    assert.equal(run.contractType, "entrusted");
+    assert.equal(run.coefficientTable.contractType, "entrusted");
+    assert.equal(run.coefficientTable.viewpoint, "compliance");
+    assert.equal(run.review.preference.orientation, "economy");
+    assert.ok(run.review.ranking[0]!.metrics.checks.every(check => check.passed));
+    assert.equal(run.review.ranking[0]!.metrics.investment, Math.min(...run.review.ranking.map(candidate => candidate.metrics.investment)));
+    await assert.rejects(service.create({ portfolio, contractType: "shared" }, baseline, ctx, coefficientTable),
+      { code: "ENERGY_PORTFOLIO_REVIEW_CONTRACT", message: /签认基线.*能源费用托管.*节能效益分享/u });
+    const preferred = await service.create({ portfolio, preference: { orientation: "carbon" } }, baseline, ctx, coefficientTable);
+    assert.equal(preferred.review.preference.orientation, "carbon");
+    const approve = { id: run.id, revision: run.revision, candidateId: run.review.ranking[0]!.id, reason: "现场技术审定" };
+    await assert.rejects(service.approve({ ...approve, contract: { companySharePct: 40, sourceId: "SIGNED-CONTRACT" } }, baseline, ctx),
+      { code: "ENERGY_PORTFOLIO_REVIEW_CONTRACT" });
+    const accepted = await service.approve({ ...approve, contractType: "entrusted" }, baseline, ctx);
+    assert.equal(accepted.contractType, "entrusted");
+    assert.equal(accepted.approval?.scope, "technical");
+    assert.equal(accepted.approval?.contract, undefined);
+    assert.equal((await service.list()).find(item => item.id === accepted.id)?.contractType, "entrusted");
+  } finally { await dispose(); }
+});
+
+test("mixed signed contract text stays pending while a legacy signed sharing percentage remains usable", async () => {
+  const legacy = await setup();
+  const mixed = await setup(28, "能源费用托管或节能效益分享");
+  try {
+    const old = await legacy.service.create({ portfolio: legacy.portfolio }, legacy.baseline, ctx, legacy.coefficientTable);
+    assert.equal(old.contractType, "shared");
+    assert.equal(old.coefficientTable.viewpoint, "value");
+    assert.equal(old.review.preference.orientation, "npv");
+    const run = await mixed.service.create({ portfolio: mixed.portfolio }, mixed.baseline, ctx, mixed.coefficientTable);
+    assert.equal(run.contractType, undefined);
+    const approval = { id: run.id, revision: run.revision, candidateId: run.review.ranking[0]!.id, reason: "仅审定技术方案" };
+    await assert.rejects(mixed.service.approve({ ...approval, contractType: "shared" }, mixed.baseline, ctx),
+      { code: "ENERGY_PORTFOLIO_REVIEW_CONTRACT", message: /无法确定测算口径/u });
+    const approved = await mixed.service.approve(approval, mixed.baseline, ctx);
+    assert.equal(approved.contractType, undefined);
+    assert.equal(approved.approval?.contract, undefined);
+  } finally { await Promise.all([legacy.dispose(), mixed.dispose()]); }
 });
 
 test("persists the advisory decision and preserves an engineer's independent choice", async () => {

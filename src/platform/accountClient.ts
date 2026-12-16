@@ -93,7 +93,7 @@ const safeAccountErrors = new Map<string, readonly [string, string, number]>([
 ]);
 
 /** Dedicated HTTPS transport always verifies TLS, even with an insecure inherited Node environment. */
-function requestJson(origin: string, route: string, body?: Record<string, unknown>, cookie?: string, method?: "POST" | "DELETE"): Promise<JsonReply> {
+function requestJson(origin: string, route: string, body?: Record<string, unknown>, cookie?: string, method?: "POST" | "DELETE" | "PUT"): Promise<JsonReply> {
   const url = new URL(route, origin);
   const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
   return new Promise((resolve, reject) => {
@@ -375,6 +375,58 @@ export class PlatformAccountClient {
       checks.set(key, check);
     }
     return structuredClone(await check);
+  }
+
+  /** Refresh a stale expiry only after the account server has verified this exact session. */
+  async synchronizeVerifiedSession(): Promise<AccountSession> {
+    const { stored, revision } = await this.readLocalSession();
+    const live = await this.requireSession();
+    const unchanged = async () => {
+      if (stored.user.id !== live.user.id || await this.store.revision() !== revision)
+        throw new AccountError("登录状态已变化，请重新验证。", "account_changed", 401);
+      assertCloudSessionUnexpired(live.expiresAt);
+    };
+    await unchanged();
+    if (Date.parse(stored.expiresAt) <= Date.now()) {
+      await this.store.write({ ...stored, expiresAt: live.expiresAt }, unchanged);
+    }
+    return live;
+  }
+
+  /** Native administrator action. Never expose the provider key to a renderer. */
+  async qinzhenFlareRoute(replacement?: string) {
+    const id = "kie-gpt-image-2-5-flare-t2i";
+    const endpoint = "/api/admin/routes";
+    const { stored, revision } = await this.readLocalSession();
+    const access = await this.accountAccess();
+    if (this.origin !== "https://ccagent-cloud.vercel.app" || stored.user.id !== access.user.id ||
+        !access.permissions.includes("routes.write")) throw new AccountError("需要云端路由管理员", "DENIED", 403);
+    const get = async () => {
+      const data = checked(await requestJson(this.origin, endpoint + "?id=" + id, undefined, stored.cookie)) as
+        {route: Record<string,unknown>; credentialStatus: { configured: boolean; source: string }; ready: boolean};
+      const r = data.route;
+      if (r.id !== id || r.protocol !== "kie-images" || r.provider !== "kie" ||
+          r.baseUrl !== "https://api.kie.ai/api/v1" || r.upstreamModel !== "gpt-image-2-5-flare-text-to-image" ||
+          !r.enabled || typeof r.updatedAt !== "string" || await this.store.revision() !== revision)
+        throw new AccountError("路由或账号发生变化", "ROUTE_CHANGED", 409);
+      return data;
+    };
+    let state = await get();
+    if (replacement !== undefined) {
+      if (!/^[\x21-\x7e]{12,512}$/.test(replacement)) throw new AccountError("密钥格式异常", "KEY_FORMAT", 400);
+      const check = await fetch("https://api.kie.ai/api/v1/chat/credit", {
+        redirect: "error", headers: {Authorization: "Bearer " + replacement}, signal: AbortSignal.timeout(15000)
+      });
+      const result = await check.json() as {code:number;data:number};
+      if (!check.ok || result.code !== 200 || !(Number(result.data) > 0))
+        throw new AccountError("KIE 未验证或余额不足", "KIE_CHECK_FAILED", 409);
+      const { createdAt, updatedAt, ...route } = state.route;
+      if (await this.store.revision() !== revision) throw new AccountError("账号已变化", "ACCOUNT_CHANGED", 409);
+      checked(await requestJson(this.origin, endpoint, { ...route, expectedUpdatedAt: updatedAt, apiKey: replacement }, stored.cookie, "PUT"));
+      state = await get();
+    }
+    return { configured: state.credentialStatus.configured, source: state.credentialStatus.source,
+      ready: state.ready, updatedAt: state.route.updatedAt };
   }
 
   async signOut(): Promise<{ remoteRevoked: boolean }> {

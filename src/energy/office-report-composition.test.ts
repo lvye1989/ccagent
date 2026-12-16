@@ -5,7 +5,10 @@ import path from "node:path";
 import { test } from "node:test";
 import { strFromU8, unzipSync } from "fflate";
 import { parseEnergyXml, WORD_NS, wordParagraphText } from "./sourceDocuments.js";
+import type { EnergyAsk } from "./agent.js";
+import { readReportPreflightLog, ReportPreflightError } from "./report-checklist.js";
 import { EnergyWorkbench } from "./workbench.js";
+import { energyWorkspaceFolder } from "./office-workbench-input.js";
 
 const context = { signal: new AbortController().signal, assertCurrent: async () => {} };
 
@@ -109,4 +112,76 @@ test("a published authoring template refreshes across accounts, while each repor
   assert.doesNotMatch(newContents, /120\.75/u);
   assert.deepEqual(await respondent.view(), survey);
   assert.equal(documentText((await respondent.exportComposedReport(report.id, context.signal)).bytes), firstContents);
+});
+
+test("a parameter change reuses unaffected rendered blocks and project narrative across workbench instances", async hooks => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "ccagent-energy-incremental-"));
+  hooks.after(() => rm(root, { recursive: true, force: true }));
+  const account = path.join(root, "account"), workspace = path.join(root, "workspace");
+  const create = () => new EnergyWorkbench(account, workspace, path.resolve("web"));
+  let bench = create();
+  const fields = [
+    { id: "projectName", value: "青石实验校区节能改造" }, { id: "baselineYear", value: "2025" },
+    { id: "facilityUse", value: "学校" }, { id: "waterM3", value: "4200" }, { id: "waterTargetPct", value: "3" },
+    { id: "lightingIssue", value: "走廊在无人时段仍持续照明" },
+  ];
+  const calls: string[] = [];
+  let active = 0, wave = 0, rejected = false;
+  let firstFingerprint: string | undefined;
+  const ask: EnergyAsk = async (_, input) => {
+    const { paragraphs: [target], anchorFingerprint } = input as { paragraphs: [{ id: string; text: string }]; anchorFingerprint: string };
+    firstFingerprint ??= anchorFingerprint;
+    calls.push(target.id);
+    wave = Math.max(wave, ++active);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    active--;
+    if (target.id !== "p141") return { paragraphs: [], missing: [] };
+    if (!rejected) {
+      rejected = true;
+      return { paragraphs: [{ id: target.id, text: target.text + "另有99999盏灯需要更换。" }], missing: [] };
+    }
+    return { paragraphs: [{ id: target.id, text: target.text + "可按走廊的实际使用时段分区控制。" }], missing: [] };
+  };
+  const first = await bench.composeReport({ operation: "compose", fields, narrative: true, buildingType: "education" }, { ...context, ask });
+  assert.equal(first.status, "completed");
+  assert.equal(first.anchorFingerprint, firstFingerprint);
+  assert(wave > 1);
+  assert.equal(calls.filter(id => id === "p141").length, 2);
+  const previous = documentText((await bench.exportComposedReport(first.id, context.signal)).bytes);
+  assert.match(previous, /走廊在无人时段仍持续照明/u);
+  assert.match(previous, /可按走廊的实际使用时段分区控制/u);
+  assert.match(previous, /施工窗口按校历/u);
+  assert.doesNotMatch(previous, /99999/u);
+  assert.match(previous, /126\s*m³/u);
+
+  bench = create();
+  calls.length = 0;
+  const next = await bench.composeReport({ operation: "compose", fields: [{ id: "waterTargetPct", value: "4" }],
+    narrative: true, buildingType: "education" }, { ...context, ask });
+  assert.equal(next.status, "completed");
+  assert.notEqual(next.anchorFingerprint, first.anchorFingerprint);
+  assert(next.compilation.rebuilt.includes("p217"));
+  assert(next.compilation.rebuilt.some(id => /^t\d/u.test(id)));
+  assert(next.compilation.reused > next.compilation.rebuilt.length);
+  assert(!next.compilation.rebuilt.includes("p141"));
+  assert(!calls.includes("p141"));
+  const updated = documentText((await bench.exportComposedReport(next.id, context.signal)).bytes);
+  const issueLine = (text: string) => text.split("\n").find(line => line.includes("走廊在无人时段仍持续照明"));
+  assert.equal(issueLine(updated), issueLine(previous));
+  assert.match(updated, /168\s*m³/u);
+  assert.doesNotMatch(updated, /126\s*m³/u);
+  const archived = await bench.composeReport({ operation: "anchors", reportId: first.id, factIds: ["waterTargetPct"] }, context);
+  assert.equal(archived.status, "anchors");
+  assert.equal(archived.facts[0]?.value, "3");
+  const current = await bench.composeReport({ operation: "anchors", factIds: ["waterTargetPct"] }, context);
+  assert.equal(current.status, "anchors");
+  assert.equal(current.facts[0]?.value, "4");
+
+  await assert.rejects(bench.composeReport({ operation: "compose", mode: "formal", fields: [{ id: "projectName", value: "" }] }, context),
+    (error: unknown) => error instanceof ReportPreflightError && error.validation.missing.some(issue => issue.itemId === "projectName"));
+  const log = await readReportPreflightLog(path.join(energyWorkspaceFolder(account, workspace), "report-composition", "preflight.json"));
+  assert(log.some(entry => entry.validation.warnings.some(issue => issue.itemId === "p141" && issue.code === "NARRATIVE_GROUNDING")));
+  assert(log.some(entry => entry.quality === "formal" && entry.phase === "assembly" && !entry.validation.passed));
+  assert(!log.some(entry => entry.quality === "formal" && entry.phase === "export"));
+  hooks.diagnostic(`单参数刷新 ${next.elapsedMs}ms，复用 ${next.compilation.reused} 块，重编 ${next.compilation.rebuilt.length} 块`);
 });

@@ -134,6 +134,9 @@ const groupDefinitions: Group[] = [
   ] },
 ];
 
+export const financeCoefficientDefinitions = groupDefinitions.flatMap(group => group.fields)
+  .filter(field => field.unit === "%" && field.id.startsWith("finance"))
+  .map(({ id, label, initial }) => ({ id, label, initial }));
 export const energyFinanceInputIds = new Set(groupDefinitions.flatMap(group => group.fields.map(field => field.id)));
 const definitions = new Map(groupDefinitions.flatMap(group => group.fields).map(field => [field.id, field]));
 export const financeMonetaryInputUnits = new Map(groupDefinitions.flatMap(group => group.fields)

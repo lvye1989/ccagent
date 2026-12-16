@@ -1,4 +1,5 @@
 import { officeTemplate } from "./template.js";
+import { buildingFieldDefinitions } from "./energy-building-fields.js";
 import { annualBillUsageAliases, defaultLightingInstallationUnitCost } from "./office-fields.js";
 import type { EnergyCalculations, EnergyField } from "./types.js";
 
@@ -534,6 +535,7 @@ function getSubgroup(id: string, group: Group["id"]) {
 }
 
 function makeSurveyFields(): SurveyField[] {
+  const specialty = new Map(buildingFieldDefinitions.map(item => [item.id, item]));
   const sections = new Map<string, string>();
   let section = "";
   for (const block of officeTemplate.blocks) {
@@ -552,9 +554,12 @@ function makeSurveyFields(): SurveyField[] {
       ?? groups.find(group => group.section.test(sections.get(field.id) ?? ""))
       ?? groups[0];
     const category = byGroup.get(group) ?? [];
+    const buildingField = specialty.get(field.id);
+    const description = buildingField?.description
+      ? `${buildingField.description}${field.unit ? `填写单位为 ${field.unit}。` : ""}` : getDescription(field, group);
     category.push({
       id: field.id, label: field.label, ...(field.unit && { unit: field.unit }),
-      group: group.name, subgroup: getSubgroup(field.id, group.id), description: getDescription(field, group),
+      group: group.name, subgroup: buildingField?.buildingLabel ?? getSubgroup(field.id, group.id), description,
       ...(archiveOnlyOfficeSurveyFields.has(field.id) && { archiveOnly: true }),
     });
     byGroup.set(group, category);

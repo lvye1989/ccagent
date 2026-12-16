@@ -46,6 +46,12 @@ test("persist and reuse a complete temperature series without crossing locality 
     assert.equal((await reopened.read(request)).dataset.id, newer.id);
     assert.equal((await reopened.readDataset(saved.id, subperiod.startDate, subperiod.endDate)).dataset.id, saved.id);
     assert.doesNotMatch(await readFile(file, "utf8"), /private/u);
+    assert.deepEqual(await reopened.savedDataset(newer.id), { dataset: newer, daily, hourly });
+    await assert.rejects(reopened.remove(newer.id, { assertCurrent: async () => { throw Error("account changed"); } }), /account changed/u);
+    assert.equal((await reopened.read(request)).dataset.id, newer.id);
+    await reopened.remove(newer.id, {});
+    assert.equal((await reopened.read(request)).dataset.id, saved.id);
+    await assert.rejects(reopened.savedDataset(newer.id), { code: "ENERGY_WEATHER_NOT_FOUND" });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

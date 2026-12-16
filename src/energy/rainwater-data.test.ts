@@ -174,3 +174,29 @@ test('rainfall database keeps partial series searchable and rejects invalid or u
   assert.equal((await database.read({ city: '试点市' })).datasetId, complete.item.id)
   assert.equal((await database.query({ query: '试点市' })).items?.length, 2)
 })
+
+test('rainfall keeps the original upload bytes and removes only the account copy', async context => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'ccagent-rainfall-original-'))
+  context.after(() => rm(workspace, { recursive: true, force: true }))
+  const file = path.join(workspace, 'rainfall.json')
+  const database = new RainfallDatabase(file, workspace)
+  const ctx = { signal: new AbortController().signal, assertCurrent: async () => {} }
+  const bytes = Buffer.from('\uFEFFdate,mm\r\n2026-01-01,0.50\r\n')
+  const uploaded = await database.upload({
+    city: '试点市', label: '雨量台账', location: '雨量计', fileName: '原始台账.csv', fileData: bytes.toString('base64'),
+  }, ctx)
+  assert.equal(uploaded.item.hasOriginal, true)
+  const reopened = new RainfallDatabase(file, workspace)
+  assert.deepEqual(await reopened.downloadable(uploaded.item.id, ctx.signal), { name: '原始台账.csv', bytes })
+  const another = new RainfallDatabase(path.join(workspace, 'other-rainfall.json'), workspace)
+  await assert.rejects(another.downloadable(uploaded.item.id, ctx.signal), { code: 'ENERGY_RAINFALL_NOT_FOUND' })
+  const bundled = (await reopened.query({ query: '北京' })).items?.find(item => item.kind === 'bundled')
+  assert(bundled)
+  await assert.rejects(reopened.remove(bundled.id, ctx), { code: 'ENERGY_RAINFALL_READ_ONLY' })
+  await assert.rejects(reopened.remove(uploaded.item.id, {
+    ...ctx, assertCurrent: async () => { throw Error('account changed') },
+  }), /account changed/)
+  await reopened.remove(uploaded.item.id, ctx)
+  assert.deepEqual((await reopened.query({ query: '试点市' })).items, [])
+  await assert.rejects(reopened.downloadable(uploaded.item.id, ctx.signal), { code: 'ENERGY_RAINFALL_NOT_FOUND' })
+})

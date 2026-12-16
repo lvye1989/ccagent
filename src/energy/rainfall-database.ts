@@ -26,8 +26,10 @@ type RainfallItem = RainfallIdentity & {
   days: number;
   years: number[];
   completeYears: number[];
+  hasOriginal?: true;
 };
-type RainfallRecord = { identity: RainfallIdentity; observations: RainfallDay[]; annual: RainfallYear[] };
+type RainfallOriginal = { name: string; base64: string };
+type RainfallRecord = { identity: RainfallIdentity; observations: RainfallDay[]; annual: RainfallYear[]; original?: RainfallOriginal };
 type RainfallStorage = { version: 1; records: RainfallRecord[] };
 type RainfallRequest = { city: string; dailyRainCsv?: string; exactLocation?: boolean };
 export type RainfallReader = Pick<RainfallDatabase, "read">;
@@ -82,7 +84,7 @@ function rainfallAnnual(observations: RainfallDay[]): RainfallYear[] {
   }));
 }
 
-function rainfallItem({ identity, observations, annual }: RainfallRecord): RainfallItem {
+function rainfallItem({ identity, observations, annual, original }: RainfallRecord): RainfallItem {
   return {
     ...identity, aliases: [...identity.aliases],
     startDate: observations[0]!.date,
@@ -90,6 +92,7 @@ function rainfallItem({ identity, observations, annual }: RainfallRecord): Rainf
     days: observations.length,
     years: annual.map(row => row.year),
     completeYears: annual.filter(row => row.complete).map(row => row.year),
+    ...(original && { hasOriginal: true }),
   };
 }
 
@@ -192,6 +195,31 @@ export class RainfallDatabase {
       offset, totalDays: observations.length };
   }
 
+  async downloadable(id: string, signal: AbortSignal) {
+    if (!identifier.test(id)) throw new EnergyError("降水数据编号无效。", 400, "ENERGY_RAINFALL_QUERY");
+    const record = (await this.storage(signal)).records.find(item => item.identity.id === id);
+    if (record?.original) return { name: record.original.name, bytes: Buffer.from(record.original.base64, "base64") };
+    const source = record ? undefined : (await rainfallDataSources(this.workspace, signal)).find(item => builtInId(item) === id);
+    const observations = record?.observations ?? (source && (await sourceRecord(source, signal)).observations);
+    if (!observations) throw new EnergyError("降水数据不存在。", 404, "ENERGY_RAINFALL_NOT_FOUND");
+    return { name: "逐日降水记录.csv", bytes: Buffer.from(`date,mm\n${observations.map(day => `${day.date},${day.mm}`).join("\n")}\n`) };
+  }
+
+  async remove(id: string, { signal, assertCurrent }: UploadContext) {
+    if (!identifier.test(id)) throw new EnergyError("降水数据编号无效。", 400, "ENERGY_RAINFALL_QUERY");
+    if (!id.startsWith("uploaded-")) throw new EnergyError("随平台提供或安装的降水数据不能删除。", 403, "ENERGY_RAINFALL_READ_ONLY");
+    return withFileTransaction(this.file, async () => {
+      const stored = await this.storage(signal);
+      const remaining = stored.records.filter(record => record.identity.id !== id);
+      if (remaining.length === stored.records.length) throw new EnergyError("降水数据不存在。", 404, "ENERGY_RAINFALL_NOT_FOUND");
+      await assertCurrent();
+      signal.throwIfAborted();
+      await writeJsonAtomically(this.file, { version: 1, records: remaining });
+      if (recentCatalog?.file === this.file) recentCatalog = undefined;
+      return { deleted: true };
+    });
+  }
+
   async upload(body: Record<string, unknown>, { signal, assertCurrent }: UploadContext): Promise<{ item: RainfallItem }> {
     const city = textField(body.city, "城市或区县", 120);
     const location = textField(body.location, "测站或数据覆盖地点", 160);
@@ -202,11 +230,27 @@ export class RainfallDatabase {
       throw new EnergyError("地名别称须为不超过 30 个名称的列表。", 400, "ENERGY_RAINFALL_INPUT");
     }
     const aliases = inputAliases.map(alias => textField(alias, "地名别称", 120));
-    if (typeof body.csv !== "string" || Buffer.byteLength(body.csv, "utf8") > uploadLimit) {
+    let original: RainfallOriginal | undefined;
+    let csv: unknown = body.csv;
+    if (body.fileData !== undefined || body.fileName !== undefined) {
+      const name = textField(body.fileName, "CSV 文件名", 255);
+      const base64 = body.fileData;
+      if (csv !== undefined || typeof base64 !== "string" || base64.length > Math.ceil(uploadLimit / 3) * 4 ||
+        !/^[^/\\]+\.csv$/iu.test(name)) {
+        throw new EnergyError("请上传不超过 1 MB 的逐日降水 CSV。", 400, "ENERGY_RAINFALL_INPUT");
+      }
+      const bytes = Buffer.from(base64, "base64");
+      if (!bytes.length || bytes.byteLength > uploadLimit || bytes.toString("base64") !== base64) {
+        throw new EnergyError("降水 CSV 文件内容无效。", 400, "ENERGY_RAINFALL_INPUT");
+      }
+      original = { name, base64 };
+      csv = new TextDecoder().decode(bytes);
+    }
+    if (typeof csv !== "string" || !original && Buffer.byteLength(csv, "utf8") > uploadLimit) {
       throw new EnergyError("请上传不超过 1 MB 的逐日降水 CSV。", 400, "ENERGY_RAINFALL_INPUT");
     }
     let observations: RainfallDay[];
-    try { observations = parseRainfallRows(body.csv); }
+    try { observations = parseRainfallRows(csv); }
     catch (error) { throw new EnergyError((error as Error).message, 400, "ENERGY_RAINFALL_INPUT"); }
     const annual = rainfallAnnual(observations);
     const key = rainfallCityKey(city);
@@ -223,10 +267,11 @@ export class RainfallDatabase {
       await assertCurrent();
       signal.throwIfAborted();
       const existing = stored.records.find(record => record.identity.id === id);
-      if (existing) return { item: rainfallItem(existing) };
-      const record: RainfallRecord = { identity: { ...descriptor, id, kind: "uploaded", uploadedAt: new Date().toISOString() },
-        observations, annual };
-      await writeJsonAtomically(this.file, { version: 1, records: [...stored.records, record] });
+      if (existing && (existing.original || !original)) return { item: rainfallItem(existing) };
+      const record: RainfallRecord = existing ? { ...existing, original } :
+        { identity: { ...descriptor, id, kind: "uploaded", uploadedAt: new Date().toISOString() }, observations, annual, ...(original && { original }) };
+      const records = existing ? stored.records.map(item => item === existing ? record : item) : [...stored.records, record];
+      await writeJsonAtomically(this.file, { version: 1, records });
       if (recentCatalog?.file === this.file) recentCatalog = undefined;
       return { item: rainfallItem(record) };
     });

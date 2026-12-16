@@ -1,4 +1,7 @@
+import { energyToolFailure } from "./energy-tool-result.js";
+import { EnergyError } from "../energy/energy-error.js";
 import { pvInvestmentByArea, type PvAreaInvestment } from "../energy/office-pv.js";
+import { runOfficeToolCalculation, validateOfficeToolNumbers } from "../energy/office-tool-runtime.js";
 import { compareSolarPvMethods, reviewSolarPvInputs, type SolarPvResult } from "../energy/solar-pv.js";
 import type { Tool } from "./Tool.js";
 import { parseEnergyWorkbenchRequest, type EnergyWorkbenchRequest, type EnergyWorkbenchResponse } from "./energyWorkbenchRequest.js";
@@ -32,17 +35,28 @@ export const distributedPhotovoltaicTool: Tool = {
   isEnabled: () => availableInWorkbench,
   isReadOnly: () => false,
   async call(input, context) {
-    if (input.operation === "compare_methods") {
-      const comparison = comparePvMethods(input);
-      return comparison
-        ? { content: JSON.stringify(comparison) }
-        : { content: "请填写有效的面积（areaM2，㎡）与负荷法参数；建筑墙面还需填写综合单价 unitCostYuanPerW（元/W）。", isError: true };
-    }
-    if (input.operation === "estimate_by_area") {
-      const estimate = estimatePvByArea(input);
-      return estimate
-        ? { content: JSON.stringify(estimate) }
-        : { content: "请填写有效的面积（areaM2，㎡）；建筑墙面还需填写综合单价 unitCostYuanPerW（元/W）。", isError: true };
+    if (input.operation === "compare_methods" || input.operation === "estimate_by_area") {
+      const compare = input.operation === "compare_methods";
+      try {
+        const content = await runOfficeToolCalculation(() => {
+          const result = compare ? comparePvMethods(input) : estimatePvByArea(input);
+          if (!result) throw new EnergyError(compare
+            ? "请填写有效的面积（areaM2，㎡）与负荷法参数；建筑墙面还需填写综合单价 unitCostYuanPerW（元/W）。"
+            : "请填写有效的面积（areaM2，㎡）；建筑墙面还需填写综合单价 unitCostYuanPerW（元/W）。", 400, "ENERGY_SOLAR_PV_INPUT");
+          const partial = "loadMethod" in result && result.loadMethod.status === "partial";
+          return JSON.stringify(result, (_key, value: unknown) => {
+            if (typeof value !== "number") return value;
+            if (partial && Number.isNaN(value)) return null;
+            validateOfficeToolNumbers(value);
+            return value;
+          });
+        }, { signal: context.abortSignal, metricTool: "solar-pv" });
+        return { content };
+      } catch (error) {
+        context.abortSignal?.throwIfAborted();
+        if (!(error instanceof EnergyError)) throw error;
+        return energyToolFailure(error.code.startsWith("ENERGY_TOOL_") ? `${error.message}（${error.code}）` : error.message, error);
+      }
     }
     if (!context.runDistributedPhotovoltaicWorkbench) {
       return { content: "请在交互式 CCAGENT 对话中打开分布式光伏测算参数卡。", isError: true };
@@ -55,7 +69,7 @@ export const distributedPhotovoltaicTool: Tool = {
       return { content: JSON.stringify(await context.runDistributedPhotovoltaicWorkbench(request, context.abortSignal)) };
     } catch (error) {
       context.abortSignal?.throwIfAborted();
-      return { content: error instanceof Error ? error.message : "暂时无法执行分布式光伏测算，请重试。", isError: true };
+      return energyToolFailure(error instanceof Error ? error.message : "暂时无法执行分布式光伏测算，请重试。", error);
     }
   },
 };

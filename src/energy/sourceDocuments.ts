@@ -22,7 +22,7 @@ const officeSurveyMarker = "办公楼合同能源管理调研填报表";
 const officeSurveyHeader = "数据项\t填写值\t单位\t数据来源\t字段编号";
 const compactOfficeSurveyHeader = "数据项\t填写值\t单位";
 
-export type EnergySourceContent = { text: string; officeSurveyText?: string };
+export type EnergySourceContent = { text: string; officeSurveyText?: string; sectionText?: string };
 
 export function parseEnergyXml(xml: string): Document {
   if (/<!DOCTYPE|<!ENTITY/i.test(xml)) throw new Error("不支持包含外部实体声明的文档。");
@@ -72,19 +72,29 @@ function readWord(bytes: Uint8Array): EnergySourceContent {
       return values.filter(Boolean).join(" / ");
     });
   }
-  function blocks(container: Element): string[] {
+  function blocks(container: Element, markHeadings = false): string[] {
     return wordChildren(container).flatMap((child) => {
-      if (child.localName === "p") return [wordParagraphText(child)];
+      if (child.localName === "p") {
+        const text = wordParagraphText(child);
+        const properties = markHeadings ? wordChildren(child, "pPr")[0] : undefined;
+        const style = properties && wordChildren(properties, "pStyle")[0]?.getAttributeNS(WORD_NS, "val");
+        const outline = properties && wordChildren(properties, "outlineLvl")[0]?.getAttributeNS(WORD_NS, "val");
+        const level = outline !== undefined && outline !== null ? Number(outline) + 1
+          : Number(style?.match(/^(?:heading\s*|标题\s*)([1-6])$/iu)?.[1]);
+        return [text.trim() && Number.isInteger(level) && level >= 1 && level <= 6 ? `${"#".repeat(level)} ${text}` : text];
+      }
       if (child.localName === "tbl") return wordChildren(child, "tr").map(row => rowCells(row).join("\t"));
-      if (child.localName === "sdt") return wordChildren(child, "sdtContent").flatMap(blocks);
-      if (child.localName === "customXml" || child.localName === "ins") return blocks(child);
+      if (child.localName === "sdt") return wordChildren(child, "sdtContent").flatMap(item => blocks(item, markHeadings));
+      if (child.localName === "customXml" || child.localName === "ins") return blocks(child, markHeadings);
       return [];
     });
   }
   const text = blocks(body).join("\n");
+  const sections = blocks(body, true).join("\n");
+  const plain = sections === text ? { text } : { text, sectionText: sections };
   const front = wordChildren(body).slice(0, 6).filter(child => child.localName === "p").map(p => wordParagraphText(p).trim());
   const title = front.indexOf(officeSurveyTitle);
-  if (title < 0) return { text };
+  if (title < 0) return plain;
 
   const identifiedSurvey = front.includes(officeSurveyMarker, title + 1);
   let foundCompactTable = false;
@@ -98,7 +108,7 @@ function readWord(bytes: Uint8Array): EnergySourceContent {
     const width = compact ? 3 : 5;
     return rows.map(row => rowCells(row, true)).filter(cells => cells.length === width && cells[1]).map(cells => cells.join("\t"));
   }).join("\n");
-  return identifiedSurvey || foundCompactTable ? { text, officeSurveyText } : { text };
+  return identifiedSurvey || foundCompactTable ? { ...plain, officeSurveyText } : plain;
 }
 
 export function decodeEnergyText(bytes: Uint8Array) {

@@ -79,7 +79,8 @@ export type EnergyProduct = {
   usage: string;
   source: string;
 };
-export type EnergySource = { id: string; name: string; kind: "document" | "image" | "audio"; status: "processed" | "failed"; detail?: string; archivedToLibrary?: true };
+export type EnergySource = { id: string; name: string; kind: "document" | "image" | "audio"; status: "processed" | "failed"; detail?: string; archivedToLibrary?: true;
+  supersededBy?: string; revisionFamily?: string };
 export type EnergyImportProgress = {
   totalFiles: number;
   fileIndex: number;
@@ -95,8 +96,10 @@ export type EnergyImportProgress = {
   startedAt: string;
   updatedAt: string;
 };
-export type EnergyOption = { value: string; source: string };
-export type EnergyConflict = { id: string; field: string; label: string; options: EnergyOption[]; resolved?: string };
+export type EnergyOption = { value: string; source: string; sourceId?: string; evidence?: import("./survey-evidence-metadata.js").SurveyFactEvidence };
+export type EnergyConflict = { id: string; field: string; label: string; options: EnergyOption[]; resolved?: string;
+  adjudication?: { at: string; rule: "higher_source_priority" | "newer_record" | "manual"; sourceIds: string[] };
+  reviewReason?: Extract<import("./office-survey-conflict.js").SurveyConflictDecision, { status: "manual" }>["reason"] };
 export type EnergyMessageLink = { url: string; title: string };
 export type EnergyMessage = { id: string; role: "user" | "assistant"; text: string; links?: EnergyMessageLink[]; administratorOnly?: boolean };
 export type CompletedEnergyMeasurement<Result> = { operationId: string; result: Result };
@@ -145,7 +148,8 @@ export type EnergySolarPvOperation = ReviewedEnergyMeasurement<SolarPvInputs, So
 export type EnergyTransformerEfficiencyOperation = ReviewedEnergyMeasurement<
   TransformerEfficiencyInputs, TransformerEfficiencyResult, TransformerEfficiencyResult
 >;
-export type EnergyReportCitation = { documentId: string; name: string; locator: string; page?: number; quote: string; marker?: string };
+export type EnergyReportCitation = { documentId: string; name: string; locator: string; page?: number; quote: string; marker?: string; kind?: "survey" | "archive";
+  evidenceId?: string; grade?: import("./survey-evidence-metadata.js").SurveyEvidenceGrade; estimatedSource?: true };
 export type EnergyReportEvidence = { chapterId: string; title: string; sources: EnergyReportCitation[] };
 export type OfficeChatMode = "report" | "edit" | "query" | "survey-search";
 export type EnergyChatProgress = {

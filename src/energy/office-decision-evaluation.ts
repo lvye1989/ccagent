@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { assertOfficePortfolioIntegrity, type OfficePortfolioRun } from "./office-portfolio-review.js";
+import { probabilityDiagnostics, type ProbabilitySample } from "./office-decision-calibration.js";
 
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/u);
 const text = z.string().trim().min(1).max(200);
@@ -12,7 +13,7 @@ const evaluated = z.object({
   fallback: z.literal("jev_unavailable").optional(),
   result: z.object({
     backend: z.enum(["rule", "jev"]), model: text, policyVersion: text, choice: text,
-    rows: z.array(z.object({ candidateId: text, probability })).min(1), acceptanceProbability: probability,
+    rows: z.array(z.object({ candidateId: text, probability })).min(1), acceptanceProbability: probability, rawAcceptanceProbability: probability.optional(),
   }),
 });
 const runRecord = z.object({
@@ -108,36 +109,22 @@ function rate(numerator: number, denominator: number) {
   return denominator ? numerator / denominator : null;
 }
 
-const confidenceBins = ["[0.0, 0.2)", "[0.2, 0.4)", "[0.4, 0.6)", "[0.6, 0.8)", "[0.8, 1.0]"];
-type CalibrationSample = { predicted: number; observed: boolean };
-
-function calibrationDiagnostics(samples: readonly CalibrationSample[]) {
-  const totals = confidenceBins.map(range => ({ range, count: 0, predicted: 0, observed: 0 }));
-  for (const { predicted, observed } of samples) {
-    const bin = totals[Math.min(totals.length - 1, Math.floor(predicted * totals.length))]!;
-    bin.count++;
-    bin.predicted += predicted;
-    bin.observed += Number(observed);
-  }
-  return {
-    samples: samples.length,
-    ece: rate(totals.reduce((sum, bin) => sum + Math.abs(bin.predicted - bin.observed), 0), samples.length),
-    bins: totals.map(bin => ({ range: bin.range, count: bin.count,
-      meanPredicted: rate(bin.predicted, bin.count), observedRate: rate(bin.observed, bin.count) })),
-  };
+function calibrationDiagnostics(samples: readonly ProbabilitySample[]) {
+  const { brier: _, ...diagnostics } = probabilityDiagnostics(samples);
+  return diagnostics;
 }
 
 function summarizeGroup(runs: readonly EvaluatedRun[], outcomes: Map<string, Acceptance>) {
   const { scope, result: { backend, model, policyVersion } } = runs[0]!.review.decision;
   const approvedRuns: EvaluatedRun[] = [];
   const acceptanceRuns: EvaluatedRun[] = [];
-  const choiceCalibration: CalibrationSample[] = [], acceptanceCalibration: CalibrationSample[] = [];
+  const choiceCalibration: ProbabilitySample[] = [], acceptanceCalibration: ProbabilitySample[] = [];
   let scopeMismatch = 0, outsideShortlist = 0, correct = 0, singleCandidateApprovals = 0;
   let choiceBrierSum = 0, accepted = 0, acceptanceBrierSum = 0;
   let eligibleCandidates = 0, evaluatedCandidates = 0, truncatedRuns = 0, fallbackRuns = 0;
   for (const run of runs) {
     const decision = run.review.decision;
-    const { choice, rows, acceptanceProbability } = decision.result;
+    const { choice, rows, acceptanceProbability, rawAcceptanceProbability } = decision.result;
     eligibleCandidates += decision.eligibleCount;
     evaluatedCandidates += decision.evaluatedCount;
     if (decision.eligibleCount > decision.evaluatedCount) truncatedRuns++;
@@ -162,9 +149,10 @@ function summarizeGroup(runs: readonly EvaluatedRun[], outcomes: Map<string, Acc
     const outcome = outcomes.get(run.id);
     if (outcome) {
       acceptanceRuns.push(run);
-      acceptanceCalibration.push({ predicted: acceptanceProbability, observed: outcome.accepted });
+      const predicted = rawAcceptanceProbability ?? acceptanceProbability;
+      acceptanceCalibration.push({ predicted, observed: outcome.accepted });
       accepted += Number(outcome.accepted);
-      acceptanceBrierSum += (acceptanceProbability - Number(outcome.accepted)) ** 2;
+      acceptanceBrierSum += (predicted - Number(outcome.accepted)) ** 2;
     }
   }
 

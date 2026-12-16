@@ -3,6 +3,7 @@ import { convertDocumentBytes } from "../tools/documentConversionRuntime.js";
 import { xmlText } from "./officeChart.js";
 import type { EnergyFinance } from "./finance.js";
 import { parseFinanceNumber } from "./finance-math.js";
+import { verifyOfficeOutputPackage } from "./office-output-package.js";
 
 type ExportOptions = { projectName?: string; format: "doc" | "docx" | "pdf"; signal: AbortSignal };
 type WordValue = string | number | null | undefined;
@@ -118,7 +119,8 @@ function wordPackageFromBlocks(blocks: readonly string[], footer?: string): Uint
     const pages = '<w:r><w:t xml:space="preserve">　 </w:t></w:r><w:fldSimple w:instr="PAGE"/><w:r><w:t>/</w:t></w:r><w:fldSimple w:instr="NUMPAGES"/>';
     parts["word/footer1.xml"] = `<w:ftr xmlns:w="${WORD}">${paragraph(footer, { alignment: "center" }).replace("</w:p>", pages + "</w:p>")}</w:ftr>`;
   }
-  return zipSync(Object.fromEntries(Object.entries(parts).map(([name, content]) => [name, strToU8(front + content)])), { level: 5 });
+  const bytes = zipSync(Object.fromEntries(Object.entries(parts).map(([name, content]) => [name, strToU8(front + content)])), { level: 5 });
+  return verifyOfficeOutputPackage(bytes, "docx");
 }
 
 export async function exportEnergyFinance(finance: EnergyFinance, options: ExportOptions) {

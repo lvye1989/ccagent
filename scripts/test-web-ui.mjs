@@ -47,12 +47,19 @@ const rainwaterCards = new Map([[genericWaterTaskId, {
 }]]);
 const lightingCards = new Map();
 const monitoringCards = new Map();
+let monitoringBasisChanged = false;
 const solarCards = new Map();
 const transformerCards = new Map();
 const energyCardProjectValues = { projectName: "西安市政府合同能源管理项目" };
 let energyAgentCreated = false;
 const energyAgentMessages = [];
 let energyAgentPending = null;
+const portfolioIntents = new Map([
+  ["按内部报酬率排名", { kind: "clarify", question: "请选择全投资 IRR 或资本金 IRR。" }],
+  ["请选出按年减排排序的组合", { kind: "study", objective: "carbon" }],
+  ["开始执行组合比选与敏感性分析", { kind: "formal", objective: "all" }],
+  ["根据能源审计报告测算并按资本金 IRR 比选组合", { kind: "study", objective: "equity_irr", audit: true }],
+]);
 const modelFile = { id: "44444444-4444-4444-8444-444444444444", name: "中国尊模型.3dm", path: "C:\\Users\\Test\\Desktop\\CCAGENT-Rhino\\中国尊\\models\\中国尊模型.3dm", persistent: true };
 modelFile.openUrl = `/api/sessions/${sessionId}/model-files/${modelFile.id}/open`;
 const removableSessionId = "33333333-3333-4333-8333-333333333333";
@@ -176,6 +183,8 @@ globalThis.fetch = async (route, options = {}) => {
   else if (route === "/api/energy/tasks") data = { tasks: [
     { id: "default", title: "原有任务" }, { id: secondEnergyTaskId, title: "独立能源任务" },
   ] };
+  else if (route.startsWith("/api/energy/database/portfolio/intent")) data = portfolioIntents.get(payload?.message) ?? { kind: "none" };
+  else if (route.startsWith("/api/energy/database/portfolio/study") && !payload) data = { run: null };
   else if (route === "/api/energy/agent" || route.startsWith("/api/energy/agent?")) {
     if (options.method === "POST" && !route.includes("?")) energyAgentCreated = true;
     data = { sessionId: energyAgentCreated && !route.includes("?") ? energyAgentId : null };
@@ -204,7 +213,8 @@ globalThis.fetch = async (route, options = {}) => {
     assert.equal(payload.rainwaterRevision, card.revision);
     card.revision++;
     if (payload.op === "review") {
-      assert.equal(payload.useDefaults, true);
+      assert.equal(payload.useDefaults, undefined);
+      assert.deepEqual(payload.inputs, card.inputs);
       card.status = "review";
     } else if (payload.op === "confirm") {
       card.status = "done";
@@ -239,11 +249,26 @@ globalThis.fetch = async (route, options = {}) => {
     const card = monitoringCards.get(taskId);
     assert.equal(payload.id, card.id);
     assert.equal(payload.monitoringPlatformRevision, card.revision);
+    if (payload.op === "confirm" && monitoringBasisChanged) {
+      return { status: 409, ok: false, json: async () => ({
+        error: "项目数据库已更新，请重新读取项目数据。", code: "ENERGY_TOOL_INPUTS_CHANGED",
+      }) };
+    }
     card.revision++;
-    if (payload.op === "review") {
+    if (payload.op === "refresh") {
+      assert.equal(payload.inputs, undefined);
+      assert.equal(payload.useDefaults, undefined);
+      assert.equal(card.status, "review");
+      card.status = "choose";
+      delete card.preview;
+      card.inputs.meterRows[0].target = 5;
+      card.sources["meterRows.meter1.target"] = "最新用能点位清单";
+      monitoringBasisChanged = false;
+    } else if (payload.op === "review") {
       assert.deepEqual(payload.inputs, card.inputs);
+      const { target, installed } = card.inputs.meterRows[0];
       Object.assign(card, { status: "review", preview: {
-        meterRows: [{ id: "meter1", label: "分户电表", target: 4, installed: 2, coveragePct: 50, gap: 2 }],
+        meterRows: [{ id: "meter1", label: "分户电表", target, installed, coveragePct: 100 * installed / target, gap: target - installed }],
         existingMeters: { electric: 2, water: 0, heat: 0 }, connectedMeters: {},
         investment: { mode: "direct", total: 1800, items: [] }, missing: [],
       } });
@@ -810,7 +835,11 @@ try {
   assert.match(inlineWaterCard().textContent, /当前施工条件下无法达到目标/u, "A finished result remains visible when another tool opens");
   assert.equal(inlineWaterCard().querySelector("button"), null, "The previous result cannot re-open an old parameter form");
   const rainwaterAction = label => [...inlineRainwaterCard().querySelectorAll("button")].find(button => button.textContent === label);
-  await click(rainwaterAction("采用已有参数和默认值"));
+  const rainwaterForm = inlineRainwaterCard().querySelector("form");
+  assert.equal(rainwaterForm.hidden, false);
+  assert.equal(rainwaterForm.elements.namedItem("baselineM3").value, "4025");
+  rainwaterForm.requestSubmit();
+  await settle();
   assert.equal(inlineRainwaterCard().querySelector(".energy-rainwater-card").dataset.rainwaterStatus, "review");
   await click(rainwaterAction("确认参数并测算"));
   assert.equal(inlineRainwaterCard().querySelector(".energy-rainwater-card").dataset.rainwaterStatus, "done");
@@ -830,7 +859,8 @@ try {
   assert.notEqual(pendingRainwaterCard, finishedRainwaterCard);
   assert.equal($("timeline").lastElementChild, pendingRainwaterCard, "A newly opened card stays visible below the answer in the latest turn");
   assert.equal(pendingRainwaterCard.querySelector(".energy-rainwater-card").dataset.rainwaterStatus, "choose");
-  await click(rainwaterAction("采用已有参数和默认值"));
+  pendingRainwaterCard.querySelector("form").requestSubmit();
+  await settle();
   assert.equal(pendingRainwaterCard.querySelector(".energy-rainwater-card").dataset.rainwaterStatus, "review");
 
   const reopenedWater = { ...nativeWaterCard, operationId: "82ae0f0c-e29e-4bed-aef6-f92d8ae07a54", sequence: 4 };
@@ -1805,12 +1835,28 @@ try {
   const inlineMonitor = () => $("timeline").querySelector(".chat-monitoring-platform-card .energy-monitoring-platform-card");
   assert.equal($("timeline").querySelectorAll(".chat-monitoring-platform-card").length, 1);
   assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "choose");
+  const monitoringButton = label => [...inlineMonitor().querySelectorAll("button")].find(button => button.textContent === label);
   inlineMonitor().querySelector("form").requestSubmit();
   await settle();
   assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "review");
-  await click([...inlineMonitor().querySelectorAll("button")].find(button => button.textContent === "确认并测算"));
+  monitoringBasisChanged = true;
+  await click(monitoringButton("确认并测算"));
+  assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "review");
+  const monitorWrapper = inlineMonitor().closest(".chat-monitoring-platform-card");
+  assert.match(monitorWrapper.textContent, /项目数据库已更新/u);
+  const monitorRequests = () => calls.filter(call => call.route.startsWith("/api/energy/monitoring-platform?") && call.payload);
+  assert.equal(monitorRequests().at(-1).payload.op, "confirm");
+  await click([...monitorWrapper.querySelectorAll("button")].find(button => button.textContent === "重新读取项目数据"));
+  assert.equal(monitorRequests().at(-1).payload.op, "refresh");
+  assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "choose");
+  assert.equal(inlineMonitor().querySelector('[name="meter1Target"]').value, "5");
+  assert.match(inlineMonitor().textContent, /最新用能点位清单/u);
+  inlineMonitor().querySelector("form").requestSubmit();
+  await settle();
+  await click(monitoringButton("确认并测算"));
+  assert.deepEqual(monitorRequests().slice(-5).map(call => call.payload.op), ["review", "confirm", "refresh", "review", "confirm"]);
   assert.equal(inlineMonitor().dataset.monitoringPlatformStatus, "done");
-  assert.match(inlineMonitor().textContent, /核定投资总额1,800.00 元.*分户电表4250%2/u);
+  assert.match(inlineMonitor().textContent, /核定投资总额1,800.00 元.*分户电表5240%3/u);
   assert(energyActivity().classList.contains("hidden"));
   const solarOperationId = "82ae0f0c-e29e-4bed-aef6-f92d8ae07a58";
   solarCards.set("default", { id: solarOperationId, revision: 0, status: "choose", sources: { solarRoofCapacityKw: "当前任务调查表" },
@@ -1914,6 +1960,26 @@ try {
   emit(checkedSurvey);
   await settle();
   assert.equal(surveySnapshotReads(), beforeVerified + 1);
+  energyAgentPending = { type: "interaction", kind: "question", id: "survey-fill", request: {
+    questions: [], energySurveyCompletion: { choices: [
+      { index: 0, field: "buildingArea", label: "建筑面积", group: "项目", value: "140", unit: "㎡", quote: "建筑面积140㎡",
+        name: "报告.pdf", locator: "第 17 页", conflict: true },
+      { index: 1, field: "buildingArea", label: "建筑面积", group: "项目", value: "160", unit: "㎡", quote: "建筑面积160㎡",
+        name: "复测.pdf", locator: "第 18 页", conflict: true },
+    ], notes: [], retrieval: { mode: "hybrid" } } } };
+  emit(energyAgentPending);
+  const fillDialog = reviewDialog();
+  const fillChoices = fillDialog.querySelectorAll(".energy-fill-row input");
+  assert.equal(fillChoices.length, 2);
+  assert(fillDialog.querySelector(".energy-fill-filter button").hidden);
+  assert.equal(fillDialog.querySelector("button[type=submit]").disabled, true);
+  fillChoices[0].click();
+  fillChoices[1].click();
+  assert.equal(fillChoices[0].checked, false);
+  fillDialog.querySelector("button[type=submit]").click();
+  await settle();
+  assert.deepEqual(calls.findLast(({ route }) => route.endsWith("/respond")).payload,
+    { id: "survey-fill", answers: { energySurveySelection: "[1]" } });
   energyAgentPending = surveyReviewPrompt("energy-survey-deferred", true);
   emit(energyAgentPending);
   assert.match(reviewDialog().textContent, /重新签认.*上次签认 · 李工/u);
@@ -1935,7 +2001,7 @@ try {
   assert(!calls.some(({ route }) => route.startsWith("/api/energy/chat")), "Report requests follow the normal chat route");
   $("thread-insert-tool").click();
   const toolButtons = [...$("composer-tools").querySelectorAll("button")];
-  for (const label of ["合同能源报告编排工具", "节水改造投资比选", "雨水回用测算", "照明系统优化工具", "能源监测平台系统", "分布式光伏测算", "变压器能效提升测算", "上传调研资料", "网络搜索", "添加照片和文件"]) {
+  for (const label of ["调研报告智能补全工具", "合同能源报告编排工具", "节水改造投资比选", "雨水回用测算", "照明系统优化工具", "能源监测平台系统", "分布式光伏测算", "变压器能效提升测算", "上传调研资料", "网络搜索", "添加照片和文件"]) {
     assert(toolButtons.some(item => item.querySelector("strong")?.textContent === label), label);
   }
   toolButtons.find(item => item.querySelector("strong")?.textContent === "合同能源报告编排工具").click();
@@ -1973,5 +2039,41 @@ try {
   energyButton("原有任务").click();
   await settle();
   assert.equal(new URL(reportLink().href).searchParams.get("id"), reportId, "Reopening the conversation restores the report link");
+  const sessionMessages = route => route === `/api/sessions/${energyAgentId}/messages`;
+  const inspectRouting = async (text, { send = false, audit = false, study = false } = {}) => {
+    const start = calls.length;
+    sendEnergy(text);
+    await settle();
+    const requests = calls.slice(start);
+    const preflight = requests.find(({ route }) => route.startsWith("/api/energy/database/portfolio/intent"));
+    assert.deepEqual(preflight?.payload, { message: text, localStudy: false });
+    assert.equal(requests.some(({ route }) => sessionMessages(route)), send, text);
+    assert.equal(requests.some(({ route }) => route.startsWith("/api/files?") && new URL(route, location.origin).searchParams.get("query") === ".pdf"), audit, text);
+    const panel = $("energy-view").querySelector(".energy-study");
+    assert.equal(Boolean(panel && !panel.closest("[hidden]")), study, text);
+    if (study) {
+      $("energy-view").querySelector('[aria-label="关闭数据库"]').click();
+      await settle();
+    }
+  };
+  await inspectRouting("只查看能源审计报告里的比选测算结果", { send: true });
+  await inspectRouting("总输入功率怎么计算？", { send: true });
+  await inspectRouting("请形成供热气候补偿分档工具", { send: true });
+  await inspectRouting("开始执行组合比选与敏感性分析", { send: true });
+  await inspectRouting("按内部报酬率排名");
+  assert.match(document.body.textContent, /请选择全投资 IRR 或资本金 IRR/u);
+  await inspectRouting("请选出按年减排排序的组合", { study: true });
+  await inspectRouting("根据能源审计报告测算并按资本金 IRR 比选组合", { study: true, audit: true });
+  const attachmentOnly = new window.DataTransfer();
+  attachmentOnly.items.add(new window.File(["pdf bytes"], "能源审计报告.pdf", { type: "application/pdf" }));
+  assert(drag("thread-input", "drop", attachmentOnly).defaultPrevented);
+  await settle();
+  const beforeAttachmentOnly = calls.length;
+  sendEnergy("");
+  await settle();
+  const attachmentRoute = calls.slice(beforeAttachmentOnly);
+  assert.deepEqual(attachmentRoute.find(({ route }) => sessionMessages(route))?.payload.energySurveyFiles,
+    [".ccagent/attachments/id/能源审计报告.pdf"]);
+  assert(!attachmentRoute.some(({ route }) => route.includes("database/portfolio")), "Attachment-only chat does not start a comparison");
   console.log("Energy agent DOM: native composer and tool menu, lighting, monitoring, photovoltaic and transformer tool card review and confirmation, survey signoff, report download and draft isolation passed.");
 } finally { await window.happyDOM.close(); }

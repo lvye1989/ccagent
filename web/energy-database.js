@@ -3,7 +3,7 @@ import { createStudyPanel } from "./energy-study.js";
 import { createPortfolioPanel } from "./energy-portfolio-review.js";
 import { createMvPanel } from "./energy-mv-records.js";
 import { createHeatSourcePanel } from "./energy-heat-source.js";
-import { createWeatherPanel } from "./energy-weather.js";
+import { createWeatherPanel, datasetFileActions } from "./energy-weather.js";
 
 // Keep one short window per control. No project values or user text are recorded.
 // Queue a task after the frame callback. A second rAF can cost a full extra second
@@ -104,13 +104,12 @@ function table(columns, values) {
   return container;
 }
 
-function loadText(file) {
-  if (typeof file.text === "function") return file.text();
+function loadFileData(file) {
   return new Promise((resolve, reject) => {
     const reader = new window.FileReader();
-    reader.onload = () => resolve(String(reader.result));
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
     reader.onerror = () => reject(reader.error);
-    reader.readAsText(file);
+    reader.readAsDataURL(file);
   });
 }
 
@@ -131,6 +130,180 @@ function productCategorySelect(name, emptyLabel, value = "") {
   return select;
 }
 
+function createCoefficientPanel(options, record) {
+  const { panel, tools, content, notify } = pane("通用系数参数库");
+  const resource = "database/coefficients";
+  const search = element("input", "energy-product-search");
+  search.type = "search";
+  search.placeholder = "搜索名称、地区、年份或来源编号";
+  search.setAttribute("aria-label", search.placeholder);
+  const groups = element("select", "energy-product-search");
+  groups.setAttribute("aria-label", "按公式类别筛选");
+  const uploaded = element("input");
+  uploaded.type = "checkbox";
+  const own = element("label");
+  own.append(uploaded, " 仅看上传");
+  const summary = element("small", "energy-database-muted");
+  const filters = element("div", "energy-database-actions");
+  filters.append(search, groups, own, summary);
+  const file = element("input");
+  file.type = "file";
+  file.accept = ".xlsx,.xls,.csv,.json";
+  file.hidden = true;
+  const download = button("下载模板", () => {
+    const lines = [["字段编号", "参数名称", "参数值", "单位", "适用范围", "来源", "来源链接"],
+      ...catalog.targets.map(t => [t.id, t.label, "", t.unit, "", "", ""])];
+    const csv = lines.map(row => row.map(v => '"' + v.replaceAll('"', '""') + '"').join(",")).join("\r\n");
+    const link = element("a");
+    link.href = URL.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
+    link.download = "通用系数参数库上传模板.csv";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  });
+  const upload = button("上传系数", () => file.click());
+  const reload = button("刷新", () => void refresh());
+  const fill = button("填入调研报告", () => review(), "energy-button energy-primary");
+  tools.append(file, reload, download, upload, fill);
+  const help = element("details", "energy-database-block");
+  help.append(element("summary", "", "使用与上传说明"),
+    element("p", "", "默认系数一般无需修改。请核对地区、年份和适用条件。固定参考值后，这些字段将不再自动切换默认值，手填和自动计算的字段受保护。"),
+    element("p", "", "按模板上传单表 Excel、CSV 或 JSON 对象数组，最多 2 MB、300 条。填写参数值、单位、适用范围和来源，百分数填 3 表示 3%，无量纲单位填 1。空值行跳过。"),
+    element("p", "", "新增名称且留空字段编号可作为自定义参考。上传内容在本工作区各任务共享，删除库中条目不会撤回已填写的数据。"));
+  const list = element("div", "energy-coefficient-list");
+  const guidance = element("details", "energy-database-block");
+  content.append(help, guidance, filters, list);
+  let catalog, busy = false, page = 0;
+  const selected = new Map();
+  function controls() {
+    for (const node of [reload, download, upload, fill]) node.disabled = busy || !catalog && node !== reload;
+    fill.disabled ||= !selected.size;
+    fill.textContent = selected.size ? "填入调研报告（" + selected.size + "）" : "填入调研报告";
+  }
+  function render() {
+    controls();
+    if (!catalog) return;
+    const terms = search.value.normalize("NFKC").trim().toLowerCase().split(/\s+/u);
+    const matches = catalog.items.filter(row => (!uploaded.checked || row.uploaded) && (!groups.value || groups.value === row.group) &&
+      terms.every(term => Object.values(row).join(" ").normalize("NFKC").toLowerCase().includes(term)));
+    const start = page * 25;
+    summary.textContent = matches.length ? (start + 1) + "–" + Math.min(start + 25, matches.length) + " / " + matches.length + " 条" : "没有匹配的系数";
+    list.replaceChildren();
+    for (const item of matches.slice(start, start + 25)) {
+      const row = element("div", "energy-coefficient-row");
+      const label = element("label"), checkbox = element("input");
+      checkbox.type = "checkbox";
+      checkbox.disabled = Boolean(item.blocked) || busy;
+      checkbox.checked = selected.get(item.field)?.id === item.id;
+      checkbox.onchange = () => {
+        if (checkbox.checked) selected.set(item.field, item);
+        else selected.delete(item.field);
+        render();
+      };
+      label.append(checkbox, element("strong", "", item.label));
+      const detail = element("div");
+      const source = element(item.url ? "a" : "span", "", item.source);
+      if (item.url) { source.href = item.url; source.target = "_blank"; source.rel = "noopener noreferrer"; }
+      detail.append(element("div", "", item.scope), source,
+        element("small", "energy-database-muted", (item.uploaded ? "用户上传" : item.group) + " · " + item.id));
+      const actions = element("div");
+      actions.append(element("small", "", item.current ? "已填写 " + item.current : item.blocked ||
+        (item.fallback ? "默认值 " + item.fallback : "可填入")));
+      if (item.uploaded) actions.append(button("删除", () => review(item)));
+      row.append(label, element("strong", "", item.value + (item.unit === "1" ? "" : " " + item.unit)), detail, actions);
+      list.append(row);
+    }
+    const pager = element("div", "energy-database-actions");
+    if (page) pager.append(button("上一页", () => { page--; render(); content.scrollTop = 0; }));
+    if (start + 25 < matches.length) pager.append(button("下一页", () => { page++; render(); content.scrollTop = 0; }));
+    if (selected.size) pager.append(button("清空选择", () => { selected.clear(); render(); }));
+    list.append(pager);
+  }
+  search.oninput = groups.onchange = uploaded.onchange = () => { page = 0; render(); };
+  async function refresh(message = "") {
+    if (busy) return;
+    busy = true;
+    render();
+    notify("正在读取系数…");
+    try {
+      catalog = await options.request(record, resource);
+      guidance.hidden = !catalog.projectSpecific?.length;
+      guidance.replaceChildren(element("summary", "", "需要项目依据的参数（" + (catalog.projectSpecific?.length || 0) + "）"));
+      for (const item of catalog.projectSpecific || []) guidance.append(element("p", "", item.label + " · " + item.guidance));
+      catalog.items.sort((a, b) => {
+        const rank = row => row.uploaded ? 0 : row.recommended ? 1 : row.field === "electricityCarbonFactor" ? 4 : row.field ? 2 : 3;
+        return rank(a) - rank(b);
+      });
+      const previous = groups.value;
+      groups.replaceChildren();
+      for (const group of ["", ...new Set(catalog.items.map(row => row.group))]) {
+        const option = element("option", "", group || "全部类别");
+        option.value = group;
+        groups.append(option);
+      }
+      groups.value = previous;
+      selected.clear();
+      page = 0;
+      notify(message);
+    } catch (error) { catalog = null; list.replaceChildren(); notify(error.message, true); }
+    finally { busy = false; render(); }
+  }
+  file.onchange = async () => {
+    const input = file.files[0];
+    file.value = "";
+    if (!input || busy || !options.canInteract(record)) return;
+    if (input.size > 2 * 1024 * 1024) return notify("请选择 2 MB 以内的文件。", true);
+    busy = true;
+    render();
+    try {
+      const data = await loadFileData(input);
+      if (!options.canInteract(record)) return;
+      const result = await options.request(record, resource, {}, { action: "upload", revision: catalog.revision, name: input.name, data });
+      search.value = groups.value = "";
+      uploaded.checked = true;
+      busy = false;
+      await refresh("已新增 " + result.changed + " 条，跳过重复 " + result.duplicates + " 条。");
+    } catch (error) { notify(error.message, true); }
+    finally { busy = false; render(); }
+  };
+  function review(remove) {
+    if (busy || !options.canInteract(record)) return;
+    const form = element("form", "energy-database-form");
+    const issue = element("p", "energy-database-error");
+    issue.setAttribute("role", "alert");
+    const submit = submitButton(remove ? "确认删除" : "确认填入");
+    const rows = [...selected.values()];
+    const { revision, taskRevision } = catalog;
+    if (remove) form.append(element("p", "", "删除上传的「" + remove.label + " " + remove.value + "」？已填入的调研数据会保留。"));
+    else {
+      form.append(element("p", "", "将参考值填入「" + (options.getTaskTitle(record) || "当前任务") + "」。选中的默认值将固定，请确认适用范围。"));
+      for (const row of rows) form.append(element("strong", "", row.label + "　" + (row.fallback ? "默认 " + row.fallback : "空白") +
+        " → " + row.value + " " + row.unit), element("small", "", row.scope + " · " + row.source));
+    }
+    const actions = element("div", "energy-modal-actions");
+    actions.append(button("取消", () => options.closeModal(form)), submit);
+    form.append(issue, actions);
+    form.onsubmit = async e => {
+      e.preventDefault();
+      if (busy || !options.canInteract(record)) return;
+      if (!remove && record.dirty) { issue.textContent = "当前任务有未保存的编辑，请先保存再填入。"; return; }
+      busy = true;
+      submit.disabled = true;
+      try {
+        const body = remove ? { action: "remove", revision, id: remove.id }
+          : { action: "fill", revision, taskRevision, ids: rows.map(row => row.id) };
+        const result = await options.request(record, resource, {}, body);
+        options.closeModal(form);
+        busy = false;
+        if (remove) await refresh("已删除上传的系数。");
+        else await options.afterCoefficientFill(record, result);
+      } catch (error) { issue.textContent = error.message; }
+      finally { busy = false; submit.disabled = false; controls(); }
+    };
+    options.openModal(remove ? "删除系数" : "核对调研参数", form);
+  }
+  return { panel, refresh, locate(id) { search.value = id; groups.value = ""; uploaded.checked = false; return refresh(); } };
+}
+
 function createProductPanel(options, record) {
   const { panel, tools, content, notify } = pane("产品库");
   const resource = "database/products";
@@ -146,13 +319,14 @@ function createProductPanel(options, record) {
   const reload = button("刷新", () => void refresh());
   tools.append(reload, add);
   content.append(filters, list);
-  let catalog, loading = false, after;
+  let catalog, loading = false, after, focusedId;
 
   function render() {
     add.disabled = !catalog || loading;
     reload.disabled = loading;
     const terms = search.value.normalize("NFKC").toLowerCase().split(/[\s,，、]+/u).filter(Boolean);
     const matches = (catalog?.items ?? []).filter(product => {
+      if (focusedId) return product.id === focusedId;
       if (category.value && product.category !== category.value) return false;
       const text = [product.id, product.type, productCategories[product.category], product.usage, product.source,
         product.marketReference?.price, product.marketReference?.unit, product.marketReference?.pricingBasis,
@@ -222,7 +396,11 @@ function createProductPanel(options, record) {
     render();
     try {
       catalog = await options.request(record, resource);
-      notify();
+      if (focusedId && !catalog.items.some(item => item.id === focusedId)) {
+        focusedId = undefined;
+        search.value = "";
+        notify("检索到的产品已变更，请在产品库中重新选择。");
+      } else notify();
     } catch (error) { notify(error.message, true); }
     finally { loading = false; render(); }
   }
@@ -332,9 +510,22 @@ function createProductPanel(options, record) {
     actions.firstElementChild.focus();
   }
 
-  search.addEventListener("input", render);
-  category.addEventListener("change", render);
-  return { panel, refresh, update(placement) { if (after !== placement) { after = placement; render(); } } };
+  function filter() {
+    focusedId = undefined;
+    render();
+  }
+  search.addEventListener("input", filter);
+  category.addEventListener("change", filter);
+  return {
+    panel, refresh,
+    update(placement) { if (after !== placement) { after = placement; render(); } },
+    locate(sourceId) {
+      focusedId = sourceId;
+      search.value = sourceId || "";
+      category.value = "";
+      return refresh();
+    },
+  };
 }
 
 const baselineLabels = {
@@ -601,6 +792,12 @@ function createRainfallPanel(options, record) {
     finally { if (id === requestId) submit.disabled = false; }
   }
 
+  function recordActions(item) {
+    return datasetFileActions(options, record, resource, item, {
+      title: `${item.location}的逐日降水记录`, canRemove: item.kind === "uploaded", refresh,
+    });
+  }
+
   function showPage(items, start) {
     const size = 24;
     const fragment = document.createDocumentFragment();
@@ -623,20 +820,28 @@ function createRainfallPanel(options, record) {
         item.days !== undefined && `${item.days} 条日记录`].filter(Boolean).join(" · ");
       meta.append(element("h3", "", [item.city, item.location].filter(Boolean).join(" / ")),
         element("p", "energy-database-muted", metaText), element("p", "", item.label));
-      row.append(meta, button("查看", () => void read(item.id)));
+      const actions = recordActions(item);
+      actions.prepend(button("查看", () => void read(item.id)));
+      row.append(meta, actions);
       fragment.append(row);
     }
     list.replaceChildren(fragment);
   }
 
-  async function read(id, year = "", offset = 0) {
+  async function read(id, year = "", offset = 0, date) {
     const request = ++detailId;
     detail.hidden = false;
     detail.replaceChildren(element("p", "", "正在读取日降水量…"));
     try {
-      const result = await options.request(record, resource, { id, offset, limit: pageSize, ...(year && { year }) });
+      const result = await options.request(record, resource, { id, offset, limit: date ? 366 : pageSize, ...(year && { year }) });
       if (request !== detailId) return;
-      const { item, annual, days, totalDays } = result;
+      const { item, annual, totalDays } = result;
+      let { days } = result;
+      if (date) {
+        const index = days.findIndex(day => day.date === date);
+        offset = index < 0 ? 0 : Math.floor(index / pageSize) * pageSize;
+        days = days.slice(offset, offset + pageSize);
+      }
       const header = element("div", "energy-database-actions");
       const filter = element("select", "energy-modal-input");
       filter.setAttribute("aria-label", "筛选降水年份");
@@ -647,7 +852,7 @@ function createRainfallPanel(options, record) {
       }
       filter.value = String(year);
       filter.addEventListener("change", () => void read(id, filter.value));
-      header.append(element("h3", "", `${item.location}日降水量`), filter, button("关闭详情", closeDetail));
+      header.append(element("h3", "", `${item.location}日降水量`), filter, recordActions(item), button("关闭详情", closeDetail));
       detail.replaceChildren(header);
       const source = element("p", "energy-database-muted", item.label);
       const url = item.sourceUrl && URL.parse(item.sourceUrl);
@@ -665,7 +870,13 @@ function createRainfallPanel(options, record) {
           table(["年份", "日记录", "合计（mm）", "覆盖"], annual.map(row => [row.year, row.days, row.mm, row.complete ? "全年" : "缺日"])));
         detail.append(summaries);
       }
-      detail.append(table(["日期", "降水（mm）"], days.map(day => [day.date, day.mm])));
+      const daily = table(["日期", "降水（mm）"], days.map(day => [day.date, day.mm]));
+      detail.append(daily);
+      const located = date && daily.querySelectorAll("tbody tr")[days.findIndex(day => day.date === date)];
+      if (located) {
+        located.classList.add("energy-database-located-row");
+        located.scrollIntoView?.({ block: "nearest" });
+      }
       const controls = element("div", "energy-database-actions");
       const prev = button("上一页", () => void read(id, year, Math.max(0, offset - pageSize)));
       const next = button("下一页", () => void read(id, year, offset + pageSize));
@@ -703,11 +914,12 @@ function createRainfallPanel(options, record) {
       save.disabled = true;
       issue.textContent = "";
       try {
-        const csv = await loadText(selected);
+        if (!selected.size || selected.size > 1024 * 1024) throw new Error("请上传不超过 1 MB 的逐日降水 CSV。");
+        const fileData = await loadFileData(selected);
         if (!options.canInteract(record)) return;
         const { item } = await options.request(record, resource, {}, {
           city: city.input.value.trim(), location: location.input.value.trim(), label: source.input.value.trim(),
-          ...(sourceUrl.input.value.trim() && { sourceUrl: sourceUrl.input.value.trim() }), csv,
+          ...(sourceUrl.input.value.trim() && { sourceUrl: sourceUrl.input.value.trim() }), fileName: selected.name, fileData,
         });
         options.closeModal(form);
         query.value = item.city;
@@ -723,6 +935,13 @@ function createRainfallPanel(options, record) {
   searchForm.addEventListener("submit", event => { event.preventDefault(); void refresh(); });
   return {
     panel, refresh,
+    async locate(sourceId, date) {
+      const locatedDate = /^\d{4}-\d{2}-\d{2}$/u.test(date ?? "") ? date : undefined;
+      query.value = "";
+      const loading = refresh();
+      if (sourceId) await Promise.all([loading, read(sourceId, locatedDate?.slice(0, 4) || "", 0, locatedDate)]);
+      else await loading;
+    },
     inspect({ locality, datasetId }) {
       query.value = locality ?? "";
       void refresh();
@@ -745,11 +964,11 @@ function createProcessingPanel({ api, getWorkspace, request, canInteract, getTas
       { runId: run.id, revision: run.revision }),
     onLibraryImported: (current, result, message) => afterProcessingImport?.(current, result, message),
   });
-  return { panel, refresh: open, close, workspaceChanged, updateTask(current) { record = current; updateControls(); } };
+  return { panel, refresh: open, locate: open, close, workspaceChanged, updateTask(current) { record = current; updateControls(); } };
 }
 
 export function createEnergyDatabasePanels(options) {
-  const builders = { products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel, weather: createWeatherPanel,
+  const builders = { coefficients: createCoefficientPanel, products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel, weather: createWeatherPanel,
     study: createStudyPanel, heatSource: createHeatSourcePanel, portfolio: createPortfolioPanel, mv: createMvPanel };
   const pages = new WeakMap();
   let processing;
@@ -767,7 +986,10 @@ export function createEnergyDatabasePanels(options) {
       view.update?.(placement);
       if (host.firstChild !== view.panel) host.replaceChildren(view.panel);
     },
-    refresh: (page, record) => pageFor(page, record).refresh(),
+    refresh(page, record, location) {
+      const view = pageFor(page, record);
+      return location?.sourceId && view.locate ? view.locate(location.sourceId, location.date) : view.refresh();
+    },
     close(page, record) {
       if (page === "processing") processing?.close();
       else if (record) pages.get(record)?.get(page)?.close?.();

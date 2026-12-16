@@ -206,6 +206,13 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     return `${endpoint}?${query}`;
   }
 
+  function originalLink(run, className, label) {
+    const link = element("a", className, label);
+    link.href = url(run.id, true);
+    link.download = run.name;
+    return link;
+  }
+
   function sameWorkspace(epoch) { return state.epoch === epoch && state.workspace === getWorkspace(); }
 
   function showNotice(text, error = false, scope = "") {
@@ -279,6 +286,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     const focusedId = focusedRow?.dataset.runId;
     const focusedImport = active?.hasAttribute("data-dp-import");
     const focusedDelete = active?.hasAttribute("data-dp-delete");
+    const focusedSave = active?.hasAttribute("data-dp-save");
     historyList.replaceChildren();
     if (!state.runs.length) {
       historyList.append(element("li", "dp-muted dp-history-empty", state.listPending ? "正在读取…" : "暂无处理记录"));
@@ -303,14 +311,17 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
       add.dataset.dpImport = busy ? "blocked" : "ready";
       add.title = busy ? "处理结束后可导入数据检索" : "导入当前任务的数据检索";
       add.setAttribute("aria-label", `导入 ${run.name}（${formatDate(run.createdAt)}）到数据检索`);
+      const save = originalLink(run, "dp-run-save", "保存");
+      save.dataset.dpSave = "";
+      save.setAttribute("aria-label", `保存原件 ${run.name}（${formatDate(run.createdAt)}）`);
       const line = element("span", "dp-run-meta");
       line.append(runStatus(run.status), element("span", "dp-muted", formatDate(run.createdAt)));
       pick.append(element("strong", "", run.name), line);
       const actions = element("div", "dp-run-actions");
-      actions.append(add, remove);
+      actions.append(add, save, remove);
       entry.append(pick, actions);
       historyList.append(entry);
-      if (run.id === focusedId) (focusedImport ? add : focusedDelete ? remove : pick).focus({ preventScroll: true });
+      if (run.id === focusedId) (focusedImport ? add : focusedDelete ? remove : focusedSave ? save : pick).focus({ preventScroll: true });
     }
     updateControls();
   }
@@ -342,11 +353,8 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     if (run.parser) tags.append(element("span", "dp-muted", parserLabels[run.parser] ?? run.parser));
     if (run.sectionCount !== undefined) tags.append(element("span", "dp-muted", `已定位 ${run.sectionCount} 个片段`));
     heading.append(runTitle, tags);
-    const source = element("a", "dp-button dp-small", "下载原件");
-    source.href = url(run.id, true);
-    source.download = run.name;
     const actions = element("div", "dp-detail-actions");
-    actions.append(source);
+    actions.append(originalLink(run, "dp-button dp-small", "保存原件"));
     const legacyLimit = note => note.includes("摘录限额");
     if (run.status === "failed" || run.status === "completed") {
       const retry = button("重新提取", () => void startRun(run.id), "dp-button dp-small");
@@ -393,6 +401,17 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     if (accepted.length) {
       const section = detailSection("已入库", accepted.length);
       section.append(resultTable(accepted));
+      const eligible = accepted.filter(row => !row.reviewedAt && row.reviewable && row.evidence?.quote);
+      if (eligible.length) {
+        const sample = element("details", "dp-result-group");
+        sample.append(element("summary", "", "抽检自动入库字段"));
+        sample.addEventListener("toggle", () => {
+          if (!sample.open || sample.childElementCount > 1) return;
+          for (const row of eligible) sample.append(reviewCard(run, row, true));
+          updateControls();
+        });
+        section.append(sample);
+      }
       detail.append(section);
     }
     if (rejected.length) {
@@ -409,7 +428,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     return section;
   }
 
-  function reviewCard(run, row) {
+  function reviewCard(run, row, verifyAccepted = false) {
     const card = element("article", "dp-review");
     const header = element("div", "dp-section-head");
     header.append(element("h4", "", row.label));
@@ -442,8 +461,10 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
       list.append(option);
     }
     const actions = element("div", "dp-review-actions");
-    const approval = button("确认入库", () => void review(run, row, "approve", candidates.length ? selected?.id : undefined), "dp-button dp-small dp-primary");
-    const reject = button("不采纳", () => void review(run, row, "reject"), "dp-button dp-small");
+    const approval = button(verifyAccepted ? "抽检通过" : "确认入库",
+      () => void review(run, row, "approve", candidates.length ? selected?.id : undefined, verifyAccepted), "dp-button dp-small dp-primary");
+    const reject = button(verifyAccepted ? "抽检不采纳" : "不采纳",
+      () => void review(run, row, "reject", undefined, verifyAccepted), "dp-button dp-small");
     reject.dataset.dpReview = "enabled";
     function configureApproval() {
       approval.dataset.dpReview = selected?.reviewable && selected.evidence?.quote
@@ -502,7 +523,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     await fetchRun(id);
   }
 
-  async function refreshRuns(manual = false) {
+  async function refreshRuns(manual = false, sourceId) {
     if (!state.workspace) return;
     const epoch = state.epoch, request = ++state.listRequest;
     state.listPending = true;
@@ -526,7 +547,8 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
       }
       renderHistory();
       if (state.mutation || !state.runs.length) return;
-      if (state.runId) await fetchRun(state.runId);
+      if (sourceId && runs.some(({ id }) => id === sourceId)) await selectRun(sourceId);
+      else if (state.runId) await fetchRun(state.runId);
       else await selectRun(state.runs[0].id);
     } catch (error) {
       if (sameWorkspace(epoch) && request === state.listRequest) showNotice(error.message || "暂时无法读取处理记录。", true);
@@ -625,7 +647,7 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     }
   }
 
-  async function review(run, row, decision, candidateId) {
+  async function review(run, row, decision, candidateId, verifyAccepted) {
     if (state.mutation || state.run?.revision !== run.revision || state.runId !== run.id) return;
     const epoch = state.epoch;
     state.mutation = "review";
@@ -633,7 +655,8 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     showNotice("");
     showTransferError();
     try {
-      const result = await api(url(run.id), { method: "PUT", body: JSON.stringify({ revision: run.revision, fieldId: row.fieldId, decision, candidateId }) });
+      const result = await api(url(run.id), { method: "PUT", body: JSON.stringify({ revision: run.revision, fieldId: row.fieldId,
+        decision, candidateId, ...(verifyAccepted && { verifyAccepted }) }) });
       if (!sameWorkspace(epoch)) return;
       applyRun(result.run);
       showNotice(decision === "approve" ? "复核通过，字段已入库。" : "已记录未采纳结果。");
@@ -721,11 +744,11 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
     return true;
   }
 
-  async function open() {
+  async function open(sourceId) {
     state.visible = true;
     workspaceChanged(getWorkspace());
     if (!state.workspace) showNotice("请先打开工作文件夹。", true);
-    else await refreshRuns();
+    else await refreshRuns(false, sourceId);
   }
 
   function close() {

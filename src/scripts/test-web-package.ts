@@ -98,6 +98,8 @@ try {
   assert.equal(openedRainwater.rainwater.status, "choose");
   const reviewedRainwater = await post("/api/energy/rainwater" + energyQuery, {
     op: "review", id: openedRainwater.rainwater.id, rainwaterRevision: openedRainwater.rainwater.revision,
+    inputs: { mode: "known", city: "辉县市", baselineM3: 4025, targetRatePct: 3, unitCost: 3334,
+      maxUnits: 22, unitAnnualM3: 8 },
   });
   assert.equal(reviewedRainwater.rainwater.status, "review");
   const rainwater = await post("/api/energy/rainwater" + energyQuery, {

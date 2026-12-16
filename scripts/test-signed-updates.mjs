@@ -7,6 +7,7 @@ import os from 'node:os';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { releasePolicy, signedManifest } from './release-policy.mjs';
+import { checkEnergyDesktopReleaseSource } from './check-energy-desktop-release.mjs';
 const require = createRequire(import.meta.url);
 const { canonical, compareVersions, verifyManifest } = require('../desktop/update-manifest.cjs');
 const { prepareUpdate, verifyFileDigest, verifyInstaller, verifierEnvironment } = require('../desktop/updates.cjs');
@@ -21,6 +22,26 @@ test('formal releases fail closed before downloads when signing identity or pinn
   assert.equal((await releasePolicy(['--unsigned-development'], {})).development, true);
   await assert.rejects(releasePolicy(['--unsigned-development', '--copy-desktop'], {}), /cannot use/);
   assert.throws(() => signedManifest({ development: true }, {}), /cannot issue/);
+});
+
+test('energy Windows release uses only a clean checkout matching the live power_rule tip', () => {
+  const ref = 'refs/heads/power_rule', sha = '1'.repeat(40);
+  const responses = new Map([
+    ['symbolic-ref HEAD', ref], ['status --porcelain --untracked-files=normal', ''],
+    ['rev-parse --verify HEAD', sha], ['ls-remote --exit-code --heads origin ' + ref, sha + '\t' + ref],
+  ]);
+  const git = args => {
+    const key = args.join(' ');
+    assert(responses.has(key), 'Unexpected Git request: ' + key);
+    return responses.get(key);
+  };
+  assert.equal(checkEnergyDesktopReleaseSource(git), sha);
+  responses.set('ls-remote --exit-code --heads origin ' + ref, '2'.repeat(40) + '\t' + ref);
+  assert.throws(() => checkEnergyDesktopReleaseSource(git), /match the current origin\/power_rule/);
+  responses.set('status --porcelain --untracked-files=normal', '?? staged-binary.js');
+  assert.throws(() => checkEnergyDesktopReleaseSource(git), /clean checkout/);
+  responses.set('symbolic-ref HEAD', 'refs/heads/main');
+  assert.throws(() => checkEnergyDesktopReleaseSource(git), /requires the power_rule branch/);
 });
 test('update verification binds nested artifact, expiry, key, version and platform', () => {
   assert.equal(verifyManifest(envelope(), keys).version, '0.1.4');

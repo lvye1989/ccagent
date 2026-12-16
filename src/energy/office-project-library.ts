@@ -1,10 +1,15 @@
 import { lstat } from "node:fs/promises";
+import { energyHeadingText, energyOutlineEntries } from "../../web/energy-outline.js";
 import path from "node:path";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import type { AuditArchiveSource } from "../services/data/audit-report-processing.js";
 import { matchAuditSurveyFields } from "../services/data/audit-report-fields.js";
 import { OfficeReportComposition } from "./office-report-composition.js";
 import { EnergyError } from "./energy-error.js";
+import type { evaluateOfficeAgentWorkflow } from "./office-agent-workflow.js";
+import { officeChatParagraphText } from "./office-chat-edits.js";
+import { archiveCitation } from "./office-proposal-editor.js";
+import type { EnergySnapshot } from "./types.js";
 import { annualBillUsageAliases } from "./office-fields.js";
 import { OfficeLibrary, officeLibraryId } from "./office-library.js";
 import { extractOfficeLibraryDocument } from "./office-library-extract.js";
@@ -13,7 +18,7 @@ import {
   retiredProjectMode, surveyValues, surveyInputIds, type Context, type Body, checkedText, sourceLimit,
   fieldById, checkedUploads, checkedMap, financeFields, validateProposalInputs, equivalent,
 } from "./office-workbench-input.js";
-import { evaluateEnergy, evaluateSurvey } from "./office-proposal-evaluation.js";
+import { evaluateEnergy, evaluateSurvey, publicEnergySnapshot } from "./office-proposal-evaluation.js";
 import { isMissing } from "./office-task-catalog.js";
 import { OfficeSurveyImport, factsAtLibrarySection } from "./office-survey-import.js";
 
@@ -71,15 +76,59 @@ export class OfficeProjectLibrary {
     });
   }
 
+  async agentContext(snapshot: EnergySnapshot, workflow: ReturnType<typeof evaluateOfficeAgentWorkflow>["workflow"],
+    { section, query }: { section?: string; query?: string }, allowProposal: boolean) {
+    const { template, state, calculations, linkedValues, surveySources, projectDefaults } = allowProposal ? snapshot : publicEnergySnapshot(snapshot);
+    const entries = energyOutlineEntries(template.blocks, state.outline, state.edits).filter(entry => !entry.removed);
+    const chapters = entries.flatMap(entry => entry.heading ? [energyHeadingText(entry.heading)] : []);
+    const found = section ? entries.findIndex(entry => entry.heading &&
+      [entry.heading.number, entry.heading.title, energyHeadingText(entry.heading)].includes(section)) : -1;
+    const level = found >= 0 ? entries[found]!.heading!.level : 0;
+    const end = found >= 0 ? entries.findIndex((entry, index) => index > found && entry.heading && entry.heading.level <= level) : -1;
+    const paragraphs = found >= 0 ? entries.slice(found, end === -1 ? undefined : end).flatMap(({ block }) =>
+      block.kind === "paragraph" ? [block] : block.rows.flat(2)) : [];
+    const terms = query?.normalize("NFKC").toLowerCase().split(/[,，、\s]+/u).filter(Boolean) ?? [];
+    const values = { ...state.values, ...linkedValues };
+    const metric = (id: string) => calculations[id]?.displayValue ?? calculations[id]?.value ?? calculations[id]?.estimate ?? null;
+    const matches = template.fields.filter(field => terms.length
+      ? terms.every(term => [field.id, field.label, ...(field.aliases ?? [])].join(" ").normalize("NFKC").toLowerCase().includes(term))
+      : ["projectName", "projectAddress", "buildingArea", "baselineYearUsed", "solarAnnualElectricityUsedKwh"].includes(field.id));
+    const fields = matches.slice(0, 36).map(({ id, label, unit }) => {
+      const calc = calculations[id];
+      const reference = !state.values[id]?.trim() ? projectDefaults[id] : undefined;
+      return { id, label, unit, value: calc ? metric(id) : values[id]?.slice(0, 320) ?? null,
+        basis: calc?.value == null ? calc?.estimateBasis : undefined,
+        source: surveySources[id] ?? (reference ? "项目默认值" : undefined),
+        ...(reference && { defaultBasis: reference.description, sources: reference.sources,
+          requiresVerification: reference.requiresVerification }) };
+    });
+    const rendered = paragraphs.map(paragraph => officeChatParagraphText(paragraph, state.edits[paragraph.id])
+      .replace(/\{\{field:([\w.-]+)\}\}/gu, (_, id: string) => String(calculations[id] ? metric(id) ?? "待核" : values[id] ?? "待输入")));
+    const text = rendered.join("\n");
+    const sources = query ? (await this.library.search(query, { limit: 5, enabledOnly: true })).map(archiveCitation) : [];
+    return { title: values.projectName || template.title, chapters, fields, sources,
+      surveyVerification: { status: workflow.status,
+        fieldsToCheck: workflow.fields.filter(field => field.issue).map(({ label, issue }) => ({ label, issue })),
+        conflicts: workflow.conflicts.map(conflict => conflict.label),
+        confirmation: "需要人工签认时，在当前对话中调用调研数据核验工具。" },
+      ...(section && { section: found >= 0 ? energyHeadingText(entries[found]!.heading!) : section,
+        text: text.slice(0, 9000), truncated: text.length > 9000, found: found >= 0 }) };
+  }
+
   async libraryList() {
     return { items: await this.library.list() };
   }
 
   async databaseProjects(ctx: Pick<Context, "signal" | "assertCurrent">, administrator = false) {
     await this.migrateProjectReports(ctx);
-    const { items } = await this.libraryList();
+    const [{ items }, retrieval, protectedStatus] = await Promise.all([this.libraryList(), this.library.retrievalStatus(),
+      administrator ? this.proposalArchive.retrievalStatus() : undefined]);
     if (administrator) items.push(...await this.proposalArchive.list());
-    return { items: items.sort((a, b) => b.addedAt.localeCompare(a.addedAt) || a.name.localeCompare(b.name)) };
+    if (protectedStatus) {
+      retrieval.indexedChunks += protectedStatus.indexedChunks;
+      retrieval.totalChunks += protectedStatus.totalChunks;
+    }
+    return { items: items.sort((a, b) => b.addedAt.localeCompare(a.addedAt) || a.name.localeCompare(b.name)), retrieval };
   }
 
   async databaseSurveySources(query = "", limit = sourceLimit) {
@@ -107,12 +156,19 @@ export class OfficeProjectLibrary {
     return { items };
   }
 
-  async librarySearch(query: string, administrator = false, enabledOnly = false) {
+  async librarySearch(query: string, administrator = false, enabledOnly = false, signal?: AbortSignal) {
     const text = checkedText(query, "检索词", 300);
-    const options = { limit: 24, enabledOnly };
-    const hits = await this.library.search(text, options);
-    if (administrator) hits.push(...await this.proposalArchive.search(text, options));
-    return { results: hits.slice(0, 24).map(hit => ({ ...hit, text: hit.text.slice(0, 800) })) };
+    const options = { limit: 24, enabledOnly, signal };
+    const [project, protectedResults] = await Promise.all([this.library.retrieve(text, options),
+      administrator ? this.proposalArchive.retrieve(text, options) : undefined]);
+    const hits = [...project.results, ...(protectedResults?.results ?? [])];
+    const retrieval = { ...project.retrieval };
+    if (protectedResults?.retrieval.mode === "hybrid") retrieval.mode = "hybrid";
+    if (protectedResults?.retrieval.totalChunks !== undefined) {
+      retrieval.indexedChunks = (retrieval.indexedChunks ?? 0) + (protectedResults.retrieval.indexedChunks ?? 0);
+      retrieval.totalChunks = (retrieval.totalChunks ?? 0) + protectedResults.retrieval.totalChunks;
+    }
+    return { results: hits.slice(0, 24).map(hit => ({ ...hit, text: hit.text.slice(0, 800) })), retrieval };
   }
 
   async libraryAsset(id: string, kind: string, administrator = false) {

@@ -33,6 +33,44 @@ function sourceLink(item) {
   return link;
 }
 
+export function datasetFileActions(options, record, resource, item, { title, canRemove, refresh }) {
+  const actions = element("div", "energy-database-actions");
+  const params = new URLSearchParams({ workspace: record.workspace, id: item.id });
+  if (record.taskId && record.taskId !== "default") params.set("task", record.taskId);
+  const save = element("a", "energy-library-link", item.hasOriginal ? "保存原件" : "保存记录");
+  save.href = `/api/energy/${resource}/file?${params}`;
+  save.download = "";
+  actions.append(save);
+  if (!canRemove) return actions;
+
+  actions.append(button("删除记录", () => {
+    if (!options.canInteract(record)) return;
+    const body = element("div", "energy-database-form");
+    const issue = element("p", "energy-database-error");
+    issue.setAttribute("role", "status");
+    const controls = element("div", "energy-modal-actions");
+    const cancel = button("取消", () => options.closeModal(body));
+    const confirm = button("确认删除", async () => {
+      if (!options.canInteract(record) || confirm.disabled) return;
+      confirm.disabled = cancel.disabled = true;
+      issue.textContent = "";
+      try {
+        await options.request(record, `${resource}/remove`, { workspace: record.workspace }, { id: item.id });
+      } catch (error) {
+        issue.textContent = error.message || "删除失败，请重试。";
+        confirm.disabled = cancel.disabled = false;
+        return;
+      }
+      options.closeModal(body);
+      if (options.canInteract(record)) await refresh();
+    }, true);
+    controls.append(cancel, confirm);
+    body.append(element("p", "", `将永久删除当前工作区保存的「${title}」。该记录也会从检索中移除。`), issue, controls);
+    options.openModal("删除数据记录", body);
+  }));
+  return actions;
+}
+
 export function showWeatherDownload(offer, { openModal, closeModal, canConfirm, request, onSuccess }) {
   const body = element("section", "energy-database-form");
   const description = element("p", "",
@@ -143,8 +181,8 @@ export function createWeatherPanel(options, record) {
     detail.replaceChildren();
   }
 
-  function inspect(item) {
-    const initial = start.input.value;
+  function inspect(item, selectedDate) {
+    const initial = selectedDate || start.input.value;
     const date = dateField("记录日期");
     date.input.min = item.startDate;
     date.input.max = item.endDate;
@@ -181,7 +219,12 @@ export function createWeatherPanel(options, record) {
         Number.isFinite(item.dailyCount) && `${item.dailyCount} 条日平均`,
         Number.isFinite(item.hourlyCount) && `${item.hourlyCount} 条逐小时`].filter(Boolean).join(" · ");
       description.append(element("h3", "", item.locality), element("p", "energy-database-muted", metadata), source);
-      entry.append(description, button("查看记录", () => inspect(item)));
+      const actions = datasetFileActions(options, record, resource, item, {
+        title: `${item.locality}${item.startDate} 至 ${item.endDate} 的气温记录`,
+        canRemove: true, refresh: () => refresh(false),
+      });
+      actions.prepend(button("查看记录", () => inspect(item)));
+      entry.append(description, actions);
       return entry;
     }));
   }
@@ -228,6 +271,7 @@ export function createWeatherPanel(options, record) {
       if (!active || id !== lookupId) return;
       notify();
       render(result, prompt);
+      return result.items ?? [];
     } catch (error) {
       if (active && id === lookupId) notify(error.message, true);
     } finally {
@@ -253,6 +297,12 @@ export function createWeatherPanel(options, record) {
   return {
     panel,
     refresh,
+    async locate(sourceId, date) {
+      const items = await refresh(false);
+      const item = items?.find(candidate => candidate.id === sourceId);
+      if (item) inspect(item, date);
+      else if (items && sourceId) notify("本地气象数据已更新，未找到该记录。", true);
+    },
     close() {
       active = false;
       lookupId++;

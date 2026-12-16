@@ -153,3 +153,63 @@ test("migrates existing archives and toggles report retrieval without removing s
     assert.equal(await library.setEnabled("1".repeat(64), true), false);
   });
 });
+
+test("backfills existing archives for semantic search and keeps vector results scoped to enabled documents", async () => {
+  await project(async (library, folder) => {
+    const lighting = await library.add({ name: "现场调研.md", mimeType: "text/markdown", bytes: Buffer.from("lighting fixture"),
+      sections: [{ locator: "表 3-2 · 第 4 页", page: 4, text: "走廊照明采用感应控制。", fieldIds: ["lightingCurrentControl"] }] });
+    const water = await library.add({ name: "用水台账.md", mimeType: "text/markdown", bytes: Buffer.from("water fixture"),
+      sections: [{ locator: "第 6 页", page: 6, text: "雨水水箱储水 240 立方米。" }] });
+    const query = "occupancy based illumination";
+    assert.deepEqual(await library.search(query), []);
+
+    const embedding = {
+      id: "qwen-test-vectors", model: "text-embedding-v4",
+      embed: async (inputs: readonly string[]) => inputs.map(text => /occupancy based illumination|感应控制/u.test(text) ? [1, 0] : [0, 1]),
+    };
+    const indexed = new OfficeLibrary(folder, embedding);
+    const [result] = await indexed.search(query, { enabledOnly: true, limit: 1 });
+    assert.equal(result?.documentId, lighting.id);
+    assert.equal(result?.page, 4);
+    assert.equal(result?.locator, "表 3-2 · 第 4 页");
+    assert.deepEqual(result?.fieldIds, ["lightingCurrentControl"]);
+    assert.deepEqual(await indexed.retrievalStatus(), {
+      mode: "hybrid", model: "text-embedding-v4", indexedChunks: 2, totalChunks: 2,
+    });
+
+    const reused: string[] = [];
+    const reopened = new OfficeLibrary(folder, { ...embedding,
+      async embed(inputs: readonly string[]) {
+        reused.push(...inputs);
+        return embedding.embed(inputs);
+      },
+    });
+    assert.equal((await reopened.search(query, { enabledOnly: true, limit: 1 }))[0]?.documentId, lighting.id);
+    assert.equal(reused.length, 1, "a reopened archive embeds only the query once its chunks are indexed");
+    assert(reused[0]?.includes(query));
+    assert((await reopened.search(query, { documentId: water.id })).every(hit => hit.documentId === water.id));
+    assert.deepEqual(await new OfficeLibrary(path.join(folder, "another-task"), embedding).search(query), []);
+    assert(await reopened.setEnabled(lighting.id, false));
+    assert((await reopened.search(query, { enabledOnly: true })).every(hit => hit.documentId !== lighting.id));
+    assert(await reopened.delete(lighting.id));
+    assert((await reopened.search(query)).every(hit => hit.documentId !== lighting.id));
+  });
+});
+
+test("keeps keyword search and new archives available when the embedding service fails", async () => {
+  await project(async (_, folder) => {
+    let attempts = 0;
+    const library = new OfficeLibrary(folder, { id: "unavailable-qwen", model: "text-embedding-v4", async embed() {
+      attempts++;
+      throw new Error("embedding provider unavailable");
+    } });
+    const bytes = Buffer.from("outage fixture");
+    const archived = await library.add({ name: "物业账单.md", mimeType: "text/markdown", bytes,
+      sections: [{ locator: "账单第 2 行", text: "年度电费 86000 元。" }] });
+    const { results, retrieval } = await library.retrieve("年度电费");
+    assert.equal(results[0]?.documentId, archived.id);
+    assert.equal(retrieval.mode, "keyword");
+    assert(attempts > 0);
+    assert.deepEqual(Buffer.from((await library.asset(archived.id, "original"))!.bytes), bytes);
+  });
+});

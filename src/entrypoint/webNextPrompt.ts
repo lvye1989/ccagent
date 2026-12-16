@@ -24,12 +24,16 @@ function shorten(text: string, max: number): string {
   return `${text.slice(0, half)}\n…\n${text.slice(-half)}`;
 }
 
-export function nextPromptUserText(input: string): string {
+export function webUserInstruction(input: string): string {
   const lines = input.trim().split(/\r?\n/);
   const attachments = lines.findIndex(line => line === ATTACHMENT_HEADER);
   if (attachments >= 0) lines.splice(attachments);
   if (lines.at(-1) === SEARCH_REQUEST) lines.pop();
-  return shorten(lines.join("\n").trim().replace(/\u0000/g, ""), MAX_USER_LENGTH);
+  return lines.join("\n").trim().replace(/\u0000/g, "");
+}
+
+export function nextPromptUserText(input: string): string {
+  return shorten(webUserInstruction(input), MAX_USER_LENGTH);
 }
 
 export function nextPromptReply(message: MessageParam): string {

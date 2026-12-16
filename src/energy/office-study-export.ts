@@ -5,10 +5,13 @@ import { EnergyError } from "./energy-error.js";
 import { internalRateReview } from "./finance-math.js";
 import { calculateEnergyFinance } from "./finance.js";
 import { exportEnergySectionsWord } from "./finance-export.js";
+import { verifyOfficeOutputPackage } from "./office-output-package.js";
 import { evaluateObjectives, irrReason, type Objective } from "./office-objectives.js";
+import { entrustedAnnualServiceFee } from "./office-portfolio-finance.js";
 import { verifyStudy, type StudyRun } from "./office-study.js";
 import { studyFundingSections } from "./office-study-funding.js";
 import { reviewStudyTiers, type StudyCandidate } from "./office-study-evaluation.js";
+import { enforceReportValidation, validateNamedReportTables, type ReportReviewCheck } from "./report-checklist.js";
 import type { PortfolioTier } from "./portfolio-input.js";
 
 type Decision = ReturnType<typeof evaluateObjectives>[number];
@@ -40,7 +43,7 @@ function contractSummary({ input, audit }: StudyRun) {
   if (audit) return "税前自投情景，按业主取得全部节省额估算。未签订的托管合同、未报价的附属工程和未确认的税费不计入本次现金流。";
   const { contract, projectMaintenance } = input.financialReview;
   const fee = contract.type === "shared" ? "效益分享型，服务方分成 " + format.format(contract.companySharePct) + "%"
-    : "能源托管型，年托管费 " + amount(contract.annualServiceFee) + "，基准电费 " + amount(contract.baselinePowerCost)
+    : "能源托管型，年托管费 " + amount(entrustedAnnualServiceFee(contract)) + "，基准电费 " + amount(contract.baselinePowerCost)
     + "，其他基准能源费 " + amount(contract.baselineUtilitiesCost);
   return fee + "。首年公共运维费" + (projectMaintenance === undefined ? "未单列" : "为 " + amount(projectMaintenance)) + "。";
 }
@@ -271,7 +274,10 @@ function workbook(run: StudyRun, decisions: Decision[], byId: Map<string, StudyC
   const { input, candidates, reconciliation: ref } = run;
   const { portfolio, financialReview: finance } = input;
   book.Props = { Title: input.projectName + "改造方案比选", Subject: draft, Comments: run.fingerprint };
+  const tables: { name: string; columns: string[]; rows: Cell[][] }[] = [];
+  const reconciliationIssues: ReportReviewCheck[] = [];
   function add(name: string, columns: string[], rows: Cell[][]) {
+    tables.push({ name, columns, rows });
     const data = [columns, ...rows];
     const sheet = utils.aoa_to_sheet([]);
     utils.sheet_add_aoa(sheet, data, { origin: "B5" });
@@ -337,7 +343,8 @@ function workbook(run: StudyRun, decisions: Decision[], byId: Map<string, StudyC
         const checked = irr === null ? null : internalRateReview(-cash[0]!, cash.slice(1)).value;
         if (!Number.isFinite(recomputed) || Math.abs(recomputed - npv) >= 0.005 ||
             (irr !== null && (checked === null || Math.abs(checked - irr) > 1e-6))) {
-          throw new EnergyError(id + " 的逐年现金流与指标不一致，请重新比选。", 409, "ENERGY_STUDY_INTEGRITY");
+          reconciliationIssues.push({ code: "TOTAL_MISMATCH", itemId: "现金流勾稽", location: id + (project ? " · 全投资" : " · 资本金"),
+            message: "逐年现金流与 NPV 或 IRR 不一致，请重新比选。", expected: npv, actual: recomputed });
         }
         // Percentages in the study tables are percentage points. Excel IRR uses a fractional rate.
         checks.push([id, project ? "全投资" : "资本金", portfolio.finance.discountRatePct, npv,
@@ -413,7 +420,19 @@ function workbook(run: StudyRun, decisions: Decision[], byId: Map<string, StudyC
     ...candidates.flatMap(c => Object.entries(c.financialReview.modelInputs).filter(([key]) => !(key in finance.values))
       .map(([key,v]) => [c.id, ...parameter(key,v), c.financialReview.sourceIds.join("、")])),
   ]);
-  return tableStyles(write(book, { type: "buffer", bookType: "xlsx" }) as Uint8Array);
+  const validation = validateNamedReportTables(tables, [
+    { name: "目标比选", columns: ["优化目标", "优胜方案"] }, { name: "全部候选", columns: ["候选编号", "总投资（元）", "全投资 NPV（元）"] },
+    { name: "决策依据", minimumRows: 0 }, { name: "项目约束", columns: ["项目", "值或约定"] },
+    { name: "分项工程", columns: ["档位编号", "工程费（元）"] }, { name: "分项节约", minimumRows: 0 },
+    { name: "候选现金流", columns: ["候选编号", "期间"] }, { name: "现金流勾稽", columns: ["系统 NPV 元", "复算 NPV 元", "差额 元"] },
+    { name: "用能诊断", minimumRows: 0 }, { name: "证据与假设" }, { name: "财务参数", columns: ["字段编号", "输入值"] },
+    ...(run.audit ? [{ name: "审计月账单", columns: ["年", "月", "用量", "金额（元）"] }, { name: "年度核算" },
+      { name: "设备台账", minimumRows: 0 }, { name: "审计复核" }] : [{ name: "原表逐年核对" }]),
+    ...(source ? [{ name: "原表收益率" }] : []),
+  ], reconciliationIssues);
+  enforceReportValidation(validation, "formal", "export", "xlsx");
+  const bytes = verifyOfficeOutputPackage(write(book, { type: "buffer", bookType: "xlsx" }) as Uint8Array, "xlsx");
+  return verifyOfficeOutputPackage(tableStyles(bytes), "xlsx");
 }
 
 // SheetJS CE writes the cells and formulas. Add native wrap, header and frozen panes for long schedules.

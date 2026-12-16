@@ -31,6 +31,8 @@ const retiredProjectWorkspace = path.join(directory, "旧项目模式退役验�
 const reportCommand = "请根据调研资料生成报告";
 const readOnlyQuestion = "为什么表 3-4 的年节水量显示待核？";
 const scopedRequest = "只修改第 3.3 节的技术说明";
+const semanticMeasurement = "给管井的低损耗配变替换估一笔电账，额定容量800 kVA。";
+const semanticChoices = "屋面发电和配变升级，开一张先做，尚未选哪个。";
 const chapters = new Map([["p92", "p117"], ["p166", "p170"], ["p182", "p262"], ["p272", "p275"]]);
 const generatedChapters: string[] = [];
 const reportRawMarker = "RAW_SURVEY_NOT_FOR_REPORT";
@@ -58,10 +60,11 @@ const firstImportEvidence = "PROGRESS_IMPORT_FIRST\n现场评估记载工程称�
 const secondImportEvidence = "PROGRESS_IMPORT_SECOND\n总建筑面积：1200 m²";
 const unsupportedReportAmount = "987654.32";
 const unlinkedContractAmounts = "按托管范围核定，水电班组２人，年度工资及福利４９，４００元，水电维修费用５４，０７８元。";
-let useInvalidReportEdit = false;
+let rejectReportProvider = false;
 let trackReportProgress = false;
 let retriedContractChapter = false;
 let invalidScopedEdit: "outside-section" | "removed-formula" | undefined;
+const portfolioChatCases = new Map<string, { id: string; input: object; receipt?: string }>();
 const account = await startAccountFixture(home, { handleService: async (req, res, user) => {
   if (req.url === "/api/account/me") {
     res.writeHead(accountAccessFailure ?? (user ? 200 : 401), { "content-type": "application/json" });
@@ -77,12 +80,29 @@ const account = await startAccountFixture(home, { handleService: async (req, res
     res.end(JSON.stringify({ text: "灯具总数量：7盏" }));
     return true;
   }
-  const { messages } = JSON.parse(payload) as { messages: { role: string; content: string | { type: string }[] }[] };
+  const { messages } = JSON.parse(payload) as { messages: { role: string; content: string | { type: string }[]; tool_call_id?: string }[] };
   const system = messages.filter(message => message.role === "system").map(message => message.content).join("\n");
   const prompt = messages.filter(message => message.role === "user").at(-1)?.content;
+  const portfolioCase = [...portfolioChatCases].find(([sample]) => JSON.stringify(prompt ?? "").includes(JSON.stringify(sample).slice(1, -1)))?.[1];
+  if (portfolioCase) {
+    const { id, input } = portfolioCase;
+    const receipt = messages.find(message => message.role === "tool" && message.tool_call_id === id);
+    if (receipt) portfolioCase.receipt = String(receipt.content);
+    const delta = receipt ? { content: "ROUTING_PROBE_COMPLETE" } : { tool_calls: [{ index: 0, id, type: "function",
+      function: { name: "EnergyPortfolioWorkflow", arguments: JSON.stringify({ operation: "prepare", input }) } }] };
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(`data: ${JSON.stringify({ id: "routing", model: "fixture", object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "routing", choices: [{ index: 0, delta: {}, finish_reason: receipt ? "stop" : "tool_calls" }] })}\n\ndata: [DONE]\n\n`);
+    return true;
+  }
   let text = JSON.stringify({ facts: [] });
   if (Array.isArray(prompt) && prompt.some(block => block.type === "image_url")) text = "变压器型号：S-FIX-1";
-  else if (system.includes("提取政府办公楼能源调研资料")) {
+  else if (system.includes("你只给合同能源管理的请求分类")) {
+    const { request } = JSON.parse(String(prompt)) as { request: string };
+    const route = request === semanticMeasurement ? { intent: "open", confidence: "high", tools: ["transformer-efficiency"] }
+      : request === semanticChoices ? { intent: "clarify", confidence: "low", tools: ["solar-pv", "transformer-efficiency"] }
+      : { intent: "none", confidence: "high", tools: [] };
+    text = JSON.stringify(route);
+  } else if (system.includes("你负责提取能源调研资料")) {
     const { evidence } = JSON.parse(String(prompt)) as { evidence: string };
     if (evidence === firstImportEvidence) {
       importCalls.push("first");
@@ -95,36 +115,44 @@ const account = await startAccountFixture(home, { handleService: async (req, res
     } else if (evidence.includes("调研回传样例")) {
       importCalls.push("structured");
     }
-  } else if (system.includes("办公楼合同能源管理整稿")) {
+  } else if (system.includes("合同能源管理整稿")) {
     const { chapter, paragraphs, documents, fields } = JSON.parse(String(prompt)) as {
       chapter: { id: string }; paragraphs: DraftParagraph[]; documents: { name: string; text: string }[];
       fields: { id: string; value: string | number }[];
     };
-    const paragraph = paragraphs.find(({ id }) => id === chapters.get(chapter.id));
-    assert(paragraph, `Expected a writable paragraph in chapter ${chapter.id}`);
+    assert.equal(paragraphs.length, 1);
+    const [paragraph] = paragraphs;
+    assert(paragraph);
     assert(!JSON.stringify(documents).includes(reportRawMarker));
-    if (chapter.id === "p92") {
+    if (paragraph.id === "p117") {
       assert.match(paragraph.text, /\{\{field:baselineElectricity\}\}/u);
       assert(documents.some(document => document.name === "基准年账单.txt" && document.text.includes(reportEvidenceNote)));
     }
-    generatedChapters.push(chapter.id);
-    const id = useInvalidReportEdit && chapter.id === "p166" ? "p262" : paragraph.id;
-    const edits = [{ id, text: `根据已上传资料复核。${paragraph.text}` }];
-    if (trackReportProgress && chapter.id === "p166") {
+    const primary = chapters.get(chapter.id) === paragraph.id;
+    if (primary) generatedChapters.push(chapter.id);
+    if (rejectReportProvider && paragraph.id === "p170") {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Synthetic fixture provider authentication failure." } }));
+      return true;
+    }
+    const id = paragraph.id;
+    const edits = primary ? [{ id, text: `根据已上传资料复核。${paragraph.text}` }] : [];
+    if (trackReportProgress && paragraph.id === "p175") {
       const fieldValue = (id: string) => Number(String(fields.find(field => field.id === id)?.value).replaceAll(",", ""));
       assert.equal(fieldValue("serviceStaff"), 2);
       assert.equal(fieldValue("serviceAnnualStaffCost"), 49400);
       assert.equal(fieldValue("serviceFeeWan"), 21.4878);
-      const fee = paragraphs.find(({ id }) => id === "p175");
-      assert(fee);
-      assert.match(fee.text, /\{\{field:serviceWaterElectricityAverage\}\}/u);
-      assert.match(fee.text, /\{\{field:serviceAnnualStaffCost\}\}.*\{\{field:serviceStaff\}\}.*\{\{field:repairAverage\}\}/u);
-      edits.push({ id: fee.id, text: `托管费按双方确认的数据核算。${fee.text}` });
-      const review = paragraphs.find(({ id }) => id === "p169");
-      assert(review);
-      assert.match(review.text, /\{\{field:serviceFeeWan\}\}/u);
-      edits.push({ id: review.id, text: `${review.text}另收未经确认的费用${unsupportedReportAmount}元。` });
-      if (system.normalize("NFKC").replaceAll(",", "").includes(unsupportedReportAmount)) {
+      assert.match(paragraph.text, /\{\{field:serviceWaterElectricityAverage\}\}/u);
+      assert.match(paragraph.text, /\{\{field:serviceAnnualStaffCost\}\}.*\{\{field:serviceStaff\}\}.*\{\{field:repairAverage\}\}/u);
+      edits.push({ id, text: `托管费按双方确认的数据核算。${paragraph.text}` });
+    }
+    if (trackReportProgress && paragraph.id === "p169") {
+      await firstReportBatch.pending;
+      assert.match(paragraph.text, /\{\{field:serviceFeeWan\}\}/u);
+      edits.push({ id, text: `${paragraph.text}另收未经确认的费用${unsupportedReportAmount}元。` });
+    }
+    if (trackReportProgress && paragraph.id === "p170") {
+      if (system.includes("49400")) {
         assert.match(system, /p170/u);
         retriedContractChapter = true;
         await reportRetry.pending;
@@ -133,7 +161,7 @@ const account = await startAccountFixture(home, { handleService: async (req, res
         await firstReportBatch.pending;
       }
     }
-    if (trackReportProgress && chapter.id === "p182") await lastReportBatch.pending;
+    if (trackReportProgress && paragraph.id === "p262") await lastReportBatch.pending;
     text = JSON.stringify({ paragraphs: edits, missing: [] });
   } else if (system.includes("办公楼合同能源管理只读查询")) {
     const { calculations } = JSON.parse(String(prompt)) as { calculations: [string, { value: number | null }][] };
@@ -365,25 +393,17 @@ try {
     assert.equal(response.status, 200, data);
     return JSON.parse(data) as T;
   }
-  const studyRoute = "database/portfolio/study";
-  const uploadStudy = { name: "测算.xlsx", data: Buffer.from(studyWorkbook()).toString("base64") };
-  const inspected = await databaseJson<{ digest: string }>(studyRoute, { ...uploadStudy, operation: "inspect" });
-  assert.equal((await databaseJson<{ run: null }>(studyRoute)).run, null);
-  const study = (await databaseJson<{ run: StudyRun }>(studyRoute, { ...uploadStudy, operation: "compare", digest: inspected.digest,
-    budget: 419958, minElectricitySavingKwh: 6822.55 })).run;
-  assert.equal(study.candidates.length, 20);
-  assert.equal(study.status, "draft");
-  assert.equal(study.objectives.length, 9);
-  assert.equal((await databaseJson<{ run: StudyRun }>(studyRoute)).run.fingerprint, study.fingerprint);
-  const intent = await databaseJson<{ objective: string }>("database/portfolio/intent", { message: "按资本金 IRR 最高给我方案" });
-  assert.equal(intent.objective, "equity_irr");
-  const studyFile = (objective: string, fingerprint = study.fingerprint) => request(databaseRoute(studyRoute + "/export", { objective, fingerprint }));
-  await assertError(await studyFile("all", "other"), 409, "ENERGY_STUDY_STALE");
-  const allGoals = await studyFile("all");
-  assert.equal(allGoals.status, 200);
-  const goalFiles = Object.keys(unzipSync(new Uint8Array(await allGoals.arrayBuffer())));
-  assert.equal(goalFiles.filter(name => name.endsWith(".docx")).length, 9);
-  assert.equal(goalFiles.filter(name => name.endsWith(".xlsx")).length, 1);
+  const intent = (message: string, localStudy?: boolean) => databaseJson<{ kind: string; objective?: string; audit?: boolean; question?: string }>(
+    "database/portfolio/intent", { message, localStudy });
+  const reduceCarbon = "请选出按年减排排序的组合";
+  const auditGoal = "根据能源审计报告测算并按资本金 IRR 比选组合";
+  assert.deepEqual(await intent("开始执行组合比选与敏感性分析"), { kind: "study", objective: "all" });
+  assert.deepEqual(await intent(reduceCarbon), { kind: "study", objective: "carbon" });
+  assert.deepEqual(await intent(auditGoal), { kind: "study", objective: "equity_irr", audit: true });
+  for (const message of ["只查看能源审计报告里的比选测算结果", "总输入功率怎么计算？", "请形成供热气候补偿分档工具", "打开照明优化参数卡", ""]) {
+    assert.deepEqual(await intent(message), { kind: "none" }, message);
+  }
+  assert.match((await intent("按内部报酬率排名")).question ?? "", /全投资 IRR.*资本金 IRR/u);
   const baselineAction = "database/baseline";
   const baseline = (body?: unknown) => databaseJson<Awaited<ReturnType<EnergyWorkbench["databaseBaseline"]>>>(baselineAction, body);
   const emptyBaseline = await baseline();
@@ -431,17 +451,79 @@ try {
     evidence: { ...approval.evidence, waterM3: { source: "修订账单", date: "2026-01-07", kind: "actual" } } })).approved!;
   assert.equal(signedV2.version, 2);
   assert.deepEqual(signedV2.enabledDirections, ["lighting"]);
-  const runResponse = await request(databaseRoute("database/portfolio/prepare"), {
+  const portfolioRequest = {
     baselineVersion: signedV2.version, baselineFingerprint: signedV2.fingerprint,
     finance: { analysisYears: 10, discountRatePct: 6 }, constraints: { budget: 2600, requiredMeasures: ["lighting"] },
     assumptions: { electricityPrice: 0.8, electricityCarbonFactor: 0.6, sourceIds: ["POWER-PRICE", "GRID-FACTOR"] },
     tiers: [{ id: "LED-20", measureId: "lighting", basis: "approved_design", annualOperatingCost: 12, sourceIds: ["LED-QUOTE"],
       inputs: { baselineKwh: 800, installationUnitCost: 20, groups: [{ id: "room", name: "办公室", count: 20, beforeW: 40,
         candidates: [{ id: "led", name: "20W LED", afterW: 20, unitCost: 40, quantity: 20 }] }] } }],
-  });
+  };
+  const runResponse = await request(databaseRoute("database/portfolio/prepare"), portfolioRequest);
   const runBody = await runResponse.text();
   assert.equal(runResponse.status, 201, runBody);
   const run = JSON.parse(runBody) as Awaited<ReturnType<EnergyWorkbench["execution"]["prepare"]>>;
+  const portfolioAgent = await databaseJson<{ sessionId: string }>("agent", { model: "fixture" });
+  const portfolioList = (task?: string) => databaseJson<{ items: { id: string }[] }>("database/portfolio", undefined, task ? { task } : undefined);
+  const initialRuns = (await portfolioList()).items.map(row => row.id);
+  async function modelPreparesPortfolio(sessionId: string, text: string) {
+    const sample = { id: `routing-${randomUUID()}`, input: { ...portfolioRequest, preference: { orientation: "npv" } }, receipt: undefined as string | undefined };
+    portfolioChatCases.set(text, sample);
+    const session = `/api/sessions/${sessionId}`;
+    try {
+      const submitted = await request(`${session}/messages`, { text });
+      assert.equal(submitted.status, 202, await submitted.text());
+      for (let attempt = 0; attempt < 160; attempt++) {
+        const response = await request(session);
+        const current = await response.json() as { busy: boolean; pending?: { kind?: string } };
+        assert(!current.pending, `Unexpected permission prompt ${current.pending?.kind ?? ""} for ${text}`);
+        if (sample.receipt && !current.busy) return sample.receipt;
+        await delay(50);
+      }
+      assert.fail(`No formal tool response for ${text}\n${logs.slice(-4000)}`);
+    } finally { portfolioChatCases.delete(text); }
+  }
+  const documentWords = "[用户引用的工作区文件，请使用文件工具读取]\n- \"测算.xlsx\" (123 字节)\n[/用户引用的工作区文件]\n\n开始执行组合比选与敏感性分析";
+  for (const [text, message] of [
+    [`只查看能源审计报告里的比选测算结果\n\n${documentWords}`, /新建比选需要明确的执行指令/u],
+    ["暂停本次组合比选", /新建比选需要明确的执行指令/u],
+    ["预算 2600 元，按 IRR 比选组合", /全投资 IRR.*资本金 IRR/u],
+    [documentWords, /请明确说明要执行/u],
+  ] as const) {
+    assert.match(await modelPreparesPortfolio(portfolioAgent.sessionId, text), message, text);
+  }
+  assert.deepEqual((await portfolioList()).items.map(row => row.id), initialRuns);
+  const qualifiedReceipt = JSON.parse(await modelPreparesPortfolio(portfolioAgent.sessionId,
+    "预算 2600 元，按年减排量优选改造组合")) as { id: string; taskId: string; preference: { orientation: string } };
+  assert.equal(qualifiedReceipt.taskId, databaseTaskId);
+  assert.equal(qualifiedReceipt.preference.orientation, "carbon");
+  assert.deepEqual(new Set((await portfolioList()).items.map(row => row.id)), new Set([...initialRuns, qualifiedReceipt.id]));
+  const { taskId: foreignRoutingTask } = await (await request("/api/energy/tasks", {})).json() as { taskId: string };
+  const foreignRoutingAgent = await databaseJson<{ sessionId: string }>("agent", { model: "fixture" }, { task: foreignRoutingTask });
+  assert.match(await modelPreparesPortfolio(foreignRoutingAgent.sessionId, "请按年减碳量开始执行当前任务组合比选"), /核定当前项目数据包/u);
+  assert.deepEqual((await portfolioList(foreignRoutingTask)).items, []);
+  assert.deepEqual(new Set((await portfolioList()).items.map(row => row.id)), new Set([...initialRuns, qualifiedReceipt.id]));
+  assert.deepEqual(await intent(reduceCarbon), { kind: "formal", objective: "carbon" });
+  assert.deepEqual(await intent(reduceCarbon, true), { kind: "study", objective: "carbon" });
+  assert.deepEqual(await intent(auditGoal), { kind: "study", objective: "equity_irr", audit: true });
+  const studyRoute = "database/portfolio/study";
+  const uploadStudy = { name: "测算.xlsx", data: Buffer.from(studyWorkbook()).toString("base64") };
+  const inspected = await databaseJson<{ digest: string }>(studyRoute, { ...uploadStudy, operation: "inspect" });
+  assert.equal((await databaseJson<{ run: null }>(studyRoute)).run, null);
+  const study = (await databaseJson<{ run: StudyRun }>(studyRoute, { ...uploadStudy, operation: "compare", digest: inspected.digest,
+    budget: 419958, minElectricitySavingKwh: 6822.55 })).run;
+  assert.equal(study.candidates.length, 20);
+  assert.equal(study.status, "draft");
+  assert.equal(study.objectives.length, 9);
+  assert.equal((await databaseJson<{ run: StudyRun }>(studyRoute)).run.fingerprint, study.fingerprint);
+  assert.deepEqual(await intent("按资本金 IRR 最高给我方案"), { kind: "study", objective: "equity_irr" });
+  const studyFile = (objective: string, fingerprint = study.fingerprint) => request(databaseRoute(studyRoute + "/export", { objective, fingerprint }));
+  await assertError(await studyFile("all", "other"), 409, "ENERGY_STUDY_STALE");
+  const allGoals = await studyFile("all");
+  assert.equal(allGoals.status, 200);
+  const goalFiles = Object.keys(unzipSync(new Uint8Array(await allGoals.arrayBuffer())));
+  assert.equal(goalFiles.filter(name => name.endsWith(".docx")).length, 9);
+  assert.equal(goalFiles.filter(name => name.endsWith(".xlsx")).length, 1);
   assert.equal(run.baseline.approvalFingerprint, signedV2.approvalFingerprint);
   assert.equal(run.coefficientTable.rows[0]?.annualNetBenefit, 308);
   assert.equal(run.review.decision?.status, "evaluated");
@@ -479,6 +561,15 @@ try {
   const feedback = await databaseJson<Awaited<ReturnType<EnergyWorkbench["execution"]["settlementFeedback"]>>>("database/mv/feedback");
   assert.equal(feedback.versions[0]?.measuredPeriodSavings[0]?.quantity, 400);
   assert.equal(feedback.versions[0]?.investmentVariance, 100);
+  const signals = await databaseJson<{
+    projectCount: number; measurementCount: number; fallbackErrorProfiles: unknown[];
+    inputCompleteness: { report: { status: string; fields: { fallback?: { error: string } }[] } };
+  }>("database/portfolio/feedback-signals");
+  assert.equal(signals.projectCount, 1);
+  assert.equal(signals.measurementCount, 1);
+  assert(Array.isArray(signals.fallbackErrorProfiles));
+  assert(["ready", "provisional", "blocked"].includes(signals.inputCompleteness.report.status));
+  assert(signals.inputCompleteness.report.fields.every(field => !field.fallback || field.fallback.error === "unquantified"));
   const afterSettlementExport = await request(databaseRoute("database/portfolio/export", { id: run.id }));
   assert.equal(afterSettlementExport.status, 200);
   const signedBundle = unzipSync(new Uint8Array(await afterSettlementExport.arrayBuffer()));
@@ -839,6 +930,7 @@ try {
   await assertError(await pendingEdit, 403, "ENERGY_ADMIN_REQUIRED");
 
   await denyRestrictedActions(cookie, persisted.state.revision);
+  await assertError(await request("/api/energy/report-checklist"), 403, "ENERGY_ADMIN_REQUIRED");
   const afterRevocation = await snapshot(await request("/api/energy"));
   assertPublicSnapshot(afterRevocation);
   assert.equal(afterRevocation.state.values.projectName, persisted.state.values.projectName);
@@ -849,6 +941,13 @@ try {
   const publishedTemplate = await templatePublication.json();
   assert.ok(publishedTemplate.version);
   assert.ok(publishedTemplate.chapterCount >= 4);
+  const checklist = await request("/api/energy/report-checklist");
+  assert.equal(checklist.status, 200, await checklist.clone().text());
+  assert.match(checklist.headers.get("content-disposition") ?? "", /report-checklist\.json/u);
+  const criteria = await checklist.json() as ReturnType<typeof import("../energy/report-checklist.js").buildReportChecklist>;
+  assert.ok(criteria.sections.some(section => section.number === "4.5"));
+  assert.ok(criteria.tables.some(table => table.number === "表1-4" && table.required));
+  assert.ok(criteria.fields.some(field => field.id === "projectName" && field.required));
   assert.deepEqual((await adminSnapshot()).state, persisted.state, "Publishing a template leaves the project draft unchanged");
   console.log("PASS administrator panels and writes enforce both roles, direct requests, and revocation; ordinary survey import and save remain available.");
 
@@ -1051,6 +1150,39 @@ try {
   assert.equal((await snapshot(await request("/api/energy?task=" + recreated.taskId))).state.revision, 0);
   assert.deepEqual(await (await request(tasksRoute, undefined, secondCookie)).json(), { tasks: firstTask });
 
+  const { taskId: semanticTask } = await (await request("/api/energy/tasks", {})).json() as { taskId: string };
+  const semanticChatRoute = taskRoute("chat", { task: semanticTask });
+  const semanticStart = await snapshot(await request(semanticChatRoute, { revision: 0, model: "fixture", message: semanticMeasurement }));
+  assert.equal(semanticStart.transformerEfficiency?.status, "choose");
+  assert.equal(semanticStart.transformerEfficiency.inputs.transformerCapacity, "800");
+  assert.equal(semanticStart.transformerEfficiency.result, undefined);
+  await assertError(await request(semanticChatRoute, { revision: semanticStart.state.revision, model: "fixture", message: semanticChoices }),
+    400, "ENERGY_TOOL_CLARIFICATION");
+  const beforeClarification = await adminSnapshot(semanticTask);
+  assert.equal(beforeClarification.state.revision, semanticStart.state.revision);
+  const { sessionId: semanticSession } = await (await request(taskRoute("agent", { task: semanticTask }), { model: "fixture" })).json() as { sessionId: string };
+  const semanticSessionRoute = `/api/sessions/${semanticSession}`;
+  assert.equal((await request(`${semanticSessionRoute}/messages`, { text: semanticChoices })).status, 202);
+  let clarification: { id: string; kind: string; request: { questions: { question: string; options: { label: string }[] }[] } } | undefined;
+  for (let attempt = 0; attempt < 80 && !clarification; attempt++) {
+    clarification = (await (await request(semanticSessionRoute)).json()).pending ?? undefined;
+    if (!clarification) await delay(50);
+  }
+  assert.equal(clarification?.kind, "question");
+  const question = clarification.request.questions[0]!;
+  assert.equal(question.options.length, 3);
+  const answered = await request(`${semanticSessionRoute}/respond`, { id: clarification.id, answers: { [question.question]: "暂不开卡" } });
+  assert.equal(answered.status, 200);
+  let routingBusy = true;
+  for (let attempt = 0; attempt < 80 && routingBusy; attempt++) {
+    routingBusy = (await (await request(semanticSessionRoute)).json()).busy;
+    if (routingBusy) await delay(50);
+  }
+  assert.equal(routingBusy, false);
+  assert.equal((await adminSnapshot(semanticTask)).state.revision, semanticStart.state.revision);
+  assert.equal((await request(`${tasksRoute}/${semanticTask}`, undefined, undefined, "DELETE")).status, 200);
+  console.log("PASS semantic routing HTTP: paraphrase opens a review-only card and low-confidence choices ask before changing project state.");
+
   assert.equal((await request("/api/workspaces/select", { path: importWorkspace })).status, 200);
   assert.equal((await request(taskRoute())).status, 404);
   const importId = randomUUID();
@@ -1200,7 +1332,10 @@ try {
   assert.equal(await readFile(billRaw, "utf8"), reportBill.toString("utf8"));
   const billExtracted = JSON.parse(await readFile(billJson, "utf8"));
   assert(billExtracted.notes.includes(reportEvidenceNote));
-  assert.deepEqual(billExtracted.facts.find(({ field }: { field: string }) => field === "electricityKwh"), { field: "electricityKwh", value: "156000" });
+  assert.deepEqual(billExtracted.facts.find(({ field }: { field: string }) => field === "electricityKwh"), {
+    field: "electricityKwh", value: "156000",
+    evidence: { grade: "direct_quote", quote: "基准年用电量：156000 kWh", locator: "第 2 行" },
+  });
   const neighborBatch = await mkdtemp(path.join(reportStaging, "survey-"));
   const neighborEvidence = path.join(neighborBatch, "unrelated.txt");
   await writeFile(neighborEvidence, "Independent survey fixture");
@@ -1220,7 +1355,7 @@ try {
   assert.equal(state.calculations.serviceFee?.value, 214878);
   const surveyed = state.state;
 
-  useInvalidReportEdit = true;
+  rejectReportProvider = true;
   const invalidReportId = randomUUID();
   const invalidDraft = await request("/api/energy/chat", { revision: surveyed.revision, message: reportCommand, chatId: invalidReportId });
   assert.equal(invalidDraft.status, 400, await invalidDraft.text());
@@ -1230,7 +1365,7 @@ try {
   assert.equal(await readFile(billRaw, "utf8"), reportBill.toString("utf8"));
   assert.deepEqual(JSON.parse(await readFile(billJson, "utf8")), billExtracted);
 
-  useInvalidReportEdit = false;
+  rejectReportProvider = false;
   generatedChapters.length = 0;
   trackReportProgress = true;
   const reportId = randomUUID();
@@ -1238,10 +1373,11 @@ try {
   assert.equal(await readChatProgress(reportId), null);
   const reporting = request("/api/energy/chat", { revision: surveyed.revision, message: reportCommand, chatId: reportId });
   try {
-    const opening = await waitForChatProgress(reportId, progress => progress.phase === "model" && generatedChapters.includes("p166"));
+    const opening = await waitForChatProgress(reportId, progress => progress.phase === "model"
+      && generatedChapters.includes("p166") && generatedChapters.includes("p182"));
     assert.equal(opening.mode, "report");
     assert.equal(opening.totalChapters, 4);
-    assert((opening.completedChapters ?? Infinity) <= 1);
+    assert((opening.completedChapters ?? Infinity) <= 2);
     assert(opening.activeChapters?.some(chapter => /合作模式|p166/u.test(chapter)));
     assert(Number.isFinite(Date.parse(opening.startedAt)) && Number.isFinite(Date.parse(opening.updatedAt)));
     assert(!opening.retryingChapters?.length);
@@ -1257,7 +1393,8 @@ try {
     assert.doesNotMatch(JSON.stringify(retrying), /49400|21\.4878|987654|RAW_SURVEY|fixture-key/u);
     reportRetry.open();
 
-    const later = await waitForChatProgress(reportId, progress => progress.phase === "model" && generatedChapters.includes("p182"));
+    const later = await waitForChatProgress(reportId, progress => progress.phase === "model"
+      && progress.completedChapters === 3 && !progress.retryingChapters?.length);
     assert(later.completedChapters! >= 2 && later.completedChapters! < 4);
     assert(!later.retryingChapters?.some(chapter => /合作模式|p166/u.test(chapter)));
     lastReportBatch.open();

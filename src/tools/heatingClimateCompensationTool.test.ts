@@ -121,3 +121,50 @@ test("heat source comparison adds hours from local weather and waits for measure
   }, { cwd: process.cwd(), async readProjectWeather() { return assert.fail("Manual hours are already provided"); } });
   assert.equal(manual.hours, 20);
 });
+
+const weatherCalculations = [
+  ["HeatingClimateCompensation", {
+    tiers: [{ id: "weather", verification: { conditionsConfirmed: true, reportingMeasuredHeatGj: 70 } }],
+    weather: { meterPeriods, baseTemperatureC: 16, hddModel: { interceptGjPerPeriod: 10, slopeGjPerDegreeDay: 2 } },
+  }],
+  ["HeatSourceComparison", { existing: { kind: "purchased", pricePerGj: 30 }, weather: {} }],
+] as const;
+
+test("heating calculation tools reject non-finite evidence before serialization", async () => {
+  for (const [name, input] of weatherCalculations) {
+    const tool = findEnabledToolByName(name);
+    assert.ok(tool);
+    let lookups = 0;
+    const result = await tool.call(input, {
+      cwd: process.cwd(),
+      async readProjectWeather() {
+        lookups++;
+        return { status: "available", data: { dataset: { ...dataset, latitude: Number.NaN }, daily, hourly } };
+      },
+    });
+    assert.equal(result.isError, true);
+    assert.equal(JSON.parse(toolResultText(result.content)).error.code, "OUTPUT_INVALID");
+    assert.equal(lookups, 1);
+  }
+});
+
+test("heating calculation tools honor cancellation during weather confirmation", async () => {
+  for (const [name, input] of weatherCalculations) {
+    const tool = findEnabledToolByName(name);
+    assert.ok(tool);
+    const controller = new AbortController();
+    const cancelled = new Error("测试取消本轮气象查询");
+    let lookups = 0;
+    await assert.rejects(tool.call(input, {
+      cwd: process.cwd(),
+      abortSignal: controller.signal,
+      async readProjectWeather(_request, signal) {
+        lookups++;
+        assert.strictEqual(signal, controller.signal);
+        controller.abort(cancelled);
+        return { status: "available", data: { dataset, daily, hourly } };
+      },
+    }), error => error === cancelled);
+    assert.equal(lookups, 1);
+  }
+});

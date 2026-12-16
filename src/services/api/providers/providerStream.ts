@@ -261,7 +261,7 @@ export function prepareRequest(profile: ModelProfile, params: StreamRequestParam
     if (Array.isArray(body.tools)) {
       body.tools = body.tools.map(tool => tool.type === "function" &&
         (tool.name === "CadCraftParkingPreview" || tool.name === "CadCraftParkingQuestions" ||
-          tool.name === "EnergyProjectContext" || tool.name === "HeatingClimateCompensation" || tool.name === "EnergyWeatherData" ||
+          tool.name === "EnergySurveyComplete" || tool.name === "EnergyProjectContext" || tool.name === "HeatingClimateCompensation" || tool.name === "EnergyWeatherData" ||
           tool.name === "HeatSourceComparison" || tool.name === "EnergyPortfolioComparison" ||
           tool.name === "EnergyTierCoefficientTable" || tool.name === "EnergyPortfolioWorkflow" ||
           schemaUsesRegexLookaround(tool.parameters))

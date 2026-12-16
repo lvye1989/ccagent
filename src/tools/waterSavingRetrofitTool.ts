@@ -1,3 +1,4 @@
+import { energyToolFailure } from "./energy-tool-result.js";
 import type { Tool } from "./Tool.js";
 import type { WaterSavingResult } from "../energy/water-saving.js";
 import { parseEnergyWorkbenchRequest, type EnergyWorkbenchRequest, type EnergyWorkbenchResponse } from "./energyWorkbenchRequest.js";
@@ -35,7 +36,7 @@ export const waterSavingRetrofitTool: Tool = {
       return { content: JSON.stringify(await context.runWaterSavingWorkbench(request, context.abortSignal)) };
     } catch (error) {
       context.abortSignal?.throwIfAborted();
-      return { content: error instanceof Error ? error.message : "暂时无法打开节水改造工作台，请重试。", isError: true };
+      return energyToolFailure(error instanceof Error ? error.message : "暂时无法打开节水改造工作台，请重试。", error);
     }
   },
 };

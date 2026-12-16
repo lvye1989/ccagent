@@ -155,6 +155,9 @@ try {
   assert.match(root.textContent, /第 2 页 · 解析文本第 7–9 行/);
   assert.equal(root.querySelectorAll("img").length, 0);
   assert.equal(new URL(root.querySelector("a[download]").href).searchParams.get("source"), "1");
+  const saveOriginal = root.querySelector(".dp-run-save");
+  assert.equal(saveOriginal.download, "办公楼报告.md");
+  assert.equal(new URL(saveOriginal.href).searchParams.get("workspace"), firstWorkspace);
 
   const [capacity, load] = [...root.querySelectorAll(".dp-review")];
   assert(byText("确认入库", capacity).disabled);

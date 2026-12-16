@@ -1,5 +1,6 @@
 import { channel } from "node:diagnostics_channel";
-import { EnergyError } from "./energy-error.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { EnergyError, RetryableEnergyError } from "./energy-error.js";
 import type { OfficeToolId } from "./office-chat-intent.js";
 import type { EnergyState } from "./types.js";
 
@@ -14,16 +15,73 @@ export const toolCards = {
 
 const finished = channel("ccagent.energy.tool");
 type Outcome = "completed" | "duplicate" | "cancelled" | "rejected" | "failed";
-const samples = new Map<OfficeToolId, { elapsedMs: number; outcome: Outcome }[]>();
+type MeasuredTool = OfficeToolId | "heating-climate-compensation" | "heat-source-comparison";
+const samples = new Map<MeasuredTool, { elapsedMs: number; outcome: Outcome }[]>();
 
 // A rolling, process-local window. Never retain project identifiers, prompts or input data.
-export function recordToolOutcome(id: OfficeToolId, start: number, outcome: Outcome, code?: string) {
+export function recordToolOutcome(id: MeasuredTool, start: number, outcome: Outcome, code?: string) {
   const recent = samples.get(id) ?? [];
   const elapsedMs = performance.now() - start;
   recent.push({ elapsedMs, outcome });
   if (recent.length > 256) recent.shift();
   samples.set(id, recent);
   if (finished.hasSubscribers) finished.publish({ id, elapsedMs, outcome, code });
+}
+
+const defaultCalculationTimeoutMs = 45_000;
+const retryDelaysMs = [150, 300] as const;
+
+// The deadline includes queueing and backoff. Writes and human confirmation belong outside this runner.
+export async function runOfficeToolCalculation<T>(
+  calculate: (signal: AbortSignal) => T | Promise<T>,
+  { signal: callerSignal, timeoutMs = defaultCalculationTimeoutMs, metricTool }:
+    { signal?: AbortSignal; timeoutMs?: number; metricTool?: MeasuredTool } = {},
+): Promise<T> {
+  const start = performance.now();
+  const deadline = new AbortController();
+  const signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
+  const expire = () => deadline.abort(new EnergyError("工具测算超时，请核对参数后重试。", 504, "ENERGY_TOOL_TIMEOUT"));
+  const ensureActive = () => {
+    signal.throwIfAborted();
+    // Synchronous calculations can finish before the event loop delivers an expired timer.
+    if (performance.now() - start >= timeoutMs) expire();
+    signal.throwIfAborted();
+  };
+  const timer = setTimeout(expire, timeoutMs);
+  let onAbort!: () => void;
+  const abort = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const run = async () => {
+    for (let attempt = 0; ; attempt++) {
+      ensureActive();
+      try {
+        const result = await calculate(signal);
+        ensureActive();
+        return result;
+      } catch (error) {
+        ensureActive();
+        const pause = retryDelaysMs[attempt];
+        if (!(error instanceof RetryableEnergyError) || pause === undefined) throw error;
+        await delay(pause, undefined, { signal });
+      }
+    }
+  };
+  try {
+    const result = await Promise.race([run(), abort]);
+    if (metricTool) recordToolOutcome(metricTool, start, "completed");
+    return result;
+  } catch (error) {
+    const reason = signal.aborted ? signal.reason : error;
+    const failure = reason instanceof EnergyError ? reason : undefined;
+    if (metricTool) recordToolOutcome(metricTool, start, callerSignal?.aborted ? "cancelled" :
+      failure && failure.status < 500 ? "rejected" : "failed", failure?.code);
+    throw reason;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 
 export function officeToolMetrics() {
@@ -41,9 +99,35 @@ function invalid(): never {
   throw new EnergyError("测算结果与输入不符，请复核基线、单位和造价。", 500, "ENERGY_TOOL_OUTPUT");
 }
 
-function checkNumbers(value: unknown): void {
+export function validateOfficeToolNumbers(value: unknown): void {
   if (typeof value === "number" && !Number.isFinite(value)) invalid();
-  if (value && typeof value === "object") Object.values(value).forEach(checkNumbers);
+  if (value && typeof value === "object") Object.values(value).forEach(validateOfficeToolNumbers);
+}
+
+export function energyFinancialIssueFields(value: unknown): (string | number)[][] {
+  const issues: (string | number)[][] = [];
+  const matches = (actual: number, expected: number) => Number.isFinite(expected) &&
+    Math.abs(actual - expected) <= Math.max(1e-6, Math.abs(expected) * 0.01);
+  function visit(item: unknown, at: (string | number)[]) {
+    if (typeof item === "number" && !Number.isFinite(item)) issues.push(at);
+    if (Array.isArray(item)) {
+      item.forEach((entry, index) => visit(entry, [...at, index]));
+      return;
+    }
+    if (!item || typeof item !== "object") return;
+    const row = item as Record<string, unknown>;
+    const { investment, annualNetBenefit, paybackYears, annualElectricitySavingKwh, electricityCarbonFactor, annualCarbonReductionTons } = row;
+    if (typeof investment === "number" && investment < 0) issues.push([...at, "investment"]);
+    if (typeof paybackYears === "number" && (paybackYears < 0 || typeof investment === "number" && typeof annualNetBenefit === "number" &&
+      (annualNetBenefit <= 0 || !matches(paybackYears, investment / annualNetBenefit)))) issues.push([...at, "paybackYears"]);
+    if (typeof annualElectricitySavingKwh === "number" && typeof electricityCarbonFactor === "number" &&
+      typeof annualCarbonReductionTons === "number" && !matches(annualCarbonReductionTons, annualElectricitySavingKwh * electricityCarbonFactor / 1000)) {
+      issues.push([...at, "annualCarbonReductionTons"]);
+    }
+    Object.entries(row).forEach(([key, entry]) => visit(entry, [...at, key]));
+  }
+  visit(value, []);
+  return issues;
 }
 
 function bounded(value: number, ceiling: number) {
@@ -53,7 +137,7 @@ function bounded(value: number, ceiling: number) {
 export function validateOfficeToolResult(id: OfficeToolId, state: EnergyState): void {
   const operation = state[toolCards[id]];
   if (operation?.status !== "done" || !operation.result) invalid();
-  checkNumbers(operation.result);
+  validateOfficeToolNumbers(operation.result);
   if ("investment" in operation.result && typeof operation.result.investment === "number" && operation.result.investment < 0) invalid();
   switch (id) {
     case "lighting-optimization": {

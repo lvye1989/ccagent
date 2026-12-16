@@ -6,6 +6,7 @@ import { cashPayback, internalRate, netPresentValue, parseCashFlowSeries, parseF
 import { meterCoveragePct, meterShortfall, monitorCostItems, workItemSubtotal } from "./monitoring-platform-formulas.js";
 import { calculateHeatingClimateCompensation, heatingClimateCompensationSchema } from "./heating-climate-compensation.js";
 import { isHuixianOfficeProject } from "./finance-workbook-defaults.js";
+import { buildingFieldDefinitions, buildingRatioDefinitions } from "./energy-building-fields.js";
 
 export { monitorCostItems } from "./monitoring-platform-formulas.js";
 
@@ -79,6 +80,11 @@ export function isOfficeCalculatedField(id: string) {
 
 const sum = (numbers: number[]) => numbers.reduce((total, value) => total + value, 0);
 const fraction = (numerator: number, denominator: number) => denominator > 0 ? numerator / denominator : NaN;
+for (const { id, label, unit, numerator, denominator, scale } of buildingRatioDefinitions) {
+  const name = (id: string) => buildingFieldDefinitions.find(input => input.id === id)?.label ?? id;
+  rule(id, label, unit ?? "", `${name(numerator)} ÷ ${name(denominator)} × ${scale}`,
+    read => fraction(read(numerator), read(denominator)) * scale);
+}
 const pct = (value: number) => value >= 0 && value <= 100 ? value / 100 : NaN;
 const optional = (value: number, fallback = 0) => Number.isFinite(value) ? value : fallback;
 const inputOrDefault = (read: NumberReader, hasInput: InputPresence, field: string, fallback = 0) => hasInput(field) ? read(field) : fallback;

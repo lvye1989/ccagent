@@ -1,3 +1,4 @@
+import { energyToolFailure } from "./energy-tool-result.js";
 import type { MonitoringPlatformResult } from "../energy/monitoring-platform.js";
 import type { Tool } from "./Tool.js";
 import { parseEnergyWorkbenchRequest, type EnergyWorkbenchRequest, type EnergyWorkbenchResponse } from "./energyWorkbenchRequest.js";
@@ -37,7 +38,7 @@ export const monitoringPlatformTool: Tool = {
       return { content: JSON.stringify(await context.runMonitoringPlatformWorkbench(request, context.abortSignal)) };
     } catch (error) {
       context.abortSignal?.throwIfAborted();
-      return { content: error instanceof Error ? error.message : "暂时无法打开能源监测平台系统参数卡，请重试。", isError: true };
+      return energyToolFailure(error instanceof Error ? error.message : "暂时无法打开能源监测平台系统参数卡，请重试。", error);
     }
   },
 };

@@ -5,6 +5,111 @@ function create(tag, text, className) {
   return element;
 }
 
+export function createEnergySurveyCompletionCard(review, { onSubmit, onCancel }) {
+  const card = create("article", "", "energy-survey-review-card");
+  const reopen = create("button", "查看候选值", "energy-button");
+  card.append(create("strong", "调研报告智能补全"), reopen);
+  const dialog = create("dialog", "", "energy-modal energy-survey-review-dialog energy-fill-dialog");
+  dialog.setAttribute("aria-label", "调研报告智能补全");
+  const header = create("header", "", "energy-modal-head");
+  const close = create("button", "×", "energy-icon-button");
+  close.setAttribute("aria-label", "关闭调研补全预览");
+  header.append(create("h2", "调研报告智能补全"), close);
+  const form = create("form", "", "energy-modal-body energy-modal-form energy-survey-review-form");
+  const { choices, retrieval, notes } = review;
+  const mode = retrieval.mode === "hybrid" ? "向量与关键词检索" : "关键词检索";
+  const coefficients = choices.some(item => item.name === "通用系数参数库");
+  form.append(create("p", coefficients ? "通用系数参数库 · 请选择适用的系数。选中后将固定参考值，保留手填值与自动计算值。" : mode + " · 找到 " + new Set(choices.map(c => c.field)).size + " 个可补字段。仅写入选中的空白项，保留已有值和默认值。"));
+  if (notes.length) {
+    const details = create("details");
+    details.append(create("summary", "原文核对提示（" + notes.length + "）"));
+    for (const note of notes) details.append(create("p", note));
+    form.append(details);
+  }
+  const filter = create("input", "", "energy-modal-input energy-single-line-input");
+  filter.type = "search";
+  filter.placeholder = "搜索字段、来源或表号";
+  filter.setAttribute("aria-label", filter.placeholder);
+  const toggle = create("button", "选取已核对项", "energy-button");
+  toggle.type = "button";
+  const bar = create("div", "", "energy-fill-filter");
+  bar.append(filter, toggle);
+  const list = create("div", "", "energy-fill-list");
+  const status = create("p", "", "energy-survey-review-issue");
+  status.setAttribute("role", "alert");
+  const actions = create("div", "", "energy-modal-actions");
+  const cancel = create("button", "取消", "energy-button");
+  cancel.type = "button";
+  const apply = create("button", "", "energy-button energy-primary");
+  apply.type = "submit";
+  const entries = choices.map(item => {
+    const row = create("div", "", "energy-fill-row");
+    const label = create("label");
+    const input = create("input");
+    input.type = "checkbox";
+    input.value = String(item.index);
+    const body = create("span");
+    const period = item.year && !/^(?:baselineYear|historyYear\d)$/u.test(item.field) ? " · " + item.year + " 年" : "";
+    body.append(create("small", item.group + period), create("strong", item.label + "　" + item.value + (item.unit ? " " + item.unit : "")),
+      create("small", item.name + " · " + item.locator));
+    if (item.conflict || item.warning) body.append(create("small",
+      [item.conflict && "有多个候选值，仅选一项", item.warning].filter(Boolean).join(" · "), "energy-survey-review-issue"));
+    label.append(input, body);
+    const evidence = create("details");
+    evidence.append(create("summary", "查看依据"), create("p", item.quote));
+    row.append(label, evidence);
+    list.append(row);
+    input.addEventListener("change", () => {
+      if (input.checked) for (const other of entries) {
+        if (other.item.field === item.field && other.input !== input) other.input.checked = false;
+      }
+      sync();
+    });
+    return { input, row, item };
+  });
+  function eligible(entry) {
+    return !entry.item.warning && !entry.item.conflict && !entry.row.hidden;
+  }
+  function sync() {
+    const selected = entries.filter(e => e.input.checked);
+    const invalid = selected.find(({ item }) => item.dependsOn &&
+      !selected.some(e => e.item.field === item.dependsOn && Number(e.item.value) === item.year));
+    const dependency = invalid && choices.find(item => item.field === invalid.item.dependsOn && Number(item.value) === invalid.item.year);
+    setError(invalid ? "请同时勾选「" + (dependency?.label || "对应年度") + " " + invalid.item.year + " 年」，再补填" + invalid.item.label + "。" : "");
+    apply.disabled = !selected.length || !!invalid;
+    apply.textContent = "确认补填 " + selected.length + " 项";
+    toggle.hidden = !entries.some(eligible);
+    toggle.textContent = entries.some(e => eligible(e) && !e.input.checked) ? "选取已核对项" : "取消已核对项";
+  }
+  function setError(text) { status.hidden = !text; status.textContent = text; }
+  toggle.addEventListener("click", () => {
+    const select = entries.some(e => eligible(e) && !e.input.checked);
+    for (const entry of entries) if (eligible(entry)) entry.input.checked = select;
+    sync();
+  });
+  filter.addEventListener("input", () => {
+    for (const { row } of entries) row.hidden = !row.textContent.toLowerCase().includes(filter.value.trim().toLowerCase());
+    sync();
+  });
+  actions.append(cancel, apply);
+  form.append(bar, list, status, actions);
+  dialog.append(header, form);
+  document.body.append(dialog);
+  function open() { if (!dialog.open) dialog.showModal(); filter.focus(); }
+  reopen.addEventListener("click", open);
+  close.addEventListener("click", () => dialog.close());
+  cancel.addEventListener("click", () => void onCancel());
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (apply.disabled) return;
+    apply.disabled = true;
+    try { await onSubmit(entries.filter(e => e.input.checked).map(e => e.item.index)); }
+    finally { apply.disabled = false; }
+  });
+  sync();
+  return { element: card, open, setError, dispose() { if (dialog.open) dialog.close(); dialog.remove(); card.remove(); } };
+}
+
 export function createEnergySurveyReviewCard(review, { onSubmit, onCancel }) {
   const stale = review.status === "stale";
   const fields = review.fields ?? [];

@@ -24,7 +24,7 @@ type DraftPrompt = {
   paragraphs: { id: string; text: string }[];
   reference: { id: string; text: string }[];
   fields: { id: string; value: string | number }[];
-  documents: { name: string; text: string }[];
+  documents: { name: string; text: string; grade: string }[];
   archive: { marker: string; name: string; locator: string; text: string }[];
 };
 
@@ -56,17 +56,20 @@ async function docxParagraphs(workbench: EnergyWorkbench) {
 function reportModel(options: { archived: boolean; afterCleanup?: boolean; rejectFakeCitation?: boolean }): EnergyAsk {
   let retried = false;
   return async (system, payload) => {
-    assert.match(system, /办公楼合同能源管理整稿/u);
+    assert.match(system, /合同能源管理整稿/u);
     const { chapter, paragraphs, reference, fields, documents, archive } = payload as DraftPrompt;
-    const target = paragraphs.find(paragraph => paragraph.id === selectedParagraphs.get(chapter.id));
+    assert.equal(paragraphs.length, 1);
+    const [target] = paragraphs;
     assert(target);
-    if (options.afterCleanup) assert.deepEqual(documents, []);
+    if (options.afterCleanup) assert(documents.every(item => item.text.length <= 1000 &&
+      ["direct_quote", "table_location", "model_inference"].includes(item.grade)));
     if (!options.archived) {
       assert.deepEqual(archive, []);
       assert(!documents.some(item => item.name === attachments.name));
       assert(![...paragraphs, ...reference].some(paragraph => paragraph.text.includes(archiveOnlyFact)));
     }
-    if (chapter.id !== "p182") return { paragraphs: [{ id: target.id, text: `已核对项目信息。${target.text}` }], missing: [] };
+    if (target.id !== selectedParagraphs.get(chapter.id)) return { paragraphs: [], missing: [] };
+    if (target.id !== "p217") return { paragraphs: [{ id: target.id, text: `已核对项目信息。${target.text}` }], missing: [] };
     assert.equal(fields.find(field => field.id === "rainSavedWater")?.value, 42);
     assert(target.text.includes("{{field:rainSavedWater}}"));
     const source = archive.find(item => item.locator === tableNumber && item.name === attachments.name && item.text.includes("rainEffectiveReuseM3"));

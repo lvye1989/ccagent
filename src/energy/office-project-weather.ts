@@ -75,9 +75,20 @@ export class OfficeProjectWeather {
       ...(lookup.status === "missing" && { offer: lookup.offer, message: lookup.message }) };
   }
 
+  list(signal?: AbortSignal) { return this.weather.list(signal); }
+
   async detail(id: string, date: string, signal: AbortSignal) {
     const { dataset, daily, hourly } = await this.weather.readDataset(id, date, date, signal);
     return { item: dataset, daily, hourly };
+  }
+
+  async downloadable(id: string, signal: AbortSignal) {
+    const record = await this.weather.savedDataset(id, signal);
+    return { name: "气温记录.json", bytes: Buffer.from(JSON.stringify(record, null, 2) + "\n") };
+  }
+
+  remove(id: string, ctx: Pick<Context, "signal" | "assertCurrent">) {
+    return this.weather.remove(id, ctx);
   }
 
   async acquire(offerToken: string, period: Required<RequestedPeriod>, ctx: Pick<Context, "signal" | "assertCurrent">,

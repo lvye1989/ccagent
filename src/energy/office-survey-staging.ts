@@ -2,16 +2,21 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:f
 import path from "node:path";
 import { z } from "zod";
 import type { EnergyFact } from "./agent.js";
+import { factEvidenceSchema } from "./survey-evidence-metadata.js";
 
 const batchPattern = /^survey-[A-Za-z0-9]{6}$/u;
 const sourcePattern = /^[a-f0-9]{64}$/u;
+const fact = z.object({ field: z.string(), value: z.string(), reference: z.string().optional(), evidence: factEvidenceSchema.optional() });
+const chunkSchema = z.object({ fingerprint: z.string().regex(/^[a-f0-9]{64}$/u), facts: z.array(fact), notes: z.array(z.string()) });
 const structuredSchema = z.object({
   sourceId: z.string(),
-  facts: z.array(z.object({ field: z.string(), value: z.string(), reference: z.string().optional() })),
+  facts: z.array(fact),
   notes: z.array(z.string()).default([]),
+  chunks: z.array(chunkSchema).optional(),
 });
 
-export type StagedOfficeSurvey = { facts: EnergyFact[]; notes: string[] };
+export type OfficeSurveyChunk = z.infer<typeof chunkSchema>;
+export type StagedOfficeSurvey = { facts: EnergyFact[]; notes: string[]; chunks?: OfficeSurveyChunk[] };
 
 function missing(error: unknown) {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
@@ -47,7 +52,7 @@ export class OfficeSurveyStaging {
   }
 
   async writeStructured(batchId: string, sourceId: string, result: StagedOfficeSurvey): Promise<void> {
-    const payload = JSON.stringify({ sourceId, facts: result.facts, notes: result.notes });
+    const payload = JSON.stringify({ sourceId, ...result });
     await writeFile(this.file(batchId, sourceId, ".json"), payload, { encoding: "utf8", mode: 0o600 });
   }
 
@@ -58,8 +63,8 @@ export class OfficeSurveyStaging {
     });
     if (text === undefined) return undefined;
     try {
-      const { sourceId: storedId, facts, notes } = structuredSchema.parse(JSON.parse(text));
-      if (storedId === sourceId) return { facts, notes };
+      const { sourceId: storedId, ...result } = structuredSchema.parse(JSON.parse(text));
+      if (storedId === sourceId) return result;
     } catch { /* Both a schema error and a source mismatch require reimport. */ }
     throw new Error("调研资料的临时记录已损坏，请重新导入。");
   }

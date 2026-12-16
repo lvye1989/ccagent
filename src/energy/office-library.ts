@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { access, mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+import { officeEmbeddingFromEnv, type OfficeEmbedding } from "./office-library-embedding.js";
 
 export type OfficeLibrarySection = {
   locator: string;
@@ -54,6 +56,10 @@ type SectionRow = Omit<OfficeLibraryHit, "documentId" | "fieldIds" | "page" | "e
   document_id: string; fields: string; page: number | null; enabled: number;
 };
 type AssetRow = Pick<OfficeLibraryItem, "name"> & { mime_type: string; original: Uint8Array; markdown: string };
+type SearchOptions = { limit?: number; documentId?: string; enabledOnly?: boolean; signal?: AbortSignal };
+type VectorCandidate = Pick<SectionRow, "id" | "document_id" | "text" | "locator">;
+export type OfficeRetrieval = { mode: "keyword" | "hybrid"; model?: string; indexedChunks?: number; totalChunks?: number };
+export type OfficeRetrievalStatus = OfficeRetrieval & { indexedChunks: number; totalChunks: number };
 
 const schema = `
   CREATE TABLE IF NOT EXISTS archive_documents (
@@ -84,6 +90,39 @@ const schema = `
   );
   CREATE VIRTUAL TABLE IF NOT EXISTS archive_fts USING fts5(terms);
 `;
+
+const vectorSchema = `
+  CREATE TABLE IF NOT EXISTS archive_vectors (
+    chunk_id INTEGER PRIMARY KEY REFERENCES archive_chunks(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    vector BLOB NOT NULL
+  );
+`;
+const libraryVectorBatch = 10;
+const libraryQueryDeadline = 18_000;
+const vectorWrites = new Map<string, Promise<void>>();
+
+function normalizeVector(values: readonly number[] | undefined): Float32Array | undefined {
+  if (!values?.length || values.length > 4096 || !values.every(Number.isFinite)) return;
+  let squared = 0;
+  for (const value of values) squared += value * value;
+  const length = Math.sqrt(squared);
+  if (!length || !Number.isFinite(length)) return;
+  return Float32Array.from(values, value => value / length);
+}
+
+function combineRanks(keywords: OfficeLibraryHit[], semantic: OfficeLibraryHit[], limit: number) {
+  const ranked = new Map<number, { item: OfficeLibraryHit; score: number }>();
+  for (const results of [keywords, semantic]) {
+    for (const [rank, item] of results.entries()) {
+      const score = 1 / (60 + rank + 1);
+      const previous = ranked.get(item.id);
+      if (previous) previous.score += score;
+      else ranked.set(item.id, { item, score });
+    }
+  }
+  return [...ranked.values()].sort((a, b) => b.score - a.score).slice(0, limit).map(({ item }) => item);
+}
 
 function item(row: ItemRow): OfficeLibraryItem {
   const warnings = JSON.parse(row.warnings) as string[];
@@ -171,13 +210,14 @@ function boundedLimit(value: number) {
 
 function initialize(db: DatabaseSync) {
   const version = () => Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-  if (version() >= 2) return;
+  if (version() >= 3) return;
   db.exec("BEGIN IMMEDIATE");
   try {
     const current = version();
     if (current === 0) db.exec(schema);
     else if (current === 1) db.exec("ALTER TABLE archive_documents ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1))");
-    db.exec("PRAGMA user_version=2; COMMIT;");
+    if (current < 3) db.exec(vectorSchema + "PRAGMA user_version=3;");
+    db.exec("COMMIT;");
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
@@ -187,7 +227,7 @@ function initialize(db: DatabaseSync) {
 export class OfficeLibrary {
   private readonly file: string;
 
-  constructor(private readonly folder: string) {
+  constructor(private readonly folder: string, private readonly embedding?: OfficeEmbedding | null) {
     this.file = path.join(folder, "project-library.sqlite");
   }
 
@@ -292,7 +332,144 @@ export class OfficeLibrary {
     } finally { db.close(); }
   }
 
-  async search(query: string | readonly string[], options: { limit?: number; documentId?: string; enabledOnly?: boolean } = {}): Promise<OfficeLibraryHit[]> {
+  private vectorClient() {
+    return this.embedding === undefined ? officeEmbeddingFromEnv() : this.embedding ?? undefined;
+  }
+
+  private async vectorCounts(embedding?: OfficeEmbedding, documentId?: string) {
+    const db = await this.open(false);
+    if (!db) return { indexedChunks: 0, totalChunks: 0 };
+    try {
+      const row = db.prepare(`SELECT COUNT(*) AS totalChunks, COUNT(v.chunk_id) AS indexedChunks
+        FROM archive_chunks c JOIN archive_documents d ON d.id=c.document_id
+        LEFT JOIN archive_vectors v ON v.chunk_id=c.id AND v.model=?
+        WHERE d.enabled=1 AND (? IS NULL OR d.id=?)`).get(embedding?.id ?? null, documentId ?? null, documentId ?? null);
+      return { indexedChunks: Number(row?.indexedChunks ?? 0), totalChunks: Number(row?.totalChunks ?? 0) };
+    } finally { db.close(); }
+  }
+
+  async retrievalStatus(): Promise<OfficeRetrievalStatus> {
+    const client = this.vectorClient();
+    return { mode: client ? "hybrid" : "keyword", ...(client?.model && { model: client.model }), ...await this.vectorCounts(client) };
+  }
+
+  private async indexBatch(client: OfficeEmbedding, dimensions: number, documentId: string | undefined, signal: AbortSignal) {
+    const db = await this.open(false);
+    if (!db) return 0;
+    const target = documentId ?? null;
+    let rows: VectorCandidate[];
+    try {
+      rows = db.prepare(`SELECT c.id, c.document_id, c.text, c.locator FROM archive_chunks c
+        JOIN archive_documents d ON d.id=c.document_id
+        LEFT JOIN archive_vectors v ON v.chunk_id=c.id
+        WHERE d.enabled=1 AND (? IS NULL OR d.id=?) AND (v.model IS NULL OR v.model<>? OR length(v.vector)<>?)
+        ORDER BY c.id LIMIT ?`).all(target, target, client.id, dimensions * 4, libraryVectorBatch) as VectorCandidate[];
+    } finally { db.close(); }
+    if (!rows.length) return 0;
+    const vectors = await client.embed(rows.map(row => `${row.locator}\n${row.text}`.slice(0, 6000)), signal);
+    signal.throwIfAborted();
+    const normalized = vectors.map(normalizeVector);
+    if (vectors.length !== rows.length || normalized.some(vector => vector?.length !== dimensions)) throw new Error("Invalid archive embedding batch");
+    const write = await this.open(false);
+    if (!write) return 0;
+    try {
+      const save = write.prepare(`INSERT INTO archive_vectors(chunk_id, model, vector)
+        SELECT c.id, ?, ? FROM archive_chunks c JOIN archive_documents d ON d.id=c.document_id
+        WHERE d.enabled=1 AND c.id=? AND c.document_id=? AND c.text=? AND c.locator=?
+        ON CONFLICT(chunk_id) DO UPDATE SET model=excluded.model, vector=excluded.vector`);
+      for (const [index, row] of rows.entries()) {
+        const vector = normalized[index]!;
+        save.run(client.id, new Uint8Array(vector.buffer), row.id, row.document_id, row.text, row.locator);
+      }
+      return rows.length;
+    } finally { write.close(); }
+  }
+
+  private indexArchive(client: OfficeEmbedding, dimensions: number, documentId?: string) {
+    const key = JSON.stringify([this.file, client.id, dimensions, documentId]);
+    const pending = vectorWrites.get(key);
+    if (pending) return pending;
+    const signal = AbortSignal.timeout(120_000);
+    let firstBatch!: () => void;
+    const ready = new Promise<void>(resolve => { firstBatch = resolve; });
+    vectorWrites.set(key, ready);
+    void (async () => {
+      let size: number;
+      do {
+        signal.throwIfAborted();
+        // Stop if the configured provider changes while the worker is indexing.
+        if (this.vectorClient()?.id !== client.id) return;
+        size = await this.indexBatch(client, dimensions, documentId, signal);
+        firstBatch();
+      } while (size === libraryVectorBatch);
+    })().catch(() => { /* The next search can retry missing vectors. */ }).finally(() => {
+      firstBatch();
+      vectorWrites.delete(key);
+    });
+    return ready;
+  }
+
+  private async vectorHits(client: OfficeEmbedding, query: Float32Array, options: SearchOptions, limit: number) {
+    const db = await this.open(false);
+    if (!db) return [];
+    try {
+      const id = options.documentId ?? null;
+      const candidates = db.prepare(`SELECT c.id, c.document_id, d.name, c.locator, c.page, c.text, c.fields, d.enabled, v.vector
+        FROM archive_vectors v JOIN archive_chunks c ON c.id=v.chunk_id JOIN archive_documents d ON d.id=c.document_id
+        WHERE d.enabled=1 AND v.model=? AND length(v.vector)=? AND (? IS NULL OR d.id=?)`)
+        .iterate(client.id, query.byteLength, id, id) as Iterable<SectionRow & { vector: Uint8Array }>;
+      const ranked: { item: OfficeLibraryHit; score: number }[] = [];
+      for (const row of candidates) {
+        const values = new DataView(row.vector.buffer, row.vector.byteOffset, row.vector.byteLength);
+        let score = 0;
+        for (let index = 0; index < query.length; index++) score += query[index]! * values.getFloat32(index * 4, true);
+        if (!Number.isFinite(score) || score < 0.35 || ranked.length === limit && score <= ranked.at(-1)!.score) continue;
+        ranked.push({ item: hit(row), score });
+        ranked.sort((a, b) => b.score - a.score);
+        if (ranked.length > limit) ranked.pop();
+      }
+      return ranked.map(({ item }) => item);
+    } finally { db.close(); }
+  }
+
+  async search(query: string | readonly string[], options: SearchOptions = {}): Promise<OfficeLibraryHit[]> {
+    return (await this.retrieve(query, options)).results;
+  }
+
+  async retrieve(query: string | readonly string[], options: SearchOptions = {}): Promise<{ results: OfficeLibraryHit[]; retrieval: OfficeRetrieval }> {
+    const client = this.vectorClient();
+    const text = (typeof query === "string" ? query : query.join("\n")).trim().slice(0, 2000);
+    const limit = boundedLimit(options.limit ?? 12);
+    const retrieval: OfficeRetrieval = { mode: "keyword", ...(client?.model && { model: client.model }) };
+    let semantic: OfficeLibraryHit[] = [];
+    if (client && text) {
+      try {
+        const signal = AbortSignal.any([AbortSignal.timeout(libraryQueryDeadline), ...(options.signal ? [options.signal] : [])]);
+        let { indexedChunks, totalChunks } = await this.vectorCounts(client, options.documentId);
+        if (totalChunks) {
+          const vector = normalizeVector((await client.embed([text], signal))[0]);
+          if (vector) {
+            if (indexedChunks < totalChunks) {
+              const firstBatch = this.indexArchive(client, vector.length, options.documentId);
+              if (!indexedChunks) {
+                await Promise.race([firstBatch, delay(6500, undefined, { signal, ref: false })]);
+                ({ indexedChunks } = await this.vectorCounts(client, options.documentId));
+              }
+            }
+            semantic = await this.vectorHits(client, vector, options, limit);
+            retrieval.indexedChunks = indexedChunks;
+            retrieval.totalChunks = totalChunks;
+            if (indexedChunks) retrieval.mode = "hybrid";
+          }
+        }
+      } catch { options.signal?.throwIfAborted(); }
+    }
+    options.signal?.throwIfAborted();
+    const keywords = await this.keywordSearch(query, options, limit);
+    return { results: semantic.length ? combineRanks(keywords, semantic, limit) : keywords, retrieval };
+  }
+
+  private async keywordSearch(query: string | readonly string[], options: SearchOptions, limit: number): Promise<OfficeLibraryHit[]> {
     const match = queryTerms(query);
     if (!match) return [];
     const db = await this.open(false);
@@ -306,7 +483,7 @@ export class OfficeLibrary {
         ORDER BY rank, c.id LIMIT ?
       `);
       const document = options.documentId ?? null;
-      return (select.all(match, document, document, options.enabledOnly ? 1 : 0, boundedLimit(options.limit ?? 12)) as SectionRow[]).map(hit);
+      return (select.all(match, document, document, options.enabledOnly ? 1 : 0, limit) as SectionRow[]).map(hit);
     } finally { db.close(); }
   }
 

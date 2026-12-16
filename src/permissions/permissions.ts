@@ -927,7 +927,7 @@ export async function checkPermission(params: PermissionCheckParams): Promise<Pe
     (params.tool.name === "TransformerEfficiency" && (params.input.operation === "calculate" || params.input.operation === "read_result")) ||
     (params.tool.name === "EnergyPortfolioWorkflow" && (params.input.operation === "list" || params.input.operation === "read"));
   const localEnergyTool = ["WaterSavingRetrofit", "RainwaterReuse", "LightingOptimization", "MonitoringPlatform",
-    "DistributedPhotovoltaic", "TransformerEfficiency", "EnergyReportCompose", "EnergySurveyReview", "EnergyPortfolioWorkflow"].includes(params.tool.name);
+    "DistributedPhotovoltaic", "TransformerEfficiency", "EnergyReportCompose", "EnergySurveyReview", "EnergySurveyComplete", "EnergyPortfolioWorkflow"].includes(params.tool.name);
   if (localEnergyTool && (mode !== "plan" || energyInspection)) {
     if (matchesAnyRule(sessionRules.deny, params.tool.name, params.input) || matchesAnyRule(settings.deny, params.tool.name, params.input)) {
       return { behavior: "deny", reason: "matched deny rule", request };

@@ -1,7 +1,8 @@
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
-import { recordToolOutcome, toolCards, validateOfficeToolResult } from "./office-tool-runtime.js";
+import { recordToolOutcome, runOfficeToolCalculation, toolCards, validateOfficeToolResult } from "./office-tool-runtime.js";
 import { applyOfficeToolParameters, type OfficeToolId, RAINWATER_TOOL_REQUEST, WATER_SAVING_TOOL_REQUEST } from "./office-chat-intent.js";
 import { EnergyError } from "./energy-error.js";
+import { prewarmHighs } from "./highs.js";
 import { type StoredEnergy } from "./office-draft-migration.js";
 import { calculateRainwater, reviewRainwaterInputs } from "./rainwater.js";
 import { projectRainfallRequest, type RainfallDatabase } from "./rainfall-database.js";
@@ -22,6 +23,7 @@ export class OfficeMeasurementService {
     const draft = start(measurementData(stored, projectOnly));
     const card = previous ? { ...draft, id: previous.id, revision: previous.revision + 1 } : draft;
     (stored.measurementBases ??= {})[id] = { operationId: card.id, fingerprint: measurementBasis(card), projectOnly };
+    if (id === "lighting-optimization" || id === "water-saving") prewarmHighs();
     return applyOfficeToolParameters(card, ctx.officeToolRoute, id);
   }
 
@@ -130,8 +132,11 @@ export class OfficeMeasurementService {
           this.requireCurrentInputs(this.projectInputs(stored, "rainwater", previous, rainwaterStart).changed);
           try {
             const inputs = reviewRainwaterInputs(previous.inputs, { requireProjectInputs: previous.projectInputsRequired });
-            const rainfall = inputs.mode === "simulated" ? await this.rainfall.read(projectRainfallRequest(inputs), ctx.signal) : undefined;
-            const result = calculateRainwater(inputs, rainfall);
+            const result = await runOfficeToolCalculation(async signal => {
+              const rainfall = inputs.mode === "simulated" ? await this.rainfall.read(projectRainfallRequest(inputs), signal) : undefined;
+              signal.throwIfAborted();
+              return calculateRainwater(inputs, rainfall);
+            }, { signal: ctx.signal });
             state.rainwater = { ...previous, status: "done", revision: previous.revision + 1, result };
           } catch (error) {
             ctx.signal.throwIfAborted();
@@ -189,7 +194,8 @@ export class OfficeMeasurementService {
         } else if (confirmed && previous.status === "review") {
           this.requireCurrentInputs(this.projectInputs(stored, "water-saving", previous, waterSavingStart).changed);
           try {
-            const result = await calculateWaterSaving(reviewWaterSavingInputs(previous.inputs), ctx.signal);
+            const inputs = reviewWaterSavingInputs(previous.inputs);
+            const result = await runOfficeToolCalculation(signal => calculateWaterSaving(inputs, signal), { signal: ctx.signal });
             state.waterSaving = { ...previous, status: "done", revision: previous.revision + 1, result };
           } catch (error) {
             ctx.signal.throwIfAborted();
@@ -257,7 +263,7 @@ export class OfficeMeasurementService {
           this.requireCurrentInputs(this.projectInputs(stored, tool.id, previous, tool.start).changed);
           try {
             const inputs = tool.review(previous.inputs);
-            const result = await tool.calculate(inputs, ctx.signal);
+            const result = await runOfficeToolCalculation(signal => tool.calculate(inputs, signal), { signal: ctx.signal });
             tool.set(state, { ...next, inputs, status: "done", result });
           } catch (error) {
             ctx.signal.throwIfAborted();

@@ -100,7 +100,7 @@
 }
 
 .dp-run-actions { display: flex; align-items: center; gap: 2px; }
-.dp-run-import, .dp-run-delete {
+.dp-run-import, .dp-run-delete, .dp-run-save {
   min-height: 30px;
   padding: 2px 6px;
   border: 1px solid transparent;
@@ -112,7 +112,11 @@
   white-space: nowrap;
 }
 .dp-run-import { color: var(--dp-blue); }
-.dp-run-import:hover:not(:disabled), .dp-run-import:focus-visible { background: #e3edfc; color: #23476f; }
+.dp-run-save { display: inline-flex; align-items: center; text-decoration: none; }
+.dp-run-import:hover:not(:disabled), .dp-run-import:focus-visible, .dp-run-save:hover, .dp-run-save:focus-visible {
+  background: #e3edfc;
+  color: #23476f;
+}
 .dp-run-delete:hover:not(:disabled), .dp-run-delete:focus-visible { background: #fff2f2; color: #962b34; }
 .dp-run-import:disabled, .dp-run-delete:disabled { opacity: 0.5; }
 .dp-delete-dialog {

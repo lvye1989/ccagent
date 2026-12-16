@@ -3,6 +3,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { distributedPhotovoltaicTool } from "../tools/distributedPhotovoltaicTool.js";
 import { SOLAR_PV_TOOL_REQUEST } from "./office-chat-intent.js";
 import { calculateOfficeFields } from "./office-formulas.js";
 import { pvInvestmentByArea } from "./office-pv.js";
@@ -120,4 +121,23 @@ test("pv dual-method comparison: area method vs load method", () => {
   const huge = compareSolarPvMethods(inputs, { areaM2: 100000 });
   assert.equal(huge.constraint, "load_limited");
   assert.equal(huge.recommendedCapacityKw, huge.loadMethod.capacityKw);
+});
+
+test("direct PV tools preserve estimates and pending load values and honor cancellation", async () => {
+  const context = { cwd: process.cwd() };
+  const estimate = { operation: "estimate_by_area", areaM2: 1000 };
+  const compare = { operation: "compare_methods", areaM2: 1000 };
+  const estimated = await distributedPhotovoltaicTool.call(estimate, context);
+  assert(typeof estimated.content === "string");
+  assert.equal(JSON.parse(estimated.content).investmentYuan, 262_295);
+  const compared = await distributedPhotovoltaicTool.call(compare, context);
+  assert(typeof compared.content === "string");
+  const pending = JSON.parse(compared.content);
+  assert.equal(pending.areaMethod.investmentYuan, 262_295);
+  assert.equal(pending.loadMethod.status, "partial");
+  assert.equal(pending.recommendedCapacityKw, null);
+  assert.equal((await distributedPhotovoltaicTool.call({ ...estimate, areaM2: -1 }, context)).isError, true);
+  const signal = AbortSignal.abort(new Error("cancel PV"));
+  await assert.rejects(distributedPhotovoltaicTool.call(estimate, { ...context, abortSignal: signal }), { message: "cancel PV" });
+  await assert.rejects(distributedPhotovoltaicTool.call(compare, { ...context, abortSignal: signal }), { message: "cancel PV" });
 });

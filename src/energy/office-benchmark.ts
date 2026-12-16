@@ -9,7 +9,7 @@ function benchmarkRows(id: string) {
   return Array.isArray(source) ? source.slice(2).map(row => row.map(cell => cell.join(" ").trim())) : [];
 }
 
-const benchmarks = {
+export const benchmarks = {
   area: benchmarkRows("tBenchmarkNonHeating"),
   person: benchmarkRows("tBenchmarkPerPerson"),
 };

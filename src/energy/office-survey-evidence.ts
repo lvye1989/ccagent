@@ -1,0 +1,178 @@
+import type { AuditProcessingRun } from "../services/data/audit-report-processing.js";
+import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { EnergyError } from "./energy-error.js";
+import { evaluateOfficeAgentWorkflow } from "./office-agent-workflow.js";
+import { surveyInputCompleteness } from "./office-survey-completeness.js";
+import { matchingOfficeFallbackErrors, type OfficeFallbackErrorProfile } from "./office-feedback-signals.js";
+import { approveOfficeDatabaseBaseline, buildOfficeDatabaseBaseline } from "./office-database-baseline.js";
+import { officeProjectInputDefaults } from "./office-project-defaults.js";
+import { resolveOfficeBuildingType } from "./office-report-variants.js";
+import { officeTemplate } from "./template.js";
+import type { StoredEnergy } from "./office-draft-migration.js";
+import { checkRevision, checkedText, equivalent, surveyInputIds, surveyValues, surveyWritableFields, type Body, type Context } from "./office-workbench-input.js";
+
+export const baselineAuditFields = /^(?:baselineYear|electricity(?:Kwh|Cost|Month\d+)|water(?:M3|Cost|Month\d+)|(?:measuredBaselineHeat|heat)Gj|heatCost|gasM3|gasoline(?:L|Cost)|(?:domestic|nonDomestic|green)WaterM3)$/u;
+type SurveyTransferSkip = "unverified" | "existing" | "field_conflict" | "year_conflict" | "year_missing";
+
+export class OfficeSurveyEvidence {
+  constructor(private readonly file: string, private readonly read: () => Promise<StoredEnergy>) {}
+
+  workflowState(stored: StoredEnergy, profiles?: readonly OfficeFallbackErrorProfile[]) {
+    const { state, provenance, agentReview } = stored;
+    const { fingerprint, workflow } = evaluateOfficeAgentWorkflow(state.revision, surveyValues(state.values), provenance,
+      state.conflicts.filter(conflict => surveyInputIds.has(conflict.field)), agentReview);
+    const baseline = profiles?.length ? stored.databaseBaselines?.at(-1) : undefined;
+    const usage = baseline?.approvalFingerprint && baseline.projectData.fields.find(field =>
+      field.id === "facilityUse" && field.kind === "actual" && field.sourceDate &&
+      field.value === state.values.facilityUse && field.source === provenance.facilityUse)?.value;
+    const building = resolveOfficeBuildingType(undefined, usage || undefined);
+    const fallbackErrors = building && profiles ? matchingOfficeFallbackErrors(profiles, building.id, officeTemplate.fields,
+      officeProjectInputDefaults(state.values)) : undefined;
+    return { fingerprint, workflow: { ...workflow, inputCompleteness: surveyInputCompleteness(stored, fallbackErrors) } };
+  }
+
+  async agentWorkflow(profiles?: readonly OfficeFallbackErrorProfile[]) {
+    return this.workflowState(await this.read(), profiles).workflow;
+  }
+
+  private baselineInput({ state, provenance, databaseBaselines }: StoredEnergy) {
+    return { revision: state.revision, values: surveyValues(state.values), provenance,
+      conflicts: state.conflicts.filter(conflict => surveyInputIds.has(conflict.field)), versions: databaseBaselines };
+  }
+
+  async databaseBaseline() {
+    return buildOfficeDatabaseBaseline(this.baselineInput(await this.read()));
+  }
+
+  async confirmDatabaseBaseline(body: Body, ctx: Pick<Context, "signal" | "assertCurrent">) {
+    return withFileTransaction(this.file, async () => {
+      const stored = await this.read();
+      await ctx.assertCurrent();
+      ctx.signal.throwIfAborted();
+      const input = this.baselineInput(stored);
+      const version = approveOfficeDatabaseBaseline(input, body);
+      if (version !== stored.databaseBaselines?.at(-1)) {
+        (stored.databaseBaselines ??= []).push(version);
+        stored.state.revision++;
+        await writeJsonAtomically(this.file, stored);
+      }
+      return buildOfficeDatabaseBaseline(this.baselineInput(stored));
+    });
+  }
+
+  async confirmAgentWorkflow(body: Body, ctx: Pick<Context, "signal" | "assertCurrent">) {
+    if (Object.keys(body).some(key => key !== "revision" && key !== "reviewer")) {
+      throw new EnergyError("核验请求包含无效字段。");
+    }
+    const reviewer = checkedText(body.reviewer, "核验人姓名", 80);
+    if (/[\u0000-\u001f\u007f]/u.test(reviewer)) throw new EnergyError("核验人姓名无效。");
+    return withFileTransaction(this.file, async () => {
+      const stored = await this.read();
+      const { fingerprint, workflow } = this.workflowState(stored);
+      await ctx.assertCurrent();
+      ctx.signal.throwIfAborted();
+      if (workflow.status === "verified" && stored.agentReview?.reviewer === reviewer
+        && stored.agentReview.inputRevision === body.revision) return workflow;
+      checkRevision(body.revision, stored.state.revision);
+      if (workflow.status === "verified") return workflow;
+      if (workflow.status === "resolve-conflicts") {
+        throw new EnergyError("请先处理调研资料中的冲突，再确认基础数据。", 409, "ENERGY_WORKFLOW_CONFLICT");
+      }
+      if (workflow.status === "needs-data") {
+        const fields = workflow.fields.filter(field => field.issue).map(field => field.label);
+        throw new EnergyError(`请先补齐或修正调研字段：${fields.join("、")}。`, 409, "ENERGY_WORKFLOW_DATA");
+      }
+      const reviewedAt = new Date().toISOString();
+      stored.agentReview = { reviewer, reviewedAt, inputRevision: stored.state.revision, fingerprint, fields: workflow.fields };
+      stored.state.revision++;
+      await writeJsonAtomically(this.file, stored);
+      return { ...workflow, revision: stored.state.revision, status: "verified" as const, review: { reviewer, reviewedAt } };
+    });
+  }
+
+  async fillSurveyFromAudit(run: AuditProcessingRun, { signal, assertCurrent }: Pick<Context, "signal" | "assertCurrent">) {
+    return withFileTransaction(this.file, async () => {
+      const stored = await this.read();
+      const { state, provenance } = stored;
+      const unresolved = new Set(state.conflicts.filter(conflict => conflict.resolved === undefined).map(conflict => conflict.field));
+      const accepted = run.fields.filter(field => field.status === "accepted" && field.reviewable && field.evidence);
+      const auditedValues = new Map<string, string>();
+      const auditedConflicts = new Set<string>();
+      for (const { fieldId, value } of accepted) {
+        const previous = auditedValues.get(fieldId);
+        if (previous !== undefined && !equivalent(previous, value)) auditedConflicts.add(fieldId);
+        auditedValues.set(fieldId, value);
+      }
+      const conflictingYears = new Set(["baselineYear", "historyYear1", "historyYear2", "historyYear3"].filter(id => {
+        const existing = state.values[id]?.trim();
+        const audited = auditedValues.get(id);
+        return unresolved.has(id) || auditedConflicts.has(id) || Boolean(existing && audited && !equivalent(existing, audited));
+      }));
+      const skippedFields: { id: string; label: string; reason: SurveyTransferSkip }[] = [];
+      const result = { revision: state.revision, applied: 0, alreadyPresent: 0, skippedExisting: 0,
+        skippedUnverified: 0, skippedConflict: 0, skippedFields };
+      function skip(id: string, reason: SurveyTransferSkip) {
+        skippedFields.push({ id, label: surveyWritableFields.get(id)?.label ?? id, reason });
+        if (reason === "unverified") result.skippedUnverified++;
+        else if (reason === "existing") result.skippedExisting++;
+        else result.skippedConflict++;
+      }
+      const acceptedRows = new Set(accepted);
+      for (const field of run.fields) if (!acceptedRows.has(field)) skip(field.fieldId, "unverified");
+      const baseline = state.values.baselineYear?.trim() || auditedValues.get("baselineYear")
+        || state.values.historyYear3?.trim() || auditedValues.get("historyYear3");
+      for (const { fieldId, value, evidence, periodYear, reasons } of accepted) {
+        const field = surveyWritableFields.get(fieldId);
+        if (!field || field.archiveOnly || !evidence || !value.trim() || value.length > 3000 || value.includes("\0")) {
+          skip(fieldId, "unverified");
+          continue;
+        }
+        if (unresolved.has(fieldId) || auditedConflicts.has(fieldId)) {
+          skip(fieldId, "field_conflict");
+          continue;
+        }
+        const historicalYear = /^history[A-Za-z]+([1-3])$/u.exec(fieldId)?.[1];
+        const yearField = historicalYear ? `historyYear${historicalYear}` : baselineAuditFields.test(fieldId) ? "baselineYear" : undefined;
+        const isDatedMonth = periodYear !== undefined && /^(?:electricity|water)Month\d+$/u.test(fieldId);
+        if (yearField && conflictingYears.has(yearField) || isDatedMonth && baseline && !equivalent(baseline, String(periodYear))) {
+          skip(fieldId, "year_conflict");
+          continue;
+        }
+        const existing = state.values[fieldId]?.trim();
+        if (existing && equivalent(existing, value)) {
+          result.alreadyPresent++;
+          continue;
+        }
+        const sourceYear = isDatedMonth ? baseline : yearField && auditedValues.get(yearField)?.trim();
+        if (yearField && yearField !== fieldId && !sourceYear) {
+          skip(fieldId, "year_missing");
+          continue;
+        }
+        if (existing) {
+          skip(fieldId, "existing");
+          continue;
+        }
+        const section = evidence.section.replace(/\s+/gu, " ").trim().slice(0, 160);
+        const location = evidence.page === undefined ? `第 ${evidence.startLine}–${evidence.endLine} 行` : `第 ${evidence.page} 页`;
+        const table = evidence.table && !section.includes(evidence.table) ? evidence.table : undefined;
+        state.values[fieldId] = value;
+        const locator = [location, table, section].filter(Boolean).join(" · ");
+        const source = `${run.name}（${locator}）`;
+        provenance[fieldId] = source;
+        (stored.surveyFieldSelections ??= {})[fieldId] = { value, source, sourceId: run.id,
+          evidence: { grade: reasons.some(reason => /(?:逐月合计|逐项汇总|复算|推算)/u.test(reason)) ? "calculated"
+            : evidence.table ? "table_location" : "direct_quote", sourceKind: "audit", locator, quote: evidence.quote.slice(0, 1000) } };
+        result.applied++;
+      }
+      await assertCurrent();
+      signal.throwIfAborted();
+      if (result.applied) {
+        state.savedAt = null;
+        delete state.surveySavedAt;
+        result.revision = ++state.revision;
+        await writeJsonAtomically(this.file, stored);
+      }
+      return result;
+    });
+  }
+}

@@ -7,6 +7,7 @@ const format = (n, unit = "", digits = amount) => Number.isFinite(n) ? digits.fo
 const signed = n => !Number.isFinite(n) ? "—" : Math.abs(n) < .005 ? "0.00" : (n > 0 ? "+" : "") + format(n);
 const periods = i => i ? "第 " + i + " 年" : "建设期";
 const kinds = { audit: "审计", actual: "记录", estimate: "估算", design: "设计", assumption: "假设" };
+const contractLabels = { entrusted: "能源费用托管", shared: "节能效益分享" };
 const units = { npv: " 元", equity_npv: " 元", project_irr: "%", equity_irr: "%", fast_payback: " 年",
   discounted_payback: " 年", economy: " 元", carbon: " tCO₂/年", balanced: " 分" };
 
@@ -313,7 +314,7 @@ export function createStudyPanel(options, record) {
       return () => { prepared = undefined; run = result.run; selected = objective; render(); };
     });
   }
-  function browseReports() {
+  function browseReports(objective = "all") {
     return execute("正在查找当前工作区的 PDF…", async signal => {
       const query = new URLSearchParams({ workspace: record.workspace, path: "", query: ".pdf", hidden: "0", offset: "0" });
       const result = await options.api("/api/files?" + query, { signal });
@@ -322,7 +323,7 @@ export function createStudyPanel(options, record) {
         reportsList.replaceChildren();
         reportsList.append(node("p", files.length ? "选择一份 PDF 上传并分析" : "当前目录没有可用的 PDF，请从本机选择。"));
         for (const item of files) {
-          const pick = button(item.name, () => runAudit(undefined, item.path));
+          const pick = button(item.name, () => runAudit(undefined, item.path, objective));
           pick.title = item.path;
           reportsList.append(pick);
         }
@@ -429,7 +430,10 @@ export function createStudyPanel(options, record) {
     const names = new Map(portfolio.tiers.map(t => [t.id, t.name || t.measureId]));
     const heading = node("div", null, "study-bar");
     heading.append(node("h3", input.projectName), node("span", input.year + " 年基准 · " + portfolio.finance.analysisYears + " 年测算", "study-muted"));
-    content.append(heading, node("p", input.boundary, "study-muted"),
+    const contract = input.financialReview?.contract;
+    const contractLabel = run?.audit ? "合同类型待核 · 业主自投试算"
+      : contractLabels[contract?.type] ? `合同试算口径 · ${contractLabels[contract.type]} · 依据 ${contract.sourceId}` : "合同类型待核";
+    content.append(heading, node("p", input.boundary, "study-muted"), node("p", contractLabel, "study-muted"),
       stats([["年购电量", format(input.electricityKwh, " kWh", count)], ["年用水量", format(input.waterM3," m³",count)],
         ["年供热量", format(input.heatGj, " GJ",count)], ...(input.gasM3 !== undefined ? [["年用气量", format(input.gasM3, " m³", count)]] : []),
         ["折现率", format(portfolio.finance.discountRatePct, "%", count)]]));
@@ -512,7 +516,7 @@ export function createStudyPanel(options, record) {
       stop("");
       if (code.workbook) void inspect(null, false, code);
       else if (code.file || code.path) void runAudit(code.file, code.path, code.objective);
-      else void browseReports();
+      else void browseReports(code.objective);
       return;
     }
     if (typeof code !== "string") return;

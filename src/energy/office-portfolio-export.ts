@@ -7,8 +7,11 @@ import { EnergyError } from "./energy-error.js";
 import { exportEnergySectionsWord } from "./finance-export.js";
 import { cashPayback, internalRateReview, netPresentValue, parseFinanceNumber } from "./finance-math.js";
 import { mvUnits as settlementUnits } from "./mv-meter-import.js";
+import { officeContractLabels, officeContractView } from "./office-contract-type.js";
+import { verifyOfficeOutputPackage } from "./office-output-package.js";
 import { assertOfficePortfolioIntegrity, type OfficePortfolioRun } from "./office-portfolio-review.js";
-import { reviewCandidateFinance } from "./office-portfolio-finance.js";
+import { entrustedAnnualServiceFee, reviewCandidateFinance } from "./office-portfolio-finance.js";
+import { enforceReportValidation, validateNamedReportTables, type ReportReviewCheck } from "./report-checklist.js";
 import type { PortfolioBenefit } from "./portfolio-input.js";
 
 type Cell = string | number | null;
@@ -58,8 +61,12 @@ function reconciled(run: OfficePortfolioRun) {
   const approval = run.approval;
   if (!approval) throw new EnergyError("请先由工程师审定方案。", 409, "ENERGY_PORTFOLIO_EXPORT_REVIEW");
   const contract = run.financialReview?.contract;
+  const contractType = contract?.type ?? "shared";
   const years = contract?.type === "entrusted" ? run.portfolio.finance.analysisYears : approval.contract?.years;
   if (!years) throw new EnergyError("请核定合同年数、收益分配和合同来源。", 409, "ENERGY_PORTFOLIO_EXPORT_CONTRACT");
+  if (run.contractType && run.contractType !== contractType) {
+    throw new EnergyError("出件的合同类型与审定口径不一致。", 409, "ENERGY_PORTFOLIO_EXPORT_CONTRACT");
+  }
   const decision = run.review.ranking.find(candidate => candidate.id === approval.candidateId);
   if (!decision) throw new EnergyError("审定方案不在已保存的候选集中。", 409);
   const finance = decision.financialReview?.status === "verified" ? decision.financialReview : undefined;
@@ -115,7 +122,7 @@ function reconciled(run: OfficePortfolioRun) {
       .map(({ ranking: _, ...goal }) => goal);
     if (!isDeepStrictEqual(recalculated, run.review.objectives)) throw new EnergyError("目标比选与逐年财务复算不一致，请重新比选。", 409, "ENERGY_PORTFOLIO_EXPORT_RECONCILIATION");
   }
-  return { approval, decision, source, finance, years, contractSource: contract?.sourceId ?? approval.contract!.sourceId };
+  return { approval, decision, source, finance, years, contractType, contractSource: contract?.sourceId ?? approval.contract!.sourceId };
 }
 
 function settledVersions(run: OfficePortfolioRun, audit: ReturnType<typeof reconciled>, versions: readonly OfficePortfolioSettlementFeedback[]) {
@@ -180,14 +187,17 @@ function workbookTables(run: OfficePortfolioRun, audit: ReturnType<typeof reconc
 
   const candidates: Grid = { name: "比选矩阵表", money: [3, 4, 5, 11, 20, 21, 22], columns: ["候选编号", "场景取向", "组合构成", "工程费（元）", "年毛收益（元）", "年净收益（元）",
     "年节电量（kWh）", "年节水量（m³）", "年节气量（m³）", "年节热量（GJ）", "年减碳量（tCO₂e）", "筛选 NPV（元）", "筛选静态回收期（年）", "筛选动态回收期（年）", "实施风险", "硬约束校验", "规则评分", "排名", "审定", "来源编号",
-    "复算总投资（元）", "税后全投资 NPV（元）", "税后资本金 NPV（元）", "税后静态回收期（年）", "税后动态回收期（年）", "复算依据或待核项"],
+    "复算总投资（元）", "税后全投资 NPV（元）", "税后资本金 NPV（元）", "税后静态回收期（年）", "税后动态回收期（年）", "复算依据或待核项",
+    "税后全投资 IRR（%）", "税后资本金 IRR（%）"],
   rows: run.review.ranking.map(({ id, score, rank, risk, financialReview: review, metrics: row }) => [id, row.orientations.map(item => orientationLabels[item]).join("、"), row.measures.map(item => item.name ?? item.id).join(" + "),
     money(row.investment), money(row.annualGrossBenefit), money(row.annualNetBenefit), row.annualElectricitySavingKwh, row.annualWaterSavingM3, row.annualGasSavingM3, row.annualHeatSavingGj,
     row.annualCarbonReductionTons, money(row.npv), row.paybackYears, discounted(row.investment, row.annualNetBenefit),
     risk.map(item => `${riskLabels[item.level]} · ${item.reason}`).join(" / ") || "待核", row.checks.map(check => `${check.label} ${check.passed ? "PASS" : "FAIL"}`).join("、"),
-    score, rank, id === decision.id ? audit.finance ? "工程师审定" : "技术筛选" : "备选", row.sourceIds.join("、"),
+    rank === null ? null : score, rank, id === decision.id ? audit.finance ? "工程师审定" : "技术筛选" : "备选", row.sourceIds.join("、"),
     ...(review?.status === "verified" ? [money(review.totalInvestment), money(review.projectNpv), money(review.equityNpv),
-      review.staticPayback, review.discountedPayback, review.sourceIds.join("、")] : [null, null, null, null, null, review?.issues.join("、") ?? "财务待核"])]) };
+      review.staticPayback, review.discountedPayback, review.sourceIds.join("、"),
+      review.projectIrr ?? irrText(null, review.projectFlows), review.equityIrr ?? irrText(null, review.equityFlows)]
+      : [null, null, null, null, null, review?.issues.join("、") ?? "财务待核", null, null])]) };
 
   const investments: Grid = { name: "投资估算表", money: [4], columns: ["序号", "措施名称", "规模", "综合折算单价（元/单位）", "投资额（元）", "投资占比（%）", "来源编号"], rows: [] };
   let sumLineCents = 0;
@@ -262,9 +272,11 @@ function evidenceGrid(run: OfficePortfolioRun, selected: ReturnType<typeof recon
       rows.push([cost.tierId + " 建安工程费", cost.construction, "元", cost.sourceId, null, "分档报价"]);
     }
     if (contract.type === "entrusted") {
-      rows.push(["年服务费", contract.annualServiceFee, "元", contract.sourceId, null, "托管合同"],
+      rows.push(["年服务费", entrustedAnnualServiceFee(contract), "元", contract.sourceId, null, "托管合同"],
         ["基准电费", contract.baselinePowerCost, "元", contract.sourceId, null, "托管合同"],
         ["基准水气暖费", contract.baselineUtilitiesCost, "元", contract.sourceId, null, "托管合同"]);
+      if (contract.costPlus) rows.push(["核定年成本", contract.costPlus.annualCostBasis, "元", contract.sourceId, null, "托管合同"],
+        ["成本加成比例", contract.costPlus.markupPct, "%", contract.sourceId, null, "托管合同"]);
     }
     for (const [key, value] of Object.entries(run.financialReview.values)) rows.push([key, value, null, sourceId, null, "财务核定"]);
     for (const assumption of selected.financialReview.assumptions) rows.push(["计算假设", assumption, null, "财务模型", null, "默认值"]);
@@ -315,6 +327,27 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
       g.code.endsWith("irr") ? "%" : g.code.endsWith("payback") ? "年" : g.code === "carbon" ? "tCO₂e/年" : g.code === "balanced" ? "分" : "元",
       g.ties.length > 1 ? g.ties.join("、") : "—", g.reason]),
   };
+  const grids = objectives ? [...tables, objectives] : tables;
+  const requiredTables = [
+    { name: "系数表", columns: ["档位编号", "投资额（元）", "来源编号"] },
+    { name: "比选矩阵表", columns: ["候选编号", "工程费（元）", "复算总投资（元）"] },
+    { name: "投资估算表", columns: ["措施名称", "投资额（元）", "来源编号"], minimumRows: 2 },
+    { name: "敏感性分析表", columns: ["筛选扰动场景"] },
+    { name: "效益分享测算表", columns: ["测算效益（元）", "合同来源编号"] },
+    ...(finance ? [{ name: "逐年现金流", columns: ["年份", "税后全投资净现金流（元）", "税后资本金净现金流（元）"],
+      minimumRows: finance.projectFlows.length }] : []),
+    ...(objectives ? [{ name: "多目标比选" }] : []),
+  ];
+  const checks: ReportReviewCheck[] = [];
+  const totalInvestment = investments.rows.at(-1)?.[4];
+  const lineCents = investments.rows.slice(0, -1).reduce((sum, row) => sum + (typeof row[4] === "number" ? cents(row[4]) : NaN), 0);
+  if (typeof totalInvestment !== "number" || !Number.isFinite(lineCents) || cents(totalInvestment) !== lineCents) {
+    checks.push({ code: "TOTAL_MISMATCH", itemId: investments.name, location: "合计 / 投资额（元）", message: "列示分项金额与投资估算合计不一致。",
+      ...(Number.isFinite(lineCents) ? { expected: lineCents / 100 } : {}), ...(totalInvestment != null ? { actual: totalInvestment } : {}) });
+  }
+  const quality = finance ? "formal" : "draft";
+  const preflight = validateNamedReportTables(grids, requiredTables, checks);
+  enforceReportValidation(preflight, quality, "assembly");
   const selectedTierIds = new Set(decision.metrics.tierIds);
   const selectedCoefficients = coefficients.rows.filter(row => typeof row[0] === "string" && selectedTierIds.has(row[0]));
   const coefficientFinance = [0, 1, 2, 3, 4, 5, 11, 12, 13], coefficientEvidence = [0, 6, 7, 8, 9, 10, 14, 15, 16];
@@ -325,6 +358,8 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
     : identified.length ? "本版含估算字段，核定类型见参数来源表" : ""].filter(Boolean).join(" · ") || undefined;
   const unissued = run.baseline.metrics.filter(metric => metric.value === undefined);
   const evidence = evidenceGrid(run, decision);
+  const contractLabel = officeContractLabels[audit.contractType];
+  evidence.rows.push(["合同类型", contractLabel, null, audit.contractSource, null, "合同核定"]);
   const title = run.projectName + (finance ? "合同能源方案审定报告" : "合同能源技术筛选草案");
   const advice = run.review.decision;
   const decisionSummary = advice?.status === "evaluated"
@@ -337,7 +372,7 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
     `税后全投资 IRR ${irrText(finance.projectIrr, finance.projectFlows)}，税后资本金 IRR ${irrText(finance.equityIrr, finance.equityFlows)}`,
   ] : [`筛选总投资（元）${money(decision.metrics.investment)}`, `筛选 NPV（元）${money(decision.metrics.npv)}`];
   const report = exportEnergySectionsWord({ title, subtitle: `${version}${warning ? ` · ${warning}` : ""}`, footer: warning, sections: [
-    { title: "1 项目概况", paragraphs: [`项目 ${run.projectName}`, `计量边界 ${run.baseline.boundary}`, `预算（元）${money(run.portfolio.constraints.budget)}`, `基线期间 ${run.baseline.periodStart} 至 ${run.baseline.periodEnd}`] },
+    { title: "1 项目概况", paragraphs: [`项目 ${run.projectName}`, `合同类型 ${contractLabel}`, `计量边界 ${run.baseline.boundary}`, `预算（元）${money(run.portfolio.constraints.budget)}`, `基线期间 ${run.baseline.periodStart} 至 ${run.baseline.periodEnd}`] },
     { title: "2 现状分析", tables: [{ columns: ["核定指标", "数值", "单位", "依据"], rows: run.baseline.metrics.map(metric => [metric.label, metric.value ?? null, metric.unit ?? null, run.baseline.evidence[metric.id]?.source ?? metric.source ?? null]) }] },
     { title: "3 问题诊断", paragraphs: [
       ...(run.baseline.findings ?? []).map(finding => `${finding.label} · ${finding.observation} · 依据 ${finding.evidence.source}${finding.evidence.sourceDate ? ` · ${finding.evidence.sourceDate}` : ""}`),
@@ -346,14 +381,15 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
       tables: run.review.risks.some(item => item.sourceId) ? [{ columns: ["档位", "问题", "影响等级", "依据"], rows: run.review.risks.filter(item => item.sourceId).map(item => [item.tierId, item.reason, riskLabels[item.level] ?? item.level, item.sourceId!]) }] : [] },
     { title: "4 节能技术方案", tables: [projectGrid(coefficients, coefficientFinance, selectedCoefficients), projectGrid(coefficients, coefficientEvidence, selectedCoefficients)] },
     { title: "5 方案比选", tables: [...(objectives ? [projectGrid(objectives, [0,1,2,3,4,5])] : []), projectGrid(candidates, candidateFinance), projectGrid(candidates, candidateEvidence),
-      ...(finance ? [projectGrid(candidates, [0, 20, 21, 22, 23, 24, 25])] : [])],
+      ...(finance ? [projectGrid(candidates, [0, 20, 21, 22, 23, 24, 25]), projectGrid(candidates, [0, 26, 27, 17])] : [])],
       paragraphs: ["筛选 NPV 采用稳定年净收益折现。", ...(finance ? ["入围组合按逐年税后现金流复算。"] : []),
         ...(objectives ? ["本次排序目标为" + objectiveLabels[run.review.preference.orientation ?? "npv"] + "。同值按全投资 NPV、总投资和编号依次排序。",
           "综合评分采用极差标准化，权重为 " + Object.entries(run.review.preference.weights ?? {}).map(([k,v]) => k + " " + v).join("、") + "。缺少必要指标的组合不参与该项排名。"] : []),
         ...run.result.scenarios.filter(scenario => scenario.status !== "optimal").map(scenario => `${scenario.label} ${scenario.status === "infeasible" ? "无可行方案" : "待核"}`)] },
     { title: finance ? "6 推荐方案与审定理由" : "6 技术筛选与复核理由", paragraphs: [`入选 ${decision.id} · ${decision.metrics.measures.map(item => item.name ?? item.id).join(" + ")}`, `审定人 ${approval.reviewer}`, `审定时间 ${approval.approvedAt}`, `工程师理由 ${approval.reason}`,
       ...(decisionSummary ? [`综合偏好建议 ${decisionSummary}，详见附录 C。`] : []),
-      `规则排名 ${decision.rank} / 规则评分 ${decision.score}`, "审定闸门为人工复核。", ...approval.riskResolutions.map(item => `风险 ${item.riskId} · 处置 ${item.reason} · 依据 ${item.sourceId}`)] },
+      decision.rank === null ? "工程师定案未纳入本次目标排序。" : `规则排名 ${decision.rank} / 规则评分 ${decision.score}`,
+      "审定闸门为人工复核。", ...approval.riskResolutions.map(item => `风险 ${item.riskId} · 处置 ${item.reason} · 依据 ${item.sourceId}`)] },
     { title: "7 投资与效益测算", paragraphs: [...investmentSummary, `筛选年净收益（元）${money(decision.metrics.annualNetBenefit)}`,
       `财务测算期 ${run.portfolio.finance.analysisYears} 年，折现率 ${run.portfolio.finance.discountRatePct}%`, approval.contract
         ? `效益分享按 ${audit.years} 年合同期与去重后的毛收益计列，合同依据 ${audit.contractSource}。`
@@ -375,9 +411,10 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
 
   const book = utils.book_new();
   book.Props = { Title: title, Subject: version, Comments: `审定指纹 ${run.fingerprint} · 系数表 ${run.coefficientTable.fingerprint}` };
-  for (const grid of objectives ? [...tables, objectives] : tables) {
+  for (const grid of grids) {
     const sheet = utils.aoa_to_sheet([grid.columns, ...grid.rows, [], ["出件版本", version], ["审定指纹", run.fingerprint],
-      ["系数表指纹", run.coefficientTable.fingerprint], ...(warning ? [["资料口径", warning]] : []),
+      ["系数表指纹", run.coefficientTable.fingerprint], ["合同类型", contractLabel, "合同依据", audit.contractSource],
+      ...(warning ? [["资料口径", warning]] : []),
       ...(grid === candidates && decisionSummary ? [["综合偏好建议", decisionSummary], ["工程师定案", approval.candidateId]] : [])]);
     sheet["!cols"] = grid.columns.map((label, index) => ({ wch: index === 0 ? 22 : Math.min(36, Math.max(13, label.length * 2 + 4)) }));
     if (grid.rows.length) sheet["!autofilter"] = { ref: utils.encode_range({ s: { r: 0, c: 0 }, e: { r: grid.rows.length, c: grid.columns.length - 1 } }) };
@@ -387,7 +424,8 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
     }
     utils.book_append_sheet(book, sheet, grid.name);
   }
-  const workbook: Buffer = write(book, { bookType: "xlsx", type: "buffer", compression: true });
+  enforceReportValidation(preflight, quality, "export", "xlsx");
+  const workbook = verifyOfficeOutputPackage(write(book, { bookType: "xlsx", type: "buffer", compression: true }) as Buffer, "xlsx");
   const settlementFingerprint = revisions.length ? createHash("sha256").update(JSON.stringify(revisions.map(item => item.fingerprint))).digest("hex") : null;
   const tag = `${finance ? "审定" : "技术筛选草案"}-${run.id}-r${run.revision}${settlementFingerprint ? `-实施-${settlementFingerprint.slice(0, 12)}` : ""}`;
   const reportName = `${tag}-方案报告.docx`, workbookName = `${tag}-${finance ? "测算与逐年现金流" : "测算五表"}.xlsx`;
@@ -395,12 +433,14 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
   const bytes = zipSync({ [reportName]: report, [workbookName]: workbook,
     [`${tag}-出件记录.json`]: strToU8(JSON.stringify({ reviewId: run.id, revision: run.revision,
       reviewFingerprint: run.fingerprint, baselineVersion: run.baseline.version, baselineFingerprint: run.baseline.fingerprint,
-      coefficientFingerprint: run.coefficientTable.fingerprint, candidateId: decision.id, investment: money(finance?.totalInvestment ?? decision.metrics.investment),
+      coefficientFingerprint: run.coefficientTable.fingerprint, contractType: audit.contractType,
+      viewpoint: officeContractView[audit.contractType], candidateId: decision.id, investment: money(finance?.totalInvestment ?? decision.metrics.investment),
       engineeringInvestment: money(decision.metrics.investment),
       annualNetBenefit: money(decision.metrics.annualNetBenefit), npv: money(finance?.projectNpv ?? decision.metrics.npv),
       npvBasis: finance ? "project_after_tax" : "screening", screeningNpv: money(decision.metrics.npv),
       financialReview: finance ?? null, financeEvidence: run.financialReview ?? null, sourceIds: finance?.sourceIds ?? decision.metrics.sourceIds,
       objectives: run.review.objectives, preference: run.review.preference, decision: run.review.decision, approval, settlementFingerprint, settlementVersions: revisions, files: [reportName, workbookName],
+      preflight,
       fileFingerprints: { [reportName]: checksum(report), [workbookName]: checksum(workbook) } }, null, 2)) }, { level: 5 });
   return { name: `${tag}-联合出件.zip`, mimeType: "application/zip", bytes };
 }

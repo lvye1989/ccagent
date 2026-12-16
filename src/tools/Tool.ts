@@ -40,6 +40,7 @@ export interface UserQuestionRequest {
   /** CAD uses the same interaction queue with a typed, canvas-aware inline form. */
   parking?: import("../cad/parking_mode/questions.js").ParkingQuestionCardRequest;
   /** The energy workbench supplies the exact survey snapshot awaiting sign-off. */
+  energySurveyCompletion?: import("../energy/office-survey-completion.js").CompletionCard;
   energySurveyReview?: import("./energySurveyReviewTool.js").EnergySurveyReviewWorkflow;
 }
 
@@ -84,12 +85,14 @@ export interface ToolContext {
   ) => Promise<import("./transformerEfficiencyTool.js").TransformerEfficiencyToolResponse>;
   /** The chat belongs to a contract-energy task that requires human review of project calculations. */
   hasEnergyTask?: () => boolean;
+  assertEnergyExecutionCurrent?: (signal: AbortSignal) => Promise<void>;
   readEnergyProject?: (request: import("./energyProjectContextTool.js").EnergyProjectContextRequest, signal?: AbortSignal) => Promise<unknown>;
   readProjectWeather?: (
     request: import("./energyWeatherDataTool.js").ProjectWeatherRequest,
     signal?: AbortSignal,
   ) => Promise<import("./energyWeatherDataTool.js").ProjectWeatherLookup>;
   composeEnergyReport?: (request: import("./energyReportComposeTool.js").EnergyReportComposeRequest, signal?: AbortSignal) => Promise<unknown>;
+  completeEnergySurvey?: (request: import("../energy/office-survey-completion.js").CompletionRequest, signal?: AbortSignal) => Promise<unknown>;
   runEnergySurveyReview?: (request: import("./energySurveyReviewTool.js").EnergySurveyReviewRequest, signal?: AbortSignal) => Promise<unknown>;
   runEnergyPortfolioWorkflow?: (request: import("./energyPortfolioWorkflowTool.js").EnergyPortfolioWorkflowRequest, signal?: AbortSignal) => Promise<unknown>;
   previewEnergyTiers?: (request: unknown, signal?: AbortSignal) => Promise<import("../energy/tier-coefficients.js").EnergyTierCoefficientTable | undefined>;

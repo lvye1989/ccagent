@@ -109,13 +109,32 @@ export class WeatherDatabase {
   }
 
   async readDataset(id: string, startDate: string, endDate: string, signal?: AbortSignal): Promise<WeatherData> {
-    if (!idPattern.test(id)) throw new EnergyError("气象数据编号无效。", 400, "ENERGY_WEATHER_QUERY");
     const period = { startDate, endDate };
+    if (!idPattern.test(id)) throw new EnergyError("气象数据编号无效。", 400, "ENERGY_WEATHER_QUERY");
     weatherPeriodBounds(period);
-    const record = (await this.storage(signal)).records.find(({ dataset }) => dataset.id === id);
-    if (!record) throw new EnergyError("气象数据记录不存在。", 404, "ENERGY_WEATHER_NOT_FOUND");
+    const record = await this.savedDataset(id, signal);
     if (!covers(record.dataset, period)) throw new MissingWeatherCoverageError({ ...period, locality: record.dataset.locality });
     return sliceWeather(record, period);
+  }
+
+  async savedDataset(id: string, signal?: AbortSignal): Promise<WeatherData> {
+    if (!idPattern.test(id)) throw new EnergyError("气象数据编号无效。", 400, "ENERGY_WEATHER_QUERY");
+    const record = (await this.storage(signal)).records.find(({ dataset }) => dataset.id === id);
+    if (!record) throw new EnergyError("气象数据记录不存在。", 404, "ENERGY_WEATHER_NOT_FOUND");
+    return record;
+  }
+
+  async remove(id: string, { signal, assertCurrent }: WeatherWriteContext) {
+    if (!idPattern.test(id)) throw new EnergyError("气象数据编号无效。", 400, "ENERGY_WEATHER_QUERY");
+    return withFileTransaction(this.file, async () => {
+      const stored = await this.storage(signal);
+      const records = stored.records.filter(record => record.dataset.id !== id);
+      if (records.length === stored.records.length) throw new EnergyError("气象数据记录不存在。", 404, "ENERGY_WEATHER_NOT_FOUND");
+      await assertCurrent?.();
+      signal?.throwIfAborted();
+      await writeJsonAtomically(this.file, { version: 1, records });
+      return { deleted: true };
+    });
   }
 
   async save(input: WeatherDatasetInput, { signal, assertCurrent }: WeatherWriteContext = {}): Promise<WeatherDatasetMetadata> {

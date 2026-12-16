@@ -124,7 +124,7 @@ type ReportToolReceipt = {
 };
 type ModelMessage = { role: string; content: string; tool_call_id?: string };
 type SessionState = { busy: boolean; messages: unknown; energyWorkbenchCards?: WorkbenchCard[]; recentNotices?: { message?: string }[]; pending?: {
-  id: string; kind: string; request: { energySurveyReview?: EnergySurveyReviewWorkflow; questions?: { question: string; options: { label: string }[] }[] };
+  id: string; kind: string; request: { energySurveyCompletion?: import("../energy/office-survey-completion.js").CompletionCard; energySurveyReview?: EnergySurveyReviewWorkflow; questions?: { question: string; options: { label: string }[] }[] };
 } };
 let server: ChildProcess | undefined;
 let origin = "";
@@ -240,7 +240,11 @@ const model = createServer(async (req, res) => {
     };
     const latestUserText = JSON.stringify(body.messages.filter(message => message.role === "user").at(-1)?.content || "");
     const availableTools = new Set(body.tools?.map(item => item.function?.name));
-    if (body.messages.some(message => message.role === "system" && message.content.includes("提取政府办公楼能源调研资料"))) {
+    if (!availableTools.size && latestUserText.includes("Conversation to summarize:")) {
+      sendModelDelta(res, { content: "已复核调研资料和各项测算，继续核对当前任务。" });
+      return;
+    }
+    if (body.messages.some(message => message.role === "system" && message.content.includes("你负责提取能源调研资料"))) {
       sendModelDelta(res, { content: JSON.stringify({ facts: [] }) });
       return;
     }
@@ -366,7 +370,7 @@ const model = createServer(async (req, res) => {
         } }] }, true);
       } else {
         if (transformerTurn === "direct") directTransformerResult = JSON.parse(receipt.content) as TransformerResult;
-        else if (transformerTurn === "directInProject") assert.match(receipt.content, /prepare.*核对并确认/u);
+        else if (transformerTurn === "directInProject") assert.match(receipt.content, /prepare.*(?:核对并确认|打开参数卡并确认)/u);
         else if (transformerTurn === "foreign") {
           assert.match(receipt.content, /请读取当前合同能源任务/u);
           assert.doesNotMatch(receipt.content, /"status"\s*:\s*"completed"/u);
@@ -484,6 +488,39 @@ const model = createServer(async (req, res) => {
           assert.doesNotMatch(receipt.content, /"status"\s*:\s*"inspected"/u);
         }
         sendModelDelta(res, { content: turn.marker });
+      }
+      return;
+    }
+    if (latestUserText.includes("ENERGY_COEFFICIENT_TEST")) {
+      const lookup = body.messages.find(m => m.role === "tool" && m.tool_call_id === "test-coefficient-search");
+      const filled = body.messages.find(m => m.role === "tool" && m.tool_call_id === "test-coefficient-fill");
+      if (!lookup) {
+        assert(availableTools.has("EnergyProjectContext"));
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: "test-coefficient-search", type: "function",
+          function: { name: "EnergyProjectContext", arguments: JSON.stringify({ collection: "coefficients", query: "上传系数现场核验" }) } }] }, true);
+      } else if (!filled) {
+        const { items } = JSON.parse(lookup.content);
+        assert.equal(items[0].value, "4");
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: "test-coefficient-fill", type: "function",
+          function: { name: "EnergySurveyComplete", arguments: JSON.stringify({ source: items[0].id }) } }] }, true);
+      } else {
+        assert.equal(JSON.parse(filled.content).applied, 1);
+        sendModelDelta(res, { content: "ENERGY_COEFFICIENT_OK" });
+      }
+      return;
+    }
+    if (latestUserText.includes("ENERGY_SURVEY_COMPLETE_TEST")) {
+      const toolId = "energy-survey-complete";
+      const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
+      if (!receipt) {
+        assert(availableTools.has("EnergySurveyComplete"));
+        sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function",
+          function: { name: "EnergySurveyComplete", arguments: "{}" } }] }, true);
+      } else {
+        const result = JSON.parse(receipt.content);
+        assert.equal(result.status, "updated");
+        assert.equal(result.applied, 1);
+        sendModelDelta(res, { content: "ENERGY_SURVEY_FILLED_OK" });
       }
       return;
     }
@@ -639,6 +676,70 @@ async function waitForTurn(sessionId: string, marker: string) {
     await pause(75);
   }
   throw new Error(`Web chat did not reach ${marker}\n${logs}`);
+}
+
+async function testCoefficients() {
+  const { taskId } = await request<{ taskId: string }>("/api/energy/tasks", {});
+  const scope = "?task=" + taskId;
+  const url = "/api/energy/database/coefficients" + scope;
+  const data = Buffer.from("字段编号,参数名称,参数值,单位,适用范围,来源\nwaterTargetPct,雨水回收目标节水率,4,%,办公楼,上传系数现场核验").toString("base64");
+  const upload = await request<{ changed: number }>(url, { action: "upload", revision: 0, name: "参数.csv", data });
+  assert.equal(upload.changed, 1);
+  const { sessionId } = await request<{ sessionId: string }>("/api/energy/agent" + scope, { model: "fixture" });
+  const route = "/api/sessions/" + sessionId;
+  await request(route + "/messages", { text: "ENERGY_COEFFICIENT_TEST 从通用系数参数库填入雨水节水率" }, 202);
+  for (let attempt = 0; attempt < 240; attempt++) {
+    if (mockError) throw mockError;
+    const { pending } = await request<SessionState>(route);
+    if (pending) {
+      assert.equal(pending.request.energySurveyCompletion?.choices[0]?.value, "4");
+      await request(route + "/respond", { id: pending.id, answers: { energySurveySelection: "[0]" } });
+      await waitForTurn(sessionId, "ENERGY_COEFFICIENT_OK");
+      const view = await request<{ revision: number; taskRevision: number; items: { id: string; field: string; blocked: string }[] }>(url);
+      assert(view.items.find(item => item.field === "waterTargetPct")?.blocked);
+      const body = { action: "fill", revision: view.revision, taskRevision: view.taskRevision, ids: ["CF-solarDaytimeLoadPct"] };
+      await request(url, body);
+      await request(url, body, 409);
+      const snapshot = await request<EnergySnapshot>("/api/energy" + scope);
+      assert.equal(snapshot.state.values.waterTargetPct, "4");
+      assert.equal(snapshot.state.values.solarDaytimeLoadPct, "70");
+      assert.match(snapshot.surveySources!.waterTargetPct!, /上传系数现场核验/u);
+      console.log("PASS coefficient upload, Agent lookup, confirmation, survey transfer and stale revision rejection.");
+      return;
+    }
+    await pause(75);
+  }
+  throw new Error("Coefficient card missing");
+}
+
+async function testSurveyCompletion() {
+  const { taskId } = await request<{ taskId: string }>("/api/energy/tasks", {});
+  const scope = "?task=" + taskId;
+  const { sessionId } = await request<{ sessionId: string }>("/api/energy/agent" + scope, { model: "fixture" });
+  const route = "/api/sessions/" + sessionId;
+  await request("/api/energy/library/add" + scope, { files: [
+    { name: "现场复测.md", data: Buffer.from("项目基本情况\n总建筑面积：13000 ㎡").toString("base64") },
+  ] });
+  await request(route + "/messages", { text: "ENERGY_SURVEY_COMPLETE_TEST 从数据检索中补全调研报告" }, 202);
+  for (let attempt = 0; attempt < 240; attempt++) {
+    if (mockError) throw mockError;
+    const { pending } = await request<SessionState>(route);
+    if (pending) {
+      const candidate = pending.request.energySurveyCompletion?.choices.find(c => c.field === "buildingArea");
+      assert.equal(candidate?.value, "13000");
+      assert(!(await request<EnergySnapshot>("/api/energy" + scope)).state.values.buildingArea);
+      await request(route + "/respond", { id: pending.id, answers: { energySurveySelection: "[-1]" } }, 400);
+      await request(route + "/respond", { id: pending.id, answers: { energySurveySelection: JSON.stringify([candidate!.index]) } });
+      await waitForTurn(sessionId, "ENERGY_SURVEY_FILLED_OK");
+      const snapshot = await request<EnergySnapshot>("/api/energy" + scope);
+      assert.equal(snapshot.state.values.buildingArea, "13000");
+      assert.match(snapshot.surveySources!.buildingArea!, /现场复测/u);
+      console.log("PASS EnergySurveyComplete previews archive evidence, rejects forged selections and fills the bound task.");
+      return;
+    }
+    await pause(75);
+  }
+  throw new Error("Survey completion card missing");
 }
 
 async function waitForSurveyReview(sessionId: string, text: string) {
@@ -1633,6 +1734,8 @@ try {
   await runTurn(transformerSessionId, transformerTurns.restored, transformerComplete("restored"));
   assert.deepEqual(transformerReceipts.get("restored")?.result, transformerResult);
   assert.deepEqual((await request<EnergySnapshot>(transformerSnapshotRoute)).state.values, savedTransformerSurvey.state.values);
+  await testSurveyCompletion();
+  await testCoefficients();
   console.log("PASS energy restores the standard task session after restart, keeps the editor's text private, and rejects a different task's results.");
 } finally {
   await closeGateway();
