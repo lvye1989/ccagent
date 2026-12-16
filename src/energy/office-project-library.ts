@@ -54,7 +54,7 @@ export class OfficeProjectLibrary {
     await ctx.assertCurrent();
     const mimeType = /\.pdf$/iu.test(name) ? "application/pdf" : "text/markdown; charset=utf-8";
     const item = await this.library.add({ name, bytes, mimeType, ...archive, reportedUtilityReferences,
-      matchFields: text => [...matchAuditSurveyFields(text)] }, ctx.signal);
+      matchFields: text => [...matchAuditSurveyFields(text)] }, ctx.signal, ctx.assertCurrent);
     return { item, alreadyImported: Boolean(existing?.sectionCount) };
   }
 

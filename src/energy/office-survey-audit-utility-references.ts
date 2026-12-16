@@ -138,6 +138,12 @@ export async function readOfficeRecentUtilityPdf(bytes: Uint8Array, sourceId: st
   return collectOfficeRecentUtilityEvidence(pages, sourceId, bytes, signal);
 }
 
+export function recentUtilityVerificationPending(references: readonly ReportedUtilityReference[]) {
+  return references.some(reference => reference.flow === "audited-utility-meter-total" && !reference.visualChart)
+    || (references.some(reference => reference.flow === "published-contract-electricity-baseline")
+      && !references.some(reference => reference.flow === "published-retrofit-floor-area"));
+}
+
 export function auditUtilitySiteKey(name: string) {
   return name.normalize("NFKC").trim().toLowerCase()
     .replace(/^(?:《(.+)》|“(.+)”|「(.+)」|"(.+)")$/u, (_whole, book, double, corner, straight) =>

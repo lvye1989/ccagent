@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { access, mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { readOfficeRecentUtilityPdf, recentUtilityReferenceMatches, reportedUtilityReferenceSchema,
+import { readOfficeRecentUtilityPdf, recentUtilityReferenceMatches, recentUtilityVerificationPending, reportedUtilityReferenceSchema,
   type ReportedUtilityReference } from "./office-survey-audit-utility-references.js";
 
 export type OfficeLibrarySection = {
@@ -227,7 +227,7 @@ export class OfficeLibrary {
     }
   }
 
-  async add(input: ArchiveInput, signal?: AbortSignal): Promise<OfficeLibraryItem> {
+  async add(input: ArchiveInput, signal?: AbortSignal, assertCurrent?: () => Promise<void>): Promise<OfficeLibraryItem> {
     if (!input.name.trim() || /[\\/\u0000-\u001f]/u.test(input.name) || !input.bytes.length) {
       throw new Error("数据检索资料名称或内容无效。");
     }
@@ -243,6 +243,8 @@ export class OfficeLibrary {
     const references = input.reportedUtilityReferences ?? (input.mimeType === "application/pdf"
       ? (await readOfficeRecentUtilityPdf(input.bytes, id, signal))?.references : undefined);
     const verified = references && reportedUtilityReferenceSchema.array().parse(references);
+    await assertCurrent?.();
+    signal?.throwIfAborted();
     const db = (await this.open(true))!;
     try {
       signal?.throwIfAborted();
@@ -252,9 +254,9 @@ export class OfficeLibrary {
         const saveReferences = () => {
           if (!verified?.length) return;
           const current = db.prepare("SELECT utility_references FROM archive_documents WHERE id=?").get(id)?.utility_references;
-          // Keep the two chart readings if a subsequent import lacks local OCR.
-          if (typeof current === "string" && parseReferences(current).some(reference => reference.visualChart)
-            && !verified.some(reference => reference.visualChart)) return;
+          // Do not replace already verified archive evidence with a partial fallback.
+          const previous = typeof current === "string" ? parseReferences(current) : [];
+          if (previous.length && !recentUtilityVerificationPending(previous) && recentUtilityVerificationPending(verified)) return;
           db.prepare("UPDATE archive_documents SET utility_references=? WHERE id=?").run(JSON.stringify(verified), id);
           db.prepare("DELETE FROM archive_fields WHERE chunk_id IN (SELECT id FROM archive_chunks WHERE document_id=?)").run(id);
           db.prepare("UPDATE archive_chunks SET fields='[]' WHERE document_id=?").run(id);

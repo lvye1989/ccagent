@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { rasterizeEnergyPdf } from "./documents.js";
 import { extractEnergySource, extractEnergySourceContent, wordTableBreak, type EnergySourceContent } from "./sourceDocuments.js";
 import { locateAuditReportSections, readAuditPdfMarkdown, type AuditReportSection } from "./audit-report-input.js";
-import { auditUtilitySiteKey, readOfficeRecentUtilityPdf, type OfficeRecentUtilityEvidence,
+import { auditUtilitySiteKey, readOfficeRecentUtilityPdf, recentUtilityVerificationPending, type OfficeRecentUtilityEvidence,
   type ReportedUtilityReference } from "./office-survey-audit-utility-references.js";
 import { EnergyError } from "./energy-error.js";
 import { OfficeLibrary, officeLibraryId } from "./office-library.js";
@@ -20,7 +20,6 @@ const surveyEvidenceLimit = 60_000;
 const surveyModelChunkSize = 17_000;
 const auditReportName = /(?:能源|能耗|用能)审计|节能诊断|energy[ _-]*audit/iu;
 const extractorVersion = 1;
-const billingProjectionVersion = 1;
 const electricityMonth = /^electricityMonth([1-9]|1[0-2])$/u;
 
 export function billingEvidenceMatches(fieldId: string, evidence: SurveyFactEvidence | undefined,
@@ -232,7 +231,7 @@ export class OfficeSurveyImport {
     await ctx.assertCurrent();
     ctx.signal.throwIfAborted();
     return this.library.add({ ...file, ...result, ...(utilityReferences && { reportedUtilityReferences: utilityReferences }),
-      matchFields: text => [...new Set(factsAtLibrarySection(text).map(fact => fact.field))] }, ctx.signal);
+      matchFields: text => [...new Set(factsAtLibrarySection(text).map(fact => fact.field))] }, ctx.signal, ctx.assertCurrent);
   }
 
   private recordBillingReviews(stored: StoredEnergy, data: StagedOfficeSurvey, source: EnergySource): void {
@@ -310,7 +309,7 @@ export class OfficeSurveyImport {
 
   private stageBillingEvidence(data: OfficeRecentUtilityEvidence): StagedOfficeSurvey {
     const { identity, siteFacts, monthly, reviewReason, references } = data;
-    return { facts: [], notes: [reviewReason], billingProjectionVersion,
+    return { facts: [], notes: [reviewReason],
       billingEvidence: { identity, siteFacts, monthly, reviewReason }, reportedUtilityReferences: references };
   }
 
@@ -475,12 +474,15 @@ export class OfficeSurveyImport {
         continue;
       }
       const saved = prior?.status === "processed" ? await this.structuredSurvey(stored, id) : undefined;
-      const needsBillingProjection = file.extension === ".pdf" && saved?.billingProjectionVersion !== billingProjectionVersion;
-      const recent = needsBillingProjection ? await readOfficeRecentUtilityPdf(file.bytes, id, ctx.signal).catch(error => {
-        ctx.signal.throwIfAborted();
-        if (saved?.billingEvidence) throw error;
-        return undefined;
-      }) : undefined;
+      // Re-upload retries unavailable local readers and optional chart or unit proofs.
+      const retryVerification = saved?.reportedUtilityReferences && recentUtilityVerificationPending(saved.reportedUtilityReferences);
+      const candidate = file.extension === ".pdf" && (!saved?.billingEvidence || retryVerification)
+        ? await readOfficeRecentUtilityPdf(file.bytes, id, ctx.signal).catch(() => {
+          ctx.signal.throwIfAborted();
+          return undefined;
+        }) : undefined;
+      const recent = candidate && (!saved?.billingEvidence || !recentUtilityVerificationPending(candidate.references))
+        ? candidate : undefined;
       let archivedToLibrary = false;
       if (archive) {
         try {
@@ -515,10 +517,9 @@ export class OfficeSurveyImport {
       const cached = prior?.status === "processed" && !prior.detail ? saved : undefined;
       const needsRecheck = cached?.facts.some(fact => needsSourceRecheck(fact.evidence?.sourceClassification));
       if (prior && cached && !needsRecheck) {
-        const versioned = needsBillingProjection ? { ...cached, billingProjectionVersion } : cached;
-        surveyDocuments[id] = versioned;
+        surveyDocuments[id] = cached;
         if (!surveyBatches[id]) {
-          await this.surveyStaging.writeStructured(batch, id, versioned);
+          await this.surveyStaging.writeStructured(batch, id, cached);
           surveyBatches[id] = batch;
         }
         if (archivedToLibrary) prior.archivedToLibrary = true;
@@ -598,7 +599,6 @@ export class OfficeSurveyImport {
         ctx.signal.throwIfAborted();
         const data = { facts: bestFacts(sourceFieldFacts(facts, citationText, id, officeSurvey, officeSurvey ? "survey" : auditSections.length ? "audit" : undefined)),
           notes: officeSurvey ? [] : [...new Set(notes.length ? notes : surveyNotesFromText(bounded))].slice(0, 48),
-          ...(file.extension === ".pdf" && { billingProjectionVersion }),
           ...(extractedChunks.length && { chunks: extractedChunks }) };
         await this.surveyStaging.writeStructured(batch, id, data);
         surveyDocuments[id] = data;

@@ -24,14 +24,12 @@ const structuredSchema = z.object({
   facts: z.array(fact),
   notes: z.array(z.string()).default([]),
   chunks: z.array(chunkSchema).optional(),
-  billingProjectionVersion: z.number().int().positive().optional(),
   billingEvidence: billingEvidence.optional(),
   reportedUtilityReferences: z.array(reportedUtilityReferenceSchema).optional(),
 });
 
 export type OfficeSurveyChunk = z.infer<typeof chunkSchema>;
 export type StagedOfficeSurvey = { facts: EnergyFact[]; notes: string[]; chunks?: OfficeSurveyChunk[];
-  billingProjectionVersion?: number;
   billingEvidence?: Pick<OfficeRecentUtilityEvidence, "identity" | "siteFacts" | "monthly" | "reviewReason">;
   reportedUtilityReferences?: ReportedUtilityReference[];
 };
