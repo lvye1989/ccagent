@@ -13,13 +13,19 @@ import { createEnergyTransformerEfficiencyCard } from "./energy-transformer-effi
 import { showWeatherDownload } from "./energy-weather.js";
 
 const OFFICE_BUILDING = { id: "office", entryLabel: "办公楼合同能源管理" };
-const BUILDING_ICONS = new Map([["healthcare", "hospital"], ["education", "school"], ["industrial", "factory"]]);
+const BUILDING_ICONS = new Map([
+  ["office", "office"], ["education", "school"], ["healthcare", "hospital"],
+  ["commercial", "store"], ["venue", "venue"], ["industrial", "factory"],
+]);
 const BUILDING_TYPE_ID = /^[a-z][a-z0-9-]{0,39}$/u;
 const ICONS = {
   office: '<path d="M3 21h18M6 21V4h12v17M9 8h1m4 0h1m-6 4h1m4 0h1m-6 4h1m4 0h1m-4 5v-2h2v2"/>',
   hospital: '<rect x="4" y="5" width="16" height="16" rx="2"/><path d="M12 8v7m-3.5-3.5h7M9 21v-3h6v3"/>',
   school: '<path d="m2 9 10-5 10 5-10 5-10-5zm5 3v5c2 2 8 2 10 0v-5m5-3v6"/>',
   factory: '<path d="M3 21V9l6 4V8l6 4V4h4l2 17H3zm4-4h1m4 0h1m4 0h1"/>',
+  store: '<path d="M3 10l2-6h14l2 6v2a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0zm2 5v6h14v-6m-9 6v-4h4v4m-5-9 1-8m5 8-1-8"/>',
+  venue: '<path d="M3 11a9 4 0 0 1 18 0v4a9 4 0 0 1-18 0zm0 0a9 4 0 0 0 18 0M8 15v3m4-2v3m4-4v3M8 4v3m8-3v3"/>',
+  history: '<path d="M4 7v5h5m-5-1a8 8 0 1 1 2 6m6-9v4l3 2"/>',
   bolt: '<path d="m13 2-8 12h6l-1 8 9-12h-6z"/>',
   back: '<path d="m14 6-6 6 6 6"/>',
   forward: '<path d="m9 6 6 6-6 6"/>',
@@ -287,18 +293,25 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const taskCatalogs = new Map();
   let buildingTypes = new Map([[OFFICE_BUILDING.id, OFFICE_BUILDING]]);
   let buildingTypesLoading, buildingTypesLoaded = false, activeBuildingType = OFFICE_BUILDING.id;
-  const category = element("div", "energy-category");
+  const category = element("section", "energy-category");
+  const categoryHeading = element("h1", "", "彩云间合同能源管理");
+  categoryHeading.id = "energy-category-title";
+  category.setAttribute("aria-labelledby", categoryHeading.id);
+  const categoryContent = element("div", "energy-category-content");
+  const categoryHeader = element("header", "energy-category-header");
+  categoryHeader.append(categoryHeading, element("p", "", "选择项目类型"));
   const picks = element("div", "energy-category-grid");
   const categoryError = element("p", "energy-category-status");
   categoryError.setAttribute("role", "status");
   categoryError.hidden = true;
-  category.append(element("h1", "", "彩云间合同能源管理"), element("h2", "", "选择项目类型"), picks, categoryError);
+  categoryContent.append(categoryHeader, picks, categoryError);
+  category.append(categoryContent);
   renderBuildingTypes();
 
   const office = element("div", "energy-workbench hidden");
   const bar = element("header", "energy-bar");
   const heading = element("div", "energy-workspace-heading");
-  const back = button("", "energy-icon-button", () => void openCategory(), "back");
+  const back = button("", "energy-icon-button", () => void openCategory(activeBuildingType), "back");
   back.setAttribute("aria-label", "返回项目类型");
   const newTask = button("新任务", "energy-button energy-new-task", () => void changeTask(), "plus");
   newTask.title = `新建${OFFICE_BUILDING.entryLabel}任务`;
@@ -680,10 +693,22 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     const retired = buildingTypesLoaded ? [...new Set(tasksFor(getWorkspace() || "").entries.map(buildingTypeFor)
       .filter(id => BUILDING_TYPE_ID.test(id) && !buildingTypes.has(id)))].map(id => ({ id, entryLabel: buildingEntryLabel(id) })) : [];
     const entries = [...buildingTypes.values(), ...retired].map(type => {
-      const entry = button("", "energy-type", () => void startOffice(null, type.id));
-      const badge = element("span", `energy-type-icon energy-type-${type.id}`);
-      badge.append(icon(BUILDING_ICONS.get(type.id) ?? "office"));
-      entry.append(badge, element("span", "energy-type-label", type.entryLabel), icon("forward"));
+      const historical = !buildingTypes.has(type.id);
+      const entry = button("", "energy-type", () => {
+        const fromCard = document.activeElement === entry;
+        void startOffice(null, type.id);
+        if (fromCard && view === "office") back.focus({ preventScroll: true });
+      });
+      const badge = element("span", `energy-type-icon energy-type-${historical ? "history" : type.id}`);
+      badge.append(icon(historical ? "history" : BUILDING_ICONS.get(type.id) ?? "office"));
+      const title = type.entryLabel.replace(/合同能源管理$/u, "") || type.entryLabel;
+      const copy = element("span", "energy-type-copy");
+      const action = element("span", "energy-type-action", historical ? "查看任务" : "进入工作台");
+      action.setAttribute("aria-hidden", "true");
+      action.append(icon("forward"));
+      copy.append(element("span", "energy-type-label", title), action);
+      entry.setAttribute("aria-label", type.entryLabel);
+      entry.append(badge, copy);
       entry.dataset.energyType = type.id;
       return entry;
     });
@@ -709,9 +734,13 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return buildingTypesLoading;
   }
 
-  function openCategory() {
+  function openCategory(focusBuildingType) {
     showCategory();
     renderBuildingTypes();
+    if (focusBuildingType) {
+      const previous = [...picks.children].find(entry => entry.dataset.energyType === focusBuildingType);
+      (previous ?? picks.firstElementChild)?.focus({ preventScroll: true });
+    }
     return Promise.all([loadBuildingTypes(), loadCategoryTasks()]);
   }
 

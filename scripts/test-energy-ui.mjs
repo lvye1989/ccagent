@@ -703,7 +703,8 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
 });
 
 const byText = (selector, text) => [...root.querySelectorAll(selector)].find(node => node.textContent.trim() === text);
-const button = text => byText("button", text);
+const button = text => byText("button", text) ?? [...root.querySelectorAll("button[data-energy-type]")]
+  .find(node => node.getAttribute("aria-label") === text);
 const databaseTab = label => byText(".energy-database-nav button", label);
 function openDatabasePage(label) {
   if (root.querySelector("#energy-database").classList.contains("hidden")) button("数据库").click();
@@ -747,8 +748,11 @@ const addFile = (selector, file) => {
 };
 
 await energy.open();
-assert.deepEqual([...root.querySelectorAll("[data-energy-type]")].map(node => [node.dataset.energyType, node.disabled]),
-  buildingEntries.map(({ id }) => [id, false]));
+const categoryCards = [...root.querySelectorAll(".energy-category-grid [data-energy-type]")];
+assert.deepEqual(categoryCards.map(node => [node.dataset.energyType, node.disabled, node.getAttribute("aria-label")]),
+  buildingEntries.map(({ id, entryLabel }) => [id, false, entryLabel]));
+assert.equal(new Set(categoryCards.map(node => node.querySelector(".energy-type-icon > svg").innerHTML)).size, 6);
+assert(categoryCards.every(node => node.querySelector(".energy-type-action").textContent === "进入工作台"));
 button("办公楼合同能源管理").click();
 await wait(1);
 const input = root.querySelector(".energy-prompt");
@@ -2712,6 +2716,17 @@ assert.equal(snapshot(taskPicker.dataset.activeTaskId).state.values.facilityUse,
 openDatabasePage("调研报告");
 await wait(1);
 assert.match(root.querySelector("#energy-survey").textContent, /同边界年度工业产值/);
+
+for (const [id, heading] of [["commercial", "商业建筑合同能源管理"], ["venue", "场馆建筑合同能源管理"]]) {
+  const before = taskWrites().length;
+  await openBuildingType(id);
+  assert.equal(workbenchHeading(), heading);
+  assert.equal(taskWrites().length, before);
+  assert(!newTask.disabled);
+}
+root.querySelector("button[aria-label='返回项目类型']").click();
+await wait(1);
+assert.equal(document.activeElement, typeTile("venue"), "Returning restores focus to the previously selected category");
 
 await openBuildingType("office");
 assert.equal(taskPicker.dataset.activeTaskId, "default");
