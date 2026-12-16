@@ -1,3 +1,4 @@
+import { renderAuditUtilityReferences } from "./audit-utility-references.js";
 const panels = new WeakMap();
 const readinessUses = { report: "正式报告", lighting: "照明", solar: "光伏", rainwater: "雨水回用",
   heating: "供暖", transformer: "变压器" };
@@ -361,7 +362,8 @@ function createPanel(callbacks) {
     for (const item of items ?? []) {
       const details = element("details");
       const count = item.facts?.length || 0;
-      const status = item.status === "failed" ? "处理失败" : `已对齐 ${count} 个字段`;
+      const status = item.status === "failed" ? "处理失败" : item.reportedUtilityReferences?.length
+        ? `已保留 ${item.reportedUtilityReferences.length} 项原件用量参考` : `已对齐 ${count} 个字段`;
       details.append(element("summary", "", `${item.name}，${status}`));
       if (item.detail) details.append(element("p", "", item.detail));
       if (count) {
@@ -374,6 +376,7 @@ function createPanel(callbacks) {
         details.append(facts);
       }
       for (const note of item.notes ?? []) details.append(element("p", "", note));
+      if (item.reportedUtilityReferences?.length) details.append(renderAuditUtilityReferences(item.reportedUtilityReferences));
       sourceRows.append(details);
     }
   }

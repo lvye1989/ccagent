@@ -23,6 +23,8 @@ export function prepareOfficeDraftCommand(stored: StoredEnergy, action: string, 
   const { state } = stored;
   const chat = action === "chat" ? prepareChat(checkedText(body.message, "对话内容", 8000), ctx.officeToolRoute) : undefined;
   const working = chat?.readOnly ? structuredClone(stored) : stored;
+  const previousProject = state.values.projectName;
+  const previousBaselineYear = state.values.baselineYear;
   const previousValues = state.surveySavedAt ? { ...state.values } : undefined;
   if (action === "survey-save" && body.values !== undefined) {
     const values = checkedMap(body.values, surveyWritableFields, "调研字段", 3000);
@@ -32,7 +34,7 @@ export function prepareOfficeDraftCommand(stored: StoredEnergy, action: string, 
     draftInput(working, body);
   }
   const files = action === "import" ? checkedUploads(body.files, false) : undefined;
-  return { stored, working, action, body, chat, previousValues, files };
+  return { stored, working, action, body, chat, previousValues, previousProject, previousBaselineYear, files };
 }
 
 type Command = ReturnType<typeof prepareOfficeDraftCommand>;
@@ -42,9 +44,10 @@ export class OfficeDraftCommands {
   constructor(private readonly editor: OfficeProposalEditor, private readonly survey: OfficeSurveyImport) {}
 
   async apply(command: Command, ctx: Context, resources: CommandResources): Promise<void> {
-    const { stored, working, action, body, chat, previousValues } = command;
+    const { stored, working, action, body, chat, previousValues, previousProject, previousBaselineYear } = command;
     const { state } = stored;
     const { staged, batch, importProgress, chatProgress } = resources;
+    if (working === stored) this.survey.withdrawBillingReview(stored);
     switch (action) {
       case "save": if (body.confirm === true) state.savedAt = new Date().toISOString(); break;
       case "survey-save": state.surveySavedAt = new Date().toISOString(); break;
@@ -97,6 +100,10 @@ export class OfficeDraftCommands {
         break;
       }
       default: throw new EnergyError("未知的方案操作。", 404);
+    }
+    if (working === stored && (previousProject !== state.values.projectName || previousBaselineYear !== state.values.baselineYear)) {
+      this.survey.withdrawBillingReview(stored);
+      if (action !== "survey-clear") await this.survey.refreshBillingReview(stored);
     }
     if (action !== "survey-save" && previousValues && differentValues(previousValues, state.values)) delete state.surveySavedAt;
     if (state.exhibits.length > exhibitLimit) throw new EnergyError("方案的图片和图表数量已达上限。请移除不需要的内容后重试。");

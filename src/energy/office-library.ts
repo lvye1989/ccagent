@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { access, mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { readOfficeRecentUtilityPdf, recentUtilityReferenceMatches, reportedUtilityReferenceSchema,
+  type ReportedUtilityReference } from "./office-survey-audit-utility-references.js";
 
 export type OfficeLibrarySection = {
   locator: string;
@@ -39,6 +41,7 @@ type ArchiveInput = {
   bytes: Uint8Array;
   sections: readonly OfficeLibrarySection[];
   warnings?: readonly string[];
+  reportedUtilityReferences?: readonly ReportedUtilityReference[];
   matchFields?: (excerpt: string) => readonly string[];
 };
 
@@ -169,15 +172,25 @@ function boundedLimit(value: number) {
   return Number.isFinite(value) ? Math.min(100, Math.max(1, Math.trunc(value))) : 12;
 }
 
+function parseReferences(raw: string): ReportedUtilityReference[] {
+  try {
+    const result = reportedUtilityReferenceSchema.array().safeParse(JSON.parse(raw));
+    return result.success ? result.data : [];
+  } catch { return []; }
+}
+
 function initialize(db: DatabaseSync) {
   const version = () => Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-  if (version() >= 2) return;
+  if (version() >= 3) return;
   db.exec("BEGIN IMMEDIATE");
   try {
     const current = version();
     if (current === 0) db.exec(schema);
     else if (current === 1) db.exec("ALTER TABLE archive_documents ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1))");
-    db.exec("PRAGMA user_version=2; COMMIT;");
+    if (current < 3 && !db.prepare("PRAGMA table_info(archive_documents)").all().some(column => column.name === "utility_references")) {
+      db.exec("ALTER TABLE archive_documents ADD COLUMN utility_references TEXT");
+    }
+    db.exec("PRAGMA user_version=3; COMMIT;");
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
@@ -227,13 +240,27 @@ export class OfficeLibrary {
     if (!sections.length && !warnings.length) warnings.push("未提取到可检索的正文。");
     const id = officeLibraryId(input.bytes);
     signal?.throwIfAborted();
+    const references = input.reportedUtilityReferences ?? (input.mimeType === "application/pdf"
+      ? (await readOfficeRecentUtilityPdf(input.bytes, id, signal))?.references : undefined);
+    const verified = references && reportedUtilityReferenceSchema.array().parse(references);
     const db = (await this.open(true))!;
     try {
       signal?.throwIfAborted();
       db.exec("BEGIN IMMEDIATE");
       try {
         const existing = this.find(db, id);
+        const saveReferences = () => {
+          if (!verified?.length) return;
+          const current = db.prepare("SELECT utility_references FROM archive_documents WHERE id=?").get(id)?.utility_references;
+          // Keep the two chart readings if a subsequent import lacks local OCR.
+          if (typeof current === "string" && parseReferences(current).some(reference => reference.visualChart)
+            && !verified.some(reference => reference.visualChart)) return;
+          db.prepare("UPDATE archive_documents SET utility_references=? WHERE id=?").run(JSON.stringify(verified), id);
+          db.prepare("DELETE FROM archive_fields WHERE chunk_id IN (SELECT id FROM archive_chunks WHERE document_id=?)").run(id);
+          db.prepare("UPDATE archive_chunks SET fields='[]' WHERE document_id=?").run(id);
+        };
         if (existing && (existing.sectionCount || !sections.length)) {
+          saveReferences();
           db.exec("COMMIT");
           return existing;
         }
@@ -249,13 +276,14 @@ export class OfficeLibrary {
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE
           SET section_count=excluded.section_count, warnings=excluded.warnings, markdown=excluded.markdown`)
           .run(id, name, mimeType, input.bytes.byteLength, addedAt, sections.length, JSON.stringify(warnings), input.bytes, markdown);
+        saveReferences();
         const addChunk = db.prepare("INSERT INTO archive_chunks (document_id, locator, page, text, fields) VALUES (?, ?, ?, ?, ?)");
         const addIndex = db.prepare("INSERT INTO archive_fts(rowid, terms) VALUES (?, ?)");
         const addField = db.prepare("INSERT INTO archive_fields(chunk_id, field_id) VALUES (?, ?)");
         for (const section of sections) {
           const page = section.page !== undefined && Number.isSafeInteger(section.page) && section.page > 0 ? section.page : null;
           for (const text of chunks(section.text)) {
-            const fieldIds = [...new Set(input.matchFields?.(text) ?? section.fieldIds ?? [])];
+            const fieldIds = verified?.length ? [] : [...new Set(input.matchFields?.(text) ?? section.fieldIds ?? [])];
             const { lastInsertRowid: rowId } = addChunk.run(id, section.locator, page, text, JSON.stringify(fieldIds));
             addIndex.run(rowId, searchTerms(`${name} ${section.locator} ${text}`, true).join(" "));
             for (const field of fieldIds) addField.run(rowId, field);
@@ -307,6 +335,25 @@ export class OfficeLibrary {
       `);
       const document = options.documentId ?? null;
       return (select.all(match, document, document, options.enabledOnly ? 1 : 0, boundedLimit(options.limit ?? 12)) as SectionRow[]).map(hit);
+    } finally { db.close(); }
+  }
+
+  async utilityReferences(query = "", options: { enabledOnly?: boolean; documentId?: string; limit?: number } = {}) {
+    const db = await this.open(false);
+    if (!db) return [];
+    try {
+      const document = options.documentId ?? null;
+      const rows = db.prepare(`SELECT id, name, enabled, utility_references FROM archive_documents
+        WHERE utility_references IS NOT NULL AND (? = 0 OR enabled = 1) AND (? IS NULL OR id = ?)
+        ORDER BY added_at DESC, id`).iterate(options.enabledOnly ? 1 : 0, document, document);
+      const matches = [];
+      for (const row of rows) {
+        const references = parseReferences(String(row.utility_references))
+          .filter(reference => recentUtilityReferenceMatches(reference, query, String(row.name)));
+        if (references.length) matches.push({ id: String(row.id), name: String(row.name), enabled: Boolean(row.enabled), references });
+        if (matches.length >= boundedLimit(options.limit ?? 12)) break;
+      }
+      return matches;
     } finally { db.close(); }
   }
 

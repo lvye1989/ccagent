@@ -1865,7 +1865,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
               return json(res, 200, await energy.archiveAuditReport(source, { signal, assertCurrent }));
             }
             const result = await dataProcessing.withCompletedRun(scope, runId, revision as number,
-              run => energy.fillSurveyFromAudit(run, { signal, assertCurrent }));
+              run => energy.fillSurveyFromAudit(run, { signal, assertCurrent }), signal);
             return json(res, 200, result);
           }
           if (action === "database/surveys/sources" && req.method === "GET") {

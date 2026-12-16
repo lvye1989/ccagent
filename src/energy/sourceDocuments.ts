@@ -6,13 +6,14 @@ import { promisify } from "node:util";
 import { DOMParser } from "@xmldom/xmldom";
 import { unzipSync, strFromU8 } from "fflate";
 import { read as readWorkbook, utils as sheetUtils } from "xlsx";
-import { convertDocumentBytes } from "../tools/documentConversionRuntime.js";
+import { convertDocumentBytes, readPhysicalPdfTextPages } from "../tools/documentConversionRuntime.js";
 import { AUDIT_PDF_BYTES, AUDIT_PDF_MB } from "../../web/audit-upload.js";
 
 export const WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MAX_UPLOAD_BYTES = 24 * 1024 * 1024;
 const MAX_DOCUMENT_XML = 32 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT = 320_000;
+const MAX_PHYSICAL_PDF_PAGES = 3000;
 const DRAW_NS = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
 const SVG_NS = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 const TEXT_NS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
@@ -243,25 +244,42 @@ async function readPdf(bytes: Uint8Array, signal?: AbortSignal) {
 
 export type EnergyPdfPage = { text: string; markdown?: string };
 
+function hasReadablePdfPage(pages: readonly string[]) {
+  const folio = /^(?:第\s*\d+\s*页|Page\s*\d+|[-–—\s]*\d{1,4}[-–—\s]*)$/iu;
+  return pages.some(page => page.split(/\r?\n/u).some(line => {
+    const text = line.trim();
+    return /[\p{L}\p{N}]/u.test(text) && !folio.test(text);
+  }));
+}
+
 export async function readEnergyPdfPages(bytes: Uint8Array, signal?: AbortSignal): Promise<EnergyPdfPage[]> {
+  signal?.throwIfAborted();
   return withInputPdf(bytes, async (cwd, input) => {
+    let blankPageCount = 0;
     try {
       const pages = (await readPopplerText(cwd, input, signal)).split("\f");
       // Poppler terminates each physical page with a form feed.
       if (pages.at(-1) === "") pages.pop();
-      if (pages.length) return pages.map(text => ({ text }));
+      if (hasReadablePdfPage(pages)) return pages.map(text => ({ text }));
+      if (pages.length <= MAX_PHYSICAL_PDF_PAGES) blankPageCount = pages.length;
     } catch { signal?.throwIfAborted(); }
     try {
       const pages = readDrawPages(await convertDocumentBytes(bytes, "pdf-to-odg", signal));
-      if (pages.length) return pages.map(text => ({ text }));
+      if (hasReadablePdfPage(pages)) return pages.map(text => ({ text }));
+      if (!blankPageCount && pages.length <= MAX_PHYSICAL_PDF_PAGES) blankPageCount = pages.length;
     } catch { signal?.throwIfAborted(); }
+    try {
+      const pages = await readPhysicalPdfTextPages(bytes, { maxPages: MAX_PHYSICAL_PDF_PAGES, maxCharacters: MAX_EXTRACTED_TEXT }, signal);
+      return pages.map(text => ({ text }));
+    } catch { signal?.throwIfAborted(); }
+    if (blankPageCount) return Array.from({ length: blankPageCount }, () => ({ text: "" }));
     let pageCount = 0;
     try {
       const { stdout } = await run(process.env.CCAGENT_PDFINFO || "pdfinfo", [input], {
         cwd, windowsHide: true, timeout: 15_000, signal, maxBuffer: 256 * 1024, env: { ...process.env, LC_ALL: "C" },
       });
       pageCount = Number(/^Pages:\s+(\d+)\s*$/mu.exec(stdout)?.[1]);
-      if (!Number.isInteger(pageCount) || pageCount > 3000) pageCount = 0;
+      if (!Number.isInteger(pageCount) || pageCount > MAX_PHYSICAL_PDF_PAGES) pageCount = 0;
     } catch { signal?.throwIfAborted(); }
     // Text-only conversions can lose page boundaries, so leave these pages to OCR.
     return Array.from({ length: pageCount }, () => ({ text: "" }));

@@ -2,6 +2,10 @@ import { z } from "zod";
 
 export const surveyEvidenceGradeSchema = z.enum(["direct_quote", "table_location", "calculated", "model_inference"]);
 export type SurveyEvidenceGrade = z.infer<typeof surveyEvidenceGradeSchema>;
+const sourceLines = z.object({ start: z.number().int().positive(), end: z.number().int().positive(), quote: z.number().int().positive() });
+const sourcePage = sourceLines.extend({ page: z.number().int().positive() }).refine(
+  ({ start, end, quote }) => start <= quote && quote <= end,
+);
 export const verifiedSurveyEvidenceSchema = z.object({
   kind: z.enum(["meter", "audit", "survey", "estimate"]),
   sourceId: z.string().min(1),
@@ -9,14 +13,22 @@ export const verifiedSurveyEvidenceSchema = z.object({
   scope: z.string().min(1),
   periodStart: z.string(),
   periodEnd: z.string(),
+  periodPrecision: z.literal("month").optional(),
   unit: z.string().min(1),
   recordedOn: z.string().optional(),
-  sourceLines: z.object({ start: z.number().int().positive(), end: z.number().int().positive(), quote: z.number().int().positive() }).optional(),
+  sourceLines: sourceLines.optional(),
+  sourcePage: sourcePage.optional(),
+  supportingPages: z.array(sourcePage).max(4).optional(),
 });
 export const factEvidenceSchema = z.object({
   grade: surveyEvidenceGradeSchema,
   quote: z.string().min(1).max(1000),
   locator: z.string().max(500).optional(),
+  retrieval: z.literal("rule").optional(),
+  reviewRequired: z.literal(true).optional(),
+  projectScope: z.string().min(1).max(300).optional(),
+  auditedUtilityScope: z.literal(true).optional(),
+  auditedLedgerBaselineYear: z.number().int().min(1900).max(2099).optional(),
   sourceKind: z.enum(["meter", "audit", "survey", "estimate"]).optional(),
   sourceClassification: verifiedSurveyEvidenceSchema.optional(),
 });

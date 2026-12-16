@@ -1,3 +1,4 @@
+import { renderAuditUtilityReferences } from "./audit-utility-references.js";
 import { auditFileBytes, auditSizeHint } from "./audit-upload.js";
 
 const endpoint = "/api/data/processing";
@@ -364,6 +365,9 @@ export function createDataProcessingUI({ root, api, getWorkspace, getRecord, get
       const error = element("p", "dp-notice error", run.error);
       error.setAttribute("role", "alert");
       detail.append(error);
+    }
+    if (run.billingEvidence?.references?.length) {
+      detail.append(renderAuditUtilityReferences(run.billingEvidence.references));
     }
     if (run.notices?.length) {
       const notes = element("div", "dp-run-notes");

@@ -9,6 +9,7 @@ import { officeProjectInputDefaults } from "./office-project-defaults.js";
 import { resolveOfficeBuildingType } from "./office-report-variants.js";
 import { officeTemplate } from "./template.js";
 import type { StoredEnergy } from "./office-draft-migration.js";
+import { billingEvidenceMatches } from "./office-survey-import.js";
 import { checkRevision, checkedText, equivalent, surveyInputIds, surveyValues, surveyWritableFields, type Body, type Context } from "./office-workbench-input.js";
 import type { SurveyFactEvidence, SurveyMeasurementContext } from "./survey-evidence-metadata.js";
 
@@ -154,7 +155,32 @@ export class OfficeSurveyEvidence {
       const stored = await this.read();
       const { state, provenance } = stored;
       const unresolved = new Set(state.conflicts.filter(conflict => conflict.resolved === undefined).map(conflict => conflict.field));
-      const accepted = run.fields.filter(field => field.status === "accepted" && field.reviewable && field.evidence);
+      const selectedYear = state.values.baselineYear?.trim();
+      const recent = run.billingEvidence;
+      const recentMonths = new Map<string, { value: string; evidence: SurveyFactEvidence }>();
+      if (recent && run.status === "completed") {
+        const monthly = recent.monthly.find(series => String(series.year) === selectedYear && !series.conflicts.includes("electricity"));
+        for (const fact of monthly?.facts ?? []) {
+          if (!fact.evidence || !monthly) continue;
+          const evidence = { ...fact.evidence, reviewRequired: true as const, auditedUtilityScope: true as const,
+            projectScope: recent.identity.value, auditedLedgerBaselineYear: monthly.year };
+          if (billingEvidenceMatches(fact.field, evidence, state.values.projectName?.trim(), selectedYear)) {
+            recentMonths.set(fact.field, { value: fact.value, evidence });
+          }
+        }
+      }
+      const accepted = run.fields.filter(field => {
+        if (field.status !== "accepted" || !field.reviewable || !field.evidence) return false;
+        if (!recent) return true;
+        const valid = recentMonths.get(field.fieldId);
+        const recorded = valid?.evidence.sourceClassification;
+        const source = recorded?.sourcePage;
+        const approved = field.humanReview?.outcome === "approve" ? field.humanReview.verified : undefined;
+        return valid && source && approved?.id === field.id && approved.value === field.value &&
+          approved.unit === field.unit && approved.periodYear === field.periodYear && recorded?.unit === field.unit &&
+          String(field.periodYear) === selectedYear && equivalent(valid.value, field.value) &&
+          field.evidence.page === source.page && field.evidence.startLine === source.start && field.evidence.endLine === source.end;
+      });
       const auditedValues = new Map<string, string>();
       const auditedConflicts = new Set<string>();
       for (const { fieldId, value } of accepted) {
@@ -178,7 +204,7 @@ export class OfficeSurveyEvidence {
       }
       const acceptedRows = new Set(accepted);
       for (const field of run.fields) if (!acceptedRows.has(field)) skip(field.fieldId, "unverified");
-      const baseline = state.values.baselineYear?.trim() || auditedValues.get("baselineYear")
+      const baseline = recent ? selectedYear : selectedYear || auditedValues.get("baselineYear")
         || state.values.historyYear3?.trim() || auditedValues.get("historyYear3");
       for (const row of accepted) {
         const { fieldId, value, evidence, periodYear } = row;
@@ -219,8 +245,11 @@ export class OfficeSurveyEvidence {
         const locator = [location, table, section].filter(Boolean).join(" · ");
         const source = `${run.name}（${locator}）`;
         provenance[fieldId] = source;
+        const original = recentMonths.get(fieldId)?.evidence;
         (stored.surveyFieldSelections ??= {})[fieldId] = { value, source, sourceId: run.id,
-          evidence: auditSurveyEvidence(run.id, row, evidence, locator, sourceYear || undefined, field.unit) };
+          evidence: original ? { ...original, sourceClassification: {
+            ...original.sourceClassification!, sourceId: run.id,
+          } } : auditSurveyEvidence(run.id, row, evidence, locator, sourceYear || undefined, field.unit) };
         result.applied++;
       }
       await assertCurrent();

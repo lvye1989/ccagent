@@ -35,6 +35,7 @@ export const WEB_ASSET_MIME: Record<string, string> = {
   "/energy-survey.js": "text/javascript; charset=utf-8",
   "/energy-survey.css": "text/css; charset=utf-8",
   "/energy-library.js": "text/javascript; charset=utf-8",
+  "/audit-utility-references.js": "text/javascript; charset=utf-8",
   "/energy-survey-review-card.js": "text/javascript; charset=utf-8",
   "/energy-library.css": "text/css; charset=utf-8",
   "/energy-finance.js": "text/javascript; charset=utf-8",

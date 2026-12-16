@@ -1505,11 +1505,11 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (query !== undefined) state.notice = "";
       const term = query ?? state.query;
       if (term) {
-        const { results } = await api(taskURL(record, "database/projects/search", { q: term }, true));
-        state.results = results;
+        const { results, reportedUtilityReferences } = await api(taskURL(record, "database/projects/search", { q: term }, true));
+        Object.assign(state, { results, reportedUtilityReferences });
       } else {
         const { items } = await api(taskURL(record, "database/projects", {}, true));
-        Object.assign(state, { items, results: null });
+        Object.assign(state, { items, results: null, reportedUtilityReferences: null });
       }
       state.query = term;
     });
@@ -1521,7 +1521,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       const packed = await uploadFiles(files, false);
       if ((getWorkspace() || "") !== record.workspace) return;
       const result = await api(taskURL(record, "database/projects/add"), { method: "POST", body: JSON.stringify({ files: packed }) });
-      Object.assign(state, { items: result.items, query: "", results: null, graph: null,
+      Object.assign(state, { items: result.items, query: "", results: null, reportedUtilityReferences: null, graph: null,
         error: (result.errors || []).map(item => `${item.name} · ${item.detail}`).join("\n") });
     });
   }
@@ -1530,7 +1530,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     return libraryRequest("正在删除归档资料…", async (record, state) => {
       state.notice = "";
       const result = await api(taskURL(record, "database/projects/delete"), { method: "POST", body: JSON.stringify({ id }) });
-      Object.assign(state, { items: result.items, query: "", results: null, graph: null });
+      Object.assign(state, { items: result.items, query: "", results: null, reportedUtilityReferences: null, graph: null });
     });
   }
 
@@ -1540,6 +1540,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       const result = await api(taskURL(record, "database/projects/toggle"), { method: "POST", body: JSON.stringify({ id, enabled }) });
       state.items = result.items;
       if (state.results) state.results = state.results.map(hit => hit.documentId === id ? { ...hit, enabled } : hit);
+    if (state.reportedUtilityReferences) state.reportedUtilityReferences = state.reportedUtilityReferences.map(archive =>
+      archive.id === id ? { ...archive, enabled } : archive);
       state.graph = null;
     });
   }

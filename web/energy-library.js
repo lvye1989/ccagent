@@ -1,3 +1,4 @@
+import { renderAuditUtilityReferences } from "./audit-utility-references.js";
 const panels = new WeakMap();
 const displayDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeZone: "Asia/Shanghai" });
 
@@ -54,7 +55,7 @@ function createPanel(initialOptions) {
   let candidate = "";
   let removing = undefined;
   let lastArchiveQuery;
-  let lastItems, lastResults, lastGraph, lastCalculations;
+  let lastItems, lastResults, lastGraph, lastCalculations, lastUtilityReferences;
   const panel = element("section", "energy-library");
   panel.id = "energy-library";
   panel.setAttribute("aria-label", "数据检索");
@@ -199,11 +200,23 @@ function createPanel(initialOptions) {
     return label;
   }
 
-  function renderDocuments(items, results) {
+  function renderDocuments(items, results, utilityReferences = []) {
     rows.replaceChildren();
     rows.setAttribute("aria-label", results ? "数据检索结果" : "项目归档资料");
     if (results) {
-      resultSummary.textContent = results.length ? `找到 ${results.length} 个资料片段` : "未找到匹配的资料。";
+      resultSummary.textContent = utilityReferences.length
+        ? `找到 ${utilityReferences.length} 份账单参考、${results.length} 个资料片段`
+        : results.length ? `找到 ${results.length} 个资料片段` : "未找到匹配的资料。";
+      for (const archive of utilityReferences) {
+        const row = element("li", "energy-library-card");
+        const head = element("div", "energy-library-card-header");
+        head.append(element("h3", "", archive.name));
+        const toggle = usageSwitch(archive.id, archive.name, archive.enabled);
+        if (toggle) head.append(toggle);
+        row.append(head, renderAuditUtilityReferences(archive.references, "", (label, citation) =>
+          assetLink(options.sourceUrl, archive.id, "original", label, { page: citation.page })));
+        rows.append(row);
+      }
       for (const hit of results) {
         const row = element("li", "energy-library-card");
         const head = element("div", "energy-library-card-header");
@@ -315,7 +328,7 @@ function createPanel(initialOptions) {
   function update(nextOptions) {
     options = nextOptions;
     const { record } = options;
-    const { items, results, query = "", formulaId, graph: graphData, error, loading, pending, notice } = record.library ?? {};
+    const { items, results, reportedUtilityReferences, query = "", formulaId, graph: graphData, error, loading, pending, notice } = record.library ?? {};
     const busy = Boolean(loading || pending || record.pending);
     const updates = error || pending || (loading ? "正在加载数据检索…" : notice ?? "");
     if (status.textContent !== updates) status.textContent = updates;
@@ -330,10 +343,11 @@ function createPanel(initialOptions) {
     submitSearch.disabled = busy;
     resetSearch.hidden = !query;
     resetSearch.disabled = busy;
-    if (items !== lastItems || results !== lastResults || queryChanged) {
+    if (items !== lastItems || results !== lastResults || reportedUtilityReferences !== lastUtilityReferences || queryChanged) {
       lastItems = items;
       lastResults = results;
-      renderDocuments(items ?? [], results);
+      lastUtilityReferences = reportedUtilityReferences;
+      renderDocuments(items ?? [], results, reportedUtilityReferences ?? []);
     }
     for (const remove of rows.querySelectorAll(".energy-library-remove")) remove.disabled = busy;
     for (const toggle of rows.querySelectorAll(".energy-library-switch-control")) {

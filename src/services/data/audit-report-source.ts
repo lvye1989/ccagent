@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +10,8 @@ import { LocalMineruError, prepareLocalMineru, runLocalMineru, type RunLocalMine
 import type { OfficeLibrarySection } from "../../energy/office-library.js";
 import { decodeEnergyText, extractEnergySource, rasterizeEnergyPdfPages, readEnergyPdfPages } from "../../energy/sourceDocuments.js";
 import { hasBasicAuditRecord, matchAuditSurveyFields, type AuditReportField } from "./audit-report-fields.js";
-import { extractVerifiedMonthlyBills, readVerifiedMonthlyBills } from "./audit-report-monthly-bills.js";
+import { extractVerifiedMonthlyBills } from "./audit-report-monthly-bills.js";
+import { collectOfficeRecentUtilityEvidence, type OfficeRecentUtilityEvidence } from "../../energy/office-survey-audit-utility-references.js";
 
 export type AuditReportTopic = "overview" | "consumption" | "power" | "water" | "lighting" | "hvac" | "solar" | "metering" | "finance" | "policy" | "potential" | "unclassified";
 
@@ -28,6 +30,7 @@ export type ParsedAuditReport = {
   sections: AuditReportSection[];
   warnings: string[];
   verifiedBillFields?: AuditReportField[];
+  billingEvidence?: OfficeRecentUtilityEvidence;
   archive?: AuditArchiveContent;
 };
 
@@ -330,10 +333,16 @@ async function localOcr(bytes: Uint8Array, target: number[], signal?: AbortSigna
   });
 }
 
+async function nativeBilling(pages: Awaited<ReturnType<typeof readEnergyPdfPages>>, bytes: Uint8Array, signal?: AbortSignal) {
+  const billingEvidence = await collectOfficeRecentUtilityEvidence(pages, createHash("sha256").update(bytes).digest("hex"), bytes, signal);
+  const verifiedBillFields = billingEvidence ? [] : extractVerifiedMonthlyBills(pages);
+  return { billingEvidence, verifiedBillFields };
+}
+
 async function fallbackPdf(input: AuditReportSource, warnings: string[]) {
   const { filename, bytes, signal } = input;
   const pages = await readEnergyPdfPages(bytes, signal);
-  const verifiedBillFields = extractVerifiedMonthlyBills(pages);
+  const billing = await nativeBilling(pages, bytes, signal);
   const missing = pages.flatMap(({ text }, index) => text.trim() ? [] : [index + 1]);
   if (missing.length) {
     const target = missing.slice(0, maxLocalOcrPages);
@@ -352,12 +361,12 @@ async function fallbackPdf(input: AuditReportSource, warnings: string[]) {
   if (pages.some(page => page.text.trim())) {
     const unreadable = pages.filter(page => !page.text.trim()).length;
     if (unreadable) warnings.push(`${unreadable} 页仍无可读正文。可使用本地 MinerU 或上传对应章节的 Markdown。`);
-    return { parts: pages.map(({ text }, index) => ({ text, page: index + 1 })), verifiedBillFields };
+    return { parts: pages.map(({ text }, index) => ({ text, page: index + 1 })), ...billing };
   }
   try {
     const text = await extractEnergySource({ name: filename, mimeType: "application/pdf", bytes }, signal);
     if (!/^\s*<!--\s*Page\s+\d+\s*-->/mu.test(text)) warnings.push("本地转换没有保留页码，证据按解析后的行号定位。");
-    return { parts: [{ text }], verifiedBillFields };
+    return { parts: [{ text }], ...billing };
   } catch (error) {
     signal?.throwIfAborted();
     throw new Error("暂未取得 PDF 正文。可配置本地 MinerU 或 OCR，或上传含标题和表格的 Markdown。", { cause: error });
@@ -373,6 +382,7 @@ export async function parseAuditReport(input: AuditReportSource, runMineru = run
   let parser: ParsedAuditReport["parser"];
   let parts: SourcePart[];
   let verifiedBillFields: AuditReportField[] | undefined;
+  let billingEvidence: OfficeRecentUtilityEvidence | undefined;
   if (ext === ".md" || ext === ".markdown") {
     parser = "markdown";
     parts = [{ text: decodeEnergyText(bytes) }];
@@ -382,7 +392,11 @@ export async function parseAuditReport(input: AuditReportSource, runMineru = run
     try {
       parts = await parseWithMineru(bytes, signal, runMineru);
       parser = "mineru";
-      verifiedBillFields = await readVerifiedMonthlyBills(bytes, signal);
+      const pages = await readEnergyPdfPages(bytes, signal).catch(() => {
+        signal?.throwIfAborted();
+        return [];
+      });
+      ({ verifiedBillFields, billingEvidence } = await nativeBilling(pages, bytes, signal));
       if (!parts.some(part => part.page !== undefined)) warnings.push("MinerU 输出没有稳定页码，证据按解析后的行号定位。");
     } catch (error) {
       signal?.throwIfAborted();
@@ -390,13 +404,14 @@ export async function parseAuditReport(input: AuditReportSource, runMineru = run
       const reason = error instanceof LocalMineruError ? error.reason : "failed";
       const detail = reason === "missing" ? "未找到本地 MinerU 命令" : reason === "timeout" ? "本地 MinerU 解析超时" : "本地 MinerU 转换文件失败，请检查本地模型和 PDF";
       warnings.push(`${detail}，已改用本地 PDF 文本解析。复杂表格的行列结构可能需要复核。`);
-      ({ parts, verifiedBillFields } = await fallbackPdf(input, warnings));
+      ({ parts, verifiedBillFields, billingEvidence } = await fallbackPdf(input, warnings));
     }
   } else throw new Error("请上传 PDF 或 Markdown 审计报告。");
 
   signal?.throwIfAborted();
   const sections = relevantSections(parts);
   const archive = input.includeArchive ? { sections: archiveSections(parts), warnings: [...warnings] } : undefined;
-  if (!sections.length && !verifiedBillFields?.length) warnings.push("未定位到调研报告所需的字段或相关章节。请检查文件是否含可读正文和表格。");
-  return { parser, sections, warnings, ...(verifiedBillFields?.length && { verifiedBillFields }), ...(archive && { archive }) };
+  if (!sections.length && !verifiedBillFields?.length && !billingEvidence) warnings.push("未定位到调研报告所需的字段或相关章节。请检查文件是否含可读正文和表格。");
+  return { parser, sections, warnings, ...(verifiedBillFields?.length && { verifiedBillFields }),
+    ...(billingEvidence && { billingEvidence }), ...(archive && { archive }) };
 }

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { rasterizeEnergyPdf } from "./documents.js";
 import { extractEnergySource, extractEnergySourceContent, wordTableBreak, type EnergySourceContent } from "./sourceDocuments.js";
 import { locateAuditReportSections, readAuditPdfMarkdown, type AuditReportSection } from "./audit-report-input.js";
+import { auditUtilitySiteKey, readOfficeRecentUtilityPdf, type OfficeRecentUtilityEvidence,
+  type ReportedUtilityReference } from "./office-survey-audit-utility-references.js";
 import { EnergyError } from "./energy-error.js";
 import { OfficeLibrary, officeLibraryId } from "./office-library.js";
 import { extractOfficeLibraryDocument } from "./office-library-extract.js";
@@ -10,7 +12,7 @@ import { currentOfficeFieldId, type StoredEnergy } from "./office-draft-migratio
 import { extractLabeledFacts, extractModelSurvey, extractOfficeSurveyFacts, readEnergyImage, stripSurveyInstructions, surveyNotesFromText, transcribeEnergyAudio, type EnergyFact } from "./agent.js";
 import { adjudicateSurveyConflict, type SurveyEvidenceKind, type VerifiedSurveyEvidence } from "./office-survey-conflict.js";
 import { surveyInputCompleteness } from "./office-survey-completeness.js";
-import { readSurveyMeasurementContext, surveyEvidenceGradeRank } from "./survey-evidence-metadata.js";
+import { readSurveyMeasurementContext, surveyEvidenceGradeRank, type SurveyFactEvidence } from "./survey-evidence-metadata.js";
 import type { EnergyConflict, EnergyOption, EnergySource } from "./types.js";
 import { fieldById, importFields, type SourceUpload, type Context, equivalent, type Body, appendMessage, type ImportProgressUpdate, sourceLimit } from "./office-workbench-input.js";
 
@@ -18,6 +20,22 @@ const surveyEvidenceLimit = 60_000;
 const surveyModelChunkSize = 17_000;
 const auditReportName = /(?:能源|能耗|用能)审计|节能诊断|energy[ _-]*audit/iu;
 const extractorVersion = 1;
+const billingProjectionVersion = 1;
+const electricityMonth = /^electricityMonth([1-9]|1[0-2])$/u;
+
+export function billingEvidenceMatches(fieldId: string, evidence: SurveyFactEvidence | undefined,
+  projectName: string | undefined, baselineYear: string | undefined): boolean {
+  if (!evidence?.auditedUtilityScope || !projectName?.trim() || !evidence.projectScope ||
+      auditUtilitySiteKey(evidence.projectScope) !== auditUtilitySiteKey(projectName)) return false;
+  if (fieldId === "projectAddress") return true;
+  const month = electricityMonth.exec(fieldId)?.[1];
+  const typed = evidence.sourceClassification;
+  if (!month || !baselineYear || !/^(?:19|20)\d{2}$/u.test(baselineYear) || !typed?.sourcePage ||
+      evidence.auditedLedgerBaselineYear !== Number(baselineYear) || typed.kind !== "audit" || typed.unit !== "kWh" ||
+      typed.periodPrecision !== "month" || auditUtilitySiteKey(typed.scope) !== auditUtilitySiteKey(projectName)) return false;
+  const period = baselineYear + "-" + month.padStart(2, "0");
+  return typed.periodStart === period && typed.periodEnd === period;
+}
 
 function surveyModelChunks(text: string, heading?: string) {
   const chunks: { text: string; heading?: string }[] = [];
@@ -198,9 +216,9 @@ export class OfficeSurveyImport {
     if (legacy) return { facts: extractLabeledFacts(legacy, importFields, undefined, true), notes: surveyNotesFromText(legacy) };
   }
 
-  async archiveLibraryFile(file: SourceUpload, ctx: Context) {
+  async archiveLibraryFile(file: SourceUpload, ctx: Context, utilityReferences?: readonly ReportedUtilityReference[]) {
     const existing = await this.library.get(officeLibraryId(file.bytes));
-    if (existing?.sectionCount && !existing.warnings?.length) return existing;
+    if (existing?.sectionCount && !existing.warnings?.length && file.extension !== ".pdf") return existing;
     const result = await extractOfficeLibraryDocument(file, ctx.signal, {
       ocr: async (pages, signal, extension = ".png") => {
         const text: string[] = [];
@@ -213,7 +231,109 @@ export class OfficeSurveyImport {
     });
     await ctx.assertCurrent();
     ctx.signal.throwIfAborted();
-    return this.library.add({ ...file, ...result, matchFields: text => [...new Set(factsAtLibrarySection(text).map(fact => fact.field))] }, ctx.signal);
+    return this.library.add({ ...file, ...result, ...(utilityReferences && { reportedUtilityReferences: utilityReferences }),
+      matchFields: text => [...new Set(factsAtLibrarySection(text).map(fact => fact.field))] }, ctx.signal);
+  }
+
+  private recordBillingReviews(stored: StoredEnergy, data: StagedOfficeSurvey, source: EnergySource): void {
+    const { state, provenance, surveyFieldSelections } = stored;
+    const identity = data.billingEvidence;
+    const name = state.values.projectName?.trim();
+    const year = state.values.baselineYear?.trim();
+    if (!identity || !name || auditUtilitySiteKey(identity.identity.value) !== auditUtilitySiteKey(name)) return;
+    const series = identity.monthly.find(series => String(series.year) === year && !series.conflicts.includes("electricity"));
+    for (const input of [...identity.siteFacts, ...series?.facts ?? []]) {
+      const { field, value } = input;
+      if (!input.evidence || field !== "projectAddress" && !electricityMonth.test(field)) continue;
+      const evidence = { ...input.evidence, auditedUtilityScope: true as const, projectScope: identity.identity.value,
+        reviewRequired: true as const, ...(electricityMonth.test(field) && series && { auditedLedgerBaselineYear: series.year }) };
+      if (!billingEvidenceMatches(field, evidence, name, year)) continue;
+      const current = state.values[field]?.trim();
+      if (current && equivalent(current, value)) continue;
+      if (state.conflicts.some(item => item.field === field && item.resolved !== undefined &&
+          item.options.some(option => option.sourceId === source.id && equivalent(option.value, value)))) continue;
+      let conflict = state.conflicts.find(item => item.field === field && item.resolved === undefined);
+      if (!conflict) {
+        if (state.conflicts.length >= 250) continue;
+        const selected = surveyFieldSelections?.[field];
+        const options = current
+          ? [selected && selected.source === provenance[field] && equivalent(selected.value, current) ? selected
+            : { value: current, source: provenance[field] || "当前方案" }]
+          : [];
+        conflict = { id: randomUUID(), field, label: fieldById.get(field)?.label || field, options,
+          firstDisposition: { at: new Date().toISOString(), kind: "manual_queue" } };
+        state.conflicts.push(conflict);
+      }
+      if (conflict.options.length >= 10 || conflict.options.some(option => option.sourceId === source.id && equivalent(option.value, value))) continue;
+      conflict.options.push({ value, sourceId: source.id, source: input.reference ? source.name + "（" + input.reference + "）" : source.name, evidence });
+      conflict.reviewReason = "missing_verified_evidence";
+    }
+  }
+
+  withdrawBillingReview(stored: StoredEnergy): void {
+    const { state, provenance, surveyFieldSelections } = stored;
+    const name = state.values.projectName?.trim(), year = state.values.baselineYear?.trim();
+    const outside = (field: string, option: EnergyOption) => option.evidence?.auditedUtilityScope === true &&
+      !billingEvidenceMatches(field, option.evidence, name, year);
+    let removed = 0;
+    for (const [field, selection] of Object.entries(surveyFieldSelections ?? {})) {
+      if (!outside(field, selection)) continue;
+      if (selection.source === provenance[field] && equivalent(selection.value, state.values[field] ?? "")) {
+        delete state.values[field];
+        delete provenance[field];
+        state.savedAt = null;
+        removed++;
+      }
+      delete surveyFieldSelections?.[field];
+    }
+    state.conflicts = state.conflicts.flatMap(conflict => {
+      const options = conflict.options.filter(option => !outside(conflict.field, option));
+      if (options.length === conflict.options.length) return [conflict];
+      if (!options.length || options.length < 2 && !options[0]?.evidence?.auditedUtilityScope) return [];
+      if (conflict.resolved !== undefined && !options.some(option => equivalent(option.value, conflict.resolved!))) {
+        const { resolved: _resolved, adjudication: _adjudication, ...rest } = conflict;
+        return [{ ...rest, options }];
+      }
+      return [{ ...conflict, options }];
+    });
+    if (removed) appendMessage(state, "assistant", "项目或基准年已变更，已撤回原场所或原账期的审计读数。");
+  }
+
+  async refreshBillingReview(stored: StoredEnergy): Promise<void> {
+    if (!stored.state.values.projectName?.trim()) return;
+    for (const source of stored.state.sources) {
+      if (source.status !== "processed" || source.supersededBy) continue;
+      const staged = await this.structuredSurvey(stored, source.id);
+      if (staged?.billingEvidence) this.recordBillingReviews(stored, staged, source);
+    }
+  }
+
+  private stageBillingEvidence(data: OfficeRecentUtilityEvidence): StagedOfficeSurvey {
+    const { identity, siteFacts, monthly, reviewReason, references } = data;
+    return { facts: [], notes: [reviewReason], billingProjectionVersion,
+      billingEvidence: { identity, siteFacts, monthly, reviewReason }, reportedUtilityReferences: references };
+  }
+
+  private retireLegacyBillingValues(stored: StoredEnergy, sourceId: string): void {
+    const { state, provenance, surveyFieldSelections } = stored;
+    const previous = (option: EnergyOption) => option.sourceId === sourceId && !option.evidence?.auditedUtilityScope;
+    for (const [field, selection] of Object.entries(surveyFieldSelections ?? {})) {
+      if (!previous(selection)) continue;
+      if (selection.source === provenance[field] && equivalent(selection.value, state.values[field] ?? "")) {
+        delete state.values[field];
+        delete provenance[field];
+        state.savedAt = null;
+      }
+      delete surveyFieldSelections?.[field];
+    }
+    state.conflicts = state.conflicts.flatMap(conflict => {
+      const options = conflict.options.filter(option => !previous(option));
+      if (options.length === conflict.options.length) return [conflict];
+      if (options.length < 2) return [];
+      const { resolved, adjudication, ...rest } = conflict;
+      return [{ ...rest, options, ...(resolved !== undefined && options.some(option => equivalent(option.value, resolved)) &&
+        { resolved, adjudication }) }];
+    });
   }
 
   private async extract(file: SourceUpload, signal: AbortSignal): Promise<EnergySourceContent> {
@@ -290,6 +410,7 @@ export class OfficeSurveyImport {
       }
       if (conflict.options.length >= 10) continue;
       conflict.options.push(option);
+      if (conflict.options.some(item => item.evidence?.auditedUtilityScope && item.evidence.reviewRequired)) continue;
       const assessed = adjudicateSurveyConflict(conflict.options.map(item => {
         const scope = item.evidence?.sourceClassification;
         return { fieldId: field, value: /^[-+]?\d+(?:\.\d+)?$/u.test(item.value) ? Number(item.value) : Number.NaN,
@@ -323,6 +444,10 @@ export class OfficeSurveyImport {
     const conflict = state.conflicts.find(item => item.id === body.conflictId && item.resolved === undefined);
     const option = conflict?.options.find(item => item.value === body.value);
     if (!conflict || !option) throw new EnergyError("这条资料冲突已处理或选项无效。", 409);
+    if (option.evidence?.auditedUtilityScope && !billingEvidenceMatches(conflict.field, option.evidence,
+      state.values.projectName?.trim(), state.values.baselineYear?.trim())) {
+      throw new EnergyError("该审计读数的项目或基准年已变更，请重新核对。", 409);
+    }
     this.applyDecision(stored, conflict, option, "manual");
     appendMessage(state, "assistant", `已采用「${conflict.label}」：${option.value}。`);
   }
@@ -344,10 +469,22 @@ export class OfficeSurveyImport {
       progress({ phase: "reading", fileIndex: index + 1, fileName: file.name, completedFiles: index,
         model: undefined, modelLocal: undefined, modelTimeoutMs: undefined, chunksDone: undefined, chunksTotal: undefined });
       const id = createHash("sha256").update(file.bytes).digest("hex");
+      const prior = state.sources.find(item => item.id === id);
+      if (prior?.supersededBy) {
+        progress({ completedFiles: index + 1, filled });
+        continue;
+      }
+      const saved = prior?.status === "processed" ? await this.structuredSurvey(stored, id) : undefined;
+      const needsBillingProjection = file.extension === ".pdf" && saved?.billingProjectionVersion !== billingProjectionVersion;
+      const recent = needsBillingProjection ? await readOfficeRecentUtilityPdf(file.bytes, id, ctx.signal).catch(error => {
+        ctx.signal.throwIfAborted();
+        if (saved?.billingEvidence) throw error;
+        return undefined;
+      }) : undefined;
       let archivedToLibrary = false;
       if (archive) {
         try {
-          const item = await this.archiveLibraryFile(file, ctx);
+          const item = await this.archiveLibraryFile(file, ctx, recent?.references ?? saved?.reportedUtilityReferences);
           archivedToLibrary = true;
           archiveMessages.push(`${file.name}已导入数据检索。${item.warnings?.length ? ` ${item.warnings.join(" ")}` : ""}`);
         } catch (error) {
@@ -356,17 +493,32 @@ export class OfficeSurveyImport {
           archiveMessages.push(`${file.name}暂未归档，调研提取继续进行。`);
         }
       }
-      const prior = state.sources.find(item => item.id === id);
-      if (prior?.supersededBy) {
+      if (recent || saved?.billingEvidence) {
+        const data = recent ? this.stageBillingEvidence(recent) : saved!;
+        const source: EnergySource = { id, name: file.name, kind: file.kind, status: "processed",
+          ...(archivedToLibrary || prior?.archivedToLibrary && await this.library.get(id) ? { archivedToLibrary: true } : {}) };
+        if (recent || !surveyBatches[id]) {
+          await this.surveyStaging.writeStructured(batch, id, data);
+          await this.surveyStaging.writeText(batch, id, data.billingEvidence?.identity.evidence?.quote ?? data.notes.join("\n"));
+          surveyBatches[id] = batch;
+        }
+        surveyDocuments[id] = data;
+        delete stored.evidence[id];
+        if (recent && !saved?.billingEvidence) this.retireLegacyBillingValues(stored, id);
+        this.recordBillingReviews(stored, data, source);
+        state.sources = [...state.sources.filter(item => item.id !== id), source];
+        outcomes.push(source);
+        archiveMessages.push(data.billingEvidence!.reviewReason);
         progress({ completedFiles: index + 1, filled });
         continue;
       }
-      const cached = prior?.status === "processed" && !prior.detail ? await this.structuredSurvey(stored, id) : undefined;
+      const cached = prior?.status === "processed" && !prior.detail ? saved : undefined;
       const needsRecheck = cached?.facts.some(fact => needsSourceRecheck(fact.evidence?.sourceClassification));
       if (prior && cached && !needsRecheck) {
-        surveyDocuments[id] = cached;
+        const versioned = needsBillingProjection ? { ...cached, billingProjectionVersion } : cached;
+        surveyDocuments[id] = versioned;
         if (!surveyBatches[id]) {
-          await this.surveyStaging.writeStructured(batch, id, cached);
+          await this.surveyStaging.writeStructured(batch, id, versioned);
           surveyBatches[id] = batch;
         }
         if (archivedToLibrary) prior.archivedToLibrary = true;
@@ -446,6 +598,7 @@ export class OfficeSurveyImport {
         ctx.signal.throwIfAborted();
         const data = { facts: bestFacts(sourceFieldFacts(facts, citationText, id, officeSurvey, officeSurvey ? "survey" : auditSections.length ? "audit" : undefined)),
           notes: officeSurvey ? [] : [...new Set(notes.length ? notes : surveyNotesFromText(bounded))].slice(0, 48),
+          ...(file.extension === ".pdf" && { billingProjectionVersion }),
           ...(extractedChunks.length && { chunks: extractedChunks }) };
         await this.surveyStaging.writeStructured(batch, id, data);
         surveyDocuments[id] = data;

@@ -21,6 +21,7 @@ import {
 import { evaluateEnergy, evaluateSurvey, publicEnergySnapshot } from "./office-proposal-evaluation.js";
 import { isMissing } from "./office-task-catalog.js";
 import { OfficeSurveyImport, factsAtLibrarySection } from "./office-survey-import.js";
+import { recentUtilityReferenceMatches } from "./office-survey-audit-utility-references.js";
 
 export class OfficeProjectLibrary {
   readonly proposalArchive: OfficeLibrary;
@@ -43,17 +44,18 @@ export class OfficeProjectLibrary {
     return library.add({ ...original, ...content }, ctx.signal);
   }
 
-  async archiveAuditReport({ name, bytes, content }: AuditArchiveSource, ctx: Pick<Context, "signal" | "assertCurrent">) {
+  async archiveAuditReport({ name, bytes, content, reportedUtilityReferences }: AuditArchiveSource, ctx: Pick<Context, "signal" | "assertCurrent">) {
     await ctx.assertCurrent();
     ctx.signal.throwIfAborted();
     const existing = await this.library.get(officeLibraryId(bytes));
-    if (existing?.sectionCount) return { item: existing, alreadyImported: true };
+    if (existing?.sectionCount && !/\.pdf$/iu.test(name)) return { item: existing, alreadyImported: true };
     const archive = await content(ctx.signal);
     if (!archive.sections.length) throw new EnergyError("没有可导入检索的正文，请检查报告原件。", 422, "ENERGY_AUDIT_ARCHIVE_EMPTY");
     await ctx.assertCurrent();
     const mimeType = /\.pdf$/iu.test(name) ? "application/pdf" : "text/markdown; charset=utf-8";
-    const item = await this.library.add({ name, bytes, mimeType, ...archive, matchFields: text => [...matchAuditSurveyFields(text)] }, ctx.signal);
-    return { item, alreadyImported: false };
+    const item = await this.library.add({ name, bytes, mimeType, ...archive, reportedUtilityReferences,
+      matchFields: text => [...matchAuditSurveyFields(text)] }, ctx.signal);
+    return { item, alreadyImported: Boolean(existing?.sectionCount) };
   }
 
   private async migrateProjectReports(ctx: Pick<Context, "signal" | "assertCurrent">) {
@@ -105,8 +107,12 @@ export class OfficeProjectLibrary {
     const rendered = paragraphs.map(paragraph => officeChatParagraphText(paragraph, state.edits[paragraph.id])
       .replace(/\{\{field:([\w.-]+)\}\}/gu, (_, id: string) => String(calculations[id] ? metric(id) ?? "待核" : values[id] ?? "待输入")));
     const text = rendered.join("\n");
-    const sources = query ? (await this.library.search(query, { limit: 5, enabledOnly: true })).map(archiveCitation) : [];
+    const [sources, reportedUtilityReferences] = query ? await Promise.all([
+      this.library.search(query, { limit: 5, enabledOnly: true }).then(items => items.map(archiveCitation)),
+      this.library.utilityReferences(query, { limit: 5, enabledOnly: true }),
+    ]) : [[], []];
     return { title: values.projectName || template.title, chapters, fields, sources,
+      ...(reportedUtilityReferences.length && { reportedUtilityReferences }),
       surveyVerification: { status: workflow.status,
         fieldsToCheck: workflow.fields.filter(field => field.issue).map(({ label, issue }) => ({ label, issue })),
         conflicts: workflow.conflicts.map(conflict => conflict.label),
@@ -143,8 +149,11 @@ export class OfficeProjectLibrary {
         return [{ ...fact, field, label, unit }];
       });
       const notes = (data?.notes ?? []).filter(note => wholeSource || matches(note));
-      if (wholeSource || facts.length || notes.length) {
-        items.push({ ...source, facts: terms.length ? facts.slice(0, 30) : facts, notes });
+      const reportedUtilityReferences = data?.reportedUtilityReferences?.filter(reference =>
+        wholeSource || recentUtilityReferenceMatches(reference, query, source.name)) ?? [];
+      if (wholeSource || facts.length || notes.length || reportedUtilityReferences.length) {
+        items.push({ ...source, facts: terms.length ? facts.slice(0, 30) : facts, notes,
+          ...(reportedUtilityReferences.length && { reportedUtilityReferences }) });
         if (items.length >= limit) break;
       }
     }
@@ -154,9 +163,12 @@ export class OfficeProjectLibrary {
   async librarySearch(query: string, administrator = false, enabledOnly = false) {
     const text = checkedText(query, "检索词", 300);
     const options = { limit: 24, enabledOnly };
-    const hits = await this.library.search(text, options);
+    const [hits, reportedUtilityReferences] = await Promise.all([
+      this.library.search(text, options), this.library.utilityReferences(text, options),
+    ]);
     if (administrator) hits.push(...await this.proposalArchive.search(text, options));
-    return { results: hits.slice(0, 24).map(hit => ({ ...hit, text: hit.text.slice(0, 800) })) };
+    return { results: hits.slice(0, 24).map(hit => ({ ...hit, text: hit.text.slice(0, 800) })),
+      ...(reportedUtilityReferences.length && { reportedUtilityReferences }) };
   }
 
   async libraryAsset(id: string, kind: string, administrator = false) {

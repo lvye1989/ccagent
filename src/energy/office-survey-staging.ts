@@ -2,21 +2,39 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:f
 import path from "node:path";
 import { z } from "zod";
 import type { EnergyFact } from "./agent.js";
+import { reportedUtilityReferenceSchema, type OfficeRecentUtilityEvidence, type ReportedUtilityReference } from "./office-survey-audit-utility-references.js";
 import { factEvidenceSchema } from "./survey-evidence-metadata.js";
 
 const batchPattern = /^survey-[A-Za-z0-9]{6}$/u;
 const sourcePattern = /^[a-f0-9]{64}$/u;
 const fact = z.object({ field: z.string(), value: z.string(), reference: z.string().optional(), evidence: factEvidenceSchema.optional() });
 const chunkSchema = z.object({ fingerprint: z.string().regex(/^[a-f0-9]{64}$/u), facts: z.array(fact), notes: z.array(z.string()) });
+const printedSubtotal = z.object({ value: z.string(), page: z.number().int().positive(), headerStart: z.number().int().positive(),
+  headerEnd: z.number().int().positive(), subtotalLine: z.number().int().positive() });
+const billingEvidence = z.object({
+  identity: fact,
+  siteFacts: z.array(fact),
+  monthly: z.array(z.object({ year: z.number().int().min(1900).max(2099), table: z.string(), facts: z.array(fact),
+    conflicts: z.array(z.enum(["electricity", "water"])),
+    printedSubtotals: z.object({ electricity: printedSubtotal.optional(), water: printedSubtotal.optional() }).optional() })),
+  reviewReason: z.string(),
+});
 const structuredSchema = z.object({
   sourceId: z.string(),
   facts: z.array(fact),
   notes: z.array(z.string()).default([]),
   chunks: z.array(chunkSchema).optional(),
+  billingProjectionVersion: z.number().int().positive().optional(),
+  billingEvidence: billingEvidence.optional(),
+  reportedUtilityReferences: z.array(reportedUtilityReferenceSchema).optional(),
 });
 
 export type OfficeSurveyChunk = z.infer<typeof chunkSchema>;
-export type StagedOfficeSurvey = { facts: EnergyFact[]; notes: string[]; chunks?: OfficeSurveyChunk[] };
+export type StagedOfficeSurvey = { facts: EnergyFact[]; notes: string[]; chunks?: OfficeSurveyChunk[];
+  billingProjectionVersion?: number;
+  billingEvidence?: Pick<OfficeRecentUtilityEvidence, "identity" | "siteFacts" | "monthly" | "reviewReason">;
+  reportedUtilityReferences?: ReportedUtilityReference[];
+};
 
 function missing(error: unknown) {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
