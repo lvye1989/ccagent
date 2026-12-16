@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { test } from "node:test";
 import { buildDecisionCalibration, type DecisionCalibrationSample } from "./office-decision-calibration.js";
 import { decideScheme, type DecisionBackend } from "./decision-layer.js";
+import { searchOfficeDiagnosisCases } from "./office-diagnosis-cases.js";
 import { matchingOfficeFallbackErrors, officeFeedbackSignals } from "./office-feedback-signals.js";
 import { OfficeCustomerOutcomes } from "./office-project-feedback.js";
 import type { OfficePortfolioRun } from "./office-portfolio-review.js";
 import { officeProjectInputDefaults } from "./office-project-defaults.js";
+import { EnergyError } from "./energy-error.js";
 
 const key = { scope: "financial", backend: "rule", model: "test-fixture", policyVersion: "energy-scheme-v1" } as const;
 const synthetic = Array.from({ length: 60 }, (_, index): DecisionCalibrationSample => {
@@ -53,18 +55,24 @@ test("calibrates a synthetic test gate only for the matching backend, policy and
   assert.equal((await decideScheme([{ ...candidates[0]!, riskLevel: undefined }, candidates[1]!], undefined, backend, gate)).gate.autoRecommend, false);
 });
 
-test("records verified customer choices independently and idempotently, with no calibration from lone labels", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-customer-outcome-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "samples.json");
-  const outcomes = new OfficeCustomerOutcomes(file);
-  const id = "00000000-0000-4000-8000-000000000001", fingerprint = "c".repeat(64);
-  const run = { id, fingerprint, baseline: { approvalFingerprint: "d".repeat(64), projectData: { fields: [{ id: "projectName", value: "PRIVATE TEST" }] } },
+function signedRunFixture(number = 1) {
+  const id = "00000000-0000-4000-8000-" + String(number).padStart(12, "0"), fingerprint = "c".repeat(64);
+  const run = { id, fingerprint, baseline: { approvalFingerprint: "d".repeat(64),
+    projectData: { fields: [{ id: "projectName", value: "PRIVATE TEST " + number }] } },
     review: { decision: { status: "evaluated", scope: "financial", result: { ...key, choice: "C1", acceptanceProbability: 0.9,
       rawAcceptanceProbability: 0.63, rows: [{ candidateId: "C1", probability: 0.76 }, { candidateId: "C2", probability: 0.24 }] } },
       ranking: [{ id: "C1" }, { id: "C2" }] }, approval: { candidateId: "C1", scope: "financial", approvedAt: "2025-06-03T04:00:00Z" } } as unknown as OfficePortfolioRun;
   const input = { id, fingerprint, candidateId: "C1", accepted: false, selectedCandidateId: "C2",
     observedAt: "2025-06-04T04:00:00Z", sourceRef: "客户书面拒绝记录 A-2" };
+  return { run, input };
+}
+
+test("records verified customer choices independently and idempotently, with no calibration from lone labels", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-customer-outcome-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "samples.json");
+  const outcomes = new OfficeCustomerOutcomes(file);
+  const { run, input } = signedRunFixture(), { id, fingerprint } = input;
   assert.deepEqual((await outcomes.calibration()).groups, []);
   await assert.rejects(outcomes.record({ ...input, fingerprint: "0".repeat(64) }, { actor: "Reviewer" }, async () => run), { code: "ENERGY_PROJECT_FEEDBACK" });
   await assert.rejects(outcomes.record({ ...input, accepted: true }, { actor: "Reviewer" }, async () => run), { status: 400 });
@@ -82,23 +90,91 @@ test("records verified customer choices independently and idempotently, with no 
   assert.equal(report.score(key, 0.76, 0.63), undefined);
 });
 
+test("previews historical outcomes, then imports the whole valid task batch once even under concurrent retry", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-history-outcomes-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "samples.json");
+  const outcomes = new OfficeCustomerOutcomes(file);
+  const first = signedRunFixture(), second = signedRunFixture(2);
+  const archived = new Map([first, second].map(item => [item.run.id, item.run]));
+  const readRun = async (id: string) => {
+    const run = archived.get(id);
+    if (!run) throw new EnergyError("未找到方案比选记录。", 404, "ENERGY_PORTFOLIO_REVIEW_NOT_FOUND");
+    return run;
+  };
+  const context = { actor: "Reviewer" };
+  const observations = [first.input, { ...second.input, accepted: true, selectedCandidateId: "C1", sourceRef: "客户书面接受记录 B-1" }];
+  assert.deepEqual(await outcomes.importHistorical({ mode: "preview", observations }, context, readRun), {
+    mode: "preview", canApply: true, rejected: 0, ready: 2, alreadyRecorded: 0, imported: 0,
+    results: [{ row: 1, status: "ready" }, { row: 2, status: "ready" }],
+  });
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+  const blocked = await outcomes.importHistorical({ mode: "apply", observations: [
+    observations[0], { ...observations[1], id: signedRunFixture(3).run.id },
+  ] }, context, readRun);
+  assert.equal(blocked.canApply, false);
+  assert.equal(blocked.imported, 0);
+  assert.deepEqual(blocked.results, [
+    { row: 1, status: "ready" },
+    { row: 2, status: "rejected", code: "ENERGY_PORTFOLIO_REVIEW_NOT_FOUND", message: "未找到方案比选记录。" },
+  ]);
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+  const attempts = await Promise.all([outcomes, new OfficeCustomerOutcomes(file)].map(store =>
+    store.importHistorical({ mode: "apply", observations }, context, readRun)));
+  assert.deepEqual(attempts.map(attempt => attempt.imported).sort(), [0, 2]);
+  assert.deepEqual(attempts.map(attempt => attempt.alreadyRecorded).sort(), [0, 2]);
+  assert.equal((await outcomes.get(first.input.id, first.input.fingerprint))?.acceptanceProbability, 0.63);
+  assert.equal((await outcomes.get(second.input.id, second.input.fingerprint))?.accepted, true);
+  assert.equal((await outcomes.calibration()).groups[0]?.projects, 2);
+  assert.doesNotMatch(await readFile(file, "utf8"), /PRIVATE TEST/u);
+});
+
+test("rejects altered evidence, duplicate rows and supplied probabilities and reauthorizes before import commit", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ccagent-history-rejections-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "samples.json");
+  const outcomes = new OfficeCustomerOutcomes(file);
+  const first = signedRunFixture(), second = signedRunFixture(2), third = signedRunFixture(3);
+  const archived = new Map([first, second, third].map(item => [item.run.id, item.run]));
+  const readRun = async (id: string) => archived.get(id)!;
+  const context = { actor: "Reviewer" };
+  await outcomes.record(first.input, context, readRun);
+  const before = await readFile(file, "utf8");
+  const result = await outcomes.importHistorical({ mode: "apply", observations: [
+    { ...first.input, sourceRef: "变更已存证据" }, second.input, second.input,
+    { ...third.input, choiceProbability: 0.99 },
+  ] }, context, readRun);
+  assert.deepEqual(result.results.map(row => row.status), ["rejected", "ready", "rejected", "rejected"]);
+  assert.equal(result.canApply, false);
+  assert.equal(await readFile(file, "utf8"), before);
+  let checked = false;
+  await assert.rejects(outcomes.importHistorical({ mode: "apply", observations: [second.input] }, {
+    ...context, assertCurrent: async () => { if (checked) throw Error("revoked"); checked = true; },
+  }, readRun), /revoked/);
+  assert.equal(await readFile(file, "utf8"), before);
+  assert.equal(await outcomes.get(second.input.id, second.input.fingerprint), null);
+});
+
 test("feedback signals use signed actual values once per project and publish measured diagnosis links", () => {
-  const approval = { approvedAt: "2026-01-03T04:00:00Z" };
+  const approval = { approvedAt: "2026-01-03T04:00:00Z", candidateId: "candidate" };
   const engineering = [5, 6, 7, 8, 9].map((amount, index) => ({ project: "p" + index, id: "run" + index, approval,
-    baseline: { approvalFingerprint: "baseline" + index, fields: [
+    fingerprint: "scheme" + index, baseline: { approvalFingerprint: "baseline" + index, projectDataFingerprint: "data" + index, version: 1, fields: [
       { id: "facilityUse", value: "学校", evidenceSource: "用途证明", sourceDate: "2026-01-01", kind: "actual" },
       { id: "solarTargetDaytimeCoveragePct", value: String(amount * 10), unit: "%", evidenceSource: "meter", sourceDate: "2026-01-01", kind: "actual" },
-    ], findings: [{ id: "water", evidence: { kind: "actual", sourceDate: "2026-01-01" } }] } }));
-  const duplicate = { ...engineering[0], approval: { approvedAt: "2026-01-02T04:00:00Z" },
+    ], findings: [{ id: "water", observation: "阀门磨损", evidence: { source: "设备台账", kind: "actual", sourceDate: "2026-01-01" } }] } }));
+  const duplicate = { ...engineering[0], approval: { ...approval, approvedAt: "2026-01-02T04:00:00Z" },
     baseline: { ...engineering[0]!.baseline, fields: [{ ...engineering[0]!.baseline.fields[1], value: "10" }] } };
-  const measured = [{ completion: { id: "sample", periodStart: "2026-01-01", periodEnd: "2026-12-31" },
-    comparison: { schemeId: "run0" }, measuredOutcome: { savings: [{ commodity: "water", savings: 100, unit: "m³", sourceIds: ["meter"] }] } }];
+  const measured = [{ completion: { kind: "settlement_approved", id: "sample", revision: 1, resultFingerprint: "result",
+    approvedAt: "2027-01-03T04:00:00Z", periodStart: "2026-01-01", periodEnd: "2026-12-31" },
+    comparison: { schemeId: "run0", fingerprint: "scheme0", engineeringApproval: { candidateId: "candidate" } },
+    baseline: { approvalFingerprint: "baseline0", projectDataFingerprint: "data0", version: 1 },
+    measuredOutcome: { savings: [{ commodity: "water", savings: 100, unit: "m³", sourceIds: ["meter"] }] } }];
   const inputs = [{ engineering: [...engineering, duplicate], measured }] as unknown as Parameters<typeof officeFeedbackSignals>[0];
   const report = officeFeedbackSignals(inputs);
   assert.equal(report.projectCount, 5);
   assert.equal(report.defaultDistributions[0]?.median, 70);
   assert.equal(report.defaultDistributions[0]?.buildingType, "education");
-  assert.equal(report.diagnosisCases[0]?.measured[0]?.savings, 100);
+  assert.equal(report.diagnosisCases.find(item => item.approvedScheme === "run0")?.measured[0]?.savings, 100);
   const target = { id: "solarTargetDaytimeCoveragePct", unit: "%" };
   const defaults = officeProjectInputDefaults({});
   const first = report.defaultDistributions[0]?.fallbackError;
@@ -110,6 +186,57 @@ test("feedback signals use signed actual values once per project and publish mea
   assert.deepEqual(matchingOfficeFallbackErrors(report.fallbackErrorProfiles, "education", [target], {
     [target.id]: { ...defaults[target.id]!, value: "79" },
   }), {});
+});
+
+test("searches verified past diagnoses, retaining older versions and only their own signed measured results", () => {
+  const finding = { id: "observation:waterIssue", label: "用水问题", observation: "阀门磨损 夜间漏水", direction: "water-saving",
+    evidence: { fieldId: "waterIssue", source: "巡检台账第 4 页", kind: "actual", sourceDate: "2026-01-05" } };
+  const old = { project: "same-project", id: "run", fingerprint: "old-scheme", approval: { candidateId: "selected", approvedAt: "2026-01-08T00:00:00Z" },
+    baseline: { approvalFingerprint: "old-baseline", projectDataFingerprint: "old-data", version: 1,
+      fields: [{ id: "facilityUse", value: "医院", evidenceSource: "楼栋台账", sourceDate: "2026-01-01", kind: "actual" }],
+      findings: [finding, { ...finding, id: "estimate", evidence: { ...finding.evidence, kind: "estimate" } },
+        { ...finding, id: "bad-date", evidence: { ...finding.evidence, sourceDate: "2026-02-30" } }] } };
+  const latest = { ...old, fingerprint: "new-scheme", approval: { ...old.approval, approvedAt: "2026-02-08T00:00:00Z" },
+    baseline: { ...old.baseline, approvalFingerprint: "new-baseline", projectDataFingerprint: "new-data", version: 2,
+      findings: [{ ...finding, observation: "阀门磨损，待更新设备台账" }] } };
+  const measured = { completion: { kind: "settlement_approved", id: "mv-signed", revision: 3, resultFingerprint: "result-a",
+    approvedAt: "2027-01-08T00:00:00Z", periodStart: "2026-01-01", periodEnd: "2026-12-31" },
+    baseline: { approvalFingerprint: "old-baseline", projectDataFingerprint: "old-data", version: 1 },
+    comparison: { schemeId: "run", fingerprint: "old-scheme", engineeringApproval: { candidateId: "selected" } },
+    measuredOutcome: { savings: [{ commodity: "water", savings: 120, unit: "m³", sourceIds: ["WATER-A"] }] } };
+  const invalid = [
+    { ...measured, comparison: { ...measured.comparison, fingerprint: "new-scheme" } },
+    { ...measured, comparison: { ...measured.comparison, engineeringApproval: { candidateId: "different-candidate" } } },
+    { ...measured, baseline: { ...measured.baseline, projectDataFingerprint: "different-data" } },
+    { ...measured, baseline: { ...measured.baseline, version: 2 } },
+    { ...measured, completion: { ...measured.completion, kind: "draft" } },
+  ].map((sample, idx) => ({ ...sample, completion: { ...sample.completion, id: "unlinked-" + idx } }));
+  const input = [{ engineering: [old, latest], measured: [...invalid, measured] },
+    { engineering: [old], measured: [measured] }] as unknown as Parameters<typeof searchOfficeDiagnosisCases>[0];
+  const all = searchOfficeDiagnosisCases(input);
+  assert.equal(all.basis, "historical_project_examples");
+  assert.equal(all.total, 2);
+  assert.deepEqual(all.items.map(row => row.schemeFingerprint), ["new-scheme", "old-scheme"]);
+  assert.deepEqual(all.items[0]?.measured, []);
+  const match = searchOfficeDiagnosisCases(input, { query: "阀门，巡检台账", buildingType: "医院", direction: "water-saving", measuredOnly: true, limit: 1 });
+  const row = match.items[0]!;
+  assert.equal(match.total, 1);
+  assert.equal(row.buildingType, "healthcare");
+  assert.notEqual(row.buildingTypeLabel, "未分类");
+  assert.equal(row.directionLabel, "节水改造");
+  assert.equal(row.measurementBasis, "approved_scheme");
+  assert.equal(row.baseline, "old-baseline");
+  assert.equal(row.baselineVersion, 1);
+  assert.equal(row.projectDataFingerprint, "old-data");
+  assert.equal(row.finding.evidence.source, "巡检台账第 4 页");
+  assert.deepEqual(row.measured.map(({ settlementId, settlementRevision, resultFingerprint, sourceIds }) =>
+    [settlementId, settlementRevision, resultFingerprint, sourceIds]), [["mv-signed", 3, "result-a", ["WATER-A"]]]);
+  assert.equal(searchOfficeDiagnosisCases(input, { query: "阀门", limit: 1 }).total, 2);
+  assert.equal(searchOfficeDiagnosisCases(input, { buildingType: "office" }).total, 0);
+  assert.equal(searchOfficeDiagnosisCases([], { measuredOnly: true }).total, 0);
+  assert.throws(() => searchOfficeDiagnosisCases(input, { direction: "made-up" }), { code: "ENERGY_DIAGNOSIS_QUERY" });
+  assert.throws(() => searchOfficeDiagnosisCases(input, { buildingType: "made-up" }), { code: "ENERGY_DIAGNOSIS_QUERY" });
+  assert.throws(() => searchOfficeDiagnosisCases(input, { limit: 51 }), { code: "ENERGY_DIAGNOSIS_QUERY" });
 });
 
 test("fallback errors remove target aliases and future, estimated, same-evidence or memorized predictors", () => {

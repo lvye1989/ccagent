@@ -106,6 +106,6 @@ export async function searchOfficeRetrieval(workbench: RetrievalWorkbench, input
   ]);
   const results = Array.from({ length: Math.max(archive.results.length, catalog.results.length) }, (_, index) =>
     [archive.results[index], catalog.results[index]]).flat().filter(hit => hit !== undefined);
-  return { results, retrieval: archive.retrieval,
+  return { ...archive, results,
     catalogRetrieval: catalog.retrieval, unavailable: catalog.unavailable };
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -20,6 +20,115 @@ async function fixture(webRoot = "") {
   const open = () => new OfficeEnergyTasks(account, workspace, webRoot);
   return { account, folder, open };
 }
+
+test("task declarations use canonical building packs, survive rename and reopen, and stay separate from survey evidence", async hooks => {
+  const { account, folder, open } = await fixture();
+  hooks.after(() => rm(account, { recursive: true, force: true }));
+  const catalog = open();
+  const legacy = { id: "default", title: "原有任务" };
+  for (const buildingType of [null, "", "not-a-building-pack", ["school"]]) {
+    await assert.rejects(catalog.create(context.assertCurrent, context.signal, { buildingType }),
+      { code: "ENERGY_TASK_BUILDING_TYPE", status: 422 });
+  }
+  assert.deepEqual((await catalog.list()).tasks, [legacy]);
+  const { taskId, tasks } = await catalog.create(context.assertCurrent, context.signal, {
+    buildingType: "医院", title: "基线任务", async initialize(workbench) {
+      assert.equal(workbench.declaredBuildingType, "healthcare");
+      const view = await workbench.view();
+      assert.equal(view.state.values.facilityUse, undefined);
+      assert.equal(view.surveySources.facilityUse, undefined);
+    },
+  });
+  assert.deepEqual(tasks, [legacy, { id: taskId, title: "基线任务 1", buildingType: "healthcare" }]);
+  const second = open();
+  const renamed = await second.rename(taskId, "门诊改造", context.assertCurrent, context.signal);
+  assert.deepEqual(renamed.tasks, [legacy, { id: taskId, title: "门诊改造", buildingType: "healthcare" }]);
+  const third = open();
+  assert.deepEqual(await third.list(), renamed);
+  await third.use(taskId, false, async workbench => {
+    assert.equal(workbench.declaredBuildingType, "healthcare");
+    const view = await workbench.view();
+    assert.equal(view.state.values.facilityUse, undefined);
+    assert.equal(view.surveySources.facilityUse, undefined);
+  });
+  const office = await third.create(context.assertCurrent, context.signal, { buildingType: "office" });
+  const unspecified = await third.create(context.assertCurrent, context.signal);
+  assert.equal(office.tasks.find(row => row.id === office.taskId)?.buildingType, "office");
+  assert.equal(unspecified.tasks.find(row => row.id === unspecified.taskId)?.buildingType, undefined);
+  await third.use(null, false, async workbench => {
+    assert.equal(workbench.declaredBuildingType, undefined);
+    assert.deepEqual((await workbench.view()).state.values, {});
+  });
+
+  const file = path.join(folder(), "tasks.json");
+  const stored = JSON.parse(await readFile(file, "utf8"));
+  stored.tasks.find((row: { id: string }) => row.id === taskId).buildingType = "future-pack";
+  await writeFile(file, JSON.stringify(stored));
+  assert.equal((await third.list()).tasks.find(row => row.id === taskId)?.buildingType, "future-pack");
+  await third.use(taskId, false, async workbench => assert.equal(workbench.declaredBuildingType, "future-pack"));
+  await third.use(office.taskId, false, async workbench => assert.equal(workbench.declaredBuildingType, "office"));
+});
+
+test("survey readiness learns default errors only from distinct signed projects in the same account and workspace", async hooks => {
+  const { account, folder, open } = await fixture();
+  hooks.after(() => rm(account, { recursive: true, force: true }));
+  const catalog = open();
+  const fieldId = "solarDaytimeLoadPct";
+  const projectName = "本次拟评估校区";
+  await catalog.use(null, true, workbench => workbench.mutate("survey-save", { revision: 0,
+    values: { projectName, facilityUse: "学校", solarAnnualElectricityKwh: "180000" } }, context));
+  let sequence = 0;
+  async function writeComparison(directory: string, name: string, value: number, approved = true) {
+    const id = "00000000-0000-4000-8000-" + String(++sequence).padStart(12, "0");
+    const measure = { id: fieldId, value: String(value), unit: "%", kind: "actual", evidenceSource: "分时表计", sourceDate: "2025-12-31" };
+    const record = { id, schemaVersion: 1, baseline: { approvalFingerprint: "b".repeat(64), projectData: { fields: [
+      { id: "projectName", value: name }, { id: "facilityUse", value: "学校", kind: "actual", evidenceSource: "用途台账", sourceDate: "2025-01-01" }, measure,
+    ] } }, ...(approved && { approval: { approvedAt: "2026-01-01T00:00:00Z" } }) };
+    const file = path.join(directory, "schemes", `${id}.json`);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify({ ...record, fingerprint: createHash("sha256").update(JSON.stringify(record)).digest("hex") }));
+    return file;
+  }
+  async function addPeer(name: string, observed: number, approved = true) {
+    const { taskId } = await catalog.create(context.assertCurrent, context.signal);
+    return writeComparison(folder(taskId), name, observed, approved);
+  }
+  const fallback = async () => catalog.use(null, false, async workbench => {
+    const { measurements } = (await workbench.agentWorkflow()).inputCompleteness;
+    return measurements.solar?.fields.find(field => field.id === fieldId)?.fallback;
+  });
+
+  assert.equal((await fallback())?.error, "unquantified");
+  await writeComparison(folder(), "本任务更名前的校区", 0);
+  await addPeer("本次拟评估 · 校区", 0);
+  await addPeer("待审定校区", 5, false);
+  for (let i = 0; i < 4; i++) await addPeer(`独立校区 ${i + 1}`, 60 + i * 5);
+  // A physically adjacent workspace that does not appear in this catalog must have no effect.
+  const adjacent = path.join(account, "energy-proposals", "a".repeat(64));
+  await writeComparison(adjacent, "无权用于本次工作区的校区", 95);
+  const { taskId: linkedTask } = await catalog.create(context.assertCurrent, context.signal);
+  await mkdir(folder(linkedTask), { recursive: true });
+  await symlink(path.join(adjacent, "schemes"), path.join(folder(linkedTask), "schemes"), process.platform === "win32" ? "junction" : "dir");
+  assert.equal((await fallback())?.error, "unquantified");
+
+  const added = await addPeer("独立校区 5", 80);
+  const observed = await fallback();
+  assert.equal(observed?.error, "observed");
+  if (observed?.error !== "observed") throw new Error("missing empirical readiness evidence");
+  assert.equal(observed.observed.projectCount, 5);
+  assert.equal(observed.observed.medianAbsoluteError, 5);
+  const readiness = await catalog.use(null, false, target => target.surveyReadiness());
+  const publicField = readiness.fields.find(field => field.id === fieldId);
+  assert.deepEqual(publicField?.fallback, observed);
+  assert(publicField?.uses.includes("solar"));
+  assert.deepEqual(observed.observed, { projectCount: 5, unit: "百分点", medianSignedError: 0,
+    p10SignedError: -8, p90SignedError: 8, medianAbsoluteError: 5, p90AbsoluteError: 10 });
+  assert.doesNotMatch(JSON.stringify(readiness), /独立校区|分时表计|用途台账|projectData|evidenceSource/u);
+  // A changed comparison is revalidated, including when storage has been edited outside the workbench.
+  const original = await readFile(added, "utf8");
+  await writeFile(added, original.replace('"value":"80"', '"value":"81"'));
+  assert.equal((await fallback())?.error, "unquantified");
+});
 
 test("a second worker cannot delete a task during a write or restore it after deletion", async () => {
   const { account, folder, open } = await fixture();

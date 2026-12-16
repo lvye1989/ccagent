@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OfficeLibrary, officeLibraryId } from "./office-library.js";
+import type { ReportedUtilityReference } from "./office-survey-audit-utility-references.js";
 
 async function project(run: (library: OfficeLibrary, folder: string) => Promise<void>) {
   const parent = await realpath(os.tmpdir());
@@ -154,6 +155,25 @@ test("migrates existing archives and toggles report retrieval without removing s
   });
 });
 
+test("upgrades both version 3 archive layouts without losing documents", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  for (const change of ["DROP TABLE archive_vectors", "ALTER TABLE archive_documents DROP COLUMN utility_references"]) {
+    await project(async (library, folder) => {
+      const bytes = Buffer.from("version 3 archive");
+      const { id } = await library.add({ name: "meter.md", mimeType: "text/markdown", bytes,
+        sections: [{ locator: "page 1", text: "meter reading" }] });
+      const legacy = new DatabaseSync(path.join(folder, "project-library.sqlite"));
+      try { legacy.exec(change + "; PRAGMA user_version=3;"); }
+      finally { legacy.close(); }
+
+      const reopened = new OfficeLibrary(folder, { id: "fixture", model: "fixture", embed: async inputs => inputs.map(() => [1, 0]) });
+      assert.deepEqual(await reopened.utilityReferences(), []);
+      assert.equal((await reopened.retrievalStatus()).totalChunks, 1);
+      assert.deepEqual(Buffer.from((await reopened.asset(id, "original"))!.bytes), bytes);
+    });
+  }
+});
+
 test("backfills existing archives for semantic search and keeps vector results scoped to enabled documents", async () => {
   await project(async (library, folder) => {
     const lighting = await library.add({ name: "现场调研.md", mimeType: "text/markdown", bytes: Buffer.from("lighting fixture"),
@@ -211,5 +231,37 @@ test("keeps keyword search and new archives available when the embedding service
     assert.equal(retrieval.mode, "keyword");
     assert(attempts > 0);
     assert.deepEqual(Buffer.from((await library.asset(archived.id, "original"))!.bytes), bytes);
+  });
+});
+
+test("re-imports restricted archive evidence without replacing an existing physical proof", async () => {
+  await project(async library => {
+    const input = { name: "医院账单.pdf", bytes: Buffer.from("fixture"), mimeType: "application/pdf",
+      sections: [{ locator: "第 2 页", page: 2, text: "全院用电与合同用电", fieldIds: ["electricityKwh"] }] };
+    const citation = { page: 2, startLine: 1, endLine: 1, quote: "原件计量范围" };
+    const contract: ReportedUtilityReference = {
+      kind: "billed-utility", site: "医院", resource: "electricity", unit: "kWh",
+      flow: "published-contract-electricity-baseline", period: { kind: "calendar-year", year: 2018, printed: "2018 年" },
+      claims: [{ label: "合同基准", value: "12345", citations: [citation] }],
+    };
+    const area: ReportedUtilityReference = {
+      kind: "billed-utility", site: "医院", resource: "building-area", unit: "m²",
+      flow: "published-retrofit-floor-area", period: { kind: "audit-parameter", printed: "改造范围" },
+      claims: [{ label: "改造建筑面积", value: "6789.01", citations: [citation] }],
+    };
+    const { id } = await library.add({ ...input, reportedUtilityReferences: [] });
+    assert.equal((await library.fieldSources(["electricityKwh"])).length, 1);
+    const scoped = { ...input, reportedUtilityReferences: [contract] };
+    await assert.rejects(library.add(scoped, undefined, async () => { throw Error("授权已失效"); }), /授权已失效/u);
+    assert.deepEqual(await library.utilityReferences(), []);
+    await library.add(scoped);
+    assert.deepEqual(await library.fieldSources(["electricityKwh"]), []);
+    await library.add({ ...input, reportedUtilityReferences: [contract, area] });
+    await library.add(scoped);
+    assert.deepEqual((await library.utilityReferences("6789.01"))[0]?.references, [area]);
+    await library.setEnabled(id, false);
+    assert.deepEqual(await library.utilityReferences("12345", { enabledOnly: true }), []);
+    assert.deepEqual((await library.utilityReferences("12345"))[0]?.references, [contract]);
+    assert.deepEqual(Buffer.from((await library.asset(id, "original"))!.bytes), input.bytes);
   });
 });

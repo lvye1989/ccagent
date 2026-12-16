@@ -13,6 +13,7 @@ export type VerifiedSurveyEvidence = Readonly<{
   periodEnd: string;
   unit: string;
   recordedOn?: string;
+  sourceLines?: { start: number; end: number; quote: number };
 }>;
 
 type SurveyConflictOption = Readonly<{ fieldId: string; value: number; evidence?: VerifiedSurveyEvidence }>;

@@ -14,12 +14,15 @@ test("persists imported evidence and review decisions in the submitting account 
   const home = path.join(base, "home"), workspace = path.join(base, "project"), other = path.join(base, "other");
   await Promise.all([mkdir(workspace), mkdir(other)]);
   const scope = { accountId: "account-a", workspace };
-  const source = Buffer.from("# 项目概况\n总建筑面积 1,200 m²\n办公人数 100 人\n现场人员 120 人\n");
+  const source = Buffer.from("# 项目概况\n总建筑面积 1,200 m²\n办公人数 100 人\n现场人员 120 人\n年度购电量 60000 kWh\n");
   const evidence = { chunkId: "overview-1", section: "项目概况", quote: "总建筑面积 1,200 m²", startLine: 2, endLine: 2 };
   const baseField: AuditReportField = {
     id: "area", fieldId: "buildingArea", label: "总建筑面积", value: "1200", unit: "m²", confidence: 0.98,
     evidence, reportedValue: "1,200", reportedUnit: "m²", reasons: [], reviewable: true,
   };
+  const electric: AuditReportField = { ...baseField, id: "electricity", fieldId: "electricityKwh", label: "年度购电量",
+    value: "60000", unit: "kWh", reportedValue: "60000", reportedUnit: "kWh",
+    evidence: { ...evidence, quote: "年度购电量 60000 kWh", startLine: 5, endLine: 5 } };
   const first: AuditReportField = { ...baseField, id: "staff-1", fieldId: "occupants", label: "用能人数", value: "100", unit: "人", reportedValue: "100", reportedUnit: "人",
     evidence: { ...evidence, quote: "办公人数 100 人", startLine: 3, endLine: 3 }, reasons: ["存在冲突"] };
   const second: AuditReportField = { ...first, id: "staff-2", value: "120", reportedValue: "120", evidence: { ...evidence, quote: "现场人员 120 人", startLine: 4, endLine: 4 } };
@@ -32,12 +35,12 @@ test("persists imported evidence and review decisions in the submitting account 
       assert.deepEqual(bytes, source);
       assert.equal(includeArchive, true);
       await gate;
-      return { parser: "markdown", sections: [{ id: "overview-1", topic: "overview", heading: "项目概况", text: source.toString("utf8"), startLine: 1, endLine: 4 }], warnings: [],
+      return { parser: "markdown", sections: [{ id: "overview-1", topic: "overview", heading: "项目概况", text: source.toString("utf8"), startLine: 1, endLine: 5 }], warnings: [],
         archive: { sections: [{ locator: "表 1 · 第 4 页", page: 4, text: source.toString("utf8").trim() }], warnings: [] } };
     },
     extract: async (sections, ask) => {
       await ask("抽取字段", { text: sections[0]?.text });
-      return { accepted: [baseField], review: [first, second, unsupported], notices: [] };
+      return { accepted: [baseField, electric], review: [first, second, unsupported], notices: [] };
     },
   });
   try {
@@ -72,7 +75,12 @@ test("persists imported evidence and review decisions in the submitting account 
     assert.equal(result.status, "completed", result.error);
     assert.equal(modelCalls, 1);
     assert.equal(checks, 2);
-    assert.deepEqual(result.fields.map(row => [row.fieldId, row.status]), [["buildingArea", "accepted"], ["occupants", "review"], ["waterM3", "review"]]);
+    assert.deepEqual(result.fields.map(row => [row.fieldId, row.status]),
+      [["buildingArea", "accepted"], ["electricityKwh", "accepted"], ["occupants", "review"], ["waterM3", "review"]]);
+    const emptySamples = await otherWorker.extractionSamples(scope, run.id);
+    assert.equal(emptySamples.revision, result.revision);
+    assert.equal(emptySamples.diagnostics.accepted.firstPassRate, null);
+    assert.equal(emptySamples.diagnostics.review.firstPassRate, null);
     await assert.rejects(service.review(scope, run.id, { revision: result.revision, fieldId: "waterM3", decision: "approve" }), /原文证据/u);
     await assert.rejects(service.review(scope, run.id, { revision: result.revision, fieldId: "occupants", decision: "approve" }), /候选值/u);
     const revisions = await Promise.allSettled(["staff-1", "staff-2"].map(candidateId => service.review(scope, run.id, {
@@ -86,7 +94,7 @@ test("persists imported evidence and review decisions in the submitting account 
     const persistent = await reopened.get(scope, run.id);
     await assert.rejects(reopened.withCompletedRun(scope, run.id, result.revision, async () => assert.fail("stale transfer")), { status: 409 });
     assert.deepEqual(await reopened.withCompletedRun(scope, run.id, persistent.revision,
-      async latest => latest.fields.filter(row => row.status === "accepted").map(row => row.fieldId)), ["buildingArea", "occupants"]);
+      async latest => latest.fields.filter(row => row.status === "accepted").map(row => row.fieldId)), ["buildingArea", "electricityKwh", "occupants"]);
     const approved = persistent.fields.find(row => row.fieldId === "occupants");
     const archive = await reopened.archiveSource(scope, run.id, persistent.revision);
     assert.deepEqual(archive.bytes, source);
@@ -106,11 +114,15 @@ test("persists imported evidence and review decisions in the submitting account 
     await assert.rejects(otherWorker.extractionSamples({ ...scope, accountId: "another" }, run.id), { status: 404 });
     const latest = await reopened.get(scope, run.id);
     await reopened.review(scope, run.id, { revision: latest.revision, fieldId: "buildingArea", decision: "approve", verifyAccepted: true });
+    const beforeRejection = await reopened.get(scope, run.id);
+    await reopened.review(scope, run.id, { revision: beforeRejection.revision, fieldId: "electricityKwh", decision: "reject", verifyAccepted: true });
     const diagnostics = (await reopened.extractionSamples(scope, run.id)).diagnostics;
-    assert.deepEqual(diagnostics.accepted, { examined: 1, verified: 1, matched: 1, rejected: 0, agreement: 1 });
-    assert.equal(diagnostics.review.examined, 2);
+    assert.deepEqual(diagnostics.accepted, { examined: 2, verified: 1, matched: 1, corrected: 0, rejected: 1, agreement: 1, firstPassRate: 0.5 });
+    const originalPassed = Number(approved.value === "100");
+    assert.deepEqual(diagnostics.review, { examined: 2, verified: 1, matched: originalPassed, corrected: 1 - originalPassed,
+      rejected: 1, agreement: originalPassed, firstPassRate: originalPassed / 2 });
     const [summary] = await reopened.list(scope);
-    assert.deepEqual([summary?.acceptedCount, summary?.reviewCount, summary?.rejectedCount], [2, 0, 1]);
+    assert.deepEqual([summary?.acceptedCount, summary?.reviewCount, summary?.rejectedCount], [2, 0, 2]);
     let deletion!: ReturnType<typeof service.remove>;
     const sent = await reopened.withCompletedRun(scope, run.id, summary.revision, async current => {
       deletion = service.remove(scope, run.id);
@@ -239,4 +251,80 @@ test("verified bills survive missing model fields and require a matching survey 
   const retried = await complete((await service.retry(scope, extracted.id, () => async () => ({}), authorize)).id);
   assert.deepEqual(retried.fields.filter(field => field.status === "accepted").map(field => field.fieldId), ["waterMonth1", "waterMonth2"]);
   assert.match(retried.notices.join(" "), /已保留可独立核验的月度账单/u);
+});
+
+test("reviewed audit measurements retain source scope in later survey conflict decisions", async hooks => {
+  const home = await mkdtemp(path.join(await realpath(os.tmpdir()), "ccagent-audit-survey-scope-"));
+  const scope = { workspace: home, accountId: "test" };
+  const service = new AuditReportProcessing({ home });
+  hooks.after(async () => { service.dispose(); await rm(home, { recursive: true, force: true }); });
+  const context = { signal: new AbortController().signal, assertCurrent: async () => {} };
+  const quote = "2025年基准年用水量：1000 m³";
+  const boundary = "示例星桥校区总水表";
+  const document = (additionalMetadata: string, period: string) => [
+    "# 项目概况", "本项目选用2025年作为基准年。", "", "# 用水现状", `计量边界：${boundary}`,
+    `统计期：${period}`, "出具日期：2026年1月5日", ...(additionalMetadata ? [additionalMetadata] : []), quote,
+  ].join("\n");
+  async function audit(text: string) {
+    const started = await service.start(scope, { name: "星桥校区能源审计报告.md", data: Buffer.from(text).toString("base64") },
+      () => async (_prompt, input) => {
+        const { sections, fields } = input as { sections: { id: string; text: string }[]; fields: { id: string }[] };
+        return { facts: fields.some(field => field.id === "waterM3") ? sections.filter(section => section.text.includes(quote)).map(section => ({
+          fieldId: "waterM3", chunkId: section.id, value: "1000", unit: "m³", quote, confidence: 0.99,
+        })) : [] };
+      }, context.assertCurrent);
+    for (let i = 0; i < 100; i++) {
+      const run = await service.get(scope, started.id);
+      assert.notEqual(run.status, "failed", run.error);
+      if (run.status === "completed") {
+        assert.equal(run.fields.find(field => field.fieldId === "waterM3")?.status, "accepted");
+        return service.review(scope, run.id, { revision: run.revision, fieldId: "waterM3", decision: "approve", verifyAccepted: true });
+      }
+      await delay(20);
+    }
+    assert.fail("audit extraction did not finish");
+  }
+  const normalPeriod = "2025年1月1日至2025年12月31日";
+  const reviewed = await audit(document("", normalPeriod));
+  assert.deepEqual(reviewed.fields.find(field => field.fieldId === "waterM3")?.evidence?.measurementContext, {
+    scope: boundary, periodStart: "2025-01-01", periodEnd: "2025-12-31", recordedOn: "2026-01-05", startLine: 4, endLine: 8,
+  });
+
+  const workbench = (id: string) => new EnergyWorkbench(path.join(home, id), home, path.resolve(import.meta.dirname, "../../../web"));
+  const transfer = (bench: EnergyWorkbench, run: typeof reviewed) =>
+    service.withCompletedRun(scope, run.id, run.revision, source => bench.fillSurveyFromAudit(source, context));
+  async function upload(bench: EnergyWorkbench, kind: "现场调研表" | "能源账单", value: number) {
+    const source = [`资料类型：${kind}`, `计量边界：${boundary}`, "统计期开始日期：2025-01-01", "统计期结束日期：2025-12-31",
+      "记录日期：2026-02-01", `基准年用水量：${value} m³`].join("\n");
+    return bench.mutate("import", { revision: (await bench.view()).state.revision,
+      files: [{ name: `${kind}.md`, mimeType: "text/markdown", data: Buffer.from(source).toString("base64") }] }, context);
+  }
+  const bench = workbench("approved");
+  assert.equal((await transfer(bench, reviewed)).applied, 2);
+  const surveyed = await upload(bench, "现场调研表", 1100);
+  assert.equal(surveyed.state.values.waterM3, "1000");
+  assert.equal(surveyed.state.conflicts.at(-1)?.adjudication?.rule, "higher_source_priority");
+  assert.deepEqual(surveyed.state.conflicts.at(-1)?.options.map(option => option.evidence?.sourceClassification?.kind), ["audit", "survey"]);
+  assert.match(surveyed.state.conflicts.at(-1)?.options[0]?.evidence?.sourceClassification?.reference ?? "", /计量口径第 4–8 行/u);
+  const metered = await upload(bench, "能源账单", 1200);
+  assert.equal(metered.state.values.waterM3, "1200");
+  assert.equal(metered.state.conflicts.at(-1)?.adjudication?.rule, "higher_source_priority");
+  assert.equal(metered.state.conflicts.at(-1)?.firstDisposition?.kind, "automatic");
+  assert.deepEqual(metered.state.conflicts.at(-1)?.options.map(option => option.evidence?.sourceClassification?.kind), ["audit", "meter"]);
+  const retried = await transfer(bench, reviewed);
+  assert.equal(retried.skippedExisting, 1);
+  assert.equal(retried.revision, metered.state.revision);
+  assert.equal((await bench.view()).state.values.waterM3, "1200");
+
+  for (const [id, text] of [
+    ["ambiguous", document("核算边界：另一栋楼分表", normalPeriod)],
+    ["partial", document("", "2025年2月1日至2025年12月31日")],
+  ]) {
+    const unsafe = workbench(id!);
+    assert.equal((await transfer(unsafe, await audit(text!))).applied, 2);
+    const unresolved = await upload(unsafe, "能源账单", 1200);
+    assert.equal(unresolved.state.values.waterM3, "1000");
+    assert.equal(unresolved.state.conflicts.at(-1)?.reviewReason, "missing_verified_evidence");
+    assert.equal(unresolved.state.conflicts.at(-1)?.firstDisposition?.kind, "manual_queue");
+  }
 });

@@ -554,11 +554,14 @@ function createBaselinePanel(options, record) {
   }));
   saveFile.disabled = true;
   const reload = button("刷新", () => void refresh());
-  tools.append(saveFile, reload);
+  const conflictMetrics = button("调研冲突复核统计", () => void openConflictMetrics());
+  conflictMetrics.hidden = true;
+  tools.append(saveFile, reload, conflictMetrics);
   let result, loading = false, signing = false;
 
   async function refresh() {
     if (loading || signing) return;
+    conflictMetrics.hidden = !options.canViewSurveyConflictMetrics?.(record);
     loading = reload.disabled = true;
     notify("正在读取项目数据和核定版本…");
     try {
@@ -567,6 +570,27 @@ function createBaselinePanel(options, record) {
       render();
     } catch (error) { notify(error.message, true); }
     finally { loading = reload.disabled = false; }
+  }
+
+  async function openConflictMetrics() {
+    if (!options.canInteract(record) || !options.canViewSurveyConflictMetrics?.(record)) return;
+    conflictMetrics.disabled = true;
+    try {
+      const metrics = await options.request(record, "survey-conflict-metrics");
+      if (!options.canInteract(record) || !options.canViewSurveyConflictMetrics?.(record)) return;
+      const { observedReviewEntries: observed, current } = metrics;
+      const summary = element("div", "energy-database-block");
+      summary.append(table(["当前工作区", "数量"], [
+        ["待人工复核", current.pendingManual], ["当前自动裁决", current.automatedResolved],
+        ["已记录首次处理方式", observed.manualOnlyBaseline], ["实际进入人工复核", observed.actualManualEntries],
+        ["首次处理方式缺失", observed.unknownFirstDisposition],
+      ]));
+      const reduction = observed.reductionRate === null ? "暂无可比较记录。"
+        : `按留存且记录了首次处理方式的冲突计算，人工复核入队量减少 ${new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 }).format(observed.reductionRate)}。`;
+      summary.append(element("p", "energy-database-muted", reduction));
+      options.openModal("调研冲突复核统计", summary);
+    } catch (error) { notify(error.message, true); }
+    finally { conflictMetrics.disabled = false; }
   }
 
   function render() {

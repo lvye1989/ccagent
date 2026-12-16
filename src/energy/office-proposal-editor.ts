@@ -6,6 +6,7 @@ import { officeTemplate } from "./template.js";
 import { officeChatScope } from "./office-chat-intent.js";
 import { officeChatParagraphText, validateOfficeChatEdit } from "./office-chat-edits.js";
 import { generateOfficeReport } from "./office-report.js";
+import { effectiveOfficeReportBuilding, officeReportCalculationInputs } from "./office-report-variants.js";
 import { buildOfficeReportAnchorPack, selectOfficeReportAnchors } from "./office-report-anchors.js";
 import { EnergyError } from "./energy-error.js";
 import { searchOfficeSurvey } from "./office-survey-search.js";
@@ -43,7 +44,7 @@ export function unavailableReportSources(sources: EnergyState["sources"], librar
 
 export class OfficeProposalEditor {
   constructor(private readonly webRoot: string, private readonly library: OfficeLibrary,
-    private readonly products: OfficeProductDatabase, private readonly survey: OfficeSurveyImport) {}
+    private readonly products: OfficeProductDatabase, private readonly survey: OfficeSurveyImport, private readonly declaredBuildingType?: string) {}
 
   image(after: string, title: string, mimeType: EnergyImage["mimeType"], bytes: Buffer, staged: Map<string, Buffer>): EnergyImage {
     const assetId = createHash("sha256").update(bytes).digest("hex");
@@ -120,7 +121,8 @@ export class OfficeProposalEditor {
     const { state, provenance } = stored;
     const ask = this.askRequired(ctx);
     const dependencies = new Map<string, Set<string>>();
-    const { calculations, finance, linkedValues, projectDefaults } = evaluateEnergy(state.values, state.financeValues, dependencies);
+    const building = mode === "report" ? effectiveOfficeReportBuilding(undefined, this.declaredBuildingType, state.values.facilityUse) : undefined;
+    const { calculations, finance, linkedValues, projectDefaults } = evaluateEnergy(officeReportCalculationInputs(state.values, building), state.financeValues, dependencies);
     const defaultedFields = new Set(Object.keys(projectDefaults).filter(id => !state.values[id]?.trim()));
     const metrics = finance.metrics.map(metric => ({ ...metric, id: `finance.${metric.id}`, source: "投资运营测算" }));
     const libraryItems = await this.library.list();
@@ -136,7 +138,7 @@ export class OfficeProposalEditor {
       const previousSignatures = Object.fromEntries(Object.entries(stored.reportNarrativeSignatures ?? {}).filter(([id]) =>
         !stored.reportParagraphHashes?.[id] || regenerate.has(id)));
       const survey = await this.survey.loadSurvey(stored, disabled);
-      const result = await generateOfficeReport({ request: message, state, survey, calculations, linkedValues, defaultedFields, provenance,
+      const result = await generateOfficeReport({ request: message, state, survey, calculations, linkedValues, defaultedFields, provenance, building,
         selections: stored.surveyFieldSelections, dependencies, metrics, regenerate, previousSignatures, ask, signal: ctx.signal,
         searchLibrary: searchable ? async terms => (await this.library.search(terms, { limit: 6, enabledOnly: true }))
           .filter(hit => !disabled.has(hit.documentId)).map(archiveCitation) : undefined,

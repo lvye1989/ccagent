@@ -16,7 +16,9 @@ PR 和分支 push 会运行 `.github/workflows/verify.yml`。检查包括核心�
 
 正式包启用 `forceCodeSigning`，构建后再次验证安装包的 Authenticode 状态及发布者证书，再生成 `.exe.manifest.json`。清单绑定版本、平台、下载地址、精确大小、SHA256 和发布者证书，采用 Ed25519 签名，默认有效期 30 天。签名检查失败不会产生可用于升级的清单。
 
-`.github/workflows/desktop-release.yml` 提供手动准备流程，只接受与包版本相同的 `vMAJOR.MINOR.PATCH` tag，并使用 `windows-release` 环境；请在 GitHub 配置该环境的审批/分支规则以及 workflow 中列出的 secrets/variables。流程只上传审核产物，不把文件部署到下载站、不发送版本通知。正式下载站文件必须与清单里的 URL、大小和摘要一致。发布环境尚未配置时，流程会失败；不会创建或购买证书、生成正式密钥、签署正式版本。
+`.github/workflows/desktop-release.yml` 使用 `windows-release` 环境。合同能源安装包由独立的 `energy-windows-vMAJOR.MINOR.PATCH` 标签触发，标签必须与包版本一致并指向实时 `origin/power_rule`。普通桌面版保留手动流程，接受与包版本相同的 `vMAJOR.MINOR.PATCH` 标签。两条入口都先核验源码并运行发布测试，再从同一个提交构建签名安装包。
+
+请在 GitHub 配置该环境的部署规则，以及工作流中列出的 secrets 和 variables。合同能源使用标签规则限制 `energy-windows-v*` 标签的创建、更新和删除权限，在仓库方案支持时为签名环境设置发布审批。产物会上传到工作流供交付验收，部署下载站和发送通知由发布负责人执行。下载站文件须与清单里的 URL、大小和摘要一致。发布环境缺少正式签名配置时，构建会停止。
 
 本机调试可用 `--prepare-only` 或 `--dir`。一次性 CI 安装包必须显式传 `--unsigned-development`，不会包含正式公钥或签名更新清单，也不能与 `--copy-desktop` 合用。它只能验证安装行为，不能当作可信升级产物交付。
 

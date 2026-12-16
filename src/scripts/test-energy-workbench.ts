@@ -14,6 +14,8 @@ import { fixture as studyWorkbook } from "../energy/office-study-workbook-fixtur
 import type { StudyRun } from "../energy/office-study.js";
 import type { calculateHeatSourceComparison } from "../energy/heat-source-comparison.js";
 import { EnergyWorkbench } from "../energy/workbench.js";
+import type { officeSurveyConflictMetrics } from "../energy/office-survey-conflict-metrics.js";
+import type { searchOfficeDiagnosisCases } from "../energy/office-diagnosis-cases.js";
 import { energyWorkspaceFolder } from "../energy/office-workbench-input.js";
 import { WeatherDatabase, weatherTimezone } from "../energy/weather-database.js";
 import { energyProductCategories } from "../energy/types.js";
@@ -28,6 +30,7 @@ const home = path.join(directory, "home"), workspace = path.join(directory, "办
 const reportWorkspace = path.join(directory, "一键整稿验证");
 const importWorkspace = path.join(directory, "调研提取进度验证");
 const retiredProjectWorkspace = path.join(directory, "旧项目模式退役验证");
+const buildingWorkspace = path.join(directory, "多建筑任务验证");
 const reportCommand = "请根据调研资料生成报告";
 const readOnlyQuestion = "为什么表 3-4 的年节水量显示待核？";
 const scopedRequest = "只修改第 3.3 节的技术说明";
@@ -64,7 +67,7 @@ let rejectReportProvider = false;
 let trackReportProgress = false;
 let retriedContractChapter = false;
 let invalidScopedEdit: "outside-section" | "removed-formula" | undefined;
-const portfolioChatCases = new Map<string, { id: string; input: object; receipt?: string }>();
+const projectToolCases = new Map<string, { id: string; name: string; input: object; receipt?: string }>();
 const account = await startAccountFixture(home, { handleService: async (req, res, user) => {
   if (req.url === "/api/account/me") {
     res.writeHead(accountAccessFailure ?? (user ? 200 : 401), { "content-type": "application/json" });
@@ -83,13 +86,13 @@ const account = await startAccountFixture(home, { handleService: async (req, res
   const { messages } = JSON.parse(payload) as { messages: { role: string; content: string | { type: string }[]; tool_call_id?: string }[] };
   const system = messages.filter(message => message.role === "system").map(message => message.content).join("\n");
   const prompt = messages.filter(message => message.role === "user").at(-1)?.content;
-  const portfolioCase = [...portfolioChatCases].find(([sample]) => JSON.stringify(prompt ?? "").includes(JSON.stringify(sample).slice(1, -1)))?.[1];
-  if (portfolioCase) {
-    const { id, input } = portfolioCase;
+  const toolCase = [...projectToolCases].find(([sample]) => JSON.stringify(prompt ?? "").includes(JSON.stringify(sample).slice(1, -1)))?.[1];
+  if (toolCase) {
+    const { id, input, name } = toolCase;
     const receipt = messages.find(message => message.role === "tool" && message.tool_call_id === id);
-    if (receipt) portfolioCase.receipt = String(receipt.content);
+    if (receipt) toolCase.receipt = String(receipt.content);
     const delta = receipt ? { content: "ROUTING_PROBE_COMPLETE" } : { tool_calls: [{ index: 0, id, type: "function",
-      function: { name: "EnergyPortfolioWorkflow", arguments: JSON.stringify({ operation: "prepare", input }) } }] };
+      function: { name, arguments: JSON.stringify(input) } }] };
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`data: ${JSON.stringify({ id: "routing", model: "fixture", object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "routing", choices: [{ index: 0, delta: {}, finish_reason: receipt ? "stop" : "tool_calls" }] })}\n\ndata: [DONE]\n\n`);
     return true;
@@ -320,7 +323,7 @@ function completedSurveyDoc() {
 }
 
 try {
-  await Promise.all([mkdir(workspace), mkdir(other), mkdir(reportWorkspace), mkdir(importWorkspace), mkdir(retiredProjectWorkspace)]);
+  await Promise.all([mkdir(workspace), mkdir(other), mkdir(reportWorkspace), mkdir(importWorkspace), mkdir(retiredProjectWorkspace), mkdir(buildingWorkspace)]);
   const empty = path.join(directory, "empty.env"); await writeFile(empty, "");
   for (const user of account.users) {
     const folder = accountHome(home, user.id);
@@ -411,7 +414,7 @@ try {
   await assertError(await request(databaseRoute(baselineAction), { revision: emptyBaseline.revision, reviewer: "核定员" }),
     409, "ENERGY_BASELINE_BLOCKED");
   const projectData = { projectName: "数据库联调项目", facilityUse: "办公", buildingArea: "1200",
-    baselineYear: "2025", electricityKwh: "160000" };
+    baselineYear: "2025", electricityKwh: "160000", lightingIssue: "办公室仍使用高耗能灯具，现场登记了功率。" };
   const surveySaved = await snapshot(await request(databaseRoute("database/surveys/save"), {
     revision: emptyBaseline.revision, values: projectData,
   }));
@@ -429,8 +432,11 @@ try {
   assert.equal(readyBaseline.status, "ready");
   assert.equal(readyBaseline.projectData.fields.find(field => field.id === "waterM3")?.source, importedName);
   const approval = { revision: readyBaseline.revision, reviewer: "核定员", boundary: "主楼电水总表，排除出租附楼",
-    periodStart: "2025-01-01", periodEnd: "2025-12-31", enabledDirections: ["lighting"], evidence: Object.fromEntries(readyBaseline.metrics.map(metric =>
-      [metric.id, { source: metric.source ?? "总表与建筑台账", date: "2026-01-05", kind: "actual" }])) };
+    periodStart: "2025-01-01", periodEnd: "2025-12-31", enabledDirections: ["lighting"], evidence: {
+      ...Object.fromEntries(readyBaseline.metrics.map(metric => [metric.id, { source: metric.source ?? "总表与建筑台账", date: "2026-01-05", kind: "actual" }])),
+      lightingIssue: { source: "灯具功率现场记录", date: "2026-01-05", kind: "actual" },
+      facilityUse: { source: "建筑用途台账", date: "2026-01-05", kind: "actual" },
+    } };
   const approved = await baseline(approval);
   assert.equal(approved.status, "approved");
   assert.equal(approved.approved?.version, 1);
@@ -466,14 +472,14 @@ try {
   const portfolioAgent = await databaseJson<{ sessionId: string }>("agent", { model: "fixture" });
   const portfolioList = (task?: string) => databaseJson<{ items: { id: string }[] }>("database/portfolio", undefined, task ? { task } : undefined);
   const initialRuns = (await portfolioList()).items.map(row => row.id);
-  async function modelPreparesPortfolio(sessionId: string, text: string) {
-    const sample = { id: `routing-${randomUUID()}`, input: { ...portfolioRequest, preference: { orientation: "npv" } }, receipt: undefined as string | undefined };
-    portfolioChatCases.set(text, sample);
+  async function modelCallsProjectTool(sessionId: string, text: string, name: string, input: object) {
+    const sample = { id: `routing-${randomUUID()}`, input, name, receipt: undefined as string | undefined };
+    projectToolCases.set(text, sample);
     const session = `/api/sessions/${sessionId}`;
     try {
       const submitted = await request(`${session}/messages`, { text });
       assert.equal(submitted.status, 202, await submitted.text());
-      for (let attempt = 0; attempt < 160; attempt++) {
+      for (let attempt = 0; attempt < 240; attempt++) {
         const response = await request(session);
         const current = await response.json() as { busy: boolean; pending?: { kind?: string } };
         assert(!current.pending, `Unexpected permission prompt ${current.pending?.kind ?? ""} for ${text}`);
@@ -481,8 +487,10 @@ try {
         await delay(50);
       }
       assert.fail(`No formal tool response for ${text}\n${logs.slice(-4000)}`);
-    } finally { portfolioChatCases.delete(text); }
+    } finally { projectToolCases.delete(text); }
   }
+  const modelPreparesPortfolio = (sessionId: string, text: string) => modelCallsProjectTool(sessionId, text, "EnergyPortfolioWorkflow",
+    { operation: "prepare", input: { ...portfolioRequest, preference: { orientation: "npv" } } });
   const documentWords = "[用户引用的工作区文件，请使用文件工具读取]\n- \"测算.xlsx\" (123 字节)\n[/用户引用的工作区文件]\n\n开始执行组合比选与敏感性分析";
   for (const [text, message] of [
     [`只查看能源审计报告里的比选测算结果\n\n${documentWords}`, /新建比选需要明确的执行指令/u],
@@ -561,6 +569,24 @@ try {
   const feedback = await databaseJson<Awaited<ReturnType<EnergyWorkbench["execution"]["settlementFeedback"]>>>("database/mv/feedback");
   assert.equal(feedback.versions[0]?.measuredPeriodSavings[0]?.quantity, 400);
   assert.equal(feedback.versions[0]?.investmentVariance, 100);
+  const decision = approvedScheme.review.decision;
+  assert(decision?.status === "evaluated");
+  const observation = { id: approvedScheme.id, fingerprint: approvedScheme.fingerprint, candidateId: decision.result.choice,
+    accepted: true, observedAt: new Date(Date.parse(approvedScheme.approval!.approvedAt) + 1).toISOString(), sourceRef: "CLIENT-TEST-1" };
+  const historicalRoute = "database/portfolio/customer-outcome-import";
+  type OutcomeImport = Awaited<ReturnType<EnergyWorkbench["execution"]["outcomes"]["importHistorical"]>>;
+  const outcomePreview = await databaseJson<OutcomeImport>(historicalRoute, { mode: "preview", observations: [observation] });
+  assert.deepEqual(outcomePreview.results, [{ row: 1, status: "ready" }]);
+  const rejected = await databaseJson<OutcomeImport>(historicalRoute, { mode: "apply", observations: [observation, { ...observation, accepted: "yes" }] });
+  assert.equal(rejected.imported, 0);
+  assert.equal(rejected.results[1]?.status, "rejected");
+  const lookup = () => databaseJson<{ outcome: { sourceRef: string } | null }>("database/portfolio/customer-outcome", undefined, { id: approvedScheme.id });
+  assert.equal((await lookup()).outcome, null);
+  const wrongTask = await databaseJson<OutcomeImport>(historicalRoute, { mode: "preview", observations: [observation] }, { task: "default" });
+  assert.equal(wrongTask.rejected, 1);
+  assert.equal((await databaseJson<OutcomeImport>(historicalRoute, { mode: "apply", observations: [observation] })).imported, 1);
+  assert.equal((await databaseJson<OutcomeImport>(historicalRoute, { mode: "apply", observations: [observation] })).alreadyRecorded, 1);
+  assert.equal((await lookup()).outcome?.sourceRef, observation.sourceRef);
   const signals = await databaseJson<{
     projectCount: number; measurementCount: number; fallbackErrorProfiles: unknown[];
     inputCompleteness: { report: { status: string; fields: { fallback?: { error: string } }[] } };
@@ -570,6 +596,22 @@ try {
   assert(Array.isArray(signals.fallbackErrorProfiles));
   assert(["ready", "provisional", "blocked"].includes(signals.inputCompleteness.report.status));
   assert(signals.inputCompleteness.report.fields.every(field => !field.fallback || field.fallback.error === "unquantified"));
+  const diagnosisRoute = "database/portfolio/diagnosis-cases";
+  const diagnose = (params: Record<string, string>) => databaseJson<ReturnType<typeof searchOfficeDiagnosisCases>>(diagnosisRoute, undefined, params);
+  const diagnoses = await request(databaseRoute(diagnosisRoute, { q: "高耗能", direction: "lighting", buildingType: "office", measuredOnly: "1" }));
+  assert.equal(diagnoses.status, 200);
+  assert.equal(diagnoses.headers.get("cache-control"), "no-store");
+  const diagnosis = await diagnoses.json() as ReturnType<typeof searchOfficeDiagnosisCases>;
+  assert.equal(diagnosis.basis, "historical_project_examples");
+  assert.equal(diagnosis.total, 1);
+  const example = diagnosis.items[0]!;
+  assert.equal(example.finding.evidence.source, "灯具功率现场记录");
+  assert.equal(example.schemeFingerprint, approvedScheme.fingerprint);
+  assert.equal(example.measurementBasis, "approved_scheme");
+  assert.equal(example.measured[0]?.settlementId, meter.id);
+  assert.equal(example.measured[0]?.savings, feedback.versions[0]?.measuredPeriodSavings[0]?.quantity);
+  assert.equal((await diagnose({ q: "蒸汽系统" })).total, 0);
+  await assertError(await request(databaseRoute(diagnosisRoute, { measuredOnly: "true" })), 422, "ENERGY_DIAGNOSIS_QUERY");
   const afterSettlementExport = await request(databaseRoute("database/portfolio/export", { id: run.id }));
   assert.equal(afterSettlementExport.status, 200);
   const signedBundle = unzipSync(new Uint8Array(await afterSettlementExport.arrayBuffer()));
@@ -587,7 +629,10 @@ try {
   assert.deepEqual(projectFiles.errors, []);
   const projectFile = projectFiles.items.find(item => item.name === "冷冻水泵维护记录.txt");
   assert(projectFile);
-  assert.deepEqual((await databaseJson("database/projects")), await databaseJson("library"));
+  const { retrieval, ...projects } = await databaseJson<Awaited<ReturnType<EnergyWorkbench["databaseProjects"]>>>("database/projects");
+  assert.deepEqual(projects, await databaseJson("library"));
+  assert.equal(retrieval.totalChunks, 1);
+  assert.equal(retrieval.indexedChunks, 0);
   const projectHits = await databaseJson<Awaited<ReturnType<EnergyWorkbench["librarySearch"]>>>(
     "database/projects/search", undefined, { q: "冷冻水泵" });
   assert(projectHits.results.some(result => result.documentId === projectFile.id));
@@ -693,7 +738,21 @@ try {
   assert.equal(state.state.values.transformerModel, "S-FIX-1");
   const conflict = state.state.conflicts.find(row => row.field === "buildingArea");
   assert.deepEqual(conflict?.options.map(item => item.value), ["1200", "1300"]);
+  const conflictMetricsRoute = "/api/energy/survey-conflict-metrics";
+  const surveyMetrics = async (): Promise<ReturnType<typeof officeSurveyConflictMetrics>> => {
+    const response = await request(conflictMetricsRoute);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return response.json();
+  };
+  const pendingConflicts = await surveyMetrics();
+  assert(pendingConflicts.current.pendingManual > 0);
+  assert(pendingConflicts.observedReviewEntries.actualManualEntries > 0);
   await mutate("resolve", { conflictId: conflict!.id, value: "1300" });
+  const resolvedConflicts = await surveyMetrics();
+  assert.equal(resolvedConflicts.current.pendingManual, pendingConflicts.current.pendingManual - 1);
+  assert.equal(resolvedConflicts.current.manualResolved, pendingConflicts.current.manualResolved + 1);
+  assert.deepEqual(resolvedConflicts.observedReviewEntries, pendingConflicts.observedReviewEntries);
   assert.equal(state.state.values.buildingArea, "1300");
   assert(Object.values(state.calculations).some(result => result.value === 120 && /面积/.test(result.label)));
   await mutate("media", { after, files: [attachment("现场图.jpg", jpg)] });
@@ -864,6 +923,8 @@ try {
   async function denyRestrictedActions(session: string, revision: number) {
     await assertError(await request(adminRoute("proposal"), undefined, session), 403, "ENERGY_ADMIN_REQUIRED", /仅管理员可以进入编辑方案/u);
     await assertError(await request(adminRoute("finance"), undefined, session), 403, "ENERGY_ADMIN_REQUIRED", /仅管理员可以进入投资运营测算/u);
+    await assertError(await request(conflictMetricsRoute, undefined, session), 403, "ENERGY_ADMIN_REQUIRED");
+    await assertError(await request(`/api/energy/${diagnosisRoute}`, undefined, session), 403, "ENERGY_ADMIN_REQUIRED");
     for (const [route, body] of [
       ["/api/energy/save", { revision, confirm: true, edits: { p96: "UNAUTHORIZED_PROPOSAL_CHANGE" } }],
       ["/api/energy/chat", { revision, message: reportCommand }],
@@ -874,6 +935,7 @@ try {
       [`/api/energy/image?id=${image.assetId}`, undefined],
       ["/api/energy/calculate?surface=finance", { values: {}, financeValues: { financeIncome: "1" } }],
       ["/api/energy/library/graph?surface=finance", { formulaId: "totalInvestment" }],
+      ["/api/energy/database/portfolio/customer-outcome-import", { mode: "preview", observations: [] }],
     ] as const) await assertError(await request(route, body, session), 403, "ENERGY_ADMIN_REQUIRED");
   }
 
@@ -897,6 +959,15 @@ try {
   }, secondCookie));
   assert.equal(ordinaryImport.state.values.projectName, "普通用户调研办公楼");
   assertPublicSnapshot(ordinaryImport);
+  const ordinaryReadiness = await request("/api/energy/database/surveys/sources?readiness=1", undefined, secondCookie);
+  assert.equal(ordinaryReadiness.status, 200);
+  assert.equal(ordinaryReadiness.headers.get("cache-control"), "no-store");
+  const { readiness } = await ordinaryReadiness.json() as { readiness: Awaited<ReturnType<EnergyWorkbench["surveyReadiness"]>> };
+  assert.equal(readiness.revision, ordinaryImport.state.revision);
+  assert.equal(readiness.outcomes.find(item => item.id === "report")?.status, "blocked");
+  assert(readiness.fields.some(field => field.status === "missing"));
+  assert(readiness.fields.every(field => ordinaryImport.surveyFields.some(visible => visible.id === field.id)));
+  assert(!JSON.stringify(readiness).includes("数据库联调项目"));
   const mixed = await request("/api/energy/survey-save", {
     revision: ordinaryImport.state.revision, values: { projectName: "混合写入" },
     edits: { p96: "UNAUTHORIZED_PROPOSAL_CHANGE" }, financeValues: { financeIncome: "1" },
@@ -1552,6 +1623,58 @@ try {
   assert.equal(timedImport.state.sources.length, 2);
   assert.match(timedImport.state.sources[0]!.detail ?? "", /超时/u);
   assert.deepEqual((await timeoutWorkbench.view()).state.values, timedImport.state.values);
+
+  assert.equal((await request("/api/workspaces/select", { path: buildingWorkspace })).status, 200);
+  const typeResponse = await request("/api/energy/building-types");
+  assert.equal(typeResponse.status, 200);
+  const { items: types } = await typeResponse.json() as { items: { id: string; label: string; entryLabel: string }[] };
+  for (const id of ["office", "education", "healthcare", "industrial"]) assert(types.some(type => type.id === id && !!type.entryLabel));
+  await assertError(await request("/api/energy/tasks", { buildingType: "unregistered" }), 422, "ENERGY_TASK_BUILDING_TYPE");
+  for (const sample of [
+    { alias: "学校", id: "education", field: "schoolStudentCount", value: "852", rendered: /在校学生人数.*852.*人/u },
+    { alias: "医院", id: "healthcare", field: "healthcareBedCount", value: "326", rendered: /实际开放床位数.*326.*张/u },
+    { alias: "工业", id: "industrial", field: "industrialAnnualOutputYuan", value: "5500000", rendered: /同边界年度工业产值.*5,?500,?000.*元/u },
+  ] as const) {
+    const created = await request("/api/energy/tasks", { buildingType: sample.alias });
+    assert.equal(created.status, 200);
+    const { taskId, tasks } = await created.json() as { taskId: string; tasks: { id: string; buildingType?: string }[] };
+    assert.equal(tasks.find(task => task.id === taskId)?.buildingType, sample.id);
+    const blank = await snapshot(await request(`/api/energy?task=${taskId}`));
+    assert.equal(blank.state.values.facilityUse, undefined, "A declared pack cannot become verified survey evidence");
+    const label = types.find(type => type.id === sample.id)!.label;
+    const taskSurvey = await snapshot(await request(`/api/energy/survey-save?task=${taskId}`, {
+      revision: blank.state.revision, values: { projectName: `${label}回归项目`, [sample.field]: sample.value },
+    }));
+    assert.equal(taskSurvey.state.values[sample.field], sample.value);
+    assert.equal(taskSurvey.state.values.facilityUse, undefined);
+    const { sessionId } = await databaseJson<{ sessionId: string }>("agent", { model: "fixture" }, { task: taskId });
+    const inspected = JSON.parse(await modelCallsProjectTool(sessionId, `查看${label}任务报告口径`, "EnergyReportCompose", { operation: "inspect" }));
+    assert.equal(inspected.declaredBuildingType, sample.id);
+    assert.equal(inspected.effectiveBuildingType, sample.id);
+    const draft = JSON.parse(await modelCallsProjectTool(sessionId, `生成${label}任务报告草稿`, "EnergyReportCompose", {
+      operation: "compose", mode: "draft", formats: ["docx"],
+    })) as { status: string; taskId: string; artifacts: { downloadUrl: string }[] };
+    assert.equal(draft.status, "completed");
+    assert.equal(draft.taskId, taskId);
+    const download = await request(draft.artifacts[0]!.downloadUrl);
+    assert.equal(download.status, 200);
+    const reportParts = unzipSync(new Uint8Array(await download.arrayBuffer()));
+    const doc = parseEnergyXml(strFromU8(reportParts["word/document.xml"]!));
+    const reportText = Array.from(doc.getElementsByTagNameNS(WORD_NS, "p"), paragraph =>
+      Array.from(paragraph.getElementsByTagNameNS(WORD_NS, "t"), run => run.textContent).join("")).join("\n");
+    assert.match(reportText, sample.rendered);
+    if (sample.id === "education") {
+      const edited = await snapshot(await request(`/api/energy/survey-save?task=${taskId}`, {
+        revision: taskSurvey.state.revision, values: { ...taskSurvey.state.values, facilityUse: "医院" },
+      }));
+      assert.equal(edited.state.values.facilityUse, "医院");
+      const preflight = JSON.parse(await modelCallsProjectTool(sessionId, "预检当前教育建筑报告的实际用途", "EnergyReportCompose", {
+        operation: "preflight",
+      })) as { missing: { code: string; itemId: string }[] };
+      assert(preflight.missing.some(item => item.code === "BUILDING_TYPE_CONFLICT" && item.itemId === "facilityUse"));
+    }
+  }
+  console.log("PASS task catalog and report tool use declared school, hospital and industry packs through authenticated HTTP, without inventing survey facts.");
 
   const verificationDirectory = process.env.CCAGENT_ENERGY_EXPORT_VERIFICATION_DIR;
   if (verificationDirectory) {

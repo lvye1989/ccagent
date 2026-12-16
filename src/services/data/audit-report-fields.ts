@@ -3,6 +3,7 @@ import { z } from "zod";
 import { EnergyModelOutputError, normalizeEnergyValue, type EnergyAsk } from "../../energy/agent.js";
 import { officeFields } from "../../energy/office-fields.js";
 import { officeSurveyFields } from "../../energy/office-survey-form.js";
+import { readSurveyMeasurementContext, type SurveyMeasurementContext } from "../../energy/survey-evidence-metadata.js";
 import type { AuditReportTopic } from "./audit-report-source.js";
 
 type AuditTopic = AuditReportTopic;
@@ -39,6 +40,7 @@ export type AuditReportEvidence = {
   endLine: number;
   page?: number;
   table?: string;
+  measurementContext?: SurveyMeasurementContext & { startLine: number; endLine: number };
 };
 
 export type AuditReportField = {
@@ -202,7 +204,29 @@ function findEvidence(chunk: AuditEvidenceChunk, requestedQuote: string): AuditR
   const context = chunk.text.slice(0, index + quote.length);
   const table = [...context.matchAll(/^[ \t]*(?:#{1,6}[ \t]*)?(表[ \t]*[一二三四五六七八九十\d]+(?:[-－—.．]\d+)*)(?=\s|[：:]|\p{Script=Han}|$)/gmu)]
     .filter(match => (context.slice(match.index).match(/\n/gu)?.length ?? 0) <= 24).at(-1)?.[1]?.replace(/\s+/gu, "");
-  return { chunkId: chunk.id, section: chunk.heading, quote, startLine, endLine, ...(chunk.page !== undefined && { page: chunk.page }), ...(table && { table }) };
+  const measurementContext = auditMeasurementContext(chunk, index, quote, endLine);
+  return { chunkId: chunk.id, section: chunk.heading, quote, startLine, endLine, ...(chunk.page !== undefined && { page: chunk.page }),
+    ...(table && { table }), ...(measurementContext && { measurementContext }) };
+}
+
+function auditMeasurementContext({ text, heading, startLine }: AuditEvidenceChunk, start: number, quote: string, endLine: number) {
+  const escaped = quote.split(/\s+/u).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const citation = new RegExp(escaped.join("\\s+"), "gu");
+  if (citation.exec(text)?.index !== start || citation.exec(text)) return;
+  const blockBreak = /\r?\n(?:[ \t]*\r?\n|(?=[ \t]*(?:#{1,6}[ \t]+|(?:附?表)[ \t]*[一二三四五六七八九十\d]+[^\r\n]*$)))/gmu;
+  const end = start + quote.length;
+  const before = [...text.slice(0, start).matchAll(blockBreak)].at(-1);
+  const blockStart = before ? before.index + before[0].length : 0;
+  const prefix = readSurveyMeasurementContext(literalRows(text.slice(blockStart, end)));
+  if (!prefix) return;
+  const suffix = blockBreak.exec(text.slice(end));
+  const block = text.slice(blockStart, suffix ? end + suffix.index : undefined);
+  if (/(?:预计|预测|估算|推算|设计值|测算值|方案目标)/u.test(`${heading}\n${block}`)) return;
+  const full = readSurveyMeasurementContext(literalRows(block));
+  if (!full || full.scope !== prefix.scope || full.periodStart !== prefix.periodStart || full.periodEnd !== prefix.periodEnd) return;
+  return { scope: prefix.scope, periodStart: prefix.periodStart, periodEnd: prefix.periodEnd,
+    startLine: startLine + (text.slice(0, blockStart).match(/\n/gu)?.length ?? 0), endLine,
+    ...(prefix.recordedOn && prefix.recordedOn === full.recordedOn && { recordedOn: prefix.recordedOn }) };
 }
 
 function unitKey(value: string) {
@@ -676,12 +700,22 @@ export async function extractAuditReportFields(chunks: readonly AuditEvidenceChu
   signal?.throwIfAborted();
   const notices: string[] = [];
   const deduped = new Map<string, AuditReportField>();
+  const contextsByValue = new Map<string, Set<string | undefined>>();
   let ignored = 0;
   let completed = 0;
   let requestFailed = false;
   const literalCandidates = chunks.flatMap(extractLiteralAuditFields);
   const declaredYears = new Set(literalCandidates.filter(candidate => candidate.fieldId === "baselineYear").map(candidate => candidate.value));
   const baselineYear = declaredYears.size === 1 ? declaredYears.values().next().value : undefined;
+
+  function rememberContext(key: string, candidate: AuditReportField) {
+    if (!candidate.reviewable || !candidate.evidence) return;
+    const context = candidate.evidence.measurementContext;
+    const identity = context && JSON.stringify([context.scope, context.periodStart, context.periodEnd, context.recordedOn]);
+    const known = contextsByValue.get(key) ?? new Set<string | undefined>();
+    known.add(identity);
+    contextsByValue.set(key, known);
+  }
 
   async function processBatch({ topic, chunks }: EvidenceBatch, fields: readonly AuditFieldDescriptor[], errors: Set<string>): Promise<void> {
     signal?.throwIfAborted();
@@ -732,6 +766,7 @@ export async function extractAuditReportFields(chunks: readonly AuditEvidenceChu
       if (!parsed.success || !descriptor || !chunk) { ignored++; continue; }
       const candidate = candidateFrom(parsed.data, descriptor, chunk, baselineYear);
       const key = `${candidate.fieldId}\0${candidate.value}`;
+      rememberContext(key, candidate);
       const known = deduped.get(key);
       if (!known || rank(candidate) > rank(known) || rank(candidate) === rank(known) && candidate.id < known.id) deduped.set(key, candidate);
     }
@@ -764,10 +799,14 @@ export async function extractAuditReportFields(chunks: readonly AuditEvidenceChu
   signal?.throwIfAborted();
   for (const candidate of literalCandidates) {
     const key = `${candidate.fieldId}\0${candidate.value}`;
+    rememberContext(key, candidate);
     if (!deduped.get(key)?.reviewable) deduped.set(key, candidate);
   }
   if (ignored) notices.push(`跳过 ${ignored} 个结构无效、字段或章节编号不匹配的模型条目。`);
   const order = new Map(auditReportFieldSchema.map((field, index) => [field.id, index]));
+  for (const [key, candidate] of deduped) {
+    if (candidate.evidence?.measurementContext && (contextsByValue.get(key)?.size ?? 0) > 1) delete candidate.evidence.measurementContext;
+  }
   const candidates = [...deduped.values()].sort((a, b) => (order.get(a.fieldId)! - order.get(b.fieldId)!) || a.id.localeCompare(b.id));
   if (batches.length > 0 && (!completed || requestFailed) && !candidates.some(candidate => candidate.reviewable && candidate.evidence)) {
     throw new Error(notices.join(" ") || "模型未返回可核验的审计字段。");

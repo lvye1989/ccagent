@@ -476,7 +476,7 @@ async function buildMarkdownHtml(
   return { html: defaultHtmlDocument(title, contentHtml) };
 }
 
-async function findPython(cwd: string, timeoutMs: number): Promise<PythonCommand> {
+async function findPython(cwd: string, timeoutMs: number, signal?: AbortSignal): Promise<PythonCommand> {
   const configured = process.env.CCAGENT_PYTHON?.trim();
   const candidates: PythonCommand[] = configured
     ? [{ executable: configured, prefixArgs: [] }]
@@ -491,13 +491,16 @@ async function findPython(cwd: string, timeoutMs: number): Promise<PythonCommand
           { executable: "python", prefixArgs: [] },
         ];
   for (const candidate of candidates) {
+    signal?.throwIfAborted();
     try {
       await runProcess(candidate.executable, [...candidate.prefixArgs, "--version"], {
         cwd,
         timeoutMs: Math.min(timeoutMs, 8_000),
+        signal,
       });
       return candidate;
     } catch {
+      signal?.throwIfAborted();
       // Try the next interpreter.
     }
   }
@@ -513,7 +516,7 @@ async function runPythonScript(
   context: ToolContext,
   timeoutMs: number,
 ): Promise<ProcessOutput> {
-  const python = await findPython(context.cwd, timeoutMs);
+  const python = await findPython(context.cwd, timeoutMs, context.abortSignal);
   return await withTempDir("ccagent-doc-python-", async (dir) => {
     const scriptPath = path.join(dir, "convert.py");
     await writeFile(scriptPath, script, "utf-8");
@@ -626,6 +629,162 @@ const PDF_TO_MARKDOWN_SCRIPT = [
   "    stream.write(markdown)",
   "print(engine)",
 ].join("\n");
+
+const PDF_PHYSICAL_TEXT_SCRIPT = String.raw`
+import json
+import re
+import sys
+
+source, output = sys.argv[1:3]
+max_pages, max_characters = map(int, sys.argv[3:5])
+
+def bounded_pages(iterator):
+    pages = []
+    count = 0
+    for raw in iterator:
+        text = raw or ''
+        count += len(text.encode('utf-16-le', errors='replace')) // 2
+        if count > max_characters or len(pages) >= max_pages:
+            raise ValueError('PDF physical text exceeds extraction limits')
+        pages.append(text)
+    return pages
+
+def pymupdf_pages():
+    try:
+        import pymupdf
+    except ModuleNotFoundError as exc:
+        if exc.name != 'pymupdf':
+            raise
+        import fitz as pymupdf
+    with pymupdf.open(source) as document:
+        if document.needs_pass or len(document) > max_pages:
+            raise ValueError('Encrypted PDF or excessive page count')
+        return bounded_pages(page.get_text('text') for page in document)
+
+def pdfplumber_pages():
+    import pdfplumber
+    with pdfplumber.open(source) as document:
+        if len(document.pages) > max_pages:
+            raise ValueError('Excessive PDF page count')
+        return bounded_pages(page.extract_text() for page in document.pages)
+
+def readable(pages):
+    for page in pages:
+        for line in page.splitlines():
+            text = line.strip()
+            if re.fullmatch(r'(?:第\s*\d+\s*页|Page\s*\d+|[-–—\s]*\d{1,4}[-–—\s]*)', text, re.I):
+                continue
+            if any(character.isalnum() for character in text):
+                return True
+    return False
+
+blank_pages = []
+errors = []
+for extract in (pymupdf_pages, pdfplumber_pages):
+    try:
+        pages = extract()
+    except Exception as error:
+        errors.append(str(error))
+        continue
+    if readable(pages):
+        break
+    if not blank_pages:
+        blank_pages = [''] * len(pages)
+else:
+    pages = blank_pages
+    if not pages:
+        raise RuntimeError('No local physical PDF extractor succeeded: ' + '; '.join(errors))
+
+with open(output, 'w', encoding='utf-8', newline='\n') as stream:
+    json.dump(pages, stream, ensure_ascii=False, separators=(',', ':'))
+`;
+
+/** Read the original text layer in physical page order, including blank pages. */
+export async function readPhysicalPdfTextPages(bytes: Uint8Array, limits: { maxPages: number; maxCharacters: number },
+  signal?: AbortSignal): Promise<string[]> {
+  signal?.throwIfAborted();
+  if (!bytes.length || bytes.length > MAX_DOCUMENT_BYTES) throw new ConversionError("Invalid document size.");
+  if (Buffer.from(bytes.subarray(0, 1024)).indexOf("%PDF-") < 0) throw new ConversionError("Invalid PDF signature.");
+  const { maxPages, maxCharacters } = limits;
+  if (!Number.isSafeInteger(maxPages) || maxPages <= 0 || maxPages > 3000 ||
+      !Number.isSafeInteger(maxCharacters) || maxCharacters <= 0 || maxCharacters > MAX_MARKDOWN_BYTES) {
+    throw new ConversionError("Invalid physical PDF text limits.");
+  }
+  return withTempDir("ccagent-pdf-physical-", async cwd => {
+    const input = path.join(cwd, "source.pdf");
+    const output = path.join(cwd, "pages.json");
+    await writeFile(input, bytes, { mode: 0o600, signal });
+    try {
+      await runPythonScript(PDF_PHYSICAL_TEXT_SCRIPT, [input, output, String(maxPages), String(maxCharacters)],
+        { cwd, abortSignal: signal }, 60_000);
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    }
+    const info = await stat(output);
+    if (!info.isFile() || info.size > maxCharacters * 6 + maxPages * 8 + 2) {
+      throw new ConversionError("Invalid physical PDF text size.");
+    }
+    const pages: unknown = JSON.parse(await readFile(output, { encoding: "utf-8", signal }));
+    if (!Array.isArray(pages) || !pages.length || pages.length > maxPages ||
+        !pages.every((page): page is string => typeof page === "string") ||
+        pages.reduce((count, page) => count + page.length, 0) > maxCharacters) {
+      throw new ConversionError("Invalid physical PDF text output.");
+    }
+    return pages;
+  });
+}
+
+const PDF_RAISED_AREA_MARK_SCRIPT = String.raw`
+import math
+import re
+import sys
+import pypdfium2 as pdfium
+
+document = pdfium.PdfDocument(sys.argv[1])
+page_number = int(sys.argv[2])
+value = sys.argv[3]
+if not 1 <= page_number <= len(document):
+    raise SystemExit(1)
+page = document[page_number - 1]
+text = page.get_textpage()
+count = text.count_chars()
+if not 0 < count <= 30000:
+    raise SystemExit(1)
+glyphs = ''.join(chr(pdfium.raw.FPDFText_GetUnicode(text, index)) for index in range(count))
+matches = list(re.finditer(r'(?<![\d.])' + re.escape(value) + r'\s*([mM])\s*([2²])(?=[^\d]|$)', glyphs))
+if len(matches) != 1:
+    raise SystemExit(1)
+base, mark = (text.get_charbox(matches[0].start(group)) for group in (1, 2))
+if not all(math.isfinite(coordinate) for box in (base, mark) for coordinate in box):
+    raise SystemExit(1)
+width = base[2] - base[0]
+height = base[3] - base[1]
+if (width > 0 and height > 0 and 0 < mark[2] - mark[0] <= width
+    and -0.20 * width <= mark[0] - base[2] <= 0.8 * width
+    and 0.35 * height <= mark[1] - base[1] <= 1.65 * height
+    and mark[3] > base[3] and 0 < mark[3] - mark[1] <= height):
+    print("raised")
+`;
+
+/** Verify a superscript positioned beside the named area rather than a detached page number. */
+export async function hasPhysicalPdfRaisedSquareUnit(bytes: Uint8Array, page: number, area: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (!Number.isSafeInteger(page) || page < 1 || page > 240 || !/^\d{2,8}(?:\.\d{1,4})?$/u.test(area) ||
+      !bytes.length || bytes.length > MAX_DOCUMENT_BYTES || Buffer.from(bytes.subarray(0, 1024)).indexOf("%PDF-") < 0) return false;
+  return withTempDir("ccagent-pdf-area-unit-", async cwd => {
+    const input = path.join(cwd, "source.pdf");
+    await writeFile(input, bytes, { mode: 0o600, signal });
+    try {
+      const { stdout } = await runPythonScript(PDF_RAISED_AREA_MARK_SCRIPT, [input, String(page), area],
+        { cwd, abortSignal: signal }, 8_000);
+      return stdout.trim() === "raised";
+    } catch {
+      signal?.throwIfAborted();
+      return false;
+    }
+  });
+}
 
 function powershellPreamble(): string {
   return [

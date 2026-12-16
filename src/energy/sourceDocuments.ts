@@ -6,13 +6,14 @@ import { promisify } from "node:util";
 import { DOMParser } from "@xmldom/xmldom";
 import { unzipSync, strFromU8 } from "fflate";
 import { read as readWorkbook, utils as sheetUtils } from "xlsx";
-import { convertDocumentBytes } from "../tools/documentConversionRuntime.js";
+import { convertDocumentBytes, readPhysicalPdfTextPages } from "../tools/documentConversionRuntime.js";
 import { AUDIT_PDF_BYTES, AUDIT_PDF_MB } from "../../web/audit-upload.js";
 
 export const WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MAX_UPLOAD_BYTES = 24 * 1024 * 1024;
 const MAX_DOCUMENT_XML = 32 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT = 320_000;
+const MAX_PHYSICAL_PDF_PAGES = 3000;
 const DRAW_NS = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
 const SVG_NS = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 const TEXT_NS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
@@ -22,7 +23,8 @@ const officeSurveyMarker = "办公楼合同能源管理调研填报表";
 const officeSurveyHeader = "数据项\t填写值\t单位\t数据来源\t字段编号";
 const compactOfficeSurveyHeader = "数据项\t填写值\t单位";
 
-export type EnergySourceContent = { text: string; officeSurveyText?: string; sectionText?: string };
+export const wordTableBreak = "\u001e";
+export type EnergySourceContent = { text: string; officeSurveyText?: string; sectionText?: string; sourceTableText?: string };
 
 export function parseEnergyXml(xml: string): Document {
   if (/<!DOCTYPE|<!ENTITY/i.test(xml)) throw new Error("不支持包含外部实体声明的文档。");
@@ -72,7 +74,7 @@ function readWord(bytes: Uint8Array): EnergySourceContent {
       return values.filter(Boolean).join(" / ");
     });
   }
-  function blocks(container: Element, markHeadings = false): string[] {
+  function blocks(container: Element, markHeadings = false, markTables = false): string[] {
     return wordChildren(container).flatMap((child) => {
       if (child.localName === "p") {
         const text = wordParagraphText(child);
@@ -83,22 +85,27 @@ function readWord(bytes: Uint8Array): EnergySourceContent {
           : Number(style?.match(/^(?:heading\s*|标题\s*)([1-6])$/iu)?.[1]);
         return [text.trim() && Number.isInteger(level) && level >= 1 && level <= 6 ? `${"#".repeat(level)} ${text}` : text];
       }
-      if (child.localName === "tbl") return wordChildren(child, "tr").map(row => rowCells(row).join("\t"));
-      if (child.localName === "sdt") return wordChildren(child, "sdtContent").flatMap(item => blocks(item, markHeadings));
-      if (child.localName === "customXml" || child.localName === "ins") return blocks(child, markHeadings);
+      if (child.localName === "tbl") {
+        const rows = wordChildren(child, "tr").map(row => rowCells(row).join("\t"));
+        return markTables ? [...rows, wordTableBreak] : rows;
+      }
+      if (child.localName === "sdt") return wordChildren(child, "sdtContent").flatMap(item => blocks(item, markHeadings, markTables));
+      if (child.localName === "customXml" || child.localName === "ins") return blocks(child, markHeadings, markTables);
       return [];
     });
   }
   const text = blocks(body).join("\n");
-  const sections = blocks(body, true).join("\n");
-  const plain = sections === text ? { text } : { text, sectionText: sections };
+  const marked = blocks(body, true, true);
+  const sections = marked.filter(line => line !== wordTableBreak).join("\n");
+  const plain: EnergySourceContent = { text, ...(sections !== text && { sectionText: sections }),
+    ...(marked.includes(wordTableBreak) && { sourceTableText: marked.join("\n") }) };
   const front = wordChildren(body).slice(0, 6).filter(child => child.localName === "p").map(p => wordParagraphText(p).trim());
   const title = front.indexOf(officeSurveyTitle);
   if (title < 0) return plain;
 
   const identifiedSurvey = front.includes(officeSurveyMarker, title + 1);
   let foundCompactTable = false;
-  const officeSurveyText = wordChildren(body, "tbl").flatMap(table => {
+  const officeSurveyTables = wordChildren(body, "tbl").flatMap(table => {
     const [header, ...rows] = wordChildren(table, "tr");
     if (!header) return [];
     const headings = rowCells(header, true).join("\t");
@@ -106,9 +113,10 @@ function readWord(bytes: Uint8Array): EnergySourceContent {
     if (!compact && !(identifiedSurvey && headings === officeSurveyHeader)) return [];
     foundCompactTable ||= compact;
     const width = compact ? 3 : 5;
-    return rows.map(row => rowCells(row, true)).filter(cells => cells.length === width && cells[1]).map(cells => cells.join("\t"));
-  }).join("\n");
-  return identifiedSurvey || foundCompactTable ? { ...plain, officeSurveyText } : plain;
+    return [rows.map(row => rowCells(row, true)).filter(cells => cells.length === width && cells[1]).map(cells => cells.join("\t"))];
+  });
+  return identifiedSurvey || foundCompactTable ? { ...plain, officeSurveyText: officeSurveyTables.flat().join("\n"),
+    sourceTableText: officeSurveyTables.flatMap(rows => [...rows, wordTableBreak]).join("\n") } : plain;
 }
 
 export function decodeEnergyText(bytes: Uint8Array) {
@@ -236,25 +244,42 @@ async function readPdf(bytes: Uint8Array, signal?: AbortSignal) {
 
 export type EnergyPdfPage = { text: string; markdown?: string };
 
+function hasReadablePdfPage(pages: readonly string[]) {
+  const folio = /^(?:第\s*\d+\s*页|Page\s*\d+|[-–—\s]*\d{1,4}[-–—\s]*)$/iu;
+  return pages.some(page => page.split(/\r?\n/u).some(line => {
+    const text = line.trim();
+    return /[\p{L}\p{N}]/u.test(text) && !folio.test(text);
+  }));
+}
+
 export async function readEnergyPdfPages(bytes: Uint8Array, signal?: AbortSignal): Promise<EnergyPdfPage[]> {
+  signal?.throwIfAborted();
   return withInputPdf(bytes, async (cwd, input) => {
+    let blankPageCount = 0;
     try {
       const pages = (await readPopplerText(cwd, input, signal)).split("\f");
       // Poppler terminates each physical page with a form feed.
       if (pages.at(-1) === "") pages.pop();
-      if (pages.length) return pages.map(text => ({ text }));
+      if (hasReadablePdfPage(pages)) return pages.map(text => ({ text }));
+      if (pages.length <= MAX_PHYSICAL_PDF_PAGES) blankPageCount = pages.length;
     } catch { signal?.throwIfAborted(); }
     try {
       const pages = readDrawPages(await convertDocumentBytes(bytes, "pdf-to-odg", signal));
-      if (pages.length) return pages.map(text => ({ text }));
+      if (hasReadablePdfPage(pages)) return pages.map(text => ({ text }));
+      if (!blankPageCount && pages.length <= MAX_PHYSICAL_PDF_PAGES) blankPageCount = pages.length;
     } catch { signal?.throwIfAborted(); }
+    try {
+      const pages = await readPhysicalPdfTextPages(bytes, { maxPages: MAX_PHYSICAL_PDF_PAGES, maxCharacters: MAX_EXTRACTED_TEXT }, signal);
+      return pages.map(text => ({ text }));
+    } catch { signal?.throwIfAborted(); }
+    if (blankPageCount) return Array.from({ length: blankPageCount }, () => ({ text: "" }));
     let pageCount = 0;
     try {
       const { stdout } = await run(process.env.CCAGENT_PDFINFO || "pdfinfo", [input], {
         cwd, windowsHide: true, timeout: 15_000, signal, maxBuffer: 256 * 1024, env: { ...process.env, LC_ALL: "C" },
       });
       pageCount = Number(/^Pages:\s+(\d+)\s*$/mu.exec(stdout)?.[1]);
-      if (!Number.isInteger(pageCount) || pageCount > 3000) pageCount = 0;
+      if (!Number.isInteger(pageCount) || pageCount > MAX_PHYSICAL_PDF_PAGES) pageCount = 0;
     } catch { signal?.throwIfAborted(); }
     // Text-only conversions can lose page boundaries, so leave these pages to OCR.
     return Array.from({ length: pageCount }, () => ({ text: "" }));

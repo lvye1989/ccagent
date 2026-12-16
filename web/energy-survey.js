@@ -1,4 +1,10 @@
+import { renderAuditUtilityReferences } from "./audit-utility-references.js";
 const panels = new WeakMap();
+const readinessUses = { report: "正式报告", lighting: "照明", solar: "光伏", rainwater: "雨水回用",
+  heating: "供暖", transformer: "变压器" };
+const readinessStatus = { ready: "资料齐备", provisional: "可初算，待核", blocked: "待补资料" };
+const fieldReadiness = { defaulted: "会采用参考默认值", missing: "缺少输入", needs_review: "待核实", conflicted: "资料冲突" };
+const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -79,6 +85,11 @@ function createPanel(callbacks) {
   archiveLabel.append(archiveChoice, document.createTextNode("同时导入数据检索"));
   toolbar.append(filter, count, archiveLabel);
   const content = element("div", "energy-survey-content");
+  const readiness = element("details", "energy-survey-materials");
+  readiness.hidden = true;
+  const readinessTitle = element("summary", "", "数据完整性");
+  const readinessDetails = element("div", "energy-survey-materials-list");
+  readiness.append(readinessTitle, readinessDetails);
   const sourceList = element("details", "energy-survey-materials");
   const sourceTitle = element("summary", "", "已上传资料");
   const sourceRows = element("div", "energy-survey-materials-list");
@@ -86,7 +97,7 @@ function createPanel(callbacks) {
   const groups = element("div", "energy-survey-groups");
   const empty = element("p", "energy-survey-empty", "没有找到匹配的参数。");
   empty.hidden = true;
-  content.append(sourceList, groups, empty);
+  content.append(sourceList, readiness, groups, empty);
 
   const footer = element("footer", "energy-survey-footer");
   const status = element("span", "energy-survey-status");
@@ -307,6 +318,38 @@ function createPanel(callbacks) {
   }
 
   let displayedSources, displayedSourceError;
+  let displayedReadiness;
+
+  function updateReadiness(current) {
+    if (current === displayedReadiness) return;
+    displayedReadiness = current;
+    readiness.hidden = !current;
+    readinessDetails.replaceChildren();
+    if (!current) return;
+    const report = current.outcomes.find(item => item.id === "report");
+    readinessTitle.textContent = `数据完整性 · ${readinessStatus[report?.status] ?? "待核"}`;
+    const outcomes = current.outcomes.flatMap(({ id, status }) =>
+      readinessUses[id] && readinessStatus[status] ? [`${readinessUses[id]} ${readinessStatus[status]}`] : []);
+    readinessDetails.append(element("p", "", outcomes.join(" · ")));
+    if (!current.fields.length) return;
+    const fields = element("dl", "energy-workflow-fields");
+    for (const field of current.fields) {
+      const label = fieldReadiness[field.status];
+      if (!label) continue;
+      const uses = field.uses.map(id => readinessUses[id]).filter(Boolean).join("、");
+      const detail = element("dd", "", `${label}${uses ? ` · ${uses}` : ""}`);
+      if (field.fallback) {
+        const { value, observed } = field.fallback;
+        const reference = `参考值 ${[value, field.unit].filter(Boolean).join(" ")}`;
+        const uncertainty = observed
+          ? `历史绝对偏差 P90 为 ${number.format(observed.p90AbsoluteError)} ${observed.unit}（${observed.projectCount} 个同口径项目）`
+          : "缺少同口径实测样本，偏差暂无法量化";
+        detail.append(element("small", "energy-workflow-source", `${reference} · ${uncertainty}`));
+      }
+      fields.append(element("dt", "", field.label), detail);
+    }
+    readinessDetails.append(fields);
+  }
 
   function updateSources(items, error) {
     if (items === displayedSources && error === displayedSourceError) return;
@@ -319,7 +362,8 @@ function createPanel(callbacks) {
     for (const item of items ?? []) {
       const details = element("details");
       const count = item.facts?.length || 0;
-      const status = item.status === "failed" ? "处理失败" : `已对齐 ${count} 个字段`;
+      const status = item.status === "failed" ? "处理失败" : item.reportedUtilityReferences?.length
+        ? `已保留 ${item.reportedUtilityReferences.length} 项原件用量参考` : `已对齐 ${count} 个字段`;
       details.append(element("summary", "", `${item.name}，${status}`));
       if (item.detail) details.append(element("p", "", item.detail));
       if (count) {
@@ -332,6 +376,7 @@ function createPanel(callbacks) {
         details.append(facts);
       }
       for (const note of item.notes ?? []) details.append(element("p", "", note));
+      if (item.reportedUtilityReferences?.length) details.append(renderAuditUtilityReferences(item.reportedUtilityReferences));
       sourceRows.append(details);
     }
   }
@@ -366,6 +411,7 @@ function createPanel(callbacks) {
     generate.disabled = busy || !record.snapshot;
     status.textContent = record.error || callbacks.progress || record.pending || record.surveyTransferMessage || (editing ? "正在编辑" : record.snapshot?.state?.surveySavedAt ? "已保存" :
       record.snapshot && record.surveyClearedRevision === record.snapshot.state.revision ? "调研数据已清除" : "");
+    updateReadiness(callbacks.readiness);
     updateSources(callbacks.sourceItems, callbacks.sourceError);
     for (const [id, { input, defaultButton, defaultHint, source }] of rows) {
       let value = record.values?.[id] ?? "";

@@ -7,6 +7,11 @@ const window = new Window({ url: "http://ccagent.test/" });
 const previous = { document: globalThis.document, HTMLElement: globalThis.HTMLElement };
 globalThis.document = window.document;
 globalThis.HTMLElement = window.HTMLElement;
+const plottedReliabilityPoints = [];
+window.HTMLCanvasElement.prototype.getContext = () => ({
+  scale() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, setLineDash() {}, stroke() {}, fillText() {}, fill() {},
+  arc(x, y) { plottedReliabilityPoints.push([x, y]); },
+});
 
 const id = "c6a8ce60-4389-438a-a10e-6ea37d270f88";
 const candidate = { id: "C1", rank: 1, score: 10, risk: [{ id: "R1", tierId: "PV1", level: "blocking", reason: "承载力待确认", sourceId: "SITE-1" }], metrics: {
@@ -21,8 +26,11 @@ const saved = { id, revision: 1, projectName: "验收项目", baseline: { versio
   sensitivity: null, excludedTiers: [] } };
 const record = {};
 let run = saved, launched = false, downloaded, posted, modal, customerOutcome, modalTitle;
+let feedbackAdmin = true, calibrationGroups = [], calibrationRequests = 0, diagnosisCases = [];
+const historicalCalls = [];
+const diagnosisQueries = [];
 const options = { canInteract: value => value === record, launchPortfolio: value => { assert.equal(value, record); launched = true; },
-  canRecordCustomerOutcome: value => value === record,
+  canRecordCustomerOutcome: value => value === record && feedbackAdmin,
   downloadPortfolio: (value, key) => { assert.equal(value, record); downloaded = key; },
   openModal: (title, form) => { modalTitle = title; modal = form; document.body.append(form); },
   closeModal: () => modal.remove(), async request(value, route, params, body) {
@@ -37,6 +45,24 @@ const options = { canInteract: value => value === record, launchPortfolio: value
       if (!body) { assert.equal(params.id, id); return { outcome: customerOutcome }; }
       customerOutcome = body;
       return body;
+    }
+    if (route.endsWith("customer-outcome-import")) {
+      historicalCalls.push(body);
+      const apply = body.mode === "apply";
+      return { mode: body.mode, canApply: true, imported: Number(apply), ready: Number(!apply), alreadyRecorded: 0, rejected: 0,
+        results: [{ row: 1, status: apply ? "imported" : "ready" }] };
+    }
+    if (route.endsWith("calibration")) {
+      assert(feedbackAdmin);
+      assert.equal(body, undefined);
+      calibrationRequests++;
+      return { groups: calibrationGroups };
+    }
+    if (route.endsWith("diagnosis-cases")) {
+      assert(feedbackAdmin);
+      assert.equal(body, undefined);
+      diagnosisQueries.push(params);
+      return { basis: "historical_project_examples", items: diagnosisCases, total: diagnosisCases.length };
     }
     if (params?.id) { assert.equal(params.id, id); return { run }; }
     return { items: [{ id, projectName: run.projectName, status: run.approval ? "approved" : "candidate_review", baselineVersion: 7 }] };
@@ -133,7 +159,89 @@ try {
   await delay(0);
   assert.equal(modalTitle, "客户选择记录");
   assert.match(modal.textContent, /接受 C1.*CLIENT-SIGN-1/u);
-  console.log("Portfolio review UI passed: sources, technical draft, financial review, approval gates, verified customer choices, and export.");
+  options.closeModal();
+  click(view.panel, "导入历史客户答复");
+  assert.equal(modalTitle, "导入历史客户答复");
+  assert(modal.querySelector("button.energy-primary").disabled);
+  const file = modal.querySelector('input[type="file"]');
+  const observations = [{ ...customerOutcome }];
+  Object.defineProperty(file, "files", { configurable: true, value: [new window.File([JSON.stringify(observations)], "verified.json")] });
+  modal.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+  await delay(0);
+  assert.deepEqual(historicalCalls, [{ mode: "preview", observations }]);
+  assert.match(modal.textContent, /可导入 1 项/u);
+  click(modal, "导入已校验记录");
+  await delay(0);
+  assert.deepEqual(historicalCalls, [{ mode: "preview", observations }, { mode: "apply", observations }]);
+  assert.match(modal.textContent, /已导入 1 项/u);
+  options.closeModal();
+  click(view.panel, "校准验收");
+  await delay(0);
+  assert.equal(modalTitle, "决策校准验收");
+  assert.match(modal.textContent, /暂无符合校准条件的项目答复，决策建议仍需人工复核/u);
+  assert.equal(modal.querySelectorAll("svg").length, 0);
+  options.closeModal();
+
+  const groupKey = (scope, backend) => JSON.stringify([scope, backend, "fixture-model", "fixture-policy"]);
+  const diagnostics = (brier, ece, bins) => ({ brier, ece, samples: 20, bins });
+  const cohort = { raw: diagnostics(0.194, 0.184, [
+    { range: "[0.0, 0.2)", count: 0, meanPredicted: null, observedRate: null },
+    { range: "[0.2, 0.4)", count: 8, meanPredicted: 0.34, observedRate: 0 },
+    { range: "[0.4, 0.6)", count: 12, meanPredicted: 0.5, observedRate: 0.8 },
+  ]), calibrated: diagnostics(0.089, 0.046, [
+    { range: "[0.0, 0.2)", count: 8, meanPredicted: 0, observedRate: 0 },
+    { range: "[0.8, 1.0]", count: 12, meanPredicted: 0.95, observedRate: 0.8 },
+  ]) };
+  calibrationGroups = [{ key: groupKey("financial", "jev"), status: "validated", projects: 60, trainingProjects: 40, holdoutProjects: 20,
+    choice: cohort, acceptance: cohort, highConfidence: { count: 12, successful: 11 } }, {
+    key: groupKey("technical", "rule"), status: "insufficient_projects", projects: 4, trainingProjects: 0, holdoutProjects: 0,
+  }];
+  click(view.panel, "校准验收");
+  await delay(0);
+  assert.match(modal.textContent, /财务复算 · Jev · fixture-model · fixture-policy · 留出验证通过/u);
+  assert.match(modal.textContent, /独立项目 60 · 训练 40 · 留出 20/u);
+  assert.match(modal.textContent, /客户接受 11 项/u);
+  assert.match(modal.textContent, /工程师同意推荐方案/u);
+  assert.match(modal.textContent, /客户接受推荐方案/u);
+  assert.match(modal.textContent, /Brier 分数.*校准前0\.19418\.4%.*校准后0\.0894\.6%/u);
+  assert.match(modal.textContent, /校准前\[0\.0, 0\.2\)0——/u);
+  assert.match(modal.textContent, /校准后\[0\.0, 0\.2\)80%0%/u);
+  assert.match(modal.textContent, /技术筛选 · 本地规则 · fixture-model · fixture-policy · 独立项目样本不足/u);
+  assert.equal(modal.querySelectorAll('canvas[aria-hidden="true"]').length, 2);
+  assert.equal(plottedReliabilityPoints.length, 8);
+  assert.equal(calibrationRequests, 2);
+  options.closeModal();
+
+  click(view.panel, "历史诊断案例");
+  await delay(0);
+  assert.equal(modalTitle, "历史诊断案例");
+  assert.match(modal.textContent, /没有匹配的已签认历史诊断案例/u);
+  diagnosisCases = [{ id: "fixture-case", buildingType: "hospital", buildingTypeLabel: "医院", directionLabel: "节水改造", baselineVersion: 2,
+    finding: { label: "用水问题", observation: "末端夜间压差持续异常，现场台账已签认", direction: "water-saving",
+      evidence: { source: "TEST-READINGS", sourceDate: "2026-02-21" } }, approvedCandidate: "C1", approvedAt: "2026-03-01T00:00:00Z",
+    measurementBasis: "approved_scheme", measured: [{ commodity: "water", savings: 125.5, unit: "m³", sourceIds: ["METER-1", "METER-2"],
+      periodStart: "2026-04-01", periodEnd: "2026-06-30" }] }];
+  input("问题、证据或措施方向").value = " 夜间压差 ";
+  input("建筑类型").value = "医院";
+  modal.querySelector('input[type="checkbox"]').checked = true;
+  modal.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
+  await delay(0);
+  assert.deepEqual(diagnosisQueries, [{}, { q: "夜间压差", buildingType: "医院", measuredOnly: "1" }]);
+  assert.match(modal.textContent, /找到 1 个案例，当前显示 1 个/u);
+  assert.match(modal.textContent, /医院 · 用水问题.*末端夜间压差持续异常/u);
+  assert.match(modal.textContent, /原始证据 TEST-READINGS · 2026-02-21/u);
+  assert.match(modal.textContent, /措施方向 节水改造.*整套已审定方案的实测节约量/u);
+  assert.match(modal.textContent, /水125\.5 m³2026-04-01 至 2026-06-30METER-1、METER-2/u);
+  options.closeModal();
+  feedbackAdmin = false;
+  await view.refresh();
+  assert.equal(find("校准验收").hidden, true);
+  assert.equal(find("历史诊断案例").hidden, true);
+  click(view.panel, "校准验收");
+  click(view.panel, "历史诊断案例");
+  assert.equal(calibrationRequests, 2);
+  assert.equal(diagnosisQueries.length, 2);
+  console.log("Portfolio review UI passed: sources, technical draft, financial review, approval gates, verified customer choices, calibration diagnostics, historical diagnosis cases, and export.");
 } finally {
   globalThis.document = previous.document;
   globalThis.HTMLElement = previous.HTMLElement;

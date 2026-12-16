@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { strFromU8, unzipSync } from "fflate";
+import { energyReportComposeTool } from "../tools/energyReportComposeTool.js";
+import type { ToolContext } from "../tools/Tool.js";
 import { parseEnergyXml, WORD_NS, wordParagraphText } from "./sourceDocuments.js";
 import type { EnergyAsk } from "./agent.js";
 import { readReportPreflightLog, ReportPreflightError } from "./report-checklist.js";
@@ -184,4 +186,99 @@ test("a parameter change reuses unaffected rendered blocks and project narrative
   assert(log.some(entry => entry.quality === "formal" && entry.phase === "assembly" && !entry.validation.passed));
   assert(!log.some(entry => entry.quality === "formal" && entry.phase === "export"));
   hooks.diagnostic(`单参数刷新 ${next.elapsedMs}ms，复用 ${next.compilation.reused} 块，重编 ${next.compilation.rebuilt.length} 块`);
+});
+
+test("the selected task building defaults compose and legacy Word without supplying factual facility use", async hooks => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "ccagent-building-report-"));
+  hooks.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace"), webRoot = path.resolve("web");
+  const bench = new EnergyWorkbench(path.join(root, "account"), workspace, webRoot, undefined, undefined, "healthcare");
+  const toolContext = { abortSignal: context.signal, composeEnergyReport: (request: Parameters<typeof bench.composeReport>[0]) =>
+    bench.composeReport(request, context) } as ToolContext;
+  const inspected = await bench.composeReport({ operation: "inspect" }, context);
+  assert.ok(inspected.status === "inspected");
+  assert.equal(inspected.declaredBuildingType, "healthcare");
+  assert.equal(inspected.effectiveBuildingType, "healthcare");
+
+  const drafted = await energyReportComposeTool.call({ operation: "compose", fields: [
+    { id: "projectName", value: "北城区综合节能项目" }, { id: "healthcareBedCount", value: "120" },
+  ] }, toolContext);
+  assert.equal(drafted.isError, undefined, JSON.stringify(drafted.content));
+  const result = JSON.parse(drafted.content as string);
+  assert.equal(result.status, "completed");
+  assert.equal(result.effectiveBuildingType, "healthcare");
+  const word = documentText((await bench.exportComposedReport(result.id, context.signal)).bytes);
+  assert.match(word, /医疗建筑合同能源管理项目技术服务方案/u);
+  assert.match(word, /实际开放床位数为120\s*张/u);
+  assert.match(word, /医疗业务连续性/u);
+  assert.doesNotMatch(word, /党政机关|DB41\/T 1960\.1|非办公时段|办公及会议设备/u);
+  const anchors = await bench.composeReport({ operation: "anchors", reportId: result.id, factIds: ["facilityUse"] }, context);
+  assert.ok(anchors.status === "anchors");
+  assert.equal(anchors.facts[0]?.value, null);
+  assert.equal((await bench.view()).state.values.facilityUse, undefined);
+
+  const overridden = await bench.composeReport({ operation: "compose", buildingType: "education" }, context);
+  assert.ok(overridden.status === "completed");
+  assert.equal(overridden.effectiveBuildingType, "education");
+  const school = documentText((await bench.exportComposedReport(overridden.id, context.signal)).bytes);
+  assert.match(school, /施工窗口按校历/u);
+  assert.doesNotMatch(school, /实际开放床位数为120张|医疗业务连续性/u);
+
+  const saved = await bench.mutate("save", { revision: 0, confirm: true, values: { projectName: "北城区综合节能项目", healthcareBedCount: "120" } }, context);
+  const direct = await bench.export("docx", context.signal, "proposal", false, "draft");
+  assert.equal(direct.filename, "医疗建筑合同能源管理方案.docx");
+  assert.match(documentText(direct.bytes), /实际开放床位数为120\s*张/u);
+  assert.doesNotMatch(documentText(direct.bytes), /党政机关|DB41\/T 1960\.1/u);
+
+  const requests: string[] = [];
+  const ask: EnergyAsk = async (_prompt, input) => {
+    requests.push((input as { request: string }).request);
+    return { paragraphs: [], missing: [] };
+  };
+  await bench.mutate("chat", { revision: saved.state.revision, message: "请根据调研资料生成报告" }, { ...context, ask });
+  assert(requests.some(request => /按医疗建筑参数包组织核验项/u.test(request)));
+  const archived = (await bench.databaseProjects(context, true)).items.find(item => item.name.includes("医疗建筑合同能源管理方案"));
+  assert(archived);
+  assert.match(documentText((await bench.libraryAsset(archived.id, "original", true)).bytes), /医疗业务连续性/u);
+  assert.equal((await bench.view()).state.values.facilityUse, undefined);
+});
+
+test("a recognized factual conflict or office-only benchmark blocks a formal typed report and leaves draft evidence intact", async hooks => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "ccagent-building-scoped-report-"));
+  hooks.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace"), webRoot = path.resolve("web"), account = path.join(root, "account");
+  const school = new EnergyWorkbench(account, workspace, webRoot, undefined, undefined, "education");
+  const values = { projectName: "北城区综合节能项目", facilityUse: "医院", applicableBenchmark: "DB41/T 1960.1—2020" };
+  const fields = Object.entries(values).map(([id, value]) => ({ id, value }));
+  const check = await school.composeReport({ operation: "preflight", fields }, context);
+  assert.ok(check.status === "preflight");
+  const conflicts = check.missing.filter(issue => issue.code.startsWith("BUILDING_"));
+  assert.deepEqual(conflicts.map(issue => [issue.code, issue.itemId]), [
+    ["BUILDING_TYPE_CONFLICT", "facilityUse"], ["BUILDING_BENCHMARK_CONFLICT", "applicableBenchmark"],
+  ]);
+  assert(!check.missing.some(issue => /^(?:TABLE_|NUMBER_ORDER|REFERENCE_)/u.test(issue.code)));
+  const draft = await school.composeReport({ operation: "compose", fields }, context);
+  assert.ok(draft.status === "completed");
+  assert.equal(draft.preflight.passed, false);
+  const body = documentText((await school.exportComposedReport(draft.id, context.signal)).bytes);
+  assert.match(body, /主要功能为医院/u);
+  assert.match(body, /报告参数包与调研登记的建筑用途不一致/u);
+  assert.match(body, /登记的党政机关定额与报告参数包不适用/u);
+  const anchors = await school.composeReport({ operation: "anchors", reportId: draft.id, factIds: ["facilityUse", "applicableBenchmark"] }, context);
+  assert.ok(anchors.status === "anchors");
+  assert.deepEqual(Object.fromEntries(anchors.facts.map(fact => [fact.id, fact.value])), {
+    facilityUse: values.facilityUse, applicableBenchmark: values.applicableBenchmark,
+  });
+  const rejectsConflict = (error: unknown) => error instanceof ReportPreflightError && conflicts.every(issue =>
+    error.validation.missing.some(rejected => rejected.code === issue.code));
+  await assert.rejects(school.composeReport({ operation: "compose", mode: "formal" }, context), rejectsConflict);
+  await school.mutate("save", { revision: 0, confirm: true, values }, context);
+  await assert.rejects(school.export("docx", context.signal, "proposal", false, "formal"), rejectsConflict);
+
+  const unavailable = new EnergyWorkbench(account, workspace, webRoot, undefined, undefined, "future-type");
+  const inferred = await unavailable.composeReport({ operation: "inspect" }, context);
+  assert.ok(inferred.status === "inspected");
+  assert.equal(inferred.declaredBuildingType, "future-type");
+  assert.equal(inferred.effectiveBuildingType, "healthcare");
+  assert.equal((await unavailable.view()).state.values.facilityUse, "医院");
 });

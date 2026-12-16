@@ -288,6 +288,7 @@ try {
     "web/energy-heat-source.js",
     "web/energy-library.css",
     "web/energy-library.js",
+    "web/audit-utility-references.js",
     "web/energy-lighting-optimization.js",
     "web/energy-monitoring-platform.js",
     "web/energy-mv-records.js",

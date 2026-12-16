@@ -10,7 +10,7 @@ import type { OfficeLibraryHit, OfficeLibraryItem } from "../energy/office-libra
 import type { EnergySnapshot } from "../energy/types.js";
 import type { EnergyWorkbench } from "../energy/workbench.js";
 import { accountHome } from "../platform/account.js";
-import type { AuditProcessingRun } from "../services/data/audit-report-processing.js";
+import type { AuditProcessingRun, AuditReportProcessing } from "../services/data/audit-report-processing.js";
 import { startAccountFixture } from "./helpers/accountFixture.js";
 
 const temporaryParent = await realpath(os.tmpdir());
@@ -51,11 +51,12 @@ const account = await startAccountFixture(home, { async handleService(req, res) 
       res.end(event([{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }]) + event([{ index: 0, delta: {}, finish_reason: finish }]) + "data: [DONE]\n\n");
     }
     const latest = messages.filter(message => message.role === "user").at(-1)?.content ?? "";
+    const archiveTest = /AUDIT_ARCHIVE_SEARCH_(ENABLED|DISABLED|OTHER_TASK|OTHER_ACCOUNT|UNIFIED)/u.exec(latest)?.[0];
     if (messages.some(message => message.role === "system" && message.content.includes("你只给合同能源管理的请求分类"))) {
+      assert(archiveTest, "Only the archive lookup should reach the intent classifier in this fixture");
       respond({ content: JSON.stringify({ intent: "query", confidence: "high", tools: [] }) });
       return true;
     }
-    const archiveTest = /AUDIT_ARCHIVE_SEARCH_(ENABLED|DISABLED|OTHER_TASK|OTHER_ACCOUNT|UNIFIED)/u.exec(latest)?.[0];
     if (archiveTest) {
       const toolCall = messages.find(message => message.role === "tool" && message.tool_call_id === archiveTest);
       if (!toolCall) {
@@ -204,6 +205,11 @@ try {
     historyElectricityKwh2: ["accepted", 16],
   });
   assert.equal(await (await request(`${route}&source=1`)).text(), report);
+  type ExtractionSamples = Awaited<ReturnType<AuditReportProcessing["extractionSamples"]>>;
+  const emptyReview = await readResponse<ExtractionSamples>(await request(`${route}&samples=1`));
+  assert.equal(emptyReview.revision, run.revision);
+  assert.equal(emptyReview.diagnostics.accepted.firstPassRate, null);
+  assert.equal(emptyReview.diagnostics.review.firstPassRate, null);
 
   const { taskId: targetTask } = await readResponse<{ taskId: string }>(await request("/api/energy/tasks", "POST", {}));
   const { taskId: otherTask } = await readResponse<{ taskId: string }>(await request("/api/energy/tasks", "POST", {}));
@@ -243,6 +249,13 @@ try {
   const preReview = run;
   run = await runFrom(await request(route, "PUT", { revision: run.revision, fieldId: "occupants", decision: "approve" }));
   assert.equal(run.fields.find(row => row.fieldId === "occupants")?.status, "accepted");
+  const sampleResponse = await request(`${route}&samples=1`);
+  assert.equal(sampleResponse.headers.get("cache-control"), "no-store");
+  const sampled = await readResponse<ExtractionSamples>(sampleResponse);
+  assert.equal(sampled.reportId, run.id);
+  assert.equal(sampled.revision, run.revision);
+  assert.deepEqual(sampled.diagnostics.review, { examined: 1, verified: 1, matched: 1, corrected: 0, rejected: 0,
+    agreement: 1, firstPassRate: 1 });
   assert.equal((await request(transferRoute(targetTask), "POST", { runId: preReview.id, revision: preReview.revision })).status, 409, "A stale extraction cannot be sent after review");
   assert.deepEqual((await readSurvey(targetTask)).state, updated.state);
   const second = await send(targetTask, run);
@@ -349,6 +362,7 @@ try {
   await loginAs(1);
   assert.equal((await request(route, "DELETE")).status, 404, "Another account cannot delete this run");
   assert.equal((await request(route)).status, 404, "Processing records stay in the uploader's account");
+  assert.equal((await request(`${route}&samples=1`)).status, 404, "Review statistics stay in the uploader's account");
   assert.equal((await request(route + "&retry=1", "POST")).status, 404);
   assert.equal((await request(repeatRoute)).status, 404);
   assert.equal((await request(repeatRoute + "&source=1")).status, 404);
@@ -361,6 +375,7 @@ try {
   await loginAs(0);
   const otherWorkspace = "/api/data/processing?" + new URLSearchParams({ workspace: path.join(base, "other"), id: run.id });
   assert.equal((await request(otherWorkspace, "DELETE")).status, 409);
+  assert.equal((await request(`${otherWorkspace}&samples=1`)).status, 409);
   assert.equal((await request(api, "DELETE")).status, 400, "Deletion requires an explicit run ID");
   assert.equal((await request(route + "&id=" + repeat.id, "DELETE")).status, 400, "Ambiguous targets must not delete either record");
   const unsafeHeaders: Record<string, string>[] = [{ cookie, origin }, { cookie, origin: "https://example.invalid", "x-ccagent-web": "1" }];

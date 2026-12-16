@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { parseFinanceNumber } from "./finance-math.js";
+import { officeDiagnosisCases } from "./office-diagnosis-cases.js";
 import { currentOfficeFieldId } from "./office-draft-migration.js";
 import { annualBillUsageAliases } from "./office-fields.js";
 import type { OfficeFallbackErrorSummary } from "./office-input-completeness.js";
@@ -9,13 +10,20 @@ import { resolveOfficeBuildingType } from "./office-report-variants.js";
 import type { EnergyField, EnergyProjectInputDefault } from "./types.js";
 
 type Dataset = Awaited<ReturnType<OfficeProjectExecution["learningFeedback"]>>;
-type SignedField = Dataset["engineering"][number]["baseline"]["fields"][number];
+type Engineering = Dataset["engineering"][number];
+type SignedField = Engineering["baseline"]["fields"][number];
 type ObservedField = SignedField & { evidenceSource: string; sourceDate: string };
 type ProfileKey = { buildingType: string; field: string; unit: string; basis: string };
 
 type FallbackError = { status: "quantified" } & OfficeFallbackErrorSummary
   | { status: "insufficient_data"; projectCount: number; unit: string };
 export type OfficeFallbackErrorProfile = ProfileKey & { fallbackError: FallbackError };
+type FallbackFieldEvidence = { field: string; unit: string; value: number; estimate?: { basis: string; error: number } };
+type FallbackIdentity = { project: string; schemeId: string; approvedAt: number };
+type FallbackSample = Pick<Engineering, "id" | "project" | "approval"> & {
+  baseline: Pick<Engineering["baseline"], "approvalFingerprint" | "fields">;
+};
+export type OfficeFallbackEvidence = FallbackIdentity & { buildingType: string; fields: FallbackFieldEvidence[] };
 
 const minimumProjects = 5;
 const identityFields = new Set(["projectName", "projectAddress", "facilityUse"]);
@@ -92,61 +100,91 @@ function counterfactualFallback(target: ObservedField, verified: readonly Observ
   return { basis, estimate: parseFinanceNumber(predicted.value, unit) };
 }
 
-export function officeFeedbackSignals(datasets: readonly Dataset[]) {
-  const approved = datasets.flatMap(dataset => dataset.engineering)
-    .filter(run => run.project && run.baseline.approvalFingerprint && run.approval)
-    .sort((a, b) => Date.parse(b.approval!.approvedAt) - Date.parse(a.approval!.approvedAt));
-  const latest = new Map<string, typeof approved[number]>();
-  for (const item of approved) if (!latest.has(item.project!)) latest.set(item.project!, item);
-  const measured = new Map(datasets.flatMap(dataset => dataset.measured).map(sample => [sample.completion.id, sample]));
-  const measurements = new Map<string, NonNullable<ReturnType<typeof measured.get>>[]>();
-  for (const item of measured.values()) {
-    const items = measurements.get(item.comparison.schemeId) ?? [];
-    items.push(item);
-    measurements.set(item.comparison.schemeId, items);
+function fallbackIdentity(item: FallbackSample): FallbackIdentity | undefined {
+  const { id: schemeId, project, approval, baseline } = item;
+  const approvedAt = approval && Date.parse(approval.approvedAt);
+  if (!project || !baseline.approvalFingerprint || approvedAt === undefined || !Number.isFinite(approvedAt)) return;
+  return { project, schemeId, approvedAt };
+}
+
+/** Cache only projected observations. Scheme details and customer outcomes are not part of this evidence. */
+export function projectOfficeFallbackEvidence(item: FallbackSample): OfficeFallbackEvidence | undefined {
+  const identity = fallbackIdentity(item);
+  if (!identity) return;
+  const verified = item.baseline.fields.filter(datedActual);
+  const values = Object.fromEntries(verified.map(field => [canonicalFieldId(field.id), field.value]));
+  const buildingType = resolveOfficeBuildingType(undefined, values.facilityUse)?.id ?? "unclassified";
+  const seen = new Set<string>();
+  const fields: FallbackFieldEvidence[] = [];
+  for (const field of verified) {
+    const id = canonicalFieldId(field.id);
+    if (seen.has(id) || !field.unit || !Object.hasOwn(officeProjectInputDefaults({ ...values, [id]: "" }), id)) continue;
+    const amount = parseFinanceNumber(field.value, field.unit);
+    if (!Number.isFinite(amount)) continue;
+    seen.add(id);
+    const prediction = counterfactualFallback(field, verified, field.unit);
+    const error = prediction && prediction.estimate - amount;
+    fields.push({ field: id, unit: field.unit, value: amount,
+      ...(prediction && error !== undefined && Number.isFinite(error) && { estimate: { basis: prediction.basis, error } }),
+    });
   }
+  return { ...identity, buildingType, fields };
+}
+
+function latestFallbackEvidence<T extends FallbackIdentity>(evidence: readonly T[], excludedProject?: string) {
+  const latest = new Map<string, T>();
+  for (const item of evidence) {
+    if (item.project === excludedProject) continue;
+    const previous = latest.get(item.project);
+    if (!previous || item.approvedAt > previous.approvedAt || item.approvedAt === previous.approvedAt && item.schemeId < previous.schemeId) {
+      latest.set(item.project, item);
+    }
+  }
+  return latest;
+}
+
+function fallbackStatistics(evidence: Iterable<OfficeFallbackEvidence>, includeDistributions: boolean) {
   const defaults = new Map<string, { field: string; unit: string; buildingType: string; values: number[]; errors: number[] }>();
   const profiles = new Map<string, ProfileKey & { errors: number[] }>();
-  const cases = [];
-  for (const item of latest.values()) {
-    const verified = item.baseline.fields.filter(datedActual);
-    const values = Object.fromEntries(verified.map(field => [canonicalFieldId(field.id), field.value]));
-    const type = resolveOfficeBuildingType(undefined, values.facilityUse)?.id ?? "unclassified";
-    const seen = new Set<string>();
-    for (const field of verified) {
-      const id = canonicalFieldId(field.id);
-      if (seen.has(id) || !field.unit || !Object.hasOwn(officeProjectInputDefaults({ ...values, [id]: "" }), id)) continue;
-      const amount = parseFinanceNumber(field.value, field.unit);
-      if (!Number.isFinite(amount)) continue;
-      seen.add(id);
-      const key = JSON.stringify([type, id, field.unit]);
-      const row = defaults.get(key) ?? { field: id, unit: field.unit, buildingType: type, values: [], errors: [] };
-      row.values.push(amount);
-      defaults.set(key, row);
-      const prediction = counterfactualFallback(field, verified, field.unit);
-      if (!prediction) continue;
-      const difference = prediction.estimate - amount;
-      if (!Number.isFinite(difference)) continue;
-      row.errors.push(difference);
-      const profileKey = JSON.stringify([type, prediction.basis]);
-      const profile = profiles.get(profileKey) ?? { buildingType: type, field: id, unit: field.unit, basis: prediction.basis, errors: [] };
-      profile.errors.push(difference);
+  for (const { buildingType, fields } of evidence) {
+    for (const { field, unit, value, estimate } of fields) {
+      if (includeDistributions) {
+        const key = JSON.stringify([buildingType, field, unit]);
+        const row = defaults.get(key) ?? { field, unit, buildingType, values: [], errors: [] };
+        row.values.push(value);
+        if (estimate) row.errors.push(estimate.error);
+        defaults.set(key, row);
+      }
+      if (!estimate) continue;
+      const profileKey = JSON.stringify([buildingType, estimate.basis]);
+      const profile = profiles.get(profileKey) ?? { buildingType, field, unit, basis: estimate.basis, errors: [] };
+      profile.errors.push(estimate.error);
       profiles.set(profileKey, profile);
     }
-    for (const finding of item.baseline.findings) {
-      if (finding.evidence.kind !== "actual" || !finding.evidence.sourceDate) continue;
-      cases.push({ project: item.project, buildingType: type, baseline: item.baseline.approvalFingerprint,
-        finding, approvedScheme: item.id,
-        measured: (measurements.get(item.id) ?? []).flatMap(sample => sample.measuredOutcome.savings.map(saving =>
-          ({ ...saving, periodStart: sample.completion.periodStart, periodEnd: sample.completion.periodEnd }))) });
-    }
   }
-  return { schemaVersion: 1, projectCount: latest.size, measurementCount: measured.size,
+  return {
     defaultDistributions: [...defaults.values()].map(({ values, errors, ...field }) => {
       const ordered = values.sort((a, b) => a - b);
       return { ...field, projectCount: ordered.length, fallbackError: fallbackError(errors, field.unit), ...(ordered.length >= minimumProjects && {
         p10: quantile(ordered, 0.1), median: quantile(ordered, 0.5), p90: quantile(ordered, 0.9),
       }) };
     }), fallbackErrorProfiles: [...profiles.values()].map(({ errors, ...profile }): OfficeFallbackErrorProfile =>
-      ({ ...profile, fallbackError: fallbackError(errors, profile.unit) })), diagnosisCases: cases };
+      ({ ...profile, fallbackError: fallbackError(errors, profile.unit) })),
+  };
+}
+
+export function officeFallbackProfiles(evidence: readonly OfficeFallbackEvidence[], excludedProject: string) {
+  return fallbackStatistics(latestFallbackEvidence(evidence, excludedProject).values(), false).fallbackErrorProfiles;
+}
+
+export function officeFeedbackSignals(datasets: readonly Dataset[]) {
+  const candidates = datasets.flatMap(({ engineering }) => engineering.flatMap(item => {
+    const identity = fallbackIdentity(item);
+    return identity ? [{ ...identity, item }] : [];
+  }));
+  const latest = latestFallbackEvidence(candidates);
+  const evidence = [...latest.values()].flatMap(({ item }) => projectOfficeFallbackEvidence(item) ?? []);
+  const measured = new Set(datasets.flatMap(dataset => dataset.measured.map(({ completion }) => completion.id)));
+  return { schemaVersion: 1, projectCount: latest.size, measurementCount: measured.size,
+    ...fallbackStatistics(evidence, true), diagnosisCases: officeDiagnosisCases(datasets) };
 }

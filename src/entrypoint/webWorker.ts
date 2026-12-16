@@ -119,6 +119,7 @@ import { getDesignImageConfig, saveDesignImageConfig, DesignImageError } from ".
 import { bootstrapWorkfriendScheduler, clearWorkfriendTimers } from "../workfriend/scheduler.js";
 import { sanitizeToolProgress, toolProgressSummary } from "../tools/toolProgress.js";
 import { ENERGY_DRAFT_LIMIT, ENERGY_IMPORT_REQUEST_TIMEOUT_MS, ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS, ENERGY_REQUEST_LIMIT, EnergyError, OfficeEnergyTasks, publicEnergySnapshot, type EnergyWorkbench, type ProjectRainfallOffer } from "../energy/workbench.js";
+import { energyBuildingTypeEntries } from "../energy/energy-building-fields.js";
 import type { CompletedEnergyMeasurement, EnergySnapshot } from "../energy/types.js";
 import type { EnergyWorkbenchRequest, EnergyWorkbenchResponse } from "../tools/energyWorkbenchRequest.js";
 import { routeOfficeToolRequest, officeToolPreparationQuestion, type OfficeToolRoute, officeChatMode } from "../energy/office-chat-intent.js";
@@ -138,6 +139,8 @@ import { portfolioPreparationIntent, studyIntent } from "../energy/office-study-
 import { exportOfficePortfolioBundle } from "../energy/office-portfolio-export.js";
 import { buildReportChecklist, reportPreflightMetrics, ReportPreflightError } from "../energy/report-checklist.js";
 import { officeFeedbackSignals } from "../energy/office-feedback-signals.js";
+import { searchOfficeDiagnosisCases } from "../energy/office-diagnosis-cases.js";
+import { officeSurveyConflictMetrics } from "../energy/office-survey-conflict-metrics.js";
 import { getToolExecutionMetrics } from "../tools/tool-execution-observability.js";
 import { officeToolMetrics } from "../energy/office-tool-runtime.js";
 import { officeTemplate } from "../energy/template.js";
@@ -638,6 +641,15 @@ export async function runWebWorker(args: string[]): Promise<void> {
   const amap = createAmapService();
   let activeCadcraftToken: string | undefined;
   const energyTasks = new OfficeEnergyTasks(getCCAgentPath(), workspace, webRoot);
+  async function workspaceLearningFeedback(signal: AbortSignal) {
+    const { tasks } = await energyTasks.list();
+    const samples = [];
+    for (const { id } of tasks) {
+      signal.throwIfAborted();
+      samples.push(await energyTasks.use(id, false, project => project.execution.learningFeedback()));
+    }
+    return samples;
+  }
   const dataProcessing = new AuditReportProcessing();
   enableWaterSavingRetrofitTool();
   enableRainwaterReuseTool();
@@ -885,7 +897,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
 
   async function composeEnergyReport(session: WebSession, request: EnergyReportComposeRequest, signal = new AbortController().signal) {
     const scope = session.energyScope;
-    if (!scope) throw new EnergyError("请打开办公楼合同能源管理的任务对话，再编排合同能源报告。");
+    if (!scope) throw new EnergyError("请打开合同能源管理任务对话，再编排合同能源报告。");
     if (scope.projectMode) throw retiredEnergyProject();
     const context = energyToolTurn(session, signal);
     await context.assertCurrent();
@@ -935,7 +947,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     const context = energyToolTurn(session, signal);
     await context.assertCurrent();
     if (request.operation === "inspect") {
-      const workflow = await energyTasks.use(scope.taskId, false, workbench => workbench.agentWorkflow());
+      const workflow = await energyTasks.use(scope.taskId, false, workbench => workbench.agentWorkflow(signal));
       await context.assertCurrent();
       return workflow;
     }
@@ -948,7 +960,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
   }
 
   async function confirmSurveyInConversation(session: WebSession, taskId: string, context: ReturnType<typeof energyToolTurn>) {
-    const workflow = await energyTasks.use(taskId, false, workbench => workbench.agentWorkflow());
+    const workflow = await energyTasks.use(taskId, false, workbench => workbench.agentWorkflow(context.signal));
     await context.assertCurrent();
     if (workflow.status !== "ready" && workflow.status !== "stale") return workflow;
     const response = await waitForQuestion(session, { questions: [], energySurveyReview: workflow });
@@ -1748,17 +1760,36 @@ export async function runWebWorker(args: string[]): Promise<void> {
           throw retiredEnergyProject();
         }
         if (action === "workflow") throw new EnergyError("请在当前对话中调用调研数据核验工具。", 410, "ENERGY_WORKFLOW_MOVED");
+        if (action === "building-types") {
+          if (req.method !== "GET") return json(res, 405, { error: "不支持此建筑类型操作。" });
+          res.setHeader("cache-control", "no-store");
+          return json(res, 200, { items: energyBuildingTypeEntries() });
+        }
         if (action === "tasks") {
           if (req.method === "GET") return json(res, 200, await energyTasks.list());
           if (req.method !== "POST") return json(res, 405, { error: "不支持此任务操作。" });
           const controller = new AbortController();
           res.once("close", () => controller.abort());
-          await readJson(req, 2048);
+          const { buildingType } = await readJson(req, 2048);
           const created = await energyTasks.create(async () => {
             await requirePlatformScope(0);
             if (energyTurn) throw new EnergyError("请等待当前合同能源任务完成后再新建任务。", 409, "ENERGY_BUSY");
-          }, controller.signal);
+          }, controller.signal, { buildingType });
           return json(res, 200, created);
+        }
+        if (req.method === "GET" && action === "survey-conflict-metrics") {
+          await requireEnergyAdmin("proposal");
+          const { tasks } = await energyTasks.list();
+          const byTask = [];
+          for (const { id: taskId } of tasks) {
+            if (res.destroyed) return;
+            const conflicts = await energyTasks.use(taskId, false, energy => energy.surveyConflicts());
+            byTask.push({ taskId, conflicts });
+          }
+          await requirePlatformScope(0);
+          await requireEnergyAdmin("proposal");
+          res.setHeader("cache-control", "no-store");
+          return json(res, 200, officeSurveyConflictMetrics(byTask));
         }
         const task = /^tasks\/([^/]+)$/u.exec(action)?.[1];
         if (task) {
@@ -1864,13 +1895,19 @@ export async function runWebWorker(args: string[]): Promise<void> {
               return json(res, 200, await energy.archiveAuditReport(source, { signal, assertCurrent }));
             }
             const result = await dataProcessing.withCompletedRun(scope, runId, revision as number,
-              run => energy.fillSurveyFromAudit(run, { signal, assertCurrent }));
+              run => energy.fillSurveyFromAudit(run, { signal, assertCurrent }), signal);
             return json(res, 200, result);
           }
           if (action === "database/surveys/sources" && req.method === "GET") {
             const query = url.searchParams.get("q") ?? "";
             if (query.length > 300) throw new EnergyError("检索词过长。");
             res.setHeader("cache-control", "no-store");
+            if (url.searchParams.get("readiness") === "1") {
+              const [sources, readiness] = await Promise.all([energy.databaseSurveySources(query), energy.surveyReadiness(signal)]);
+              await assertCurrent();
+              signal.throwIfAborted();
+              return json(res, 200, { ...sources, readiness });
+            }
             return json(res, 200, await energy.databaseSurveySources(query));
           }
           if (action === "database/baseline" && (req.method === "GET" || req.method === "POST")) {
@@ -1966,17 +2003,29 @@ export async function runWebWorker(args: string[]): Promise<void> {
             if (req.method === "GET" && action === "database/portfolio/feedback-signals") {
               await requireEnergyAdmin("proposal");
               res.setHeader("cache-control", "no-store");
-              const { tasks } = await energyTasks.list();
-              const samples = [];
-              for (const task of tasks) {
-                signal.throwIfAborted();
-                samples.push(await energyTasks.use(task.id, false, project => project.execution.learningFeedback()));
-              }
-              const feedback = officeFeedbackSignals(samples);
-              const { inputCompleteness } = await energy.agentWorkflow(feedback.fallbackErrorProfiles);
+              const feedback = officeFeedbackSignals(await workspaceLearningFeedback(signal));
+              const { inputCompleteness } = await energy.agentWorkflow(signal);
               await assertCurrent();
               await requireEnergyAdmin("proposal");
               return json(res, 200, { ...feedback, inputCompleteness });
+            }
+            if (req.method === "GET" && action === "database/portfolio/diagnosis-cases") {
+              await requireEnergyAdmin("proposal");
+              res.setHeader("cache-control", "no-store");
+              const params = url.searchParams;
+              const measuredOnly = params.get("measuredOnly"), limit = params.get("limit");
+              if (measuredOnly !== null && measuredOnly !== "0" && measuredOnly !== "1" || limit !== null && !/^[1-9]\d?$/u.test(limit)) {
+                throw new EnergyError("请使用有效的案例检索条件。", 422, "ENERGY_DIAGNOSIS_QUERY");
+              }
+              const result = searchOfficeDiagnosisCases(await workspaceLearningFeedback(signal), {
+                query: params.get("q") ?? undefined, buildingType: params.get("buildingType") ?? undefined,
+                direction: params.get("direction") ?? undefined, measuredOnly: measuredOnly === "1",
+                limit: limit === null ? undefined : Number(limit),
+              });
+              await assertCurrent();
+              await requireEnergyAdmin("proposal");
+              signal.throwIfAborted();
+              return json(res, 200, result);
             }
             if (req.method === "GET" && action === "database/portfolio/calibration") {
               await requireEnergyAdmin("proposal");
@@ -2001,6 +2050,15 @@ export async function runWebWorker(args: string[]): Promise<void> {
               const record = await execution.outcomes.record(await readJson(req, 4096), { ...context, assertCurrent: authorize },
                 runId => execution.review.read(runId));
               return json(res, 200, record);
+            }
+            if (req.method === "POST" && action === "database/portfolio/customer-outcome-import") {
+              const authorize = async () => { await assertCurrent(); await requireEnergyAdmin("proposal"); };
+              await authorize();
+              res.setHeader("cache-control", "no-store");
+              const payload = await readJson(req, 256 * 1024);
+              const result = await execution.outcomes.importHistorical(payload, { ...context, assertCurrent: authorize },
+                runId => execution.review.read(runId));
+              return json(res, 200, result);
             }
             if (req.method === "GET" && action === "database/portfolio") return json(res, 200, id ? await execution.review.read(id) : { items: await execution.review.list() });
             if (req.method === "POST" && action === "database/portfolio/prepare") {

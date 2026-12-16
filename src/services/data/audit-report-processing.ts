@@ -5,6 +5,8 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import lockfile from "proper-lockfile";
 import type { EnergyAsk } from "../../energy/agent.js";
+import { readOfficeRecentUtilityPdf, type OfficeRecentUtilityEvidence,
+  type ReportedUtilityReference } from "../../energy/office-survey-audit-utility-references.js";
 import { withFileTransaction, writeJsonAtomically } from "../../utils/fileTransaction.js";
 import { getCCAgentPath } from "../../utils/paths.js";
 import { auditFileBytes, auditSizeHint } from "../../../web/audit-upload.js";
@@ -47,8 +49,14 @@ export type AuditProcessingRun = {
   notices: string[];
   error?: string;
   fields: AuditProcessingField[];
+  billingEvidence?: OfficeRecentUtilityEvidence | null;
 };
-export type AuditArchiveSource = { name: string; bytes: Buffer; content: (signal: AbortSignal) => Promise<AuditArchiveContent> };
+export type AuditArchiveSource = {
+  name: string;
+  bytes: Buffer;
+  content: (signal: AbortSignal) => Promise<AuditArchiveContent>;
+  reportedUtilityReferences?: ReportedUtilityReference[];
+};
 type Scope = { workspace: string; accountId: string };
 type Model = (signal: AbortSignal) => EnergyAsk;
 type Dependencies = { parse?: typeof parseAuditReport; extract?: typeof extractAuditReportFields; home?: string };
@@ -81,7 +89,7 @@ function sampleValue({ id, value, unit, periodYear, confidence, evidence, review
 }
 
 function summarize(run: AuditProcessingRun) {
-  const { fields, ...metadata } = run;
+  const { fields, billingEvidence: _billingEvidence, ...metadata } = run;
   return { ...metadata, acceptedCount: fields.filter(field => field.status === "accepted").length,
     reviewCount: fields.filter(field => field.status === "review").length,
     rejectedCount: fields.filter(field => field.status === "rejected").length };
@@ -98,6 +106,29 @@ function reviewRows(fields: readonly AuditReportField[]): AuditProcessingField[]
     const first = candidates.find(candidate => candidate.reviewable) ?? candidates[0]!;
     return { ...first, status: "review", ...(candidates.length > 1 && { candidates }) };
   });
+}
+
+async function readUtilityEvidence(name: string, bytes: Buffer, signal?: AbortSignal) {
+  if (!/\.pdf$/iu.test(name)) return;
+  return readOfficeRecentUtilityPdf(bytes, createHash("sha256").update(bytes).digest("hex"), signal);
+}
+
+function utilityReviewFields(evidence: OfficeRecentUtilityEvidence): AuditProcessingField[] {
+  const candidates = evidence.monthly.flatMap(({ year, table, facts }) => facts.flatMap(fact => {
+    const source = fact.evidence?.sourceClassification?.sourcePage;
+    const month = /^electricityMonth(\d{1,2})$/u.exec(fact.field)?.[1];
+    const quote = fact.evidence?.quote;
+    if (!source || !month || !quote) return [];
+    const { page, start, end } = source;
+    return [{
+      id: digest(JSON.stringify([fact.field, year, page, start, fact.value])).slice(0, 24),
+      fieldId: fact.field, label: `${month}月用电量`, value: fact.value, unit: "kWh", periodYear: year,
+      reportedValue: fact.value, reportedUnit: "kWh", confidence: 1, reviewable: true, reasons: [evidence.reviewReason],
+      evidence: { chunkId: `bill-${page}-${start}`, section: `${year} 年原表月度账单`, table,
+        quote, page, startLine: start, endLine: end },
+    }];
+  }));
+  return reviewRows(candidates);
 }
 
 function mergeVerifiedBills(result: AuditReportExtraction, verified: readonly AuditReportField[]): AuditReportExtraction {
@@ -245,15 +276,17 @@ export class AuditReportProcessing {
     const run = await this.get(scope, id);
     const samples = run.fields.flatMap(field => field.humanReview ? [{ kind: "audit_extraction_review", reportId: run.id,
       parser: run.parser, fieldId: field.fieldId, ...field.humanReview }] : []);
-    const agreement = (status: AuditHumanReview["inputStatus"]) => {
+    const reviewedScores = (status: AuditHumanReview["inputStatus"]) => {
       const rows = samples.filter(sample => sample.inputStatus === status);
       const verified = rows.filter(sample => sample.verified);
       const matched = verified.filter(({ proposed, verified }) => proposed.value === verified?.value
         && proposed.unit === verified.unit && proposed.periodYear === verified.periodYear).length;
-      return { examined: rows.length, verified: verified.length, matched, rejected: rows.length - verified.length,
-        agreement: verified.length ? matched / verified.length : null };
+      return { examined: rows.length, verified: verified.length, matched, corrected: verified.length - matched,
+        rejected: rows.length - verified.length, agreement: verified.length ? matched / verified.length : null,
+        firstPassRate: rows.length ? matched / rows.length : null };
     };
-    return { schemaVersion: 1, reportId: run.id, samples, diagnostics: { accepted: agreement("accepted"), review: agreement("review") } };
+    return { schemaVersion: 1, reportId: run.id, revision: run.revision, samples,
+      diagnostics: { accepted: reviewedScores("accepted"), review: reviewedScores("review") } };
   }
 
   private async lockedRun<T>(directory: string, id: string, action: (run: AuditProcessingRun) => Promise<T>) {
@@ -263,11 +296,18 @@ export class AuditReportProcessing {
     return withFileTransaction(file, async () => action(await this.readRun(directory, id)));
   }
 
-  async withCompletedRun<T>(scope: Scope, id: string, revision: number, transfer: (run: AuditProcessingRun) => Promise<T>): Promise<T> {
+  async withCompletedRun<T>(scope: Scope, id: string, revision: number, transfer: (run: AuditProcessingRun) => Promise<T>,
+    signal?: AbortSignal): Promise<T> {
     if (!Number.isSafeInteger(revision) || revision < 1) throw new AuditProcessingError("处理结果版本无效。");
-    return this.lockedRun(await this.directory(scope), id, async run => {
+    const directory = await this.directory(scope);
+    return this.lockedRun(directory, id, async run => {
       if (run.revision !== revision) throw new AuditProcessingError("处理结果已有更新，请刷新后重试。", 409, "audit_review_conflict");
       if (run.status !== "completed") throw new AuditProcessingError("等待报告处理完成后再发送。", 409);
+      if (run.billingEvidence === undefined && /\.pdf$/iu.test(run.name)) {
+        const bytes = await readPrivateFile(runFile(directory, id, "source"), auditFileBytes(run.name));
+        const billingEvidence = await readUtilityEvidence(run.name, bytes, signal);
+        if (billingEvidence) return transfer({ ...run, billingEvidence });
+      }
       return transfer(run);
     });
   }
@@ -287,7 +327,7 @@ export class AuditReportProcessing {
       const bytes = await readPrivateFile(runFile(directory, id, "source"), auditFileBytes(run.name));
       const cached = runFile(directory, id, "parsed");
       const snapshot = await privateFileExists(cached) ? await readPrivateFile(cached, MAX_ARCHIVE_CACHE_BYTES) : undefined;
-      return { name: run.name, bytes, content: async signal => {
+      return { name: run.name, bytes, reportedUtilityReferences: run.billingEvidence?.references, content: async signal => {
         signal.throwIfAborted();
         if (snapshot) {
           try { return JSON.parse(snapshot.toString("utf8")) as AuditArchiveContent; }
@@ -442,11 +482,18 @@ export class AuditReportProcessing {
       run = next;
     };
     try {
-      await update({ status: "parsing" });
+      await update({ status: "parsing", billingEvidence: undefined });
       const parsed = await this.parse({ filename: run.name, bytes, signal, includeArchive: true });
       signal.throwIfAborted();
+      const billingEvidence = parsed.billingEvidence;
       const verified = parsed.verifiedBillFields ?? [];
       const diagnostics = { parser: parsed.parser, sectionCount: parsed.sections.length, notices: parsed.warnings };
+      if (billingEvidence) {
+        await authorize();
+        await update({ ...diagnostics, status: "completed", fields: utilityReviewFields(billingEvidence), billingEvidence,
+          notices: [...diagnostics.notices, billingEvidence.reviewReason] }, parsed.archive);
+        return;
+      }
       if (!parsed.sections.length && !verified.length) {
         await update({ ...diagnostics, status: "failed", error: "没有定位到可用于抽取的审计报告正文。请核对解析提示后重试。" }, parsed.archive);
         return;
@@ -478,7 +525,7 @@ export class AuditReportProcessing {
         ...result.accepted.map(field => ({ ...field, status: "accepted" as const })),
         ...reviewRows(result.review),
       ];
-      await update({ status: "completed", fields, notices: [...run.notices, ...result.notices] });
+      await update({ status: "completed", fields, billingEvidence: null, notices: [...run.notices, ...result.notices] });
     } catch (error) {
       const message = stop.aborted ? "处理已中断，可使用已保存的原件重新提取。" : signal.aborted ? "数据处理已超时，可使用已保存的原件重新提取。"
         : error instanceof AuditProcessingError ? error.message

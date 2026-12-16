@@ -1,6 +1,7 @@
 {
   "office": {
     "label": "办公建筑",
+    "entryLabel": "办公楼合同能源管理",
     "retainsOfficeTerms": true,
     "aliases": ["办公", "机关", "office"],
     "evidenceFields": ["facilityUse", "buildingComposition", "occupants", "lightingHours", "benchmarkAnnualUseHours"],
@@ -8,6 +9,7 @@
   },
   "education": {
     "label": "教育建筑",
+    "entryLabel": "学校合同能源管理",
     "aliases": ["学校", "校园", "教学", "幼儿园", "education"],
     "evidenceFields": ["facilityUse", "buildingComposition", "schoolStudentCount", "occupants", "lightingHours", "domesticWaterM3", "benchmarkAnnualUseHours"],
     "fields": [
@@ -21,6 +23,7 @@
   },
   "healthcare": {
     "label": "医疗建筑",
+    "entryLabel": "医院合同能源管理",
     "aliases": ["医院", "医疗", "诊所", "healthcare"],
     "evidenceFields": ["facilityUse", "buildingComposition", "healthcareBedCount", "healthcarePatientDays", "mainEnergySystems", "coolingType", "meteringMethod", "benchmarkAnnualUseHours"],
     "fields": [
@@ -54,6 +57,7 @@
   },
   "industrial": {
     "label": "工业建筑",
+    "entryLabel": "工业厂房合同能源管理",
     "aliases": ["工业", "工厂", "生产厂房", "industrial"],
     "evidenceFields": ["facilityUse", "buildingComposition", "industrialAnnualOutputYuan", "industrialEnergyUsedTce", "industrialEnergyIntensityPerOutput", "meteringMethod"],
     "fields": [

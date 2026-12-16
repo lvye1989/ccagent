@@ -2,18 +2,34 @@ import { randomUUID } from "node:crypto";
 import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { energyBuildingTypeId } from "./energy-building-fields.js";
 import { EnergyError } from "./energy-error.js";
+import { OfficeFallbackProfileSource } from "./office-fallback-profile-source.js";
+import { resolveOfficeBuildingType } from "./office-report-variants.js";
 import { progressId, energyWorkspaceFolder } from "./office-workbench-input.js";
 import { EnergyWorkbench } from "./workbench.js";
 
 
-type OfficeEnergyTask = { id: string; title: string };
+type OfficeEnergyTask = { id: string; title: string; buildingType?: string };
 type OfficeEnergyCatalog = { tasks: OfficeEnergyTask[]; deleting: string[] };
 
-const legacyOfficeTask = { id: "default", title: "原有任务" };
+const legacyOfficeTask: OfficeEnergyTask = { id: "default", title: "原有任务" };
 
 function officeTaskId(value: unknown): value is string {
   return typeof value === "string" && (value === legacyOfficeTask.id || progressId.test(value));
+}
+
+function taskBuildingType(value: unknown) {
+  if (value === undefined) return;
+  if (typeof value === "string") {
+    try {
+      const building = resolveOfficeBuildingType(value);
+      if (building) return building.id;
+    } catch (error) {
+      if (!(error instanceof EnergyError) || error.code !== "ENERGY_REPORT_BUILDING_TYPE") throw error;
+    }
+  }
+  throw new EnergyError("请选择有效的建筑类型。", 422, "ENERGY_TASK_BUILDING_TYPE");
 }
 
 function taskNotFound() {
@@ -51,9 +67,38 @@ export class OfficeEnergyTasks {
   private readonly workbenches = new Map<string, EnergyWorkbench>();
   private readonly inUse = new Map<string, number>();
   private readonly deleting = new Set<string>();
+  private readonly fallbackProfiles = new OfficeFallbackProfileSource();
 
   constructor(private readonly accountHome: string, private readonly workspace: string, private readonly webRoot: string) {
     this.catalog = path.join(energyWorkspaceFolder(accountHome, workspace), "tasks.json");
+  }
+
+  private openWorkbench({ id, buildingType }: OfficeEnergyTask) {
+    return new EnergyWorkbench(this.accountHome, this.workspace, this.webRoot, id === legacyOfficeTask.id ? undefined : id,
+      (projectName, signal) => this.profilesFor(id, projectName, signal), buildingType);
+  }
+
+  private profilesFor(taskId: string, projectName: string | undefined, signal?: AbortSignal) {
+    return this.fallbackProfiles.profilesFor(projectName, async () => {
+      const { tasks } = await this.read();
+      if (!tasks.some(task => task.id === taskId) || this.deleting.has(taskId)) return [];
+      const root = await officeDataPath(this.accountHome, "energy-proposals");
+      if (!root) return [];
+      const directories: string[] = [];
+      for (const { id } of tasks) {
+        signal?.throwIfAborted();
+        if (id === taskId || this.deleting.has(id)) continue;
+        const folder = energyWorkspaceFolder(this.accountHome, this.workspace, id === legacyOfficeTask.id ? undefined : id);
+        try {
+          const owned = await officeDataPath(root, path.basename(folder));
+          const schemes = owned && await officeDataPath(owned, "schemes");
+          if (schemes) directories.push(schemes);
+        } catch (error) {
+          if (!isMissing(error) && !(error instanceof EnergyError && error.code === "ENERGY_STORAGE")) throw error;
+        }
+      }
+      return directories;
+    }, signal);
   }
 
   private async read(): Promise<OfficeEnergyCatalog> {
@@ -62,7 +107,8 @@ export class OfficeEnergyTasks {
       const tasks = Array.isArray(data) ? [legacyOfficeTask, ...data] : data?.tasks;
       const deleting = Array.isArray(data) ? [] : data?.deleting;
       if (!Array.isArray(tasks) || !Array.isArray(deleting)
-        || tasks.some(task => !task || !officeTaskId(task.id) || typeof task.title !== "string")
+        || tasks.some(task => !task || !officeTaskId(task.id) || typeof task.title !== "string" ||
+          task.buildingType !== undefined && (typeof task.buildingType !== "string" || !energyBuildingTypeId.test(task.buildingType)))
         || deleting.some(id => !officeTaskId(id))
         || new Set([...tasks.map(task => task.id), ...deleting]).size !== tasks.length + deleting.length) {
         throw new Error("Invalid project task catalog");
@@ -87,9 +133,11 @@ export class OfficeEnergyTasks {
   }
 
   async create(assertCurrent: () => Promise<void>, signal: AbortSignal, setup?: {
-    title: string;
-    initialize: (workbench: EnergyWorkbench) => Promise<void>;
+    title?: string;
+    buildingType?: unknown;
+    initialize?: (workbench: EnergyWorkbench) => Promise<void>;
   }) {
+    const buildingType = taskBuildingType(setup?.buildingType);
     return withFileTransaction(this.catalog, async () => {
       const catalog = await this.read();
       await assertCurrent();
@@ -98,9 +146,9 @@ export class OfficeEnergyTasks {
       const title = setup?.title ?? "任务";
       let number = 1;
       while (titles.has(`${title} ${number}`)) number++;
-      const task = { id: randomUUID(), title: `${title} ${number}` };
-      if (setup) {
-        await setup.initialize(new EnergyWorkbench(this.accountHome, this.workspace, this.webRoot, task.id));
+      const task: OfficeEnergyTask = { id: randomUUID(), title: `${title} ${number}`, ...(buildingType && { buildingType }) };
+      if (setup?.initialize) {
+        await setup.initialize(this.openWorkbench(task));
         await assertCurrent();
         signal.throwIfAborted();
       }
@@ -142,8 +190,7 @@ export class OfficeEnergyTasks {
           if (catalog.deleting.includes(id)) return;
           const index = catalog.tasks.findIndex(task => task.id === id);
           if (index < 0) throw taskNotFound();
-          if (authorizeProtected && await new EnergyWorkbench(this.accountHome, this.workspace, this.webRoot,
-            id === legacyOfficeTask.id ? undefined : id).hasProtectedContent()) {
+          if (authorizeProtected && await this.openWorkbench(catalog.tasks[index]!).hasProtectedContent()) {
             await authorizeProtected();
             signal.throwIfAborted();
           }
@@ -205,18 +252,21 @@ export class OfficeEnergyTasks {
     if (this.deleting.has(id)) throw taskBusy();
     this.inUse.set(id, (this.inUse.get(id) ?? 0) + 1);
     try {
-      const assertExists = async () => {
-        if (!(await this.read()).tasks.some(task => task.id === id)) throw taskNotFound();
+      const readTask = async () => {
+        const task = (await this.read()).tasks.find(task => task.id === id);
+        if (!task) throw taskNotFound();
+        return task;
       };
       const access = async () => {
-        await assertExists();
-        const workbench = this.workbenches.get(id) ?? new EnergyWorkbench(this.accountHome, this.workspace, this.webRoot, id === legacyOfficeTask.id ? undefined : id);
+        const task = await readTask();
+        const cached = this.workbenches.get(id);
+        const workbench = cached && cached.declaredBuildingType === task.buildingType ? cached : this.openWorkbench(task);
         this.workbenches.set(id, workbench);
         return run(workbench);
       };
       if (!write) return await access();
       // Check again after the lease is acquired in case another process deleted the task.
-      await assertExists();
+      await readTask();
       return await this.taskTransaction(id, access);
     } finally {
       const remaining = this.inUse.get(id)! - 1;

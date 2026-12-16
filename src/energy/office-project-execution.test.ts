@@ -8,15 +8,18 @@ import { read, utils } from "xlsx";
 import { calculateEnergyFinance } from "./finance.js";
 import { netPresentValue } from "./finance-math.js";
 import { approveOfficeDatabaseBaseline, buildOfficeDatabaseBaseline } from "./office-database-baseline.js";
+import { searchOfficeDiagnosisCases } from "./office-diagnosis-cases.js";
 import { exportOfficePortfolioBundle } from "./office-portfolio-export.js";
 import { OfficeProjectExecution } from "./office-project-execution.js";
 
 const evidence = (source: string) => ({ source, date: "2026-01-05", kind: "actual" });
 const survey = { revision: 1, provenance: {}, conflicts: [], values: { projectName: "联合出件办公楼", facilityUse: "公共办公", buildingArea: "1200",
-  baselineYear: "2025", electricityKwh: "120000", waterM3: "2400", electricityPrice: "0.8", electricityCarbonFactor: "0.6" } };
+  baselineYear: "2025", electricityKwh: "120000", waterM3: "2400", electricityPrice: "0.8", electricityCarbonFactor: "0.6",
+  lightingIssue: "样板区老化灯具，工作日照度不足" } };
 const signed = { revision: 1, reviewer: "基线工程师", boundary: "办公楼供电和水费总表，排除出租空间", periodStart: "2025-01-01", periodEnd: "2025-12-31",
   enabledDirections: ["lighting"], evidence: { buildingArea: evidence("AREA"), baselineYear: evidence("P-2025"), electricityKwh: evidence("ENERGY-BILL"),
-    waterM3: evidence("WATER-BILL"), electricityPrice: evidence("POWER-TARIFF"), electricityCarbonFactor: evidence("GRID-FACTOR") } };
+    waterM3: evidence("WATER-BILL"), electricityPrice: evidence("POWER-TARIFF"), electricityCarbonFactor: evidence("GRID-FACTOR"),
+    facilityUse: evidence("FACILITY-USE"), lightingIssue: evidence("LIGHT-AUDIT") } };
 const baseline = approveOfficeDatabaseBaseline(survey, signed, "2026-01-05T12:00:00.000Z");
 const portfolioRequest = {
   baselineVersion: baseline.version, baselineFingerprint: baseline.fingerprint, finance: { analysisYears: 10, discountRatePct: 6 },
@@ -114,6 +117,12 @@ test("approved baseline flows through real tier computation, engineering approva
     assert.equal(learning.measured[0]?.comparison.fingerprint, approved.fingerprint);
     assert.equal(learning.measured[0]?.measuredOutcome.savings[0]?.savings, 20000);
     assert.equal(learning.measured[0]?.manualCorrections.riskResolutions[0]?.sourceId, "LUX-ACCEPTED");
+    const diagnoses = searchOfficeDiagnosisCases([learning], { query: "照度不足", buildingType: "office", direction: "lighting", measuredOnly: true });
+    assert.equal(diagnoses.total, 1);
+    assert.equal(diagnoses.items[0]?.schemeFingerprint, approved.fingerprint);
+    assert.equal(diagnoses.items[0]?.finding.evidence.source, "LIGHT-AUDIT");
+    assert.equal(diagnoses.items[0]?.measured[0]?.settlementId, approvedMeterRecord.id);
+    assert.equal(diagnoses.items[0]?.measured[0]?.savings, 20000);
     await assert.rejects(project.approveSettlement(sign(meterRecord), actor), { code: "ENERGY_MV_STALE" });
     const duplicate = await project.prepareSettlement(settleRequest, actor);
     await assert.rejects(project.approveSettlement(sign(duplicate), actor), { code: "ENERGY_MV_OVERLAP" });

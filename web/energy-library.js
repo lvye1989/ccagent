@@ -1,3 +1,4 @@
+import { renderAuditUtilityReferences } from "./audit-utility-references.js";
 const panels = new WeakMap();
 const displayDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeZone: "Asia/Shanghai" });
 const sources = { archive: "归档资料", processing: "数据处理", products: "产品库", coefficients: "通用系数参数库", weather: "气象数据", rainfall: "降水数据" };
@@ -70,7 +71,7 @@ function createPanel(initialOptions) {
   let candidate = "";
   let removing = undefined;
   let lastArchiveQuery;
-  let lastItems, lastResults, lastGraph, lastCalculations;
+  let lastItems, lastResults, lastGraph, lastCalculations, lastUtilityReferences;
   const panel = element("section", "energy-library");
   panel.id = "energy-library";
   panel.setAttribute("aria-label", "数据检索");
@@ -137,8 +138,8 @@ function createPanel(initialOptions) {
     sourceFilter.append(option);
   }
   sourceFilter.addEventListener("change", () => {
-    const { items = [], results } = options.record.library ?? {};
-    renderDocuments(items, results);
+    const { items = [], results, reportedUtilityReferences } = options.record.library ?? {};
+    renderDocuments(items, results, reportedUtilityReferences ?? []);
   });
   const resultSummary = element("p", "energy-library-count");
   const rows = element("ul", "energy-library-list");
@@ -235,14 +236,27 @@ function createPanel(initialOptions) {
     return label;
   }
 
-  function renderDocuments(items, results) {
+  function renderDocuments(items, results, utilityReferences = []) {
     rows.replaceChildren();
     rows.setAttribute("aria-label", results ? "数据检索结果" : "项目归档资料");
     sourceFilter.hidden = !results;
     if (results) {
       const selected = sourceFilter.value;
       const matches = selected ? results.filter(hit => (hit.collection ?? "archive") === selected) : results;
-      resultSummary.textContent = matches.length ? `找到 ${matches.length} 条结果` : "未找到匹配的资料。";
+      const references = !selected || selected === "archive" ? utilityReferences : [];
+      resultSummary.textContent = references.length
+        ? `找到 ${references.length} 份账单参考、${matches.length} 个资料片段`
+        : matches.length ? `找到 ${matches.length} 个资料片段` : "未找到匹配的资料。";
+      for (const archive of references) {
+        const row = element("li", "energy-library-card");
+        const head = element("div", "energy-library-card-header");
+        head.append(element("h3", "", archive.name));
+        const toggle = usageSwitch(archive.id, archive.name, archive.enabled);
+        if (toggle) head.append(toggle);
+        row.append(head, renderAuditUtilityReferences(archive.references, "", (label, citation) =>
+          assetLink(options.sourceUrl, archive.id, "original", label, { page: citation.page })));
+        rows.append(row);
+      }
       for (const hit of matches) {
         const row = element("li", "energy-library-card");
         const head = element("div", "energy-library-card-header");
@@ -361,7 +375,7 @@ function createPanel(initialOptions) {
   function update(nextOptions) {
     options = nextOptions;
     const { record } = options;
-    const { items, results, retrieval, searchRetrieval, catalogRetrieval, searchUnavailable, query = "", formulaId,
+    const { items, results, reportedUtilityReferences, retrieval, searchRetrieval, catalogRetrieval, searchUnavailable, query = "", formulaId,
       graph: graphData, error, loading, pending, notice } = record.library ?? {};
     const busy = Boolean(loading || pending || record.pending);
     const updates = error || pending || (loading ? "正在加载数据检索…" : notice ?? "");
@@ -385,10 +399,11 @@ function createPanel(initialOptions) {
       .filter(Boolean).join(" · ");
     if (retrievalStatus.textContent !== method) retrievalStatus.textContent = method;
     retrievalStatus.hidden = !method;
-    if (items !== lastItems || results !== lastResults || queryChanged) {
+    if (items !== lastItems || results !== lastResults || reportedUtilityReferences !== lastUtilityReferences || queryChanged) {
       lastItems = items;
       lastResults = results;
-      renderDocuments(items ?? [], results);
+      lastUtilityReferences = reportedUtilityReferences;
+      renderDocuments(items ?? [], results, reportedUtilityReferences ?? []);
     }
     for (const remove of rows.querySelectorAll(".energy-library-remove")) remove.disabled = busy;
     for (const toggle of rows.querySelectorAll(".energy-library-switch-control")) {
