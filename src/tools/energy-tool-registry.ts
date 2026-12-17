@@ -15,6 +15,7 @@ import { energyPortfolioWorkflowRequestSchema, energyPortfolioWorkflowTool } fro
 import { energyProjectContextTool, projectContextCollections } from "./energyProjectContextTool.js";
 import { energyReportComposeTool } from "./energyReportComposeTool.js";
 import { energySurveyCompleteTool } from "./energySurveyCompleteTool.js";
+import { energyMeasureDiagnosisTool, measureInput, measureOutput } from "./energyMeasureDiagnosisTool.js";
 import { energySurveyReviewTool } from "./energySurveyReviewTool.js";
 import { energyTierCoefficientTableTool } from "./energyTierCoefficientTableTool.js";
 import { energyWeatherDataTool, weatherDataSchema } from "./energyWeatherDataTool.js";
@@ -364,6 +365,8 @@ function heatingCarbonIssues(payload: unknown, input: Input): Array<Array<string
 }
 
 export const energyToolRegistrations = [
+  register(energyMeasureDiagnosisTool, measureInput, measureOutput,
+    input => input.operation === "request_review" ? humanWrite : local, "请在当前任务对话中诊断改造机会。"),
   register(waterSavingRetrofitTool, cardInput, cardResult(waterResult), cardPolicy, cardUnavailable),
   register(rainwaterReuseTool, cardInput, cardResult(rainfallResult), cardPolicy, cardUnavailable),
   register(lightingOptimizationTool, cardInput, cardResult(lightingResult), cardPolicy, cardUnavailable),

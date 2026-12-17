@@ -292,6 +292,7 @@ try {
     "web/energy-lighting-optimization.js",
     "web/energy-monitoring-platform.js",
     "web/energy-mv-records.js",
+    "web/energy-measures.js",
     "web/energy-outline.js",
     "web/energy-portfolio-review.js",
     "web/energy-rainwater.js",

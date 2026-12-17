@@ -56,9 +56,9 @@ test("formal workflow is dispatched in a task and only offers draft generation o
   });
 });
 
-test("all sixteen energy tools dispatch through the governed registry", async () => {
-  assert.equal(energyToolRegistrations.length, 16);
-  assert.equal(new Set(energyToolRegistrations.map(entry => entry.tool.name)).size, 16);
+test("all seventeen energy tools dispatch through the governed registry", async () => {
+  assert.equal(energyToolRegistrations.length, 17);
+  assert.equal(new Set(energyToolRegistrations.map(entry => entry.tool.name)).size, 17);
   for (const entry of energyToolRegistrations) assert.equal(findToolByName(entry.tool.name), entry.tool);
 
   const tool = findToolByName("EnergyPortfolioWorkflow")!;

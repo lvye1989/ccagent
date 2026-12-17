@@ -1,4 +1,5 @@
 import path from "node:path";
+import { measureRequest } from "./measure-diagnosis.js";
 import { getPlatformHome } from "../platform/account.js";
 import type { AuditArchiveSource, AuditProcessingRun } from "../services/data/audit-report-processing.js";
 import { OfficeProductDatabase } from "./office-product-database.js";
@@ -126,6 +127,10 @@ export class EnergyWorkbench {
 
   private async snapshot(stored: StoredEnergy): Promise<EnergySnapshot> {
     return officeProposalSnapshot(stored, (await this.products.list()).items);
+  }
+
+  measures(input: unknown, ctx: Pick<Context, "signal" | "assertCurrent" | "actor">) {
+    return measureRequest(this.draft, this.declaredBuildingType, input, ctx);
   }
 
   async view(projectMode = false): Promise<EnergySnapshot> {

@@ -167,6 +167,7 @@ type DraftArchive = {
 };
 
 export type StoredEnergy = {
+  measureReviews?: import("./measure-diagnosis.js").DiagnosisRecord[];
   agentSessions?: { standard?: string; project?: string };
   agentReview?: OfficeAgentReview;
   measurementBases?: Partial<Record<import("./office-tool-routing.js").OfficeToolId, { operationId: string; fingerprint: string; projectOnly: boolean }>>;

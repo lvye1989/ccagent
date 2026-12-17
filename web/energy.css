@@ -284,6 +284,30 @@
 .energy-database-panel-header h2 { font-size: 15px; }
 .energy-database-status { padding: 8px 18px 0; color: var(--energy-muted); }
 .energy-database-scroll { min-height: 0; overflow: auto; padding: 15px 18px 22px; }
+.measure-panel, .measure-card { color: #203b32; --energy-accent: #285642; font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.measure-panel .energy-database-scroll { scrollbar-gutter: stable; }
+.measure-panel p, .measure-card p { margin: 5px 0; }
+.measure-panel h3, .measure-card h3 { font-size: 16px; margin: 0; }
+.measure-panel textarea { display: block; box-sizing: border-box; width: 100%; resize: vertical; padding: 12px; border-radius: 10px; border: 1px solid #ccd9d0; margin: 12px 0 8px; font: inherit; }
+.measure-actions, .measure-result label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; }
+.measure-actions select, .measure-actions input { max-width: 100%; width: auto; padding: 7px 10px; border: 1px solid #cedbd3; border-radius: 7px; background: white; color: inherit; font: inherit; }
+.measure-actions input { flex: 1 1 180px; min-width: 120px; }
+.measure-muted, .measure-card small, .measure-panel small { color: #566961; font-size: 13px; }
+.measure-message:not(:empty), .measure-caution { background: #fff5df; color: #82561b; padding: 8px 12px; border-radius: 7px; }
+.measure-card { padding: 16px; border-radius: 12px; background: #f4f8f5; border: 1px solid #cbdfd2; margin: 12px 0; max-width: 100%; box-sizing: border-box; }
+#timeline .measure-card { max-height: 73vh; overflow: auto; }
+.measure-card [hidden] { display:none !important; }
+.measure-result { padding: 8px 14px; border-radius: 9px; background: white; border: 1px solid #dbe5df; margin: 10px 0; }
+.measure-result .measure-actions .energy-button { font-size: 12px; min-height: 28px; padding: 4px 8px; }
+.measure-panel summary, .measure-card summary { cursor: pointer; color: #325846; padding: 7px 0; }
+.measure-entry { display: flex; align-items: flex-start; gap: 12px; padding: 7px 4px; border-top: 1px solid #e0e7e2; }
+.measure-entry details { flex: 1; min-width: 0; }
+.measure-entry details[open] { padding-bottom: 12px; }
+.measure-entry .measure-muted, .measure-entry .measure-badge { margin-left: 12px; }
+.measure-entry small { margin-right: 16px; }
+.measure-panel input[type=checkbox], .measure-card input[type=checkbox] { accent-color: #285642; width: 16px; height: 16px; min-height: 16px; flex: none; }
+.measure-entry input[type=checkbox] { margin-top: 11px; }
+.measure-badge { display: inline-block; border-radius: 5px; padding: 2px 7px; font-size: 12px; color: #275744; background: #eaf3ed; }
 .energy-database-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
 .energy-database-actions > :is(input:not([type="checkbox"]), select) { width: min(100%, 310px); }
 .energy-database .energy-product-search { max-width: 360px; }

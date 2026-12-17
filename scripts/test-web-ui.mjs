@@ -1930,6 +1930,20 @@ try {
     } },
   });
   const reviewDialog = () => document.querySelector(".energy-survey-review-dialog[open]");
+  energyAgentPending = {type:"interaction",kind:"question",id:"measure-test",request:{questions:[],energyMeasureDiagnosis:{
+    status:"preview",version:"1.0",revision:18,query:{observation:"夜间基础负荷偏高"},items:[
+      {code:"K-06",name:"分体空调群控",issue:"现场无分体空调",reasons:[],fields:[],status:"暂排除"},
+      {code:"E-11",name:"能源监测",card:"monitoring-platform",status:"待补证",reasons:[],fields:[]}
+    ]}}};
+  emit(energyAgentPending);
+  const diagnosis=$("timeline").querySelector(".measure-card");
+  assert(diagnosis.querySelector('input[value="K-06"]').disabled);
+  diagnosis.querySelector('input[value="E-11"]').click();
+  [...diagnosis.querySelectorAll("button")].find(b=>b.textContent.includes("确认并打开")).click();
+  await settle();
+  assert.deepEqual(calls.findLast(({route})=>route.endsWith("/respond")).payload,
+    {id:"measure-test",answers:{measureChoice:JSON.stringify({selected:["E-11"],open:true})}});
+  assert.equal($("timeline").querySelector(".measure-card"),null);
   energyAgentPending = surveyReviewPrompt("energy-survey-review");
   emit(energyAgentPending);
   const reviewForm = reviewDialog().querySelector("form");

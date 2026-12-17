@@ -13,6 +13,7 @@ import { createVisualizationUI } from "./visualization.js";
 import { createCloudTVUI } from "./cloudtv.js";
 import { createEnergyUI, isEnergyTaskLinkId } from "./energy.js";
 import { createEnergySurveyReviewCard, createEnergySurveyCompletionCard } from "./energy-survey-review-card.js";
+import { createDiagnosisCard } from "./energy-measures.js";
 import { createEnergyRainwaterCard } from "./energy-rainwater.js";
 import { createEnergyWaterSavingCard } from "./energy-water-saving.js";
 import { createEnergyLightingOptimizationCard } from "./energy-lighting-optimization.js";
@@ -1295,7 +1296,7 @@ function showEnergyReportPreflight(row, content) {
 }
 
 function refreshReviewedEnergySurvey(row, content) {
-  if (!["EnergySurveyReview", "EnergySurveyComplete"].includes(row.querySelector(".tool-name")?.textContent) || !energyThread?.sessionId ||
+  if (!["EnergySurveyReview", "EnergySurveyComplete", "EnergyMeasureDiagnosis"].includes(row.querySelector(".tool-name")?.textContent) || !energyThread?.sessionId ||
       energyThread.sessionId !== state.sessionId || row.dataset.energySurveyRefreshed || typeof content !== "string") return;
   let report;
   try { report = JSON.parse(content); } catch { return; }
@@ -1654,7 +1655,7 @@ function syncThreadProgress() {
     energySurveyInteraction = null;
   }
   $("thread-interaction").hidden = !state.pending || !$("interaction-overlay").classList.contains("hidden");
-  $("thread-interaction").textContent = energySurveyInteraction ? "查看调研数据复核" : parkingInteraction ? "查看停车条件" : "查看待处理请求";
+  $("thread-interaction").textContent = energySurveyInteraction ? (state.pending?.request?.energyMeasureDiagnosis ? "查看改造机会诊断" : "查看调研数据复核") : parkingInteraction ? "查看停车条件" : "查看待处理请求";
   const recoverSteering = $("thread-steering-drafts");
   recoverSteering.hidden = !state.steeringDrafts?.length || Boolean(loadedSteering.length);
   const label = $("thread-status-label"), detailNode = $("thread-status-detail");
@@ -1860,11 +1861,11 @@ function showInteraction(pending) {
   syncThreadProgress();
   const request = pending.request;
   const question = pending.kind === "question";
-  if (question && (request.energySurveyReview || request.energySurveyCompletion)) {
+  if (question && (request.energySurveyReview || request.energySurveyCompletion || request.energyMeasureDiagnosis)) {
     $("interaction-overlay").classList.add("hidden");
     energyThread?.onSubmit();
-    const factory = request.energySurveyCompletion ? createEnergySurveyCompletionCard : createEnergySurveyReviewCard;
-    const card = factory(request.energySurveyCompletion ?? request.energySurveyReview, {
+    const factory = request.energyMeasureDiagnosis ? createDiagnosisCard : request.energySurveyCompletion ? createEnergySurveyCompletionCard : createEnergySurveyReviewCard;
+    const card = factory(request.energyMeasureDiagnosis ?? request.energySurveyCompletion ?? request.energySurveyReview, {
       onSubmit: signer => state.pending?.id === pending.id && answerInteraction(true, signer),
       onCancel: () => state.pending?.id === pending.id && answerInteraction(false),
     });
@@ -1934,6 +1935,10 @@ async function answerInteraction(allow, structuredAnswer) {
   else if (pending.request.parking) {
     if (!structuredAnswer) return;
     body = { id: pending.id, answers: { parking: JSON.stringify(structuredAnswer) } };
+  }
+  else if (pending.request.energyMeasureDiagnosis) {
+    if (!structuredAnswer?.selected?.length) return;
+    body = { id: pending.id, answers: { measureChoice: JSON.stringify(structuredAnswer) } };
   }
   else if (pending.request.energySurveyCompletion) {
     if (!Array.isArray(structuredAnswer) || !structuredAnswer.length) return;

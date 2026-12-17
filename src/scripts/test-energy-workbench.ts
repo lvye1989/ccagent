@@ -198,8 +198,10 @@ const account = await startAccountFixture(home, { handleService: async (req, res
   return true;
 } });
 
+const measuresOnly = process.argv.includes("--measures-only");
+const requestedPort = measuresOnly ? Number(process.argv.find(arg => arg.startsWith("--port="))?.slice(7) ?? 0) : 0;
 const reservation = createServer();
-await new Promise<void>((resolve, reject) => { reservation.once("error", reject); reservation.listen(0, "127.0.0.1", resolve); });
+await new Promise<void>((resolve, reject) => { reservation.once("error", reject); reservation.listen(requestedPort, "127.0.0.1", resolve); });
 const port = (reservation.address() as AddressInfo).port;
 await new Promise<void>(resolve => reservation.close(() => resolve()));
 const origin = `http://127.0.0.1:${port}`;
@@ -322,14 +324,10 @@ function completedSurveyDoc() {
   return zipSync({ "word/document.xml": strToU8(`<w:document xmlns:w="${WORD_NS}"><w:body>${body}</w:body></w:document>`) });
 }
 
-try {
-  await Promise.all([mkdir(workspace), mkdir(other), mkdir(reportWorkspace), mkdir(importWorkspace), mkdir(retiredProjectWorkspace), mkdir(buildingWorkspace)]);
+async function startApp() {
+  cookie = "";
+  logs = "";
   const empty = path.join(directory, "empty.env"); await writeFile(empty, "");
-  for (const user of account.users) {
-    const folder = accountHome(home, user.id);
-    await mkdir(folder, { recursive: true });
-    await writeFile(path.join(folder, "settings.json"), JSON.stringify({ model: "fixture", modelRoles: { image: "fixture" }, models: { fixture: { protocol: "openai-chat", baseURL: account.origin + "/v1", apiKey: "fixture-key", model: "fixture" } } }));
-  }
   const env: NodeJS.ProcessEnv = { ...process.env, CCAGENT_HOME: home, CCAGENT_PLATFORM_HOME: home, CCAGENT_ENV_FILE: empty,
     CCAGENT_ENERGY_ASR_URL: account.origin + "/v1/audio/transcriptions", CCAGENT_ENERGY_ASR_MODEL: "fixture-asr" };
   for (const key of ["CCAGENT_ACCOUNT_ID", "CCAGENT_AUTH_SESSION_FILE", "CCAGENT_DESKTOP_TOKEN", "CCAGENT_WEB_WORKER_TOKEN", "CCAGENT_DESKTOP_APP", "CCAGENT_MAIN_MODEL", "CCAGENT_ENERGY_ASR_KEY", "QWEN_MODEL"]) delete env[key];
@@ -340,18 +338,30 @@ try {
   let ready = false;
   for (let attempt = 0; attempt < 140; attempt++) {
     if (app.exitCode !== null) break;
-    try { if ((await request("/api/health")).ok) { ready = true; break; } } catch { /* Wait for owned server. */ }
+    try { if (logs.includes(origin) && (await request("/api/health")).ok) { ready = true; break; } } catch { /* Wait for owned server. */ }
     await delay(100);
   }
   assert(ready, logs);
+}
+
+async function testWorkbench() {
+  await Promise.all([mkdir(workspace), mkdir(other), mkdir(reportWorkspace), mkdir(importWorkspace), mkdir(retiredProjectWorkspace), mkdir(buildingWorkspace)]);
+  for (const user of account.users) {
+    const folder = accountHome(home, user.id);
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, "settings.json"), JSON.stringify({ model: "fixture", modelRoles: { image: "fixture" }, models: { fixture: { protocol: "openai-chat", baseURL: account.origin + "/v1", apiKey: "fixture-key", model: "fixture" } } }));
+  }
+  await startApp();
   assert.equal((await request("/api/energy")).status, 401);
   assert.equal((await request("/api/energy/sync")).status, 401);
   assert.equal((await request("/api/energy/tasks")).status, 401);
   assert.equal((await request("/api/energy/database/baseline")).status, 401);
+  assert.equal((await request("/api/energy/database/measures")).status, 401);
   const entry = await request(`/?${new URLSearchParams({ view: "energy", workspace })}`);
   assert.equal(entry.status, 303);
   assert.equal(entry.headers.get("location"), `/login?${new URLSearchParams({ view: "energy", workspace })}`);
   cookie = await signIn(0);
+  if (measuresOnly) return verifyMeasures();
   assert.equal((await request("/energy.js")).status, 200);
   for (const asset of ["energy-finance.js", "energy-finance.css", "energy-outline.js", "split-pane.js"]) assert.equal((await request(`/${asset}`)).status, 200);
   assert.equal((await request("/energy/office-template.docx")).status, 404);
@@ -488,6 +498,84 @@ try {
       }
       assert.fail(`No formal tool response for ${text}\n${logs.slice(-4000)}`);
     } finally { projectToolCases.delete(text); }
+  }
+  async function verifyMeasures() {
+    type Board = import("../energy/measure-diagnosis.js").Diagnosis;
+    const {taskId} = await (await request("/api/energy/tasks",{buildingType:"office"})).json();
+    assert(taskId);
+    const route = "/api/energy/database/measures?task="+taskId;
+    const read = async (body?: unknown) => {
+      const res = await request(route,body);
+      assert.equal(res.status,200,await res.clone().text());
+      assert.equal(res.headers.get("cache-control"),"no-store");
+      return res.json();
+    };
+    assert.equal((await request("/energy-measures.js")).status,200);
+    const catalog = await read();
+    assert.equal(catalog.measures.length,54);
+    assert.equal(catalog.rules.length,28);
+    assert.equal(catalog.history.length,0);
+    const first:Board = await read({operation:"inspect",query:{observation:"水费逐月上升而人数未变"}});
+    assert.deepEqual(first.items.map(x=>x.code).sort(),["W-01","W-03","W-05"]);
+    const confirm = {operation:"confirm",query:first.query,selected:["W-01"],fingerprint:first.fingerprint,accept:true};
+    await assertError(await request(route,{...confirm,accept:false}),400,"ENERGY_MEASURE_INPUT");
+    await assertError(await request(route,{...confirm,selected:["E-01"]}),400,"ENERGY_MEASURE_SELECTION");
+    const survey = {projectName:"措施诊断验证",lightingIssue:"灯具老旧、照度不足", lightingCount:"32", lamp1Count:"32", lamp1BeforeW:"40",
+      electricityIssue:"夜间基础负荷偏高，现场无分体空调"};
+    await snapshot(await request("/api/energy/database/surveys/save?task="+taskId,{revision:0,values:survey}));
+    await assertError(await request(route,confirm),409,"ENERGY_MEASURE_STALE");
+    const plan:Board = await read({operation:"inspect",query:{}});
+    const items = plan.items;
+    assert(items.find(m=>m.code==="K-06")?.issue);
+    assert.equal(items.find(m=>m.code==="E-02")?.fields.find(f=>f.id==="lightingCount")?.state,"已填");
+    const update = {...confirm,query:plan.query,fingerprint:plan.fingerprint};
+    await assertError(await request(route,{...update,selected:["K-06"]}),400,"ENERGY_MEASURE_SELECTION");
+    assert.equal((await read({...update,selected:["E-11"]})).status,"confirmed");
+    await assertError(await request(route,{...update,selected:["E-11"]}),409,"ENERGY_MEASURE_STALE");
+    const {sessionId}=await (await request("/api/energy/agent?task="+taskId,{model:"fixture"})).json();
+    assert(sessionId);
+    const preview = JSON.parse(await modelCallsProjectTool(sessionId,"改造机会诊断只读核对现场问题","EnergyMeasureDiagnosis",{operation:"inspect"}));
+    assert.equal(preview.status,"preview");
+    const session = "/api/sessions/"+sessionId;
+    for (const cancel of [true,false]) {
+      const text = "改造机会诊断复核现场问题"+ (cancel?"取消":"打开测算");
+      const sample = { id:"diagnose-"+randomUUID(),name:"EnergyMeasureDiagnosis",input:{operation:"request_review"},receipt:undefined as string|undefined };
+      projectToolCases.set(text,sample);
+      try {
+        assert.equal((await request(session+"/messages",{text})).status,202);
+        let answered = false;
+        for(let n=0;n<300;n++) {
+          const state=await (await request(session)).json();
+          if (state.pending && !answered) {
+            const {id,request:question} = state.pending;
+            assert.equal(state.pending.kind,"question");
+            assert(question.energyMeasureDiagnosis.items.some((m:{code:string})=>m.code==="E-02"));
+            const reply = (code:string)=>request(session+"/respond",{id,answers:{measureChoice:JSON.stringify({selected:[code],open:true})}});
+            assert.equal((await reply("K-06")).status,400);
+            const result=cancel ? await request(session+"/respond",{id,answers:null}) : await reply("E-02");
+            assert.equal(result.status,200,await result.text());
+            answered=true;
+          }
+          if(!state.busy && sample.receipt) break;
+          await delay(50);
+        }
+        assert(answered, sample.receipt ?? logs.slice(-500));
+        const receipt=JSON.parse(sample.receipt!);
+        assert.equal(receipt.status,cancel?"cancelled":"confirmed");
+        const stored=await snapshot(await request("/api/energy?task="+taskId));
+        assert.equal(stored.state.values.lightingCount,"32");
+        assert.equal(stored.lightingOptimization?.status,cancel?undefined:"choose");
+        if (!cancel) {
+          assert.equal(receipt.card.operationId,stored.lightingOptimization!.id);
+          assert.equal(stored.lightingOptimization!.inputs.groups[0]?.count,32);
+          assert.equal(stored.lightingOptimization!.inputs.groups[0]?.beforeW,40);
+        }
+        assert.equal((await read()).history.length,cancel?1:2);
+      } finally {projectToolCases.delete(text);}
+    }
+    await stopApp();await startApp();cookie=await signIn(0);
+    assert.deepEqual((await read()).history.map((row:{selected:string[]})=>row.selected),[["E-02"],["E-11"]]);
+    console.log("PASS EnergyMeasureDiagnosis "+JSON.stringify({port,catalog:54,signals:28,review:"cancel, reject, confirm",card:"lighting choose",restart:true}));
   }
   const modelPreparesPortfolio = (sessionId: string, text: string) => modelCallsProjectTool(sessionId, text, "EnergyPortfolioWorkflow",
     { operation: "prepare", input: { ...portfolioRequest, preference: { orientation: "npv" } } });
@@ -1683,7 +1771,9 @@ try {
   }
   const exportFormats = process.argv.includes("--office") ? "Word/PDF exports" : "Word exports";
   console.log(`PASS energy Web workbench: login/deep link, per-file import and chapter report progress, model fallback, survey staging lifecycle, validated report numbers, scoped edits, read-only queries, formula linkage, finance, conflicts, outline and captions, ${exportFormats}, template migration, task rename and data removal, task/account/workspace isolation, administrator access, and retirement of the old project workflow.`);
-} finally {
+}
+
+async function stopApp() {
   if (app && app.exitCode === null) {
     const owned = app;
     const closed = once(owned, "close");
@@ -1695,6 +1785,12 @@ try {
     }, 8000);
     try { await closed; } finally { clearTimeout(timer); }
   }
+}
+
+try {
+  await testWorkbench();
+} finally {
+  await stopApp();
   await account.close();
   if (path.dirname(path.resolve(directory)) === temporaryParent && path.basename(directory).startsWith("ccagent-energy-http-")) await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

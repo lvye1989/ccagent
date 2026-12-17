@@ -504,6 +504,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   databaseNav.setAttribute("aria-label", "数据库栏目");
   const databasePages = [
     ["survey", "调研报告", "energy-survey-host"],
+    ["measures", "技术措施库", ""],
     ["library", "数据检索", "energy-data-search"],
     ["baseline", "项目数据包与基线核定", ""],
     ["study", "多目标比选", ""],
@@ -591,6 +592,45 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     canViewSurveyConflictMetrics: record => Boolean(record.adminSurface),
     canRecordCustomerOutcome: record => Boolean(record.adminSurface),
     getTaskTitle: record => tasksFor(record.workspace).entries.find(task => task.id === record.taskId)?.title,
+    afterLearning: async record => { if (currentOffice(record)) await load(record, true); },
+    measureSurvey(record, field) {
+      if (!currentOffice(record)) return;
+      record.surveyEditing = true;
+      record.surveyTransferMessage = "诊断待核 · " + field.label + "。请核对后保存，再返回技术措施库重新诊断。";
+      setDatabase("survey", true);
+      const filter = surveyHost.querySelector('input[type=search]');
+      if (filter) { filter.value = ""; filter.dispatchEvent(new Event("input")); }
+      const input = document.getElementById("energy-survey-field-" + field.id);
+      const box = input?.closest("details");
+      if (box) box.open = true;
+      input?.scrollIntoView?.({block:"center"});
+      input?.focus();
+    },
+    measureComplete(record, item) {
+      if (!currentOffice(record) || !agent || record.dirty) return;
+      const ids = item.fields.filter(f=>f.state==="待补").map(f=>f.id);
+      setDatabase(null);
+      void agent.send("请调用 EnergySurveyComplete 从本任务已启用资料补齐 " + item.code + " 的空白调研字段。仅查 fieldIds " + JSON.stringify(ids) + "，由我复核后再写入。");
+    },
+    measureRoute(record, item, revision) {
+      if (!currentOffice(record) || record.pending || record.loading || record.dirty) return;
+      const tool = ENERGY_TOOLS.find(entry=>entry.action===item.card);
+      if (record.snapshot?.state.revision!==revision) {
+        record.error="项目已更新，请重新诊断。";
+        setDatabase(null); syncControls(); return;
+      }
+      if (!tool) {
+        if (item.code==="H-01" && agent) {
+          setDatabase(null);
+          void agent.send("请用 EnergyProjectContext 读取当前任务基线并核对 H-01 气候补偿的实测与计费条件，列出 HeatingClimateCompensation 的待补参数，暂不测算。");
+        } else setDatabase(item.directions.includes("heat-source") ? "heatSource" : "study",true);
+        return;
+      }
+      setDatabase(null);
+      const current=record.snapshot?.[tool.field];
+      if (current && ["choose","review"].includes(current.status)) revealActivity();
+      else void mutate(tool.action, {op:"start"}, tool.pending, undefined, undefined, false, true);
+    },
     async afterCoefficientFill(record, result) {
       if (!currentOffice(record)) return;
       await load(record, true);
@@ -1785,7 +1825,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (!job.controller.signal.aborted) job.timer = setTimeout(() => void pollProgress(record, job), PROGRESS_POLL_MS);
   }
 
-  async function mutate(action, input, pending, prepare, job, publicChat = false) {
+  async function mutate(action, input, pending, prepare, job, publicChat = false, fromMeasures = false) {
     const record = draft;
     if (!record?.snapshot || record.pending || record.loading) return false;
     const clearingSurvey = action === "survey-clear";
@@ -1828,7 +1868,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       };
       const operation = { import: "database/surveys/import", "survey-save": "database/surveys/save",
         "survey-clear": "database/surveys/clear", resolve: "database/surveys/resolve" }[action] || action;
-      const request = api(taskURL(record, operation, adminAction ? { surface } : {}), {
+      const request = api(taskURL(record, operation, adminAction ? { surface } : fromMeasures ? { from: "measures" } : {}), {
         method: "POST", body: JSON.stringify(body), ...(job && { signal: job.controller.signal }),
       });
       if (job?.id) void pollProgress(record, job);
@@ -3413,6 +3453,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (!agent || !draft?.snapshot || !currentOffice(draft)) return [];
       return [
         { name: "填入比选提示词", description: "按九项目标比较方案，可编辑后发送。", run: () => agent.insertPrompt?.() },
+        { name: "改造机会诊断", description: "按调研资料与现场现象筛选技术措施，核对排除条件及待补数据。",
+          run: () => void agent.send("请调用 EnergyMeasureDiagnosis，使用 request_review 诊断当前任务的改造机会，让我确认排查范围。") },
         { name: "调研报告智能补全工具", description: "从数据检索中寻找空白字段的依据，复核后填入调研报告。",
           run: () => void agent.send("请调用调研报告智能补全工具（EnergySurveyComplete），从当前任务的数据检索中补齐缺失的调研字段。") },
         { ...ENERGY_REPORT_TOOL, run: () => void agent.send(ENERGY_REPORT_TOOL.command) },

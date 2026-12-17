@@ -147,6 +147,9 @@ import { officeTemplate } from "../energy/template.js";
 import { MAX_MV_UPLOAD_REQUEST } from "../energy/office-project-execution.js";
 import { enableEnergyReportComposeTool, type EnergyReportComposeRequest } from "../tools/energyReportComposeTool.js";
 import { enableEnergySurveyCompleteTool } from "../tools/energySurveyCompleteTool.js";
+import { enableEnergyMeasureDiagnosisTool, type MeasureInput } from "../tools/energyMeasureDiagnosisTool.js";
+import { checkDiagnosisSelection } from "../energy/measure-diagnosis.js";
+import { toolCards } from "../energy/office-tool-runtime.js";
 import { selectedRows, type CompletionRequest } from "../energy/office-survey-completion.js";
 import { enableEnergySurveyReviewTool, type EnergySurveyReviewRequest } from "../tools/energySurveyReviewTool.js";
 import { energyAsk } from "../energy/agent.js";
@@ -660,6 +663,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
   enableEnergyReportComposeTool();
   enableEnergySurveyReviewTool();
   enableEnergySurveyCompleteTool();
+  enableEnergyMeasureDiagnosisTool();
   // Source-mode entrypoints and the packaged binary have different parents.
   const chartsPath = path.join(webRoot, "../dist/charts.js");
 
@@ -938,6 +942,36 @@ export async function runWebWorker(args: string[]): Promise<void> {
     return { ...summary, ...receipt };
   }
 
+  async function runMeasureDiagnosis(session: WebSession, request: MeasureInput, signal = new AbortController().signal) {
+    const scope = session.energyScope;
+    if (!scope || scope.projectMode) throw new EnergyError("请在当前合同能源任务中诊断改造机会。");
+    const { operation, ...query } = request;
+    const ctx = energyToolTurn(session,signal);
+    await ctx.assertCurrent();
+    const {user} = await requirePlatformScope();
+    const preview = await energyTasks.use(scope.taskId,false, bench => bench.measures({operation:"inspect",query},ctx));
+    await ctx.assertCurrent();
+    if (preview.status !== "preview") throw new EnergyError("诊断预览无效。");
+    if (operation !== "request_review" || !preview.items.some(row=>!row.issue)) return preview;
+    const answer = await waitForQuestion(session,{questions:[],energyMeasureDiagnosis:preview});
+    await ctx.assertCurrent();
+    if (!answer) return {...preview, status:"cancelled",items:[]};
+    const {selected,open,rows} = checkDiagnosisSelection(preview,JSON.parse(answer.answers.measureChoice!));
+    const result = await energyTasks.use(scope.taskId,true,bench => bench.measures({
+      operation:"confirm",query,selected,accept:true,fingerprint:preview.fingerprint
+    },{...ctx,actor:user.id}));
+    await ctx.assertCurrent();
+    if (!open || result.status!=="confirmed") return result;
+    const tool = rows[0]!.card as WorkbenchTool;
+    const snapshot = await energyTasks.use(scope.taskId,false,workbench=>workbench.view());
+    const current = snapshot[toolCards[tool]];
+    if (snapshot.state.revision !== result.revision || current?.status==="choose" || current?.status==="review") {
+      return {...result,message:"选择已保存，调研已更新或存在待处理的参数卡，请先核对。"};
+    }
+    const card = await runEnergyWorkbench<unknown>(session,tool,{operation:"prepare"},s=>s[toolCards[tool]],signal,result.revision);
+    return {...result,card};
+  }
+
   const pendingSurveyReviews = new WeakMap<WebSession, Promise<unknown>>();
 
   async function runEnergySurveyReview(session: WebSession, request: EnergySurveyReviewRequest, signal = new AbortController().signal) {
@@ -1015,7 +1049,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
 
   async function runEnergyWorkbench<Result>(
     session: WebSession, action: WorkbenchTool, request: EnergyWorkbenchRequest,
-    card: (snapshot: EnergySnapshot) => WorkbenchToolCard<Result> | undefined, signal = new AbortController().signal,
+    card: (snapshot: EnergySnapshot) => WorkbenchToolCard<Result> | undefined, signal = new AbortController().signal, diagnosisRevision?: number,
   ): Promise<EnergyWorkbenchResponse<Result>> {
     const context = energyToolTurn(session, signal);
     const { assertCurrent, turnId } = context;
@@ -1047,7 +1081,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
       return { status: "pending_confirmation", taskId, operationId: current.id, message: `该任务的${title}尚未确认测算。` };
     }
 
-    const officeToolRoute = energyTurnRoutes.get(session)?.route;
+    // The authenticated card answer authorizes only the selected tool and exact reviewed revision.
+    const officeToolRoute: OfficeToolRoute | undefined = diagnosisRevision === undefined
+      ? energyTurnRoutes.get(session)?.route : {kind:"open", tool:action, parameters:{}};
     const question = officeToolPreparationQuestion(officeToolRoute, action);
     if (question) throw new EnergyError(question, 400, "ENERGY_TOOL_CLARIFICATION");
     let prepared = preparedEnergyTools.get(session);
@@ -1078,7 +1114,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         : { id: explicitTask, title: (await energyTasks.list()).tasks.find(item => item.id === explicitTask)?.title };
       const { id: taskId, title: taskTitle, initialCard } = selected;
       const operationId = initialCard?.tool === action ? initialCard.operationId
-        : await energyTasks.use(taskId, true, async workbench => open(workbench, (await workbench.view()).state.revision));
+        : await energyTasks.use(taskId, true, async workbench => open(workbench, diagnosisRevision ?? (await workbench.view()).state.revision));
       if (!operationId) throw new EnergyError(`暂时无法打开${title}参数卡，请重试。`, 500);
       await assertCurrent();
       const existing = session.energyWorkbenchCards ?? [];
@@ -1161,6 +1197,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         previewEnergyTiers: (request, signal) => previewEnergyTiers(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         completeEnergySurvey: (request, signal) => completeEnergySurvey(session, request, signal),
+        runMeasureDiagnosis: (request, signal) => runMeasureDiagnosis(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
         recordExecutionEvent: observeExecution(() => session, createExecutionRecorder(sessionWorkspace, id)),
         findUnresolvedExecutions: createExecutionReplayFence(sessionWorkspace, id),
@@ -1240,6 +1277,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         previewEnergyTiers: (request, signal) => previewEnergyTiers(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         completeEnergySurvey: (request, signal) => completeEnergySurvey(session, request, signal),
+        runMeasureDiagnosis: (request, signal) => runMeasureDiagnosis(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
         findUnresolvedExecutions: journal.findUnresolvedExecutions,
         recordExecutionEvent: observeExecution(() => session, journal.recordExecutionEvent),
@@ -1468,7 +1506,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       if (canvas) activeCadcraftToken = cadcraft.start(canvas.token, { accountId: canvas.accountId, sessionId: session.id, turnId: session.execution!.id });
       await syncWebSecrets();
       const teamInstructions = [await sessionTeamInstructions(session.team), session.energyScope && !session.energyScope.projectMode
-        ? "用户请求从数据库或文档补填调研报告时，直接使用 EnergySurveyComplete 发起复核，用户指定文件时传文件名。用户请求从系数库补填时，source 传通用系数参数库或指定的 CF- 编号。只读查询系数使用 EnergyProjectContext 的 coefficients 集合。EnergyReportCompose 的 set_fields 仅写编排草稿。" : ""].filter(Boolean).join("\n");
+        ? "用户询问现场问题、改造机会或适用措施时使用 EnergyMeasureDiagnosis。仅分析用 inspect，发起诊断或选择措施用 request_review，observation 保留否定条件。等待用户确认，已打开卡片时勿重复调用。用户请求从数据库或文档补填调研报告时，直接使用 EnergySurveyComplete 发起复核，用户指定文件时传文件名。用户请求从系数库补填时，source 传通用系数参数库或指定的 CF- 编号。只读查询系数使用 EnergyProjectContext 的 coefficients 集合。EnergyReportCompose 的 set_fields 仅写编排草稿。" : ""].filter(Boolean).join("\n");
       const turnInstructions = process.platform === "win32"
         ? [WINDOWS_WEB_TOOL_GUIDANCE, teamInstructions].filter(Boolean).join("\n\n") : teamInstructions;
       session.engine.selectSessionTeam(session.team !== "off", turnInstructions);
@@ -1495,7 +1533,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         return false;
       }
       if (isPrompt && liveTurn && session.energyScope && !session.energyScope.projectMode && !session.scheduled &&
-        studyIntent(instruction).kind === "none") {
+        !/EnergyMeasureDiagnosis|改造机会诊断|诊断改造机会/iu.test(instruction) && studyIntent(instruction).kind === "none") {
         const signal = liveTurn.stopSignal;
         const direct = energyTurnRoutes.get(session)?.route;
         let route = await classifyEnergyIntake(instruction, session.model, signal);
@@ -1898,6 +1936,18 @@ export async function runWebWorker(args: string[]): Promise<void> {
               run => energy.fillSurveyFromAudit(run, { signal, assertCurrent }), signal);
             return json(res, 200, result);
           }
+          if (action === "database/measures" && (req.method === "GET" || req.method === "POST")) {
+            res.setHeader("cache-control","no-store");
+            if (url.searchParams.getAll("task").length>1 || url.searchParams.getAll("workspace").length>1 ||
+                url.searchParams.has("workspace") && url.searchParams.get("workspace")!==workspace) {
+              throw new EnergyError("当前任务或工作区已切换，请刷新技术措施库。",409);
+            }
+            const result = await energy.measures(req.method==="GET" ? undefined : await readJson(req, 16384),
+              {signal,assertCurrent,actor:account.user.id});
+            await assertCurrent();
+            signal.throwIfAborted();
+            return json(res,200,result);
+          }
           if (action === "database/surveys/sources" && req.method === "GET") {
             const query = url.searchParams.get("q") ?? "";
             if (query.length > 300) throw new EnergyError("检索词过长。");
@@ -2294,6 +2344,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
           const modelOperation = !toolRequest && ["chat", "import", "visualize"].includes(operation);
           if (!modelOperation) return sendSnapshot(await energy.mutate(operation, body, {
             signal, assertCurrent: authorize, officeToolRoute,
+            measurementProjectOnly: measurement && url.searchParams.get("from")==="measures",
             ...(measurement && { commitMeasurement: <T>(commit: () => Promise<T>) => energyTasks.use(taskId, true, commit) }),
           }));
           if (activeTurn || scheduleDispatching || pluginMutationBusy || teamOwner || getActiveTeam() || getRunningAsyncAgents().length) throw new EnergyError("请等待当前任务完成后再操作合同能源方案。", 409, "ENERGY_BUSY");
@@ -3134,6 +3185,13 @@ export async function runWebWorker(args: string[]): Promise<void> {
           } else {
             const answers = body.answers;
             if (answers !== null && (!answers || typeof answers !== "object" || Array.isArray(answers))) return json(res, 400, { error: "Invalid answers" });
+            if (answers !== null && pending.payload.energyMeasureDiagnosis) {
+              const value = (answers as Record<string,unknown>).measureChoice;
+              try {
+                if (typeof value!=="string" || Object.keys(answers).length!==1) throw new Error();
+                checkDiagnosisSelection(pending.payload.energyMeasureDiagnosis,JSON.parse(value));
+              } catch { return json(res,400,{error:"诊断选择无效，请重新勾选可用措施。"}); }
+            }
             if (answers !== null && pending.payload.energySurveyCompletion) {
               const selection = (answers as Record<string, unknown>).energySurveySelection;
               if (typeof selection !== "string" || Object.keys(answers).length !== 1) return json(res, 400, { error: "请选择补全项。" });

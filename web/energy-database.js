@@ -2,6 +2,7 @@ import { createDataProcessingUI } from "./data-processing.js";
 import { createStudyPanel } from "./energy-study.js";
 import { createPortfolioPanel } from "./energy-portfolio-review.js";
 import { createMvPanel } from "./energy-mv-records.js";
+import { createMeasurePanel } from "./energy-measures.js";
 import { createHeatSourcePanel } from "./energy-heat-source.js";
 import { createWeatherPanel, datasetFileActions } from "./energy-weather.js";
 
@@ -993,7 +994,7 @@ function createProcessingPanel({ api, getWorkspace, request, canInteract, getTas
 
 export function createEnergyDatabasePanels(options) {
   const builders = { coefficients: createCoefficientPanel, products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel, weather: createWeatherPanel,
-    study: createStudyPanel, heatSource: createHeatSourcePanel, portfolio: createPortfolioPanel, mv: createMvPanel };
+    study: createStudyPanel, heatSource: createHeatSourcePanel, portfolio: createPortfolioPanel, mv: createMvPanel, measures: createMeasurePanel };
   const pages = new WeakMap();
   let processing;
   function pageFor(page, record) {

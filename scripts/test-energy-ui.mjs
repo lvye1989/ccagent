@@ -49,6 +49,7 @@ const products = [{ id: "EX-L01", type: "LED 筒灯", image: "/energy/product-ex
 const snapshots = new Map();
 const archivedDocuments = new Map();
 const taskCatalogs = new Map();
+const measurePack = JSON.parse(await readFile(new URL("../src/energy/energy-measures.json", import.meta.url), "utf8"));
 const buildingPacks = JSON.parse(await readFile(new URL("../src/energy/office-building-type-packs.json", import.meta.url), "utf8"));
 const buildingEntries = Object.entries(buildingPacks).map(([id, pack]) => ({ id, label: pack.label,
   entryLabel: pack.entryLabel ?? `${pack.label}合同能源管理` }));
@@ -234,6 +235,19 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
     const privateSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults) });
     const publicSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults), products: undefined, template: { ...current.template, blocks: [] },
       state: { ...state, edits: {}, exhibits: [], outline: undefined, financeValues: undefined } });
+    if (pathname === "/api/energy/database/measures") {
+      if (!body) return {...measurePack,history:[]};
+      const m=measurePack.measures.find(row=>row.code==="E-02");
+      const confirmed=body.operation==="confirm";
+      if (confirmed) {
+        assert.equal(body.accept,true);
+        assert.deepEqual(body.selected,["E-02"]);
+      }
+      return {status:confirmed?"confirmed":"preview",revision:state.revision,fingerprint:"123",version:measurePack.version,query:body.query,
+        receipt:confirmed?{time:new Date().toISOString(),actor:"test",selected:body.selected,version:measurePack.version,revision:state.revision,query:body.query}:undefined,
+        items:[{...m,check:m.survey,status:"待补证",fields:[{id:"area",label:"建筑面积",state:"待补"}],
+          reasons:[{signal:"灯具老旧",cause:m.cause,source:"本次描述",rule:"T13-17"}]}]};
+    }
     if (pathname === "/api/energy/database/heat-source-comparison") {
       assert.equal(url.searchParams.get("workspace"), workspace);
       const scope = taskScope(taskId);
@@ -1160,9 +1174,30 @@ assert.match(survey.textContent, /历史绝对偏差 P90 为 24 百分点（5 �
 assert.match(survey.textContent, /基准年电费缺少输入/u);
 showSurveyReadiness = false;
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-  ["调研报告", "数据检索", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算"]);
+  ["调研报告", "技术措施库", "数据检索", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算"]);
 assert.deepEqual([...root.querySelectorAll("#energy-database-library .energy-data-search-nav button")].map(item => item.textContent),
   ["资料检索", "数据处理", "产品库", "通用系数参数库", "气象数据", "降水数据"]);
+openDatabasePage("技术措施库");
+await wait(10);
+const measuresHost = root.querySelector("#energy-database-measures");
+const measureClick = name => [...measuresHost.querySelectorAll("button")].find(b=>b.textContent===name).click();
+assert.equal(measuresHost.querySelectorAll(".measure-entry").length,54);
+const searchMeasure=measuresHost.querySelector("[type=search]");
+searchMeasure.value="夜间基础负荷偏高";
+searchMeasure.dispatchEvent(new Event("input"));
+assert.equal(measuresHost.querySelectorAll(".measure-entry").length,3);
+measureClick("重置");
+measuresHost.querySelector("textarea").value="灯具老旧";
+measureClick("诊断改造机会");
+await wait(10);
+assert.match(measuresHost.querySelector(".measure-card").textContent,/灯具老旧.*可能原因.*建筑面积/u);
+assert(measuresHost.querySelector(".measure-card .energy-primary").disabled);
+measuresHost.querySelector(".measure-card input[type=checkbox]").click();
+assert(!measuresHost.querySelector(".measure-card .energy-primary").disabled);
+measureClick("确认所选措施");
+await wait(10);
+assert.match(measuresHost.querySelector(".measure-card").textContent,/已确认排查范围.*打开照明优化参数卡/u);
+assert.match(measuresHost.textContent,/最近 1 条.*test.*E-02.*重新核查/u);
 openDatabasePage("通用系数参数库");
 await wait(5);
 const coefficientHost = root.querySelector("#energy-database-coefficients");
@@ -1234,7 +1269,7 @@ assert.equal(root.querySelector("[aria-label='按项目生成方案']"), null);
 assert.equal(root.querySelector(".energy-quick-toggle"), null);
 
 const libraryButton = databaseTab("数据检索");
-assert.equal(libraryButton.previousElementSibling.textContent.trim(), "调研报告");
+assert.equal(libraryButton.previousElementSibling.textContent.trim(), "技术措施库");
 openDatabasePage("数据检索");
 await wait(1);
 const library = root.querySelector("#energy-library");
