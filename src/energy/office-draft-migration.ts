@@ -168,11 +168,14 @@ type DraftArchive = {
 
 export type StoredEnergy = {
   measureReviews?: import("./measure-diagnosis.js").DiagnosisRecord[];
+<<<<<<< HEAD
   feedbackLog?: import("./office-feedback-log.js").FeedbackJournal;
   rsiCards?: import("./office-rsi-journal.js").RsiJournal;
   rsiAuditLinks?: Record<string, number>;
   parameterLearning?: import("./office-parameter-learning.js").LearningEvent[];
   pendingFeedback?: import("./office-feedback-log.js").PendingFeedback;
+=======
+>>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
   agentSessions?: { standard?: string; project?: string };
   agentReview?: OfficeAgentReview;
   measurementBases?: Partial<Record<import("./office-tool-routing.js").OfficeToolId, { operationId: string; fingerprint: string; projectOnly: boolean; routeRunId?: string }>>;

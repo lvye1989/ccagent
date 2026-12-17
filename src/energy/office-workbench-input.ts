@@ -37,7 +37,11 @@ export type Context = {
   signal: AbortSignal;
   assertCurrent: () => Promise<void>;
   officeToolRoute?: import("./office-chat-intent.js").OfficeToolRoute;
+<<<<<<< HEAD
   routeRunId?: string;
+=======
+  actor?: string;
+>>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
   measurementProjectOnly?: boolean;
   commitMeasurement?: <T>(commit: () => Promise<T>) => Promise<T>;
 };

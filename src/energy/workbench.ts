@@ -1,3 +1,9 @@
+<<<<<<< HEAD
+=======
+import path from "node:path";
+import { measureRequest } from "./measure-diagnosis.js";
+import { getPlatformHome } from "../platform/account.js";
+>>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
 import type { AuditArchiveSource, AuditProcessingRun } from "../services/data/audit-report-processing.js";
 import { EnergyError } from "./energy-error.js";
 import type { OfficeProjectRainfall } from "./office-project-rainfall.js";
@@ -50,6 +56,10 @@ export class EnergyWorkbench {
 
   chatProgress(id: string | null): EnergyChatProgress | null {
     return this.services.progress.chatProgress(id);
+  }
+
+  measures(input: unknown, ctx: Pick<Context, "signal" | "assertCurrent" | "actor">) {
+    return measureRequest(this.draft, this.declaredBuildingType, input, ctx);
   }
 
   async view(projectMode = false): Promise<EnergySnapshot> {

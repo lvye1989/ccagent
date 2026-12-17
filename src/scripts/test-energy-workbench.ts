@@ -201,8 +201,12 @@ const account = await startAccountFixture(home, { handleService: async (req, res
 } });
 
 const measuresOnly = process.argv.includes("--measures-only");
+<<<<<<< HEAD
 const metricsOnly = measuresOnly || process.argv.includes("--tool-metrics-only") || process.argv.includes("--feedback-only") || process.argv.includes("--learning-only");
 const requestedPort = metricsOnly ? Number(process.argv.find(arg => arg.startsWith("--port="))?.slice(7) ?? 0) : 0;
+=======
+const requestedPort = measuresOnly ? Number(process.argv.find(arg => arg.startsWith("--port="))?.slice(7) ?? 0) : 0;
+>>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
 const reservation = createServer();
 await new Promise<void>((resolve, reject) => { reservation.once("error", reject); reservation.listen(requestedPort, "127.0.0.1", resolve); });
 const port = (reservation.address() as AddressInfo).port;
@@ -359,18 +363,24 @@ async function testWorkbench() {
   assert.equal((await request("/api/energy/sync")).status, 401);
   assert.equal((await request("/api/energy/tasks")).status, 401);
   assert.equal((await request("/api/energy/database/baseline")).status, 401);
+<<<<<<< HEAD
   assert.equal((await request("/api/energy/database/feedback")).status, 401);
   assert.equal((await request("/api/energy/rsi/samples")).status, 401);
   assert.equal((await request("/api/energy/rsi/analysis")).status, 401);
   assert.equal((await request("/api/energy/database/feedback/learning")).status, 401);
+=======
+>>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
   assert.equal((await request("/api/energy/database/measures")).status, 401);
   const entry = await request(`/?${new URLSearchParams({ view: "energy", workspace })}`);
   assert.equal(entry.status, 303);
   assert.equal(entry.headers.get("location"), `/login?${new URLSearchParams({ view: "energy", workspace })}`);
   cookie = await signIn(0);
   if (measuresOnly) return verifyMeasures();
+<<<<<<< HEAD
   await verifyToolMetrics();
   if (metricsOnly) return;
+=======
+>>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
   assert.equal((await request("/energy.js")).status, 200);
   for (const asset of ["energy-finance.js", "energy-finance.css", "energy-outline.js", "split-pane.js"]) assert.equal((await request(`/${asset}`)).status, 200);
   assert.equal((await request("/energy/office-template.docx")).status, 404);
@@ -586,6 +596,7 @@ async function testWorkbench() {
     assert.deepEqual((await read()).history.map((row:{selected:string[]})=>row.selected),[["E-02"],["E-11"]]);
     console.log("PASS EnergyMeasureDiagnosis "+JSON.stringify({port,catalog:54,signals:28,review:"cancel, reject, confirm",card:"lighting choose",restart:true}));
   }
+<<<<<<< HEAD
   async function verifyToolMetrics() {
     const route = "/api/energy/tool-metrics";
     async function metrics() {
@@ -892,6 +903,8 @@ async function testWorkbench() {
       median: proposal.value, afterRevoke: reduced.value, restored: filled.inputs.unitCost, status: done.status,
       verified: ["building", "city", "review", "explicit consent", "restart", "stale rejection", "draft", "feedback"] }));
   }
+=======
+>>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
   const modelPreparesPortfolio = (sessionId: string, text: string) => modelCallsProjectTool(sessionId, text, "EnergyPortfolioWorkflow",
     { operation: "prepare", input: { ...portfolioRequest, preference: { orientation: "npv" } } });
   const documentWords = "[用户引用的工作区文件，请使用文件工具读取]\n- \"测算.xlsx\" (123 字节)\n[/用户引用的工作区文件]\n\n开始执行组合比选与敏感性分析";
