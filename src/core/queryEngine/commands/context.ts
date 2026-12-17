@@ -24,6 +24,7 @@ import type {
 export interface CommandContext {
   /** Working directory for this session (mirrors toolContext.cwd). */
   readonly cwd: string;
+  readonly temporaryChat?: boolean;
   readonly applicationProtection?: boolean;
   /** Session id, or undefined when running without persistence. */
   readonly sessionId: string | undefined;

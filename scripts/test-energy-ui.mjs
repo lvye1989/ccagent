@@ -47,8 +47,10 @@ const template = {
 };
 const products = [{ id: "EX-L01", type: "LED 筒灯", image: "/energy/product-ex-l01.jpg", parameters: [{ label: "功率", value: "10 W" }], usage: "办公走廊", source: "示例规格" }];
 const snapshots = new Map();
+let testRecommendation, testCardOffer = false;
 const archivedDocuments = new Map();
 const taskCatalogs = new Map();
+const measurePack = JSON.parse(await readFile(new URL("../src/energy/energy-measures.json", import.meta.url), "utf8"));
 const buildingPacks = JSON.parse(await readFile(new URL("../src/energy/office-building-type-packs.json", import.meta.url), "utf8"));
 const buildingEntries = Object.entries(buildingPacks).map(([id, pack]) => ({ id, label: pack.label,
   entryLabel: pack.entryLabel ?? `${pack.label}合同能源管理` }));
@@ -234,6 +236,51 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
     const privateSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults) });
     const publicSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults), products: undefined, template: { ...current.template, blocks: [] },
       state: { ...state, edits: {}, exhibits: [], outline: undefined, financeValues: undefined } });
+    if (pathname === "/api/energy/database/measures") {
+      if (!body) return {...measurePack,history:[]};
+      const m=measurePack.measures.find(row=>row.code==="E-02");
+      const confirmed=body.operation==="confirm";
+      if (confirmed) {
+        assert.equal(body.accept,true);
+        assert.deepEqual(body.selected,["E-02"]);
+      }
+      return {status:confirmed?"confirmed":"preview",revision:state.revision,fingerprint:"123",version:measurePack.version,query:body.query,
+        receipt:confirmed?{time:new Date().toISOString(),actor:"test",selected:body.selected,version:measurePack.version,revision:state.revision,query:body.query}:undefined,
+        items:[{...m,check:m.survey,status:"待补证",fields:[{id:"area",label:"建筑面积",state:"待补"}],
+          reasons:[{signal:"灯具老旧",cause:m.cause,source:"本次描述",rule:"T13-17"}]}]};
+    }
+    if (pathname === "/api/energy/database/feedback/learning") {
+      const peer = { region: "郑州市", building: "办公建筑", projects: 2, minimum: "1400", maximum: "1600", basis: "peer-test-basis" };
+      if (url.searchParams.has("tool")) {
+        return { recommendations: testCardOffer && url.searchParams.get("tool") === "rainwater" && current.rainwater.inputs.unitCost !== 1500
+          ? [{ token: "use-only-quote", field: "unitCost", label: "雨水设备单套含税供装价", before: "3334", value: "1500",
+            unit: "元/套", sourceId: peer.basis, peer, supporting: 0, total: 2 }] : [] };
+      }
+      const time = "2026-12-15T16:10:00.000Z";
+      if (method === "POST") {
+        assert.equal(body.candidateId, "candidate-1");
+        assert.equal(body.previousId, testRecommendation?.id ?? null);
+        testRecommendation = { id: "approve-1", note: body.note, actor: "本机用户", time, action: body.action,
+          label: "设备单价", value: "1500", unit: "元/套", sourceId: "event-32", tool: "rainwater" };
+      }
+      return { items: [{ id: "candidate-1", field: "unitCost", label: "设备单价", unit: "元/套", value: "1500", tool: "rainwater",
+        latest: testRecommendation, supporting: 1, samples: [{ id: "event-32", kind: "tool", time, before: "3334", value: "1500", reason: "确认测算" }] },
+        { id: "peer-1", tool: "lighting-optimization", field: "installationUnitCost", label: "安装费", unit: "元/盏", value: "38",
+          peer: { ...peer, minimum: "35", maximum: "41" }, samples: [] }],
+        peerStatus: { building: peer.building, region: peer.region, message: "仅汇总已审核参数" },
+        tools: { rainwater: "雨水回用测算", "lighting-optimization": "照明优化" }, history: testRecommendation ? [testRecommendation] : [] };
+    }
+    if (pathname === "/api/energy/database/feedback") {
+      assert.equal(url.searchParams.get("workspace"), workspace);
+      assert.equal(method, "GET");
+      const items = url.searchParams.get("q") === "没有这条数据" ? [] : [{
+        id: "event-32", actor: "本机用户", time: "2026-12-15T16:10:00.000Z", revision: 32,
+        field: "buildingArea", label: "总建筑面积", unit: "㎡", change: "修正", kind: "survey", before: "1200",
+        after: "1350", source: "<em>上传材料</em>", newSource: "人工确认", reason: "保存调研",
+      }];
+      return { items, counts: { total: items.length, survey: items.length, tool: 0, corrections: items.length },
+        snapshot: "event-32", tools: { rainwater: "雨水回用测算" }, limit: 30, offset: 0 };
+    }
     if (pathname === "/api/energy/database/heat-source-comparison") {
       assert.equal(url.searchParams.get("workspace"), workspace);
       const scope = taskScope(taskId);
@@ -528,7 +575,13 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       assert.equal(body.rainwaterRevision, card.revision);
       assert.equal(body.values, undefined, "A calculation action cannot save edited proposal values.");
       card.revision++;
-      if (body.op === "review") {
+      if (body.op === "apply-recommendations") {
+        assert.deepEqual(body.recommendations, ["use-only-quote"]);
+        assert.equal(body.acceptRecommendations, true);
+        assert.equal(body.inputs, undefined);
+        card.inputs.unitCost = 1500;
+        card.sources.unitCost = "学习推荐 · event-32";
+      } else if (body.op === "review") {
         assert.equal(card.status, "choose");
         if (!body.useDefaults) {
           assert.equal(Object.hasOwn(body.inputs, "fixedCost"), false);
@@ -1160,9 +1213,83 @@ assert.match(survey.textContent, /历史绝对偏差 P90 为 24 百分点（5 �
 assert.match(survey.textContent, /基准年电费缺少输入/u);
 showSurveyReadiness = false;
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-  ["调研报告", "数据检索", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算"]);
+  ["调研报告", "技术措施库", "数据检索", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算", "数据回流与学习"]);
 assert.deepEqual([...root.querySelectorAll("#energy-database-library .energy-data-search-nav button")].map(item => item.textContent),
   ["资料检索", "数据处理", "产品库", "通用系数参数库", "气象数据", "降水数据"]);
+openDatabasePage("数据回流与学习");
+await wait(5);
+openDatabasePage("技术措施库");
+await wait(10);
+const measuresHost = root.querySelector("#energy-database-measures");
+const measureClick = name => [...measuresHost.querySelectorAll("button")].find(b=>b.textContent===name).click();
+assert.equal(measuresHost.querySelectorAll(".measure-entry").length,54);
+const searchMeasure=measuresHost.querySelector("[type=search]");
+searchMeasure.value="夜间基础负荷偏高";
+searchMeasure.dispatchEvent(new Event("input"));
+assert.equal(measuresHost.querySelectorAll(".measure-entry").length,3);
+measureClick("重置");
+measuresHost.querySelector("textarea").value="灯具老旧";
+measureClick("诊断改造机会");
+await wait(10);
+assert.match(measuresHost.querySelector(".measure-card").textContent,/灯具老旧.*可能原因.*建筑面积/u);
+assert(measuresHost.querySelector(".measure-card .energy-primary").disabled);
+measuresHost.querySelector(".measure-card input[type=checkbox]").click();
+assert(!measuresHost.querySelector(".measure-card .energy-primary").disabled);
+measureClick("确认所选措施");
+await wait(10);
+assert.match(measuresHost.querySelector(".measure-card").textContent,/已确认排查范围.*打开照明优化参数卡/u);
+assert.match(measuresHost.textContent,/最近 1 条.*test.*E-02.*重新核查/u);
+openDatabasePage("数据回流与学习");
+await wait(5);
+const feedbackHost = root.querySelector("#energy-database-feedback");
+assert.match(feedbackHost.textContent, /2026-12-16 00:10:00.*总建筑面积.*1200.*1350.*修正/u);
+assert.equal(feedbackHost.querySelector("em"), null);
+assert.equal(button("下载跨项目实绩").hidden, true);
+assert.equal(button("实绩看板").hidden, true);
+assert.equal(button("导出跨项目样本").hidden, true, "Cross-project samples require the administrator surface.");
+assert.match(feedbackHost.querySelector("details").textContent, /<em>上传材料<\/em>.*event-32/u);
+const feedbackSearch = feedbackHost.querySelector("input[type=search]");
+const feedbackDownload = feedbackHost.querySelector(".feedback-actions .energy-primary");
+assert.equal(feedbackDownload.disabled, false);
+feedbackSearch.value = "没有这条数据";
+feedbackSearch.dispatchEvent(new window.Event("input", { bubbles: true }));
+assert.equal(feedbackDownload.disabled, true);
+feedbackHost.querySelector("form").dispatchEvent(new window.Event("submit", { cancelable: true }));
+await wait(5);
+assert.match(feedbackHost.textContent, /没有匹配的记录/u);
+assert.equal(feedbackDownload.disabled, true);
+feedbackHost.querySelector("form button[type=button]").click();
+await wait(5);
+assert.equal(feedbackDownload.disabled, false);
+assert.equal(feedbackSearch.value, "");
+const learningButton = name => [...feedbackHost.querySelectorAll("button")].find(item => item.textContent === name);
+learningButton("学习审核").click();
+await wait(5);
+assert.match(feedbackHost.querySelector(".learning-body").textContent, /设备单价.*待审核.*1500.*仅 1 条记录/u);
+assert.match(feedbackHost.querySelector(".learning-board").textContent, /跨项目学习 · 办公建筑 · 郑州市/u);
+const filterLearning = (name, value) => {
+  const select = feedbackHost.querySelector('[aria-label="' + name + '"]');
+  select.value = value;
+  select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  return feedbackHost.querySelector(".learning-body").textContent;
+};
+assert.match(filterLearning("推荐来源", "peer"), /跨项目 · 照明优化.*中位数 38.*2 个独立项目.*35 – 41/u);
+assert.equal(learningButton("查看原记录"), undefined);
+assert.match(filterLearning("改造措施", "rainwater"), /没有符合条件/u);
+assert.match(filterLearning("推荐来源", "local"), /设备单价/u);
+assert.equal(feedbackDownload.hidden, true);
+feedbackHost.querySelector(".learning-actions input").value = "复核报价";
+learningButton("通过推荐").click();
+await wait(10);
+assert.equal(testRecommendation.note, "复核报价");
+assert.match(feedbackHost.querySelector(".learning-body").textContent, /已通过.*撤销通过/u);
+learningButton("撤销通过").click();
+await wait(10);
+assert.equal(testRecommendation.action, "revoke");
+learningButton("查看原记录").click();
+await wait(5);
+assert.equal(feedbackSearch.value, "event-32");
+assert.equal(feedbackDownload.hidden, false);
 openDatabasePage("通用系数参数库");
 await wait(5);
 const coefficientHost = root.querySelector("#energy-database-coefficients");
@@ -1234,7 +1361,7 @@ assert.equal(root.querySelector("[aria-label='按项目生成方案']"), null);
 assert.equal(root.querySelector(".energy-quick-toggle"), null);
 
 const libraryButton = databaseTab("数据检索");
-assert.equal(libraryButton.previousElementSibling.textContent.trim(), "调研报告");
+assert.equal(libraryButton.previousElementSibling.textContent.trim(), "技术措施库");
 openDatabasePage("数据检索");
 await wait(1);
 const library = root.querySelector("#energy-library");
@@ -1319,6 +1446,13 @@ const renameOption = () => root.querySelector(".energy-task-context [data-task-a
 assert.equal(taskPicker.dataset.activeTaskId, "default");
 button("编辑方案").click();
 await wait(1);
+openDatabasePage("数据回流与学习");
+await wait(5);
+assert.equal(button("导出跨项目样本").hidden, false);
+assert.equal(button("下载跨项目实绩").hidden, false);
+assert.equal(button("实绩看板").hidden, false);
+assert.equal(root.querySelector('select[aria-label="回流数据下载格式"]').value, "xlsx");
+closeDatabase();
 setField(field("area"), "825");
 assert.equal(snapshot().state.values.area, "735");
 newTask.click();
@@ -2232,6 +2366,29 @@ await wait(1);
 assert.equal(rainCard().dataset.rainwaterStatus, "cancelled");
 assert.deepEqual(rainwaterCalls().map(call => call.body.op),
   ["start", "review", "confirm", "start", "review", "edit", "review", "confirm", "start", "review", "edit", "review", "edit", "cancel"]);
+testCardOffer = true;
+await startRainwater();
+const adoptSelection = () => rainButton("确认填入所选参数");
+assert.match(rainCard().querySelector(".learning-choice").textContent, /跨项目中位数.*郑州市.*2 个独立项目/u);
+assert.equal(rainInput("unitCost").value, "3334");
+assert.equal(adoptSelection().disabled, true);
+rainCard().querySelector(".learning-choice input").click();
+assert.equal(adoptSelection().disabled, false);
+assert.equal(rainwaterCalls().at(-1).body.op, "start");
+adoptSelection().click();
+await wait(5);
+assert.equal(rainwaterCalls().at(-1).body.op, "apply-recommendations");
+assert.equal(rainInput("unitCost").value, "1500");
+assert.equal(rainCard().dataset.rainwaterStatus, "choose");
+assert.match(rainCard().textContent, /学习推荐 · event-32/u);
+await startRainwater();
+rainButton("输入项目参数").click();
+setInput(rainInput("unitCost"), "2100");
+assert.equal(rainCard().querySelector(".learning-choice input").disabled, true);
+assert.equal(rainInput("unitCost").value, "2100");
+testCardOffer = false;
+rainButton("取消").click();
+await wait(5);
 const projectRain = createEnergyRainwaterCard({ status: "choose", revision: 0, projectInputsRequired: true,
   inputs: { mode: "simulated", city: "郑州市", baselineM3: 5000, targetRatePct: 3, unitCost: 3250, maxUnits: 12,
     roofProjectedM2: 360, runoffCoefficient: 0.8, tankM3: 2.5, dailyDemandM3: 1 },

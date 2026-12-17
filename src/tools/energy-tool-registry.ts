@@ -15,6 +15,7 @@ import { energyPortfolioWorkflowRequestSchema, energyPortfolioWorkflowTool } fro
 import { energyProjectContextTool, projectContextCollections } from "./energyProjectContextTool.js";
 import { energyReportComposeTool } from "./energyReportComposeTool.js";
 import { energySurveyCompleteTool } from "./energySurveyCompleteTool.js";
+import { energyMeasureDiagnosisTool, measureInput, measureOutput } from "./energyMeasureDiagnosisTool.js";
 import { energySurveyReviewTool } from "./energySurveyReviewTool.js";
 import { energyTierCoefficientTableTool } from "./energyTierCoefficientTableTool.js";
 import { energyWeatherDataTool, weatherDataSchema } from "./energyWeatherDataTool.js";
@@ -57,6 +58,7 @@ const cardIdentity = { taskId: identifier, operationId: identifier };
 const cardMessage = { taskId: identifier, message: text };
 function cardResult(measurement: z.ZodType) {
   return z.discriminatedUnion("status", [
+    z.strictObject({ status: z.literal("needs_clarification"), message: text }),
     z.looseObject({ status: z.literal("awaiting_confirmation"), ...cardIdentity, ...cardMessage,
       sequence: count.optional(), taskTitle: text.optional() }),
     z.looseObject({ status: z.literal("completed"), ...cardIdentity, result: measurement }),
@@ -79,7 +81,11 @@ const pvAreaOperations = z.discriminatedUnion("operation", [
     context.addIssue({ code: "custom", path: ["unitCostYuanPerW"], message: "建筑墙面需要填写综合单价（元/W）。" });
   }
 });
-const pvInput = z.union([cardInput, pvAreaOperations]);
+// Some model calls include a mounting hint when opening the card. The project
+// and the user's confirmed inputs still determine the actual placement.
+const pvPrepareWithMountHint = cardInput.extend({ operation: z.literal("prepare"), mountType: pvMountType })
+  .transform(({ mountType: _mountType, ...request }) => request);
+const pvInput = z.union([cardInput, pvPrepareWithMountHint, pvAreaOperations]);
 const pvAreaEstimate = z.strictObject({ mountType: pvMountType, areaM2: number.positive(), usableAreaM2: nonnegative,
   panelCount: count, capacityKw: nonnegative, densityWPerM2: nonnegative, unitCostYuanPerW: number.positive(), investmentYuan: nonnegative,
 }).superRefine((output, context) => {
@@ -364,6 +370,8 @@ function heatingCarbonIssues(payload: unknown, input: Input): Array<Array<string
 }
 
 export const energyToolRegistrations = [
+  register(energyMeasureDiagnosisTool, measureInput, measureOutput,
+    input => input.operation === "request_review" ? humanWrite : local, "请在当前任务对话中诊断改造机会。"),
   register(waterSavingRetrofitTool, cardInput, cardResult(waterResult), cardPolicy, cardUnavailable),
   register(rainwaterReuseTool, cardInput, cardResult(rainfallResult), cardPolicy, cardUnavailable),
   register(lightingOptimizationTool, cardInput, cardResult(lightingResult), cardPolicy, cardUnavailable),

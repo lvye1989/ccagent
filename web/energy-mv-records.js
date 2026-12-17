@@ -151,6 +151,9 @@ export function createMvPanel(options, record) {
   const tools = el("div", "energy-database-actions");
   const add = button("新建核验", () => edit(), true), reload = button("刷新", () => void refresh());
   tools.append(reload, add);
+  const summaryDownload = downloadButton("下载签认结算汇总", undefined, false);
+  const projectDownload = downloadButton("下载项目回流数据", undefined, true);
+  if (options.downloadOutcomes) tools.append(summaryDownload, projectDownload);
   heading.append(el("h2", "", "运行核验与结算"), tools);
   const notice = el("p", "energy-database-status");
   notice.setAttribute("role", "status");
@@ -170,6 +173,7 @@ export function createMvPanel(options, record) {
   }
 
   function render() {
+    projectDownload.hidden = !canManage();
     add.disabled = loading || mutating || !approved().length;
     reload.disabled = loading || mutating;
     feedback.replaceChildren();
@@ -200,7 +204,77 @@ export function createMvPanel(options, record) {
     if (active) renderResult(active);
   }
 
+  const canManage = () => options.canRecordCustomerOutcome?.(record);
+  function downloadButton(label, id, detailed) {
+    const control = button(label, async () => {
+      if (!options.canInteract(record) || detailed && !options.canRecordCustomerOutcome?.(record)) return;
+      const token = generation;
+      control.disabled = true;
+      try { await options.downloadOutcomes(record, id, detailed, new AbortController().signal); }
+      catch (error) { if (current(token)) notify(error.message, true); }
+      finally { control.disabled = false; }
+    });
+    return control;
+  }
+
+  async function openActuals(selected) {
+    const token = generation;
+    const permitted = () => current(token) && options.canRecordCustomerOutcome?.(record) && active?.id === selected.id;
+    if (!permitted()) return;
+    const route = resource + "/actuals";
+    let data;
+    try { data = await options.request(record, route, { id: selected.id }); }
+    catch (error) { if (permitted()) notify(error.message, true); return; }
+    if (!permitted()) return;
+    const form = el("form", "energy-database-form");
+    const { meter, financial } = data.settlements[0];
+    const customer = data.decisions[0]?.customer;
+    const labels = { netBenefit: "项目实际净收益", cashReceived: "服务方实际回款" };
+    form.append(el("p", "", `${meter.result.periodStart} 至 ${meter.result.periodEnd} · 结算净收益 ${money(meter.result.settlement.netBenefit)} 元`),
+      el("p", "", customer ? `客户${customer.accepted ? "接受" : "拒绝"}推荐方案 · 最终候选 ${customer.finalCandidateId ?? "未明确"}` : "尚未登记客户答复"),
+      table(["财务实绩", "金额（元）", "凭证日期", "凭证编号"], Object.entries(labels).map(([metric, label]) => {
+        const row = financial.find(item => item.metric === metric);
+        return [label, row ? money(row.amount) : "未登记", row?.sourceDate ?? "—", row?.sourceRef ?? "—"];
+      })));
+    const missing = Object.entries(labels).filter(([key]) => !financial.some(row => row.metric === key));
+    if (missing.length) {
+      const metric = choices("登记项目", missing);
+      const amount = field("本期最终金额（元）", "number", { step: "any", required: true });
+      const date = field("财务凭证日期", "date", { min: meter.result.periodEnd, required: true });
+      const source = field("财务凭证编号", "text", { maxLength: 300, required: true });
+      const save = button("确认登记真实金额", null, true);
+      save.type = "submit";
+      const issue = el("p", "energy-database-error");
+      issue.setAttribute("role", "alert");
+      form.append(el("p", "energy-database-muted", "请按本期最终财务凭证登记，每项仅一次。亏损可填负值，回款须非负。未核实请留待后续登记，禁止使用预测或模拟值。"),
+        fields(metric, amount), fields(date, source), issue, save);
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (!permitted() || !form.isConnected || save.disabled) return;
+        const value = amount.input.valueAsNumber;
+        if (!Number.isFinite(value) || !/^-?\d+(?:\.\d{1,2})?$/u.test(amount.input.value) ||
+            metric.input.value === "cashReceived" && value < 0 || !date.input.value || !source.input.value.trim()) {
+          issue.textContent = "请核对金额、日期和凭证编号。金额最多保留两位小数，回款不能为负。";
+          return;
+        }
+        save.disabled = true;
+        try {
+          await options.request(record, route, { workspace: record.workspace }, { origin: "actual",
+            id: meter.id, fingerprint: meter.recordFingerprint, metric: metric.input.value, amount: value,
+            sourceDate: date.input.value, sourceRef: source.input.value.trim() });
+          if (permitted() && form.isConnected) {
+            options.closeModal(form);
+            notify("本期财务实绩已登记。");
+            await openActuals(selected);
+          }
+        } catch (error) { issue.textContent = error.message; save.disabled = false; }
+      });
+    }
+    options.openModal("客户选择与财务实绩", form);
+  }
+
   function renderResult(record) {
+    if (options.downloadOutcomes) detail.append(downloadButton("下载核验明细", record.id, false));
     const { result, approval } = record;
     const box = el("section", "energy-database-block");
     box.append(el("h3", "", `${statusText(record)} · ${result.periodStart} 至 ${result.periodEnd}`));
@@ -230,7 +304,13 @@ export function createMvPanel(options, record) {
     const sources = el("details");
     sources.append(el("summary", "", "核验来源编号"), el("p", "", (result.sourceIds ?? []).join("、") || "暂无来源记录。"));
     box.append(sources);
-    if (approval) box.append(el("p", "", `签认人 ${approval.reviewer} · ${approval.reason}`));
+    if (approval) {
+      box.append(el("p", "", `签认人 ${approval.reviewer} · ${approval.reason}`));
+      if (canManage()) {
+        box.append(button("客户选择与财务实绩", () => void openActuals(record)));
+        if (options.downloadOutcomes) box.append(downloadButton("下载本期回流数据", record.id, true));
+      }
+    }
     else if (result.status === "ready") {
       const sign = button("工程师签认结算", () => confirmApproval(record), true);
       sign.disabled = mutating;
@@ -354,7 +434,8 @@ export function createMvPanel(options, record) {
     sign.type = "submit";
     const actions = el("div", "energy-modal-actions");
     actions.append(button("取消", () => options.closeModal(form)), sign);
-    form.append(el("p", "", `${selected.result.periodStart} 至 ${selected.result.periodEnd} · 运行核验第 ${selected.revision} 版`), reason.container, issue, actions);
+    form.append(el("p", "", "签认前请核实原始表计与凭证。仅限已结束期间的真实数据，禁止签认模拟结果。"),
+      el("p", "", `${selected.result.periodStart} 至 ${selected.result.periodEnd} · 运行核验第 ${selected.revision} 版`), reason.container, issue, actions);
     form.addEventListener("submit", async event => {
       event.preventDefault();
       if (mutating || !options.canInteract(record) || !reason.input.value.trim()) return;
@@ -364,7 +445,7 @@ export function createMvPanel(options, record) {
       issue.textContent = "";
       try {
         const result = await options.request(record, `${resource}/approve`, {}, { id: selected.id, revision: selected.revision,
-          fingerprint: selected.recordFingerprint, reason: reason.input.value.trim() });
+          fingerprint: selected.recordFingerprint, origin: "actual", reason: reason.input.value.trim() });
         if (current(token)) { active = result.record ?? result; options.closeModal(form); signed = true; }
       } catch (error) { if (current(token)) issue.textContent = error.message; }
       finally { if (open && token === generation) { mutating = sign.disabled = false; render(); } }

@@ -3,6 +3,8 @@ import { setImmediate as yieldToIO } from "node:timers/promises";
 import { z } from "zod";
 import { EnergyError } from "./energy-error.js";
 import { netPresentValue, parseFinanceNumber } from "./finance-math.js";
+import { specialNames, specialSchema, specialTier } from "./office-special-measures.js";
+import { heatTier, endUseTier } from "./office-additional-measures.js";
 import { calculateHeatingClimateCompensation } from "./heating-climate-compensation.js";
 import { calculateLightingOptimization, reviewLightingOptimizationInputs } from "./lighting-optimization.js";
 import { calculateMonitoringPlatform, reviewMonitoringPlatformInputs } from "./monitoring-platform.js";
@@ -16,7 +18,7 @@ import { calculateSolarPv, reviewSolarPvInputs } from "./solar-pv.js";
 import { calculateTransformerEfficiency, reviewTransformerEfficiencyInputs } from "./transformer-efficiency.js";
 import { calculateWaterSaving, reviewWaterSavingInputs } from "./water-saving.js";
 
-export const tierMeasureIds = ["water-saving", "rainwater", "lighting", "solar-pv", "monitoring-platform", "heating-climate-compensation", "transformer-efficiency"] as const;
+export const tierMeasureIds = ["water-saving", "rainwater", "lighting", "solar-pv", "monitoring-platform", "heating-climate-compensation", "transformer-efficiency", "heat-source", "ac-control", "office-control", "central-ac", "variable-drive", "envelope", "hot-water", "heat-recovery", "solar-storage"] as const;
 export type TierMeasureId = typeof tierMeasureIds[number];
 
 const maxCoefficient = 1e12;
@@ -30,7 +32,7 @@ const baselineSchema = z.object({
   inputRevision: z.number().int().nonnegative().optional(),
   boundary: z.string().trim().min(1).max(500), periodStart: date, periodEnd: date,
   reviewer: text.optional(), reviewedAt: z.iso.datetime({ offset: true }).optional(),
-  enabledDirections: z.array(z.enum(tierMeasureIds)).max(7).optional(),
+  enabledDirections: z.array(z.enum(tierMeasureIds)).max(tierMeasureIds.length).optional(),
   projectData: z.object({ fields: z.array(z.object({
     id: text, value: z.string(), unit: z.string().optional(), kind: z.enum(["actual", "estimate", "demo", "unverified"]),
     evidenceSource: z.string().trim().min(1).max(500).optional(), sourceDate: date.optional(),
@@ -64,7 +66,7 @@ const expansion = z.strictObject({
 
 const tierSchema = z.strictObject({
   id: text, name: text.optional(), measureId: z.enum(tierMeasureIds),
-  inputs: z.record(z.string(), z.unknown()).describe("对应单措施测算器的技术参数。供热传单个档位的技术参数，监测平台传点位和投资参数。"),
+  inputs: z.record(z.string(), z.unknown()).describe("专项措施传 baselineKwh、unitPrice、installation 和 sameServiceConfirmed:true，围护结构另填 area、beforeU、afterU、heatingDegreeDays、cop，热水另填 dailyM3、days、riseC、beforeCop、afterCop、auxiliaryKwh，余热另填 availableKw、demandKw、efficiencyPct、hours、cop、auxiliaryKwh，既有光伏配储另填 usableKwh、powerKw、chargePct、dischargePct、days、curtailmentConfirmed:true、profile 为 24 组 [净弃光,净购电] kWh。热源传 {scenarioId,input}，input 为完整热源比选参数。空调和办公控制传 {baselineKwh,savingPct,units,unitPrice,installation,sameServiceConfirmed:true}，办公需 continuousLoadsExcluded:true。中央空调、变频用 bins:[{beforeKw,afterKw,hours}] 取代 savingPct。对应单措施测算器的技术参数。供热传单个档位的技术参数，监测平台传点位和投资参数。"),
   basis: z.enum(["approved_design", "estimate"]).optional().describe("仅经工程师确认口径和工程参数的方案用 approved_design。"),
   sourceIds: sourceIds.optional().describe("本档报价、设计或核验资料的来源编号。"),
   annualOperatingCost: amount.optional().describe("元/年，确认无新增运维时填 0。供热可沿用单措施档位运维，雨水可按已有固定及单套运维计算。"),
@@ -142,6 +144,8 @@ function rainfallForTable(context: Context) {
 
 const names: Record<TierMeasureId, string> = {
   "water-saving": "节水改造", rainwater: "雨水回用", lighting: "照明优化", "solar-pv": "分布式光伏",
+  "heat-source": "热源改造", "ac-control": "分体空调控制", "office-control": "办公回路控制",
+  ...specialNames, "central-ac": "中央空调优化", "variable-drive": "水泵与风机变频",
   "monitoring-platform": "能源监测平台", "heating-climate-compensation": "供热气候补偿", "transformer-efficiency": "变压器能效提升",
 };
 const quantities: Qty[] = ["annualElectricitySavingKwh", "annualWaterSavingM3", "annualGasSavingM3", "annualHeatSavingGj"];
@@ -300,7 +304,7 @@ function validateInputs<T>(validate: () => T): T {
   }
 }
 
-async function calculateTier(tier: Tier, request: Request, missing: string[], context: { signal?: AbortSignal; rainfall: ReturnType<typeof rainfallForTable> }): Promise<Result> {
+async function calculateTier(tier: ExpandedTier, request: Request, missing: string[], context: { signal?: AbortSignal; rainfall: ReturnType<typeof rainfallForTable> }): Promise<Result> {
   const inputs = tier.inputs;
   const { assumption, used } = inputAssumptions(tier, request);
   const calculate = async (): Promise<Result> => {
@@ -415,6 +419,28 @@ async function calculateTier(tier: Tier, request: Request, missing: string[], co
         return { investment: value(output.investment), annualOperatingCost: value(output.annualOperatingCost),
           benefits: primary(tier, value(output.annualHeatSavingGj), value(output.annualHeatSavingAmount), value(output.annualCarbonReductionTons), "annualHeatSavingGj", "heat"),
           extraSources: output.projectSourceIds };
+      }
+      case "envelope": case "hot-water": case "heat-recovery": case "solar-storage": {
+        const params = specialSchema.parse({...inputs,kind:tier.measureId});
+        const {saving,detail,...cost} = specialTier(params, approvedMetric(request,"electricityKwh"));
+        if (tier.construction && tier.construction.amount !== params.installation) missing.push("专项建安费拆分与报价不符");
+        return {...cost, benefits: primary(tier,saving,apply(saving,assumption("electricityPrice")),
+          apply(saving,assumption("electricityCarbonFactor"),1000),"annualElectricitySavingKwh","electricity")};
+      }
+      case "heat-source": {
+        if (tier.overlapKey || tier.overlapShares) missing.push("热源分能源结算不可合并重叠收益");
+        const result = heatTier(inputs, request.finance, missing);
+        if (tier.annualOperatingCost !== undefined && tier.annualOperatingCost !== result.annualOperatingCost) missing.push("运维与热源档位不一致");
+        for (const [id, quantity] of [["gasM3", "annualGasSavingM3"], ["heatGj", "annualHeatSavingGj"], ["electricityKwh", "annualElectricitySavingKwh"]] as const) {
+          if (result.benefits?.some(b => (b[quantity] ?? 0) > (approvedMetric(request,id) ?? 0) + 1e-6)) missing.push("节约量缺少对应基准或超过基准 " + id);
+        }
+        return result;
+      }
+      case "ac-control": case "office-control": case "central-ac": case "variable-drive": {
+        const output = endUseTier(tier.measureId, inputs, approvedMetric(request,"electricityKwh"), missing);
+        return { investment: output.investment, capacity: output.units, capacityUnit: "套",
+          benefits: primary(tier, output.saving, apply(output.saving, assumption("electricityPrice")),
+            apply(output.saving, assumption("electricityCarbonFactor"), 1000), "annualElectricitySavingKwh", "electricity") };
       }
       case "transformer-efficiency": {
         const price = assumption("electricityPrice"), factor = assumption("electricityCarbonFactor");

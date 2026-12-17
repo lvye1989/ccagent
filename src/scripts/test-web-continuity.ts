@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createServer, type ServerResponse } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { accountHome } from "../platform/account.js";
 import { startAccountFixture } from "./helpers/accountFixture.js";
@@ -16,6 +17,7 @@ await fs.mkdir(workspace);
 await fs.writeFile(path.join(workspace, "limit-input.txt"), "READ_ONLY_LIMIT_FIXTURE\n");
 const account = await startAccountFixture(base), profileId = "continuity-fixture";
 const responsesProfileId = "continuity-responses-fixture";
+const tlsResetProfileId = "continuity-tls-reset-fixture";
 const fixtureMcpName = "mcp__continuity-local__validate_label";
 const reservedNamePattern = "^(?!constructor$|prototype$|__proto__$)[A-Za-z0-9][A-Za-z0-9_-]*$";
 const labelSchema = {
@@ -41,6 +43,12 @@ function replyResponses(response: ServerResponse, body: {
 }) {
   assert.equal(body.model, responsesProfileId);
   const user = body.input.filter(item => item.role === "user").at(-1)?.content;
+  if (user === "CONTINUE_AFTER_ACCESS_DENIED") {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "ALTERNATE_MODEL_COMPLETED" })}\n\n`);
+    response.end(`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed" } })}\n\n`);
+    return;
+  }
   assert.ok(user === "MCP_LOOKAROUND_DISCOVERY" || user === "MCP_LOOKAROUND_RETAINED");
   const discovered = body.input.some(item => item.type === "function_call_output" && item.output?.includes(fixtureMcpName));
   const offered = body.tools.find(tool => tool.name === fixtureMcpName);
@@ -109,8 +117,15 @@ const supplier = createServer(async (request, response) => {
       assert.ok(body.tools.some((tool: any) => tool.function.name === "TeamCreate"), "Keep Agent Team enabled on continuation");
       if (!calls.includes("Write")) reply(response, "", { name: "Write", input: { file_path: approvalRestartFile, content: "APPROVED_AFTER_RESTART" } });
       else reply(response, "TEAM_APPROVAL_FINISHED");
-    } else if (user === "FAIL_AFTER_READ" && !calls.includes("Read")) {
+    } else if (["FAIL_AFTER_READ", "PROVIDER_STREAM_DISCONNECTED"].includes(user) && !calls.includes("Read")) {
       reply(response, "", { name: "Read", input: { file_path: path.join(workspace, "resume-evidence.txt") } });
+    } else if (user === "PROVIDER_STREAM_DISCONNECTED") {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "PARTIAL_REPLY" }, finish_reason: null }] })}\n\n`);
+      setTimeout(() => response.destroy(), 250);
+    } else if (user === "PROVIDER_ACCESS_DENIED") {
+      response.writeHead(403, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "Synthetic model entitlement rejection" } }));
     } else if (user === "RESUME_FROM_SAVED_RESULTS") {
       assert.ok(messages.some(message => message.role === "tool" && String(message.content).includes("RESUME_EVIDENCE")));
       reply(response, "CONTINUED_WITH_PRIOR_TOOL_RESULT");
@@ -131,6 +146,14 @@ const supplier = createServer(async (request, response) => {
 });
 await new Promise<void>(resolve => supplier.listen(0, "127.0.0.1", resolve));
 const supplierAddress = supplier.address(); assert.ok(supplierAddress && typeof supplierAddress !== "string");
+let tlsConnections = 0;
+// Receive the client hello and disconnect before any TLS session or HTTP request exists.
+const tlsResetSupplier = createTcpServer(socket => {
+  tlsConnections++;
+  socket.once("data", () => socket.destroy());
+});
+await new Promise<void>(resolve => tlsResetSupplier.listen(0, "127.0.0.1", resolve));
+const tlsResetAddress = tlsResetSupplier.address(); assert.ok(tlsResetAddress && typeof tlsResetAddress !== "string");
 const home = accountHome(base, account.users[0]!.id); await fs.mkdir(home, { recursive: true });
 const mcpScript = path.join(temporary, "readonly-mcp-fixture.mjs");
 await fs.writeFile(mcpScript, [
@@ -152,6 +175,8 @@ await fs.writeFile(path.join(home, "settings.json"), JSON.stringify({ model: pro
   models: {
     [profileId]: { protocol: "openai-chat", model: profileId, baseURL, apiKey: "fixture-only" },
     [responsesProfileId]: { protocol: "openai-responses", model: responsesProfileId, baseURL, apiKey: "fixture-only" },
+    [tlsResetProfileId]: { protocol: "openai-responses", model: tlsResetProfileId,
+      baseURL: `https://127.0.0.1:${tlsResetAddress.port}/v1`, apiKey: "fixture-only" },
   },
   mcpServers: { "continuity-local": { command: process.execPath, args: [mcpScript] } }, disableAllHooks: true, agentTeams: true,
 }));
@@ -228,6 +253,46 @@ async function firstEvent(id: string, cursor: number, headerCursor?: number): Pr
 const test = async (name: string, action: () => Promise<void>) => { await action(); checks++; console.log("PASS " + name); };
 try {
   await startWeb();
+  await test("a provider 403 remains visible and a different model can continue in the same Web session", async () => {
+    const id = await create();
+    const failed = await run(id, "PROVIDER_ACCESS_DENIED");
+    assert.equal(failed.lastTurnReason, "model_error");
+    assert.equal(failed.lastTurnFailure.source, "provider");
+    assert.equal(failed.lastTurnFailure.httpStatus, 403);
+    assert.equal(requests.filter(item => item.user === "PROVIDER_ACCESS_DENIED").length, 1);
+    await json(`/api/sessions/${id}/model`, { model: responsesProfileId });
+    const continued = await run(id, "CONTINUE_AFTER_ACCESS_DENIED");
+    assert.equal(continued.lastTurnReason, "completed");
+    assert.equal(continued.lastTurnFailure, null);
+    assert.ok(JSON.stringify(continued.messages).includes("ALTERNATE_MODEL_COMPLETED"));
+  });
+  await test("a lost provider stream preserves completed tools and records the interruption without replay", async () => {
+    await fs.writeFile(path.join(workspace, "resume-evidence.txt"), "RESUME_EVIDENCE");
+    const id = await create();
+    const failed = await run(id, "PROVIDER_STREAM_DISCONNECTED");
+    assert.equal(failed.lastTurnReason, "model_error");
+    assert.equal(failed.lastTurnFailure.step, 2);
+    assert.equal(failed.lastTurnFailure.source, "provider");
+    assert.equal(failed.lastTurnFailure.code, "PROVIDER_CONNECTION_INTERRUPTED");
+    assert.equal(failed.lastTurnFailure.httpStatus, undefined);
+    assert.equal(failed.execution.tools.filter((tool: any) => tool.name === "Read").length, 1);
+    assert.equal(requests.filter(item => item.user === "PROVIDER_STREAM_DISCONNECTED").length, 2);
+  });
+  await test("a TLS handshake reset retries once and persists the provider failure", async () => {
+    const id = await create(tlsResetProfileId);
+    const before = tlsConnections;
+    const failed = await run(id, "PROVIDER_TLS_RESET");
+    assert.equal(tlsConnections - before, 2, "Only the initial connection and one retry may reach the server");
+    assert.equal(failed.lastTurnReason, "model_error");
+    assert.equal(failed.lastTurnFailure.source, "provider");
+    assert.equal(failed.lastTurnFailure.code, "PROVIDER_TLS_CONNECTION_RESET");
+    assert.equal(failed.lastTurnFailure.httpStatus, undefined);
+    assert.deepEqual(failed.execution.tools, []);
+    const transcript = await fs.readFile(await fixtureTranscript(id), "utf8");
+    const requests = transcript.trim().split(/\r?\n/u).map(line => JSON.parse(line)).filter(row => row.event?.phase === "request_end");
+    assert.equal(requests.length, 1, "Both connection attempts belong to the same model request");
+    assert.deepEqual(requests[0].event.requestError, { source: "provider", code: "PROVIDER_TLS_CONNECTION_RESET" });
+  });
   await test("Responses accepts the original lookaround schema on both discovered and retained Web requests", async () => {
     await waitFor(async () => {
       const current = await json("/api/mcp");
@@ -474,6 +539,7 @@ try {
   console.log(`Web continuity: ${checks} checks passed; actual source-mode worker, QueryEngine, SSE, compaction/restart and schedules; isolated loopback models/accounts only.`);
 } finally {
   await stopWeb(); supplier.closeAllConnections(); await new Promise<void>(resolve => supplier.close(() => resolve())); await account.close();
+  await new Promise<void>(resolve => tlsResetSupplier.close(() => resolve()));
   const relative = path.relative(temporaryParent, temporary); assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative) && path.basename(temporary).startsWith("ccagent-web-continuity-"));
   await fs.rm(temporary, { recursive: true, force: true });
 }

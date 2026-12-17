@@ -14,10 +14,13 @@ export const studyInputSchema = z.strictObject({
   portfolio: energyPortfolioInputSchema, financialReview: portfolioFinanceReviewSchema,
   sources: z.array(z.strictObject({ id: label, title: description, kind: z.enum(["audit", "estimate", "design", "actual", "assumption"]) })).min(1).max(500),
   notes: z.array(description).max(80),
+  guarantee: z.strictObject({ guaranteedKwh: quantity.positive(), compensationPerKwh: quantity, cap: quantity }).optional(),
   reference: z.strictObject({ equityFlows: flows, projectFlows: flows, equityIrr: z.number(), projectIrr: z.number(), sourceId: label }).optional(),
-}).superRefine(({ portfolio, financialReview, sources, baselineSourceId, reference }, ctx) => {
+}).superRefine(({ portfolio, financialReview, sources, baselineSourceId, reference, guarantee }, ctx) => {
   const ids = new Set(sources.map(s => s.id));
   const error = (message: string) => ctx.addIssue({ code: "custom", message });
+  if (guarantee && (financialReview.contract.type !== "shared" || financialReview.contract.companySharePct !== 100 ||
+    Number(financialReview.values.financeIncomeGrowthPct) !== 0)) error("保证情景须按业主留存全部收益且无收入增长复算");
   if (ids.size !== sources.length) error("资料编号重复");
   for (const id of [financialReview.sourceId, financialReview.contract.sourceId, baselineSourceId, reference?.sourceId,
     ...portfolio.tiers.flatMap(t => t.sourceIds ?? []), ...financialReview.costs.map(c => c.sourceId)]) {

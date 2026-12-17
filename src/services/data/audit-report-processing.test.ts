@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { access, link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -62,6 +62,7 @@ test("persists imported evidence and review decisions in the submitting account 
     await assert.rejects(service.get({ ...scope, accountId: "account-b" }, run.id), { status: 404 });
     await assert.rejects(service.source({ ...scope, workspace: other }, run.id), { status: 404 });
     const pending = await service.get(scope, run.id);
+    assert.equal(pending.sourceFingerprint, createHash("sha256").update(source).digest("hex"));
     await assert.rejects(service.withCompletedRun(scope, run.id, pending.revision, async () => assert.fail("pending transfer")), { status: 409 });
     await assert.rejects(service.archiveSource(scope, run.id, pending.revision), { status: 409, code: "audit_processing_busy" });
     assert.deepEqual((await service.source(scope, run.id)).bytes, source);

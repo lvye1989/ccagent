@@ -429,6 +429,7 @@ async function buildRecording(): Promise<string> {
     return [
       await record(e, "/memory"),
       await record(e, "/memory list"),
+      await record(e, "/memory learning"),
       await record(e, "/memory edit 2"),
       await record(e, "/memory edit 99"),
     ];

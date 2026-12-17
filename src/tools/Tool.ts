@@ -40,6 +40,7 @@ export interface UserQuestionRequest {
   /** CAD uses the same interaction queue with a typed, canvas-aware inline form. */
   parking?: import("../cad/parking_mode/questions.js").ParkingQuestionCardRequest;
   /** The energy workbench supplies the exact survey snapshot awaiting sign-off. */
+  energyMeasureDiagnosis?: import("../energy/measure-diagnosis.js").Diagnosis;
   energySurveyCompletion?: import("../energy/office-survey-completion.js").CompletionCard;
   energySurveyReview?: import("./energySurveyReviewTool.js").EnergySurveyReviewWorkflow;
 }
@@ -93,6 +94,7 @@ export interface ToolContext {
   ) => Promise<import("./energyWeatherDataTool.js").ProjectWeatherLookup>;
   composeEnergyReport?: (request: import("./energyReportComposeTool.js").EnergyReportComposeRequest, signal?: AbortSignal) => Promise<unknown>;
   completeEnergySurvey?: (request: import("../energy/office-survey-completion.js").CompletionRequest, signal?: AbortSignal) => Promise<unknown>;
+  runMeasureDiagnosis?: (request: import("./energyMeasureDiagnosisTool.js").MeasureInput, signal?: AbortSignal) => Promise<unknown>;
   runEnergySurveyReview?: (request: import("./energySurveyReviewTool.js").EnergySurveyReviewRequest, signal?: AbortSignal) => Promise<unknown>;
   runEnergyPortfolioWorkflow?: (request: import("./energyPortfolioWorkflowTool.js").EnergyPortfolioWorkflowRequest, signal?: AbortSignal) => Promise<unknown>;
   previewEnergyTiers?: (request: unknown, signal?: AbortSignal) => Promise<import("../energy/tier-coefficients.js").EnergyTierCoefficientTable | undefined>;

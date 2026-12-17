@@ -1,11 +1,12 @@
 import { z } from "zod";
 import type { EnergyAsk } from "./agent.js";
 import { pvMountType } from "./office-pv.js";
+import { projectRainfallLocality } from "./rainfall-locality.js";
 
 const toolDomains = {
   "lighting-optimization": /照明|灯具|灯管|节能灯|筒灯|吸顶灯|路灯|LED灯/iu,
   "water-saving": /节水(?:改造|测算|卡片|工具|比选|投资|计算)|水嘴|水龙头|冲厕|便器|检漏|漏点/u,
-  rainwater: /雨水(?:回收|收集|回用|利用|测算|模拟|工具|卡片)/u,
+  rainwater: /雨水(?:回收|收集|回用|复用|利用|测算|模拟|工具|卡片)/u,
   "monitoring-platform": /(?:能源|能耗)?(?:在线)?监(?:控|测)平台|(?:能源|能耗)(?:在线)?监(?:控|测)系统|分项计量平台/u,
   "solar-pv": /光伏/u,
   "transformer-efficiency": /变压器/u,
@@ -24,9 +25,12 @@ const domains = Object.entries(toolDomains) as [OfficeToolId, RegExp][];
 const clarifyTool = "您希望先打开哪一项测算的参数卡？请指定一个改造方向。";
 const clarifyValues = "参数存在冲突或超出范围。请核实数值和单位，再打开参数卡。";
 const explicitOpen = /打开|重开|再开|启动|开一张|调出|切换到|换到|换成|(?:调用|运行|执行|启用|使用|采用|用一下).*(?:工具|测算卡|计算器|参数卡|卡片)/u;
+const fillCardParameters = /(?:填写|填入|填充|回填|补填|预填|补全).{0,40}(?:工具|测算卡|参数卡)(?:内|里|中)?(?:的)?(?:测算)?参数/u;
+const openPreviousCard = /^(?:请|麻烦|帮我)*(?:弹出|打开|调出|重开|再开)(?:一张)?(?:应用)?(?:测算|计算)?(?:参数输入|参数|测算|计算)卡(?:片)?(?:吧)?$/u;
+const estimateFromRainfall = /^(?:请|麻烦|帮我)*(?:根据|依据|按)([\p{Script=Han}·]{2,24}?)(?:的)?(?:相关|历史|当地|逐日|现有)?(?:降水|降雨)(?:量|数据|资料)?(?:,)?(?:继续|进行|来)?(?:估算|测算|试算|模拟)(?:一下)?$/u;
 const calculate = /^(?:(?:请|帮忙|帮我|麻烦|现在|直接|开始|我要|我想|再|继续|重新|先|分别|试着|一起)+)?(?:算一下|算算|估一估|估一下|跑一下|试算|计算|测算|估算|比选|进行|模拟)/u;
 const exclude = /先别|不要|别再|无需|不用|暂不|不必|不允许|暂缓|取消|停止|禁止|不想|不需要|不许|没让|并非|无须|拒绝|并不|未要求|(?<!分)别(?:给|帮|动|再|开启|启动|打开|执行|发起|调用|算|运行|测算|做|用)|排除|不(?:再|运行|发起|触发|做|使用|执行|考虑|开|计算|准备|测算)/u;
-const inquiry = /如何|怎么|怎样|为什么|为何|哪里|能否|是否|哪些|几步|哪个|什么|原理|含义|教学|示例指令|口令|用法|使用方法|说明一下|解释|谁|请问|读取|查阅|读一下|查看|查询|只读|只看|仅看|仅分析|只分析|算过|算出结果|没法|无法|未提供|失效|失败|不能|打不开|不起作用|报错|有问题|举例|假设|[?？]|[吗么]$|(?:核对|检查).*结果/u;
+const inquiry = /如何|怎么|怎样|为什么|为何|哪里|能否|是否|哪些|几步|几种|几类|哪个|什么|原理|含义|教学|示例指令|口令|用法|使用方法|说明一下|解释|谁|请问|读取|查阅|读一下|查看|查询|只读|只看|仅看|仅分析|只分析|算过|算出结果|没法|无法|未提供|失效|失败|不能|打不开|不起作用|报错|有问题|举例|假设|[?？]|[吗么]$|(?:核对|检查).*结果/u;
 const coefficientLookup = (text: string) => /系数(?:参数)?库|通用系数/u.test(text) && !explicitCard.test(text) &&
   (/填入|补填|补全|回填|调研|查找|查询|检索|参数库|读取/u.test(text) || !/测算|试算|计算/u.test(text));
 const documentAction = /(?:插到|编辑|改写|撰写|润色|翻译|导出|下载|生成|编制|录入|整理|修改|更新|替换成|列入|加入|写进|写入|重写|删除|上传|填入|排版|补充|汇总).*?(?:报告|附表|文档|正文|目录|方案|表格|清单|章节|材料|文字|图片|说明|数据|段落|模板|参数|第.{1,8}章|文件)/u;
@@ -236,6 +240,25 @@ export function chooseOfficeToolFromClarification(tool: OfficeToolId, request: s
   return parameters ? { kind: "open", tool, parameters } : { kind: "clarify", question: clarifyValues, reason: "parameters" };
 }
 
+/** An explicit follow-up can borrow a single subject from the preceding completed user turn. */
+export function routeOfficeToolFollowup(request: string, previousRequest: string | undefined): OfficeToolRoute | undefined {
+  if (!previousRequest) return;
+  const text = request.normalize("NFKC").replace(/\s+/gu, "").replace(/[。.!]+$/u, "");
+  if (inquiry.test(text) || exclude.test(text)) return;
+  const rainfall = estimateFromRainfall.exec(text);
+  if (!rainfall && !openPreviousCard.test(text)) return;
+  const previous = previousRequest.normalize("NFKC").replace(/\s+/gu, "");
+  if (exclude.test(previous) || documentAction.test(previous) || openDocument.test(previous)) return;
+  const matches = domains.filter(([, pattern]) => pattern.test(previous));
+  if (matches.length !== 1) return;
+  const tool = matches[0]![0];
+  if (!rainfall) return { kind: "open", tool, parameters: {} };
+  if (tool !== "rainwater") return;
+  const location = rainfall[1]!;
+  const city = /^(?:当地|本地|本市|项目所在地|项目当地)$/u.test(location) ? undefined : projectRainfallLocality(location);
+  return { kind: "open", tool, parameters: city ? { city } : {} };
+}
+
 /** Classify the user's words independently of the model's proposed tool call. */
 export function routeOfficeToolRequest(request: unknown): OfficeToolRoute {
   if (typeof request !== "string" || !request.trim()) return { kind: "none" };
@@ -249,12 +272,13 @@ export function routeOfficeToolRequest(request: unknown): OfficeToolRoute {
   const active = clauses.filter(clause => !exclude.test(clause));
   if (inquiry.test(text) || active.length !== clauses.length && !clauses.every(clause =>
     !exclude.test(clause) || /^(?:排除|不考虑|不做)/u.test(clause))) return { kind: "query" };
-  if (documentAction.test(text) || openDocument.test(text)) return { kind: "none" };
+  const fillingCard = fillCardParameters.test(text);
+  if (documentAction.test(text) && !fillingCard || openDocument.test(text)) return { kind: "none" };
   const command = active.join(",");
   const tools = mentions.filter(([, domain]) => domain.test(command)).map(([id]) => id);
   if (!tools.length) return { kind: "query" };
   const named = /^(?:(?:请|麻烦|帮我|直接|开始|继续|重新|现在|进行|再|换到|换成)+)?(?:照明(?:系统)?(?:改造|优化)|能源监测平台(?:系统)?|变压器(?:能效提升|改造)?|(?:分布式)?光伏(?:发电)?|雨水(?:回用|回收)|节水改造)(?:投资比选|投资优化|组合比选|(?:测算|计算)(?:工具|卡|一下)?|工具|比选工具|计算器|参数卡)(?:吧)?$/u.test(command);
-  const action = named || explicitOpen.test(command) || active.some(clause => calculate.test(clause))
+  const action = named || fillingCard || explicitOpen.test(command) || active.some(clause => calculate.test(clause))
     || /(?:帮我|帮忙|请|试着|想|分别|都要|都需要|做|做个|做一次|开始|进行|用).{0,40}(?:测算|计算|比选|比较一下|估算|估一下|算算|算一个|算一下|试算)/u.test(command);
   if (!action) {
     // A bare subject can answer a preceding question in the agent conversation.

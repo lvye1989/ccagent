@@ -4,6 +4,7 @@ import { createEnergyFinanceUI } from "./energy-finance.js";
 import { renderEnergySurvey } from "./energy-survey.js";
 import { renderEnergyLibrary } from "./energy-library.js";
 import { createEnergyDatabasePanels, measureEnergyResponse } from "./energy-database.js";
+import { attachCardRecommendations } from "./energy-learning.js";
 import { createEnergyRainwaterCard } from "./energy-rainwater.js";
 import { createEnergyWaterSavingCard } from "./energy-water-saving.js";
 import { createEnergyLightingOptimizationCard } from "./energy-lighting-optimization.js";
@@ -504,12 +505,14 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   databaseNav.setAttribute("aria-label", "数据库栏目");
   const databasePages = [
     ["survey", "调研报告", "energy-survey-host"],
+    ["measures", "技术措施库", ""],
     ["library", "数据检索", "energy-data-search"],
     ["baseline", "项目数据包与基线核定", ""],
     ["study", "多目标比选", ""],
     ["heatSource", "热源比选", ""],
     ["portfolio", "组合与方案审定", ""],
     ["mv", "实施核验与结算", ""],
+    ["feedback", "数据回流与学习", ""],
   ];
   const searchPages = [
     ["library", "资料检索", "energy-library-host"],
@@ -538,7 +541,14 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
   const closeDatabase = button("", "energy-icon-button", () => setDatabase(null), "close");
   closeDatabase.setAttribute("aria-label", "关闭数据库");
   const databaseHeader = element("header", "energy-database-header");
-  databaseHeader.append(element("h2", "", "数据库"), closeDatabase);
+  const feedbackFormat = element("select", "energy-modal-input");
+  feedbackFormat.setAttribute("aria-label", "回流数据下载格式");
+  for (const [value, title] of [["xlsx", "Excel"], ["json", "JSON"]]) {
+    feedbackFormat.append(Object.assign(element("option", "", title), { value }));
+  }
+  const formatLabel = element("label", "energy-feedback-format", "回流数据下载 ");
+  formatLabel.append(feedbackFormat);
+  databaseHeader.append(element("h2", "", "数据库"), formatLabel, closeDatabase);
   const databaseContent = element("div", "energy-database-content");
   databaseContent.append(...[...databaseItems.values()].map(({ host }) => host));
   const databaseBody = element("div", "energy-database-body");
@@ -581,6 +591,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     onSave() { void mutate("save", { confirm: true }, "正在保存测算…"); },
   });
   const databasePanels = createEnergyDatabasePanels({
+    persistStudyDraft:true,
     api,
     getWorkspace,
     request: (record, resource, params = {}, body, signal) => api(taskURL(record, resource, params, body === undefined),
@@ -591,6 +602,45 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     canViewSurveyConflictMetrics: record => Boolean(record.adminSurface),
     canRecordCustomerOutcome: record => Boolean(record.adminSurface),
     getTaskTitle: record => tasksFor(record.workspace).entries.find(task => task.id === record.taskId)?.title,
+    afterLearning: async record => { if (currentOffice(record)) await load(record, true); },
+    measureSurvey(record, field) {
+      if (!currentOffice(record)) return;
+      record.surveyEditing = true;
+      record.surveyTransferMessage = "诊断待核 · " + field.label + "。请核对后保存，再返回技术措施库重新诊断。";
+      setDatabase("survey", true);
+      const filter = surveyHost.querySelector('input[type=search]');
+      if (filter) { filter.value = ""; filter.dispatchEvent(new Event("input")); }
+      const input = document.getElementById("energy-survey-field-" + field.id);
+      const box = input?.closest("details");
+      if (box) box.open = true;
+      input?.scrollIntoView?.({block:"center"});
+      input?.focus();
+    },
+    measureComplete(record, item) {
+      if (!currentOffice(record) || !agent || record.dirty) return;
+      const ids = item.fields.filter(f=>f.state==="待补").map(f=>f.id);
+      setDatabase(null);
+      void agent.send("请调用 EnergySurveyComplete 从本任务已启用资料补齐 " + item.code + " 的空白调研字段。仅查 fieldIds " + JSON.stringify(ids) + "，由我复核后再写入。");
+    },
+    measureRoute(record, item, revision) {
+      if (!currentOffice(record) || record.pending || record.loading || record.dirty) return;
+      const tool = ENERGY_TOOLS.find(entry=>entry.action===item.card);
+      if (record.snapshot?.state.revision!==revision) {
+        record.error="项目已更新，请重新诊断。";
+        setDatabase(null); syncControls(); return;
+      }
+      if (!tool) {
+        if (item.code==="H-01" && agent) {
+          setDatabase(null);
+          void agent.send("请用 EnergyProjectContext 读取当前任务基线并核对 H-01 气候补偿的实测与计费条件，列出 HeatingClimateCompensation 的待补参数，暂不测算。");
+        } else setDatabase(item.directions.includes("heat-source") ? "heatSource" : "study",true);
+        return;
+      }
+      setDatabase(null);
+      const current=record.snapshot?.[tool.field];
+      if (current && ["choose","review"].includes(current.status)) revealActivity();
+      else void mutate(tool.action, {op:"start"}, tool.pending, undefined, undefined, false, true);
+    },
     async afterCoefficientFill(record, result) {
       if (!currentOffice(record)) return;
       await load(record, true);
@@ -641,27 +691,56 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     launchAudit(record, file) {
       if (currentOffice(record)) setDatabase("study", { audit: true, file });
     },
-    downloadComposedStudy(record, id) {
-      if (!currentOffice(record)) return;
-      const link = element("a");
-      link.href = taskURL(record, "database/projects/report-output", { id }, true);
-      link.download = "";
-      link.click();
+    downloadComposedStudy(record, id, signal) {
+      return this.downloadStudy(record, undefined, undefined, signal, false, id);
     },
-    async downloadStudy(record, fingerprint, objective, signal) {
+    async downloadStudy(record, fingerprint, objective, signal, contract = false, reportId) {
       if (!currentOffice(record)) throw new Error("任务已切换，请重新选择方案。");
-      const response = await fetch(taskURL(record, "database/portfolio/study/export", { fingerprint, objective }, true),
-        { signal, cache: "no-store" });
+      const address = reportId ? taskURL(record, "database/projects/report-output", { id: reportId, format: "docx" }, true)
+        : taskURL(record, "database/portfolio/study/export", { fingerprint, objective, ...(contract && { contract: "1" }) }, true);
+      return this.downloadFile(record, address, signal, "报告生成失败，请刷新比选结果后重试。");
+    },
+    rsiAnalysis(record, projectId, snapshot, signal, command) {
+      if (!currentOffice(record) || !record.adminSurface) throw new Error("请先进入编辑方案。");
+      const query = new URLSearchParams({ workspace: record.workspace });
+      if (projectId) query.set("projectId", projectId);
+      if (snapshot) { query.set("snapshot", snapshot); query.set("format", "xlsx"); }
+      const url = "/api/energy/rsi/analysis?" + query;
+      if (command) return api(url, { signal, method: "POST", body: JSON.stringify(command) });
+      return snapshot ? this.downloadFile(record, url, signal, "分析下载失败，请刷新看板。") : api(url, { signal });
+    },
+    downloadFeedbackView(record, resource, params = {}) {
+      if (!currentOffice(record)) throw new Error("任务已切换，请重新下载。");
+      const url = taskURL(record, resource, { ...params, download: "1", format: feedbackFormat.value }, true);
+      return this.downloadFile(record, url, new AbortController().signal, "回流记录下载失败。");
+    },
+    downloadOutcomes(record, id, detailed, signal) {
+      if (!currentOffice(record) || detailed && !record.adminSurface) throw new Error("请重新打开当前项目。");
+      const route = detailed ? "database/mv/actuals" : "database/mv/download";
+      return this.downloadFile(record, taskURL(record, route, { ...(id && { id }), format: feedbackFormat.value }, true), signal, "回流数据下载失败。");
+    },
+    downloadRsi(record, signal, actualOnly = false) {
+      if (!currentOffice(record) || !record.adminSurface) throw new Error("请先进入编辑方案。");
+      const params = new URLSearchParams({ workspace: record.workspace, format: feedbackFormat.value });
+      if (actualOnly) params.set("origin", "actual");
+      return this.downloadFile(record, "/api/energy/rsi/samples?" + params, signal, "样本导出失败。");
+    },
+    downloadFeedback(record, params, signal) {
+      if (!currentOffice(record)) throw new Error("任务已切换，请重新打开回流日志。");
+      return this.downloadFile(record, taskURL(record, "database/feedback", params, true), signal, "日志导出失败，请刷新后重试。");
+    },
+    async downloadFile(record, address, signal, errorMessage) {
+      const response = await fetch(address, { signal, cache: "no-store" });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
         const message = body?.error?.message ?? body?.message ?? body?.error;
-        throw new Error(typeof message === "string" ? message : "报告生成失败，请刷新比选结果后重试。");
+        throw new Error(typeof message === "string" ? message : errorMessage);
       }
       const blob = await response.blob();
       signal.throwIfAborted();
-      if (!currentOffice(record)) throw new Error("任务已切换，请重新选择方案。");
+      if (!currentOffice(record)) throw new Error("任务已切换，请重新下载。");
       const filename = response.headers.get("content-disposition")?.match(/filename\*=UTF-8''([^;]+)/iu)?.[1];
-      if (!blob.size || !filename) throw new Error("未收到有效的报告文件，请重新下载。");
+      if (!blob.size || !filename) throw new Error("未收到有效的文件，请重新下载。");
       const link = element("a");
       link.download = decodeURIComponent(filename);
       const url = URL.createObjectURL(blob);
@@ -1005,9 +1084,12 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
         const result = await api(taskURL(record, "database/portfolio/intent"), { method: "POST",
           body: JSON.stringify({ message, localStudy: Boolean(attachment || message === STUDY_PROMPT) }) });
         if (!currentOffice(record)) return { kind: "cancelled" };
+        // Only chain a fresh report on an explicit request. Never infer permission from an attached document.
+        const compose = result.kind === "study" && result.audit && ["all","balanced"].includes(result.objective) &&
+          /(?:生成|编制|输出|出具).{0,16}(?:报告|word)/iu.test(message) && !/不要|无需|暂不|先别|不必|仅分析|只分析|不生成|不出具/u.test(message);
         if (result.kind === "study") setDatabase("study", attachment
-          ? { audit: Boolean(pdfPath), workbook: !pdfPath, path: attachment, objective: result.objective }
-          : result.audit ? { audit: true, objective: result.objective } : result.objective);
+          ? { audit: Boolean(pdfPath), workbook: !pdfPath, path: attachment, objective: result.objective, ...(compose && { compose: true }) }
+          : result.audit ? { audit: true, objective: result.objective, ...(compose && { compose: true }) } : result.objective);
         return result;
       },
       onSubmit: () => { if (currentOffice(record)) syncActivity(); },
@@ -1785,7 +1867,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
     if (!job.controller.signal.aborted) job.timer = setTimeout(() => void pollProgress(record, job), PROGRESS_POLL_MS);
   }
 
-  async function mutate(action, input, pending, prepare, job, publicChat = false) {
+  async function mutate(action, input, pending, prepare, job, publicChat = false, fromMeasures = false) {
     const record = draft;
     if (!record?.snapshot || record.pending || record.loading) return false;
     const clearingSurvey = action === "survey-clear";
@@ -1828,7 +1910,7 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       };
       const operation = { import: "database/surveys/import", "survey-save": "database/surveys/save",
         "survey-clear": "database/surveys/clear", resolve: "database/surveys/resolve" }[action] || action;
-      const request = api(taskURL(record, operation, adminAction ? { surface } : {}), {
+      const request = api(taskURL(record, operation, adminAction ? { surface } : fromMeasures ? { from: "measures" } : {}), {
         method: "POST", body: JSON.stringify(body), ...(job && { signal: job.controller.signal }),
       });
       if (job?.id) void pollProgress(record, job);
@@ -2072,6 +2154,17 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       }
       record.transformerEfficiencyCard.setBusy(Boolean(record.pending));
       timeline.append(record.transformerEfficiencyCard.element);
+    }
+    for (const { action, field } of ENERGY_TOOLS) {
+      const record = draft, state = record.snapshot?.[field], ui = record[field + "Card"];
+      if (!ui || state?.status !== "choose") continue;
+      attachCardRecommendations(ui.element, state, action,
+        params => api(taskURL(record, "database/feedback/learning", params, true)),
+        extra => {
+          if (!currentOffice(record) || record.snapshot?.[field]?.id !== state.id) return;
+          return mutate(action, { ...extra, op: "apply-recommendations", id: state.id,
+            [field + "Revision"]: state.revision }, "正在填入所选推荐参数…");
+        });
     }
     if (newParameterCard) {
       timeline.scrollTop += newParameterCard.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
@@ -3413,6 +3506,8 @@ export function createEnergyUI({ root, api, getWorkspace, getModels, getSelected
       if (!agent || !draft?.snapshot || !currentOffice(draft)) return [];
       return [
         { name: "填入比选提示词", description: "按九项目标比较方案，可编辑后发送。", run: () => agent.insertPrompt?.() },
+        { name: "改造机会诊断", description: "按调研资料与现场现象筛选技术措施，核对排除条件及待补数据。",
+          run: () => void agent.send("请调用 EnergyMeasureDiagnosis，使用 request_review 诊断当前任务的改造机会，让我确认排查范围。") },
         { name: "调研报告智能补全工具", description: "从数据检索中寻找空白字段的依据，复核后填入调研报告。",
           run: () => void agent.send("请调用调研报告智能补全工具（EnergySurveyComplete），从当前任务的数据检索中补齐缺失的调研字段。") },
         { ...ENERGY_REPORT_TOOL, run: () => void agent.send(ENERGY_REPORT_TOOL.command) },

@@ -7,7 +7,7 @@ import { buildDecisionCalibration, type DecisionCalibrationSample } from "./offi
 import { decideScheme, type DecisionBackend } from "./decision-layer.js";
 import { searchOfficeDiagnosisCases } from "./office-diagnosis-cases.js";
 import { matchingOfficeFallbackErrors, officeFeedbackSignals } from "./office-feedback-signals.js";
-import { OfficeCustomerOutcomes } from "./office-project-feedback.js";
+import { customerChoice, OfficeCustomerOutcomes } from "./office-project-feedback.js";
 import type { OfficePortfolioRun } from "./office-portfolio-review.js";
 import { officeProjectInputDefaults } from "./office-project-defaults.js";
 import { EnergyError } from "./energy-error.js";
@@ -62,7 +62,7 @@ function signedRunFixture(number = 1) {
     review: { decision: { status: "evaluated", scope: "financial", result: { ...key, choice: "C1", acceptanceProbability: 0.9,
       rawAcceptanceProbability: 0.63, rows: [{ candidateId: "C1", probability: 0.76 }, { candidateId: "C2", probability: 0.24 }] } },
       ranking: [{ id: "C1" }, { id: "C2" }] }, approval: { candidateId: "C1", scope: "financial", approvedAt: "2025-06-03T04:00:00Z" } } as unknown as OfficePortfolioRun;
-  const input = { id, fingerprint, candidateId: "C1", accepted: false, selectedCandidateId: "C2",
+  const input = { origin: "actual", id, fingerprint, candidateId: "C1", accepted: false, selectedCandidateId: "C2",
     observedAt: "2025-06-04T04:00:00Z", sourceRef: "客户书面拒绝记录 A-2" };
   return { run, input };
 }
@@ -84,6 +84,9 @@ test("records verified customer choices independently and idempotently, with no 
   assert.equal(saved.acceptanceProbability, 0.63);
   assert.equal(saved.engineerAgreed, true);
   assert.equal(saved.accepted, false);
+  assert.equal(customerChoice(saved).finalCandidateId, "C2");
+  assert.equal(customerChoice({ ...saved, selectedCandidateId: undefined }).finalCandidateId, null);
+  assert.equal(customerChoice({ ...saved, origin: undefined }).origin, "legacy_verified");
   assert.doesNotMatch(JSON.stringify(saved), /PRIVATE TEST/u);
   const report = await outcomes.calibration();
   assert.equal(report.groups[0]?.status, "insufficient_projects");
@@ -103,6 +106,14 @@ test("previews historical outcomes, then imports the whole valid task batch once
     return run;
   };
   const context = { actor: "Reviewer" };
+  for (const origin of [undefined, "simulation", "synthetic"]) {
+    const bad = { ...first.input, origin };
+    await assert.rejects(outcomes.record(bad, context, readRun), { status: 400 });
+    const blocked = await outcomes.importHistorical({ mode: "apply", observations: [bad, second.input] }, context, readRun);
+    assert.equal(blocked.rejected, 1);
+    assert.equal(blocked.imported, 0);
+    assert.equal((await outcomes.calibration()).groups.length, 0);
+  }
   const observations = [first.input, { ...second.input, accepted: true, selectedCandidateId: "C1", sourceRef: "客户书面接受记录 B-1" }];
   assert.deepEqual(await outcomes.importHistorical({ mode: "preview", observations }, context, readRun), {
     mode: "preview", canApply: true, rejected: 0, ready: 2, alreadyRecorded: 0, imported: 0,

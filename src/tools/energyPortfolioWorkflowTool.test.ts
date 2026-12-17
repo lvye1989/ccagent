@@ -28,6 +28,28 @@ test("governs the area-based and dual-method photovoltaic calculations", async (
   assert.equal(JSON.parse(toolResultText(invalid.content)).error.code, "INVALID_INPUT");
 });
 
+test("photovoltaic prepare accepts a mounting hint without changing the card request", async () => {
+  const tool = findToolByName("DistributedPhotovoltaic")!;
+  const requests: unknown[] = [];
+  const context: ToolContext = {
+    cwd: process.cwd(),
+    runDistributedPhotovoltaicWorkbench: async request => {
+      requests.push(request);
+      return { status: "awaiting_confirmation", taskId: "default", operationId: "card-pv", message: "请核对参数。" };
+    },
+  };
+  const input = { operation: "prepare", taskId: "default", mountType: "屋顶" };
+  const opened = await tool.call(input, context);
+  assert.equal(opened.isError, undefined);
+  assert.equal(JSON.parse(toolResultText(opened.content)).status, "awaiting_confirmation");
+  for (const unexpected of [{ mountType: "未知" }, { areaM2: 1_000 }, { operation: "read_result" }]) {
+    const rejected = await tool.call({ ...input, ...unexpected }, context);
+    assert.equal(rejected.isError, true);
+    assert.equal(JSON.parse(toolResultText(rejected.content)).error.code, "INVALID_INPUT");
+  }
+  assert.deepEqual(requests, [{ operation: "prepare", taskId: "default" }]);
+});
+
 test("formal workflow is dispatched in a task and only offers draft generation or inspection", async () => {
   const name = "EnergyPortfolioWorkflow";
   const schema = getToolsApiParams().find(item => item.name === name);
@@ -56,9 +78,9 @@ test("formal workflow is dispatched in a task and only offers draft generation o
   });
 });
 
-test("all sixteen energy tools dispatch through the governed registry", async () => {
-  assert.equal(energyToolRegistrations.length, 16);
-  assert.equal(new Set(energyToolRegistrations.map(entry => entry.tool.name)).size, 16);
+test("all seventeen energy tools dispatch through the governed registry", async () => {
+  assert.equal(energyToolRegistrations.length, 17);
+  assert.equal(new Set(energyToolRegistrations.map(entry => entry.tool.name)).size, 17);
   for (const entry of energyToolRegistrations) assert.equal(findToolByName(entry.tool.name), entry.tool);
 
   const tool = findToolByName("EnergyPortfolioWorkflow")!;

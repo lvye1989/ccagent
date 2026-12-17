@@ -1,5 +1,6 @@
 import type { AuditProcessingField, AuditProcessingRun } from "../services/data/audit-report-processing.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { recordSurveyFeedback, surveyBefore } from "./office-feedback-log.js";
 import { EnergyError } from "./energy-error.js";
 import { evaluateOfficeAgentWorkflow } from "./office-agent-workflow.js";
 import { surveyInputCompleteness, surveyReadiness } from "./office-survey-completeness.js";
@@ -150,10 +151,11 @@ export class OfficeSurveyEvidence {
     return errors ? { ...workflow, inputCompleteness: surveyInputCompleteness(stored, errors) } : workflow;
   }
 
-  async fillSurveyFromAudit(run: AuditProcessingRun, { signal, assertCurrent }: Pick<Context, "signal" | "assertCurrent">) {
+  async fillSurveyFromAudit(run: AuditProcessingRun, { signal, assertCurrent, actor }: Pick<Context, "signal" | "assertCurrent" | "actor">) {
     return withFileTransaction(this.file, async () => {
       const stored = await this.read();
       const { state, provenance } = stored;
+      const prior = surveyBefore(stored);
       const unresolved = new Set(state.conflicts.filter(conflict => conflict.resolved === undefined).map(conflict => conflict.field));
       const selectedYear = state.values.baselineYear?.trim();
       const recent = run.billingEvidence;
@@ -255,6 +257,9 @@ export class OfficeSurveyEvidence {
       await assertCurrent();
       signal.throwIfAborted();
       if (result.applied) {
+        (stored.rsiAuditLinks ??= {})[run.id] = run.revision;
+        await recordSurveyFeedback(this.file, stored, prior, "数据处理回填", actor);
+        signal.throwIfAborted();
         state.savedAt = null;
         delete state.surveySavedAt;
         result.revision = ++state.revision;

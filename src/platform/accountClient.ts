@@ -418,7 +418,7 @@ export class PlatformAccountClient {
         redirect: "error", headers: {Authorization: "Bearer " + replacement}, signal: AbortSignal.timeout(15000)
       });
       const result = await check.json() as {code:number;data:number};
-      if (!check.ok || result.code !== 200 || !(Number(result.data) > 0))
+      if (!check.ok || result.code !== 200 || !Number.isFinite(result.data) || result.data < 3)
         throw new AccountError("KIE 未验证或余额不足", "KIE_CHECK_FAILED", 409);
       const { createdAt, updatedAt, ...route } = state.route;
       if (await this.store.revision() !== revision) throw new AccountError("账号已变化", "ACCOUNT_CHANGED", 409);

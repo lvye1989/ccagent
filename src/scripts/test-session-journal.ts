@@ -305,5 +305,6 @@ try {
   releaseHold(); supplier.closeAllConnections(); await new Promise<void>(resolve => supplier.close(() => resolve()));
   await account.close();
   if (path.dirname(path.resolve(root)) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith("ccagent-journal-")) throw new Error("Unsafe test cleanup");
-  await fs.rm(root, { recursive: true, force: true });
+  // On Windows the cancelled hook's child can briefly retain its working directory.
+  await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }

@@ -1,5 +1,7 @@
 import { channel } from "node:diagnostics_channel";
 import { setTimeout as delay } from "node:timers/promises";
+import path from "node:path";
+import { flushToolExecutionArchive, recordToolExecution } from "../tools/tool-execution-observability.js";
 import { EnergyError, RetryableEnergyError } from "./energy-error.js";
 import type { OfficeToolId } from "./office-chat-intent.js";
 import type { EnergyState } from "./types.js";
@@ -28,14 +30,54 @@ export function recordToolOutcome(id: MeasuredTool, start: number, outcome: Outc
   if (finished.hasSubscribers) finished.publish({ id, elapsedMs, outcome, code });
 }
 
+export function officeConfirmedToolArchive(accountHome: string) {
+  return path.join(accountHome, "energy", "tool-execution", "confirmed-operations");
+}
+
+// One sample per confirmation, including any retries and the final commit. A successful
+// validation and a failed commit must be distinguishable from an invalid output.
+export function confirmedToolRun(id: MeasuredTool, signal: AbortSignal, archiveDirectory?: string) {
+  const start = performance.now();
+  let attempts = 0;
+  let outputValid: boolean | undefined;
+  async function finish(outcome: Outcome, code?: string) {
+    recordToolOutcome(id, start, outcome, code);
+    if (!archiveDirectory) return;
+    const success = outcome === "completed" || outcome === "duplicate";
+    recordToolExecution({
+      tool: id, caller: "energy-workbench", durationMs: performance.now() - start, timeoutMs: 0,
+      success, attempts, idempotencyHit: outcome === "duplicate", code,
+      cancelledByCaller: outcome === "cancelled", rejected: outcome === "rejected",
+      outputValid, outputIssueFields: outputValid === false ? [] : undefined, archiveDirectory,
+    });
+    await flushToolExecutionArchive();
+  }
+  return {
+    calculate<T>(work: (signal: AbortSignal) => T | Promise<T>) {
+      return runOfficeToolCalculation(work, { signal, onAttempt: () => { attempts++; } });
+    },
+    validate(check: () => void) {
+      outputValid = false;
+      check();
+      outputValid = true;
+    },
+    finish,
+    fail(error: unknown) {
+      const failure = error instanceof EnergyError ? error : undefined;
+      const outcome = signal.aborted ? "cancelled" : failure && failure.status < 500 ? "rejected" : "failed";
+      return finish(outcome, failure?.code ?? (signal.aborted ? "CANCELLED" : "INTERNAL_ERROR"));
+    },
+  };
+}
+
 const defaultCalculationTimeoutMs = 45_000;
 const retryDelaysMs = [150, 300] as const;
 
 // The deadline includes queueing and backoff. Writes and human confirmation belong outside this runner.
 export async function runOfficeToolCalculation<T>(
   calculate: (signal: AbortSignal) => T | Promise<T>,
-  { signal: callerSignal, timeoutMs = defaultCalculationTimeoutMs, metricTool }:
-    { signal?: AbortSignal; timeoutMs?: number; metricTool?: MeasuredTool } = {},
+  { signal: callerSignal, timeoutMs = defaultCalculationTimeoutMs, metricTool, onAttempt }:
+    { signal?: AbortSignal; timeoutMs?: number; metricTool?: MeasuredTool; onAttempt?: () => void } = {},
 ): Promise<T> {
   const start = performance.now();
   const deadline = new AbortController();
@@ -57,6 +99,7 @@ export async function runOfficeToolCalculation<T>(
     for (let attempt = 0; ; attempt++) {
       ensureActive();
       try {
+        onAttempt?.();
         const result = await calculate(signal);
         ensureActive();
         return result;

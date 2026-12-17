@@ -116,7 +116,7 @@ export function auditReportFields(run: StudyRun): Record<string, string> {
     const ids = ["hvacKwh", "lightingKwh", "officeKwh", "pumpKwh", "miscElectricityKwh", "distributionKwh"];
     ids.forEach((id,i) => {
       put(id, split[i]);
-      put("electricitySplitSource" + (i + 1), cite(pages("balance")) + "表5-11");
+      put("electricitySplitSource" + (i + 1), cite(pages("balance")) + (e.balanceCaption ?? "能源平衡表"));
     });
     put("mainEnergySystems", ["空调通风", "照明", "办公设备", "水系统"].filter((_,i) => split[i]! > 0).join("、"));
   }
@@ -127,7 +127,7 @@ export function auditReportFields(run: StudyRun): Record<string, string> {
     }
     if (e.gridKgPerKwh && e.gridKgPerKwh > 0) {
       put("electricityCarbonFactor", e.gridKgPerKwh);
-      put("carbonFactorSource", cite(pages("carbon")) + "表5-14外购电力");
+      put("carbonFactorSource", cite(pages("carbon")) + "碳排放计算表外购电力");
     }
   }
   if (pages("heat").length) {
@@ -144,29 +144,29 @@ export function auditReportFields(run: StudyRun): Record<string, string> {
     put("coolingType", "分体式空调");
     if (!e.issues.some(s => /空调运行.*天/u.test(s))) put("coolingDays", e.acDays);
     put("coolingHoursPerDay", e.acHoursPerDay);
-    ledger.push("表6-1 空调机组" + e.acCount + "台（" + e.acUnits.map(unit => unit.name + unit.count + "台").join("、") + "）");
+    ledger.push("空调机组" + e.acCount + "台（" + e.acUnits.map(unit => unit.name + unit.count + "台").join("、") + "）");
   }
   if (e.lamps.length && !e.issues.some(s => s.includes("灯具数量与功率乘积不符")) &&
       e.lamps.every(l => pages("lighting").includes(l.page) && count(l.count) && amount(l.watts) && l.watts > 0)) {
     put("lightingCount", e.lamps.reduce((s,l) => s + l.count, 0));
     put("lightingGroupCount", e.lamps.length);
     put("lightingOldRatedKw", e.lamps.reduce((s,l) => s + l.count * l.watts, 0) / 1000);
-    put("lightingSurvey", cite(e.lamps.map(l => l.page)) + "表6-2 " +
+    put("lightingSurvey", cite(e.lamps.map(l => l.page)) + "灯具台账 " +
       e.lamps.map(l => l.name + " " + l.watts + " W × " + l.count).join("，"));
-    ledger.push("表6-2 现状灯具");
+    ledger.push("现状灯具");
   }
   if (e.officeDevices.length && e.officeDevices.every(d => pages("office").includes(d.page) && count(d.count))) {
-    ledger.push("表6-3 " + e.officeDevices.map(d => d.name + d.count + "台").join("、"));
+    ledger.push("办公设备 " + e.officeDevices.map(d => d.name + d.count + "台").join("、"));
   }
   if (ledger.length) put("equipmentLedger", "《能源审计报告》" + ledger.join("，"));
   if (pages("transformer").length && e.transformer) {
     put("transformerOldModel", e.transformer.oldModel);
     put("transformerOldIdleW", e.transformer.beforeIdleW);
     put("transformerOldLoadW", e.transformer.beforeLoadW);
-    put("transformerLossSource", cite(pages("transformer")) + "表7-5原设备参数");
+    put("transformerLossSource", cite(pages("transformer")) + "变压器原设备参数");
   }
   if (pages("water").length && e.missingWaterMeters && count(e.missingWaterMeters)) {
-    put("waterIssue", cite(pages("water")) + "表4-1主要用水设备缺少" + e.missingWaterMeters + "块水表");
+    put("waterIssue", cite(pages("water")) + "主要用水设备缺少" + e.missingWaterMeters + "块水表");
   }
   if (facts) {
     const address = facts.projectAddress ?? facts.summaryAddress;

@@ -178,7 +178,7 @@ command[info]:
   |
   |   System prompt <PATH-DEPENDENT TOKEN ESTIMATE>
   |   AGENT.md + memory      ░░░░░░░░░░░░░░░░░░░░   0.0%  4 tok
-  |   Tool definitions       █████░░░░░░░░░░░░░░░  26.8%  53,523 tok
+  |   Tool definitions       █████░░░░░░░░░░░░░░░  27.1%  54,228 tok
   |   Conversation history   ░░░░░░░░░░░░░░░░░░░░   0.0%  42 tok
   |   Free space <PATH-DEPENDENT TOKEN ESTIMATE>
   |
@@ -329,6 +329,12 @@ command[info]:
   |      <TMP>\home\.ccagent\projects\<PROJECT>\memory\MEMORY.md  (18 B)
   |
   | Usage: /memory edit <n>   open a file in $EDITOR (set $EDITOR or $VISUAL)
+  |        /memory learning   review tool strategies and outcomes for this project
+<<< handled=true
+
+>>> /memory learning
+command[info]:
+  | 当前项目暂无工具复盘记录。
 <<< handled=true
 
 >>> /memory edit 2

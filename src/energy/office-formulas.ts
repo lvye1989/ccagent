@@ -83,7 +83,11 @@ const fraction = (numerator: number, denominator: number) => denominator > 0 ? n
 for (const { id, label, unit, numerator, denominator, scale } of buildingRatioDefinitions) {
   const name = (id: string) => buildingFieldDefinitions.find(input => input.id === id)?.label ?? id;
   rule(id, label, unit ?? "", `${name(numerator)} ÷ ${name(denominator)} × ${scale}`,
-    read => fraction(read(numerator), read(denominator)) * scale);
+    read => {
+      const n = read(numerator), d = read(denominator);
+      if (n < 0 || unit === "%" && n > d) return NaN;
+      return fraction(n, d) * scale;
+    });
 }
 const pct = (value: number) => value >= 0 && value <= 100 ? value / 100 : NaN;
 const optional = (value: number, fallback = 0) => Number.isFinite(value) ? value : fallback;

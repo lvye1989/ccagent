@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { energyFinancialIssueFields } from "../energy/office-tool-runtime.js";
 import { createToolIdempotencyKey, executeTool, ToolExecutionError, type ToolExecutionDefinition } from "./tool-execution.js";
-import { flushToolExecutionArchive, getToolExecutionMetrics } from "./tool-execution-observability.js";
+import { flushToolExecutionArchive, getArchivedToolExecutionMetrics, getToolExecutionMetrics } from "./tool-execution-observability.js";
 
 const base: ToolExecutionDefinition<{ price: number }, { result: number }> = {
   name: "TestEnergyCalculation",
@@ -60,6 +60,28 @@ test("synchronous results past the budget are rejected", async () => {
   assert.equal(result.error.code, "TIMEOUT");
 });
 
+test("caller aborts and malformed requests do not dilute the actual timeout or validation rates", async t => {
+  t.mock.method(console, "error", () => {});
+  const archiveDirectory = await mkdtemp(path.join(os.tmpdir(), "energy-agent-timeout-"));
+  t.after(() => rm(archiveDirectory, { recursive: true, force: true }));
+  const scoped = { ...context, archiveDirectory };
+  await executeTool(base, { price: 1 }, { ...scoped, signal: AbortSignal.abort() });
+  await executeTool(base, { price: -1 }, scoped);
+  await executeTool({ ...base, timeoutMs: 20, async run(_, { signal }) {
+    await sleep(2000, undefined, { signal });
+    assert.fail("should time out");
+  } }, { price: 1 }, scoped);
+  await executeTool(base, { price: 1 }, scoped);
+  const { summary } = await getArchivedToolExecutionMetrics(archiveDirectory);
+  assert.equal(summary?.calls, 4);
+  assert.equal(summary?.rejectedInputs, 1);
+  assert.equal(summary?.callerCancellations, 1);
+  assert.equal(summary?.latencySamples, 2);
+  assert.equal(summary?.successRate, 0.5);
+  assert.equal(summary?.outputValidationSamples, 1);
+  assert.equal(summary?.outputValidationPassRate, 1);
+});
+
 test("retryable network failures back off for idempotent calls only", async () => {
   let attempts = 0;
   const ticks: number[] = [];
@@ -87,12 +109,17 @@ test("parallel and persisted write replays return the original receipt", async (
     const tool = { ...base, name: "TestVersionedExport", sideEffectLevel: "write" as const,
       async run() { writes++; await sleep(30); return { result: 92 }; } };
     const input = { price: 2 };
-    const scope = { ...context, idempotencyDirectory: folder,
+    const scope = { ...context, idempotencyDirectory: folder, archiveDirectory: path.join(folder, "metrics"),
       idempotencyKey: createToolIdempotencyKey(context.taskId, tool.name, input) };
     const [first, duplicate] = await Promise.all([executeTool(tool, input, scope), executeTool(tool, input, scope)]);
     assert.deepEqual(first, { ok: true, value: { result: 92 }, idempotencyHit: false });
     assert.deepEqual(duplicate, { ok: true, value: { result: 92 }, idempotencyHit: true });
     assert.deepEqual(await executeTool(tool, input, scope), duplicate);
+    const history = await getArchivedToolExecutionMetrics(scope.archiveDirectory);
+    assert.equal(history.summary?.replayRate, 2 / 3);
+    assert.equal(history.summary?.successRate, 1);
+    assert.equal(history.summary?.outputValidationSamples, 1);
+    assert.equal(history.summary?.outputValidationPassRate, 1);
     const denied = await executeTool(tool, input, { ...scope,
       authorizeReplay: async () => { throw new Error("current platform access was revoked"); } });
     assert.equal(denied.ok, false);
@@ -134,6 +161,10 @@ test("validates the output before delivery and records a redacted issue", async 
     assert.doesNotMatch(JSON.stringify(result), /9999/u);
     await flushToolExecutionArchive();
     assert((await readdir(folder)).includes("tool-output-issues.json"));
+    const { summary } = await getArchivedToolExecutionMetrics(folder);
+    assert.equal(summary?.outputValidationPassRate, 0);
+    assert.equal(summary?.outputRejections, 1);
+    assert.equal(summary?.successRate, 0);
     assert(getToolExecutionMetrics().some(item => item.tool === tool.name));
   } finally { await rm(folder, { recursive: true, force: true }); }
 });

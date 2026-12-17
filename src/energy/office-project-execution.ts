@@ -8,7 +8,8 @@ import { EnergyError } from "./energy-error.js";
 import type { OfficeDatabaseBaselineVersion } from "./office-database-baseline.js";
 import { officeContractTypeSchema } from "./office-contract-type.js";
 import { OfficePortfolioReview, officeDecisionBackendSchema, type OfficePortfolioContext } from "./office-portfolio-review.js";
-import { OfficeCustomerOutcomes, signedFeedbackProjectKey } from "./office-project-feedback.js";
+import { OfficeCustomerOutcomes, signedFeedbackProjectKey, customerChoice } from "./office-project-feedback.js";
+import { OfficeFinancialActuals, reportingDay } from "./office-rsi-actuals.js";
 import { officeProjectCompletionFeedback, type OfficeProjectCompletionFeedback } from "./office-project-completion-feedback.js";
 import { objectiveSchema } from "./office-objectives.js";
 import { portfolioFinanceReviewSchema } from "./office-portfolio-finance.js";
@@ -50,7 +51,7 @@ export const MAX_MV_UPLOAD_REQUEST = Math.ceil(MAX_MV_METER_BYTES / 3) * 4 + 102
 const meterFile = z.strictObject({ name: z.string().min(1).max(180), data: z.string().min(4).max(Math.ceil(MAX_MV_METER_BYTES / 3) * 4),
   sheet: z.string().max(140).optional(), headerRow: z.number().int().min(1).max(500).optional() });
 const meterSubmit = z.strictObject({ schemeId: recordId, schemeFingerprint: fingerprint, settlement: z.record(z.string(), z.unknown()), meterFile: meterFile.optional() });
-const meterApprove = z.strictObject({ id: recordId, revision: version, fingerprint, reason: z.string().trim().min(1).max(800) });
+const meterApprove = z.strictObject({ id: recordId, revision: version, fingerprint, origin: z.literal("actual"), reason: z.string().trim().min(1).max(800) });
 const maxRecordBytes = 16 * 1024 * 1024;
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
@@ -73,7 +74,7 @@ type MvRecord = {
   plannedAnnualNetBenefit: number;
   plannedAnnualSavings?: { electricityKwh: number; waterM3: number; heatGj: number; gasM3: number; carbonTons: number };
   result: MvSettlementResult;
-  approval?: { reviewer: string; approvedAt: string; reason: string };
+  approval?: { reviewer: string; approvedAt: string; reason: string; origin?: "actual" };
 };
 
 type StoredMvRecord = MvRecord & { completionFeedback?: OfficeProjectCompletionFeedback };
@@ -91,6 +92,7 @@ async function guard(context: OfficePortfolioContext) {
 export class OfficeProjectExecution {
   readonly review: OfficePortfolioReview;
   readonly outcomes: OfficeCustomerOutcomes;
+  readonly actuals: OfficeFinancialActuals;
   private readonly meterFolder: string;
 
   constructor(folder: string, private readonly workspace: string, private readonly currentBaseline: CurrentBaseline,
@@ -98,6 +100,7 @@ export class OfficeProjectExecution {
     this.outcomes = new OfficeCustomerOutcomes(feedbackFile);
     this.review = new OfficePortfolioReview(path.join(folder, "schemes"), this.outcomes);
     this.meterFolder = path.join(folder, "mv");
+    this.actuals = new OfficeFinancialActuals(this.meterFolder, async id => (await this.signedPeriod(id)).meter);
   }
 
   private async activeBaseline() {
@@ -190,6 +193,47 @@ export class OfficeProjectExecution {
     return saved;
   }
 
+  private async signedPeriod(id: string) {
+    const record = await this.readSettlement(id);
+    if (!record.approval || record.result.status !== "ready" ||
+        record.approval.origin !== undefined && record.approval.origin !== "actual") {
+      throw new EnergyError("需要已签认的实测结算版本。", 409, "ENERGY_ACTUAL_VERSION");
+    }
+    const run = await this.review.read(record.schemeId);
+    const completion = officeProjectCompletionFeedback(run, { ...record, approval: record.approval });
+    return { meter: record, completion };
+  }
+
+  async *signedPeriods(id?: string) {
+    if (id) {
+      yield await this.signedPeriod(id);
+      return;
+    }
+    for (const item of await this.listSettlements()) {
+      if (item.approval) yield await this.signedPeriod(item.id);
+    }
+  }
+
+  // Private evidence bundle. Keep financial documents out of ordinary settlement views and report exports.
+  async outcomeBundle(id?: string) {
+    const settlements = [];
+    const linked = new Set<string>();
+    for await (const { meter, completion } of this.signedPeriods(id)) {
+      linked.add(meter.schemeId);
+      settlements.push({ meter, completion, origin: meter.approval?.origin ?? "legacy_signed", financial: await this.actuals.read(meter) });
+    }
+    const decisions = [];
+    const customers = await this.outcomes.byScheme();
+    for (const item of await this.review.list()) {
+      if (item.status !== "approved" || id && !linked.has(item.id)) continue;
+      const run = await this.review.read(item.id);
+      const customer = customers.get(run.id + "/" + run.fingerprint);
+      decisions.push({ schemeId: run.id, schemeFingerprint: run.fingerprint, projectName: run.projectName,
+        approval: run.approval, decision: run.review.decision, customer: customer ? { ...customer, ...customerChoice(customer) } : null });
+    }
+    return { schemaVersion: 1, exportedAt: new Date().toISOString(), decisions, settlements };
+  }
+
   async listSettlements() {
     const files = await readdir(this.meterFolder, { withFileTypes: true }).catch(error => {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
@@ -206,14 +250,13 @@ export class OfficeProjectExecution {
   }
 
   async settlementFeedback() {
-    const signed = (await this.listSettlements()).filter(item => item.approval);
     const versions = [];
-    for (const entry of signed) {
-      const record = await this.readSettlement(entry.id);
+    for await (const { meter: record } of this.signedPeriods()) {
       const actual = record.result.actualInvestment?.amount ?? null;
       versions.push({
         id: record.id, version: record.revision, fingerprint: record.recordFingerprint, schemeId: record.schemeId,
-        schemeFingerprint: record.schemeFingerprint, baselineVersion: record.result.baseline.version, approval: record.approval,
+        schemeFingerprint: record.schemeFingerprint, candidateId: record.candidateId,
+        baselineVersion: record.result.baseline.version, approval: record.approval,
         periodStart: record.result.periodStart, periodEnd: record.result.periodEnd, sourceIds: record.result.sourceIds,
         plannedInvestment: record.plannedInvestment, actualInvestment: record.result.actualInvestment,
         investmentVariance: actual === null ? null : Math.round((actual - record.plannedInvestment) * 100) / 100,
@@ -226,7 +269,7 @@ export class OfficeProjectExecution {
   }
 
   async learningFeedback() {
-    const [portfolios, settlements] = await Promise.all([this.review.list(), this.listSettlements()]);
+    const portfolios = await this.review.list();
     const engineering = [];
     for (const item of portfolios) {
       if (item.status !== "approved") continue;
@@ -240,11 +283,9 @@ export class OfficeProjectExecution {
         customer: await this.outcomes.get(run.id, run.fingerprint) });
     }
     const measured = [];
-    for (const item of settlements) {
-      if (!item.approval) continue;
-      const record = await this.readStoredSettlement(item.id);
-      measured.push(record.completionFeedback ?? officeProjectCompletionFeedback(await this.review.read(record.schemeId),
-        { ...record, approval: record.approval! }));
+    for await (const { meter: record, completion } of this.signedPeriods()) {
+      measured.push({ ...completion, origin: record.approval!.origin ?? "legacy_signed",
+        financial: await this.actuals.read(record) });
     }
     return { schemaVersion: 1, engineering, measured };
   }
@@ -304,12 +345,15 @@ export class OfficeProjectExecution {
         throw new EnergyError("实施核验记录已更新，请刷新后复核。", 409, "ENERGY_MV_STALE");
       }
       if (existing.result.status !== "ready") throw new EnergyError("表计、计价或分成资料待核，暂不能签认结算。", 409, "ENERGY_MV_PENDING");
+      if (existing.result.periodEnd > reportingDay()) {
+        throw new EnergyError("核验期尚未结束，不能登记为实测结果。", 409, "ENERGY_MV_FUTURE");
+      }
       const overlapping = (await this.listSettlements()).some(item => item.approval
         && item.periodStart <= existing.result.periodEnd && item.periodEnd >= existing.result.periodStart);
       if (overlapping) throw new EnergyError("当前合同能源任务的统计期已有签认结算，时间范围重叠。", 409, "ENERGY_MV_OVERLAP");
       const { recordFingerprint: _, ...body } = existing;
       const signed = { ...body, revision: existing.revision + 1, approval: {
-        reviewer: context.actor, approvedAt: new Date().toISOString(), reason: request.reason,
+        reviewer: context.actor, approvedAt: new Date().toISOString(), reason: request.reason, origin: request.origin,
       } };
       const scheme = await this.review.read(existing.schemeId);
       const record = seal({ ...signed, completionFeedback: officeProjectCompletionFeedback(scheme, signed) });

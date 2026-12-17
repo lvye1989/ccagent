@@ -9,7 +9,7 @@ import { officeChatMode } from "./office-chat-intent.js";
 import { EnergyWorkbench } from "./workbench.js";
 import {
   applyOfficeToolParameters, chooseOfficeToolFromClarification, classifyOfficeToolRequest, needsOfficeToolClassification,
-  officeToolPreparationQuestion, routeOfficeToolRequest, withOfficeRoutingFallback,
+  officeToolPreparationQuestion, routeOfficeToolFollowup, routeOfficeToolRequest, withOfficeRoutingFallback,
 } from "./office-tool-routing.js";
 
 test("office tool evaluation separates route selection, exact draft values and false starts", t => {
@@ -112,6 +112,34 @@ test("web fixture requests including delegated preparation and reopening are sti
   for (const [tool, message] of requests) {
     assert.equal(officeToolPreparationQuestion(routeOfficeToolRequest(message), tool), undefined, message);
   }
+});
+
+test("direct requests to populate a named card authorize draft preparation while parameter questions stay read-only", async () => {
+  const request = "请根据现有数据填充照明系统优化工具中的参数";
+  const route = await classifyOfficeToolRequest(request, async () => assert.fail("Explicit tool preparation needs no model classification"));
+  assert.deepEqual(route, { kind: "open", tool: "lighting-optimization", parameters: {} });
+  assert.equal(officeToolPreparationQuestion(route, "lighting-optimization"), undefined);
+  assert.ok(officeToolPreparationQuestion(route, "rainwater"));
+  assert.equal(routeOfficeToolRequest("我要进行照明测算需要什么参数").kind, "query");
+  assert.equal(routeOfficeToolRequest("把现有照明参数填入项目报告").kind, "none");
+});
+
+test("explicit follow-ups inherit only the last matching direction and only current rainfall location", () => {
+  assert.equal(routeOfficeToolRequest("光伏有几种计算公式").kind, "query");
+  assert.deepEqual(routeOfficeToolFollowup("请弹出应用参数输入卡片", "光伏有几种计算公式"),
+    { kind: "open", tool: "solar-pv", parameters: {} });
+  assert.deepEqual(routeOfficeToolFollowup("请弹出参数卡片", "帮我计算光伏的投资"),
+    { kind: "open", tool: "solar-pv", parameters: {} });
+  assert.deepEqual(routeOfficeToolFollowup("请根据西安的相关降水进行估算", "雨水复用怎么计算"),
+    { kind: "open", tool: "rainwater", parameters: { city: "西安" } });
+  for (const [message, previous] of [
+    ["请根据西安的相关降水进行估算", "我要测算光伏"],
+    ["西安的相关降水是怎么算的？", "雨水复用怎么计算"],
+    ["请弹出参数卡片", "比较光伏和照明的公式"],
+    ["请弹出参数卡片", "把光伏数据写入报告"],
+    ["请弹出参数卡片", "不要测算光伏"],
+    ["请弹出参数卡片", undefined],
+  ]) assert.equal(routeOfficeToolFollowup(message!, previous), undefined, message);
 });
 
 test("only explicit values populate a fresh matching card and conflicts require clarification", () => {

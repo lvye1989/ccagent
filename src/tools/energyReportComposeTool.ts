@@ -23,7 +23,7 @@ const invalidRequest = "请使用 inspect 查看章节、set_fields 更新字段
 
 export const energyReportComposeTool: Tool = {
   name: "EnergyReportCompose",
-  description: "合同能源报告编排工具。inspect 查看模板章节、字段、建筑类型和已编排的报告。set_fields 保存经确认的调研参数。preflight 返回交付前核验清单。compose 生成 Word 或汇报 PPT，可用 variants 按同一事实源并行输出托管版、效益分享版、简版、完整版、净现值或减碳导向版。按项目资料起草问题分析等叙事段落时启用 narrative。正式交付指定 mode=formal。anchors 读取报告所用的事实锚点，供解释和答疑。已有公式在生成时联动计算，请勿将计算值写入待输入字段。用户要求签认调研数据时，使用 EnergySurveyReview 发起核验卡片。",
+  description: "合同能源报告编排工具。inspect 查看模板章节、字段、建筑类型和已编排的报告。set_fields 保存经确认的调研参数。preflight 返回交付前核验清单。compose 生成 Word 或汇报 PPT，可用 variants 按同一事实源并行输出托管版、效益分享版、简版、完整版、净现值或减碳导向版。按项目资料起草问题分析等叙事段落时启用 narrative。正式交付指定 mode=formal。核对已导出的报告数据时，使用 anchors 和返回的报告编号读取事实锚点。按关键词核对已归档的 Word 正文时，用 EnergyProjectContext 的 projects 集合查找正文出处。工作区内的 Word 可通过 WordToPdf 和 PdfToMarkdown 提取正文。已有公式在生成时联动计算，请勿将计算值写入待输入字段。用户要求签认调研数据时，使用 EnergySurveyReview 发起核验卡片。",
   inputSchema: {
     type: "object",
     properties: {
@@ -46,7 +46,7 @@ export const energyReportComposeTool: Tool = {
           focus: { type: "string", enum: ["balanced", "npv", "carbon"], default: "balanced" },
         } },
       },
-      fields: { type: "array", maxItems: 60, description: "待输入字段的新值。compose 可同时应用本次输入。",
+      fields: { type: "array", maxItems: 60, description: "待输入字段的新值。账单统计期 statisticsPeriod 填完整年度数，也可填写 2023—2025年。缺少依据的字段可省略或填待核，此类值将跳过，已确认的值会保留。compose 可同时应用本次输入。",
         items: { type: "object", required: ["id", "value"], properties: { id: { type: "string" }, value: { type: "string" } },
           additionalProperties: false } },
     },

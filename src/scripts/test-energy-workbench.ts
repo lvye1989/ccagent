@@ -8,6 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { read as readWorkbook } from "xlsx";
+import type { queryFeedback } from "../energy/office-feedback-log.js";
 import { parseEnergyXml, WORD_NS, wordChildren, wordParagraphText } from "../energy/sourceDocuments.js";
 import { OFFICE_DRAFT_TEMPLATE_VERSION, type StoredEnergy } from "../energy/office-draft-migration.js";
 import { fixture as studyWorkbook } from "../energy/office-study-workbook-fixture.js";
@@ -198,8 +200,11 @@ const account = await startAccountFixture(home, { handleService: async (req, res
   return true;
 } });
 
+const measuresOnly = process.argv.includes("--measures-only");
+const metricsOnly = measuresOnly || process.argv.includes("--tool-metrics-only") || process.argv.includes("--feedback-only") || process.argv.includes("--learning-only");
+const requestedPort = metricsOnly ? Number(process.argv.find(arg => arg.startsWith("--port="))?.slice(7) ?? 0) : 0;
 const reservation = createServer();
-await new Promise<void>((resolve, reject) => { reservation.once("error", reject); reservation.listen(0, "127.0.0.1", resolve); });
+await new Promise<void>((resolve, reject) => { reservation.once("error", reject); reservation.listen(requestedPort, "127.0.0.1", resolve); });
 const port = (reservation.address() as AddressInfo).port;
 await new Promise<void>(resolve => reservation.close(() => resolve()));
 const origin = `http://127.0.0.1:${port}`;
@@ -322,14 +327,10 @@ function completedSurveyDoc() {
   return zipSync({ "word/document.xml": strToU8(`<w:document xmlns:w="${WORD_NS}"><w:body>${body}</w:body></w:document>`) });
 }
 
-try {
-  await Promise.all([mkdir(workspace), mkdir(other), mkdir(reportWorkspace), mkdir(importWorkspace), mkdir(retiredProjectWorkspace), mkdir(buildingWorkspace)]);
+async function startApp() {
+  cookie = "";
+  logs = "";
   const empty = path.join(directory, "empty.env"); await writeFile(empty, "");
-  for (const user of account.users) {
-    const folder = accountHome(home, user.id);
-    await mkdir(folder, { recursive: true });
-    await writeFile(path.join(folder, "settings.json"), JSON.stringify({ model: "fixture", modelRoles: { image: "fixture" }, models: { fixture: { protocol: "openai-chat", baseURL: account.origin + "/v1", apiKey: "fixture-key", model: "fixture" } } }));
-  }
   const env: NodeJS.ProcessEnv = { ...process.env, CCAGENT_HOME: home, CCAGENT_PLATFORM_HOME: home, CCAGENT_ENV_FILE: empty,
     CCAGENT_ENERGY_ASR_URL: account.origin + "/v1/audio/transcriptions", CCAGENT_ENERGY_ASR_MODEL: "fixture-asr" };
   for (const key of ["CCAGENT_ACCOUNT_ID", "CCAGENT_AUTH_SESSION_FILE", "CCAGENT_DESKTOP_TOKEN", "CCAGENT_WEB_WORKER_TOKEN", "CCAGENT_DESKTOP_APP", "CCAGENT_MAIN_MODEL", "CCAGENT_ENERGY_ASR_KEY", "QWEN_MODEL"]) delete env[key];
@@ -340,18 +341,36 @@ try {
   let ready = false;
   for (let attempt = 0; attempt < 140; attempt++) {
     if (app.exitCode !== null) break;
-    try { if ((await request("/api/health")).ok) { ready = true; break; } } catch { /* Wait for owned server. */ }
+    try { if (logs.includes(origin) && (await request("/api/health")).ok) { ready = true; break; } } catch { /* Wait for owned server. */ }
     await delay(100);
   }
   assert(ready, logs);
+}
+
+async function testWorkbench() {
+  await Promise.all([mkdir(workspace), mkdir(other), mkdir(reportWorkspace), mkdir(importWorkspace), mkdir(retiredProjectWorkspace), mkdir(buildingWorkspace)]);
+  for (const user of account.users) {
+    const folder = accountHome(home, user.id);
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, "settings.json"), JSON.stringify({ model: "fixture", modelRoles: { image: "fixture" }, models: { fixture: { protocol: "openai-chat", baseURL: account.origin + "/v1", apiKey: "fixture-key", model: "fixture" } } }));
+  }
+  await startApp();
   assert.equal((await request("/api/energy")).status, 401);
   assert.equal((await request("/api/energy/sync")).status, 401);
   assert.equal((await request("/api/energy/tasks")).status, 401);
   assert.equal((await request("/api/energy/database/baseline")).status, 401);
+  assert.equal((await request("/api/energy/database/feedback")).status, 401);
+  assert.equal((await request("/api/energy/rsi/samples")).status, 401);
+  assert.equal((await request("/api/energy/rsi/analysis")).status, 401);
+  assert.equal((await request("/api/energy/database/feedback/learning")).status, 401);
+  assert.equal((await request("/api/energy/database/measures")).status, 401);
   const entry = await request(`/?${new URLSearchParams({ view: "energy", workspace })}`);
   assert.equal(entry.status, 303);
   assert.equal(entry.headers.get("location"), `/login?${new URLSearchParams({ view: "energy", workspace })}`);
   cookie = await signIn(0);
+  if (measuresOnly) return verifyMeasures();
+  await verifyToolMetrics();
+  if (metricsOnly) return;
   assert.equal((await request("/energy.js")).status, 200);
   for (const asset of ["energy-finance.js", "energy-finance.css", "energy-outline.js", "split-pane.js"]) assert.equal((await request(`/${asset}`)).status, 200);
   assert.equal((await request("/energy/office-template.docx")).status, 404);
@@ -489,6 +508,390 @@ try {
       assert.fail(`No formal tool response for ${text}\n${logs.slice(-4000)}`);
     } finally { projectToolCases.delete(text); }
   }
+  async function verifyMeasures() {
+    type Board = import("../energy/measure-diagnosis.js").Diagnosis;
+    const {taskId} = await (await request("/api/energy/tasks",{buildingType:"office"})).json();
+    assert(taskId);
+    const route = "/api/energy/database/measures?task="+taskId;
+    const read = async (body?: unknown) => {
+      const res = await request(route,body);
+      assert.equal(res.status,200,await res.clone().text());
+      assert.equal(res.headers.get("cache-control"),"no-store");
+      return res.json();
+    };
+    assert.equal((await request("/energy-measures.js")).status,200);
+    const catalog = await read();
+    assert.equal(catalog.measures.length,54);
+    assert.equal(catalog.rules.length,28);
+    assert.equal(catalog.history.length,0);
+    const first:Board = await read({operation:"inspect",query:{observation:"水费逐月上升而人数未变"}});
+    assert.deepEqual(first.items.map(x=>x.code).sort(),["W-01","W-03","W-05"]);
+    const confirm = {operation:"confirm",query:first.query,selected:["W-01"],fingerprint:first.fingerprint,accept:true};
+    await assertError(await request(route,{...confirm,accept:false}),400,"ENERGY_MEASURE_INPUT");
+    await assertError(await request(route,{...confirm,selected:["E-01"]}),400,"ENERGY_MEASURE_SELECTION");
+    const survey = {projectName:"措施诊断验证",lightingIssue:"灯具老旧、照度不足", lightingCount:"32", lamp1Count:"32", lamp1BeforeW:"40",
+      electricityIssue:"夜间基础负荷偏高，现场无分体空调"};
+    await snapshot(await request("/api/energy/database/surveys/save?task="+taskId,{revision:0,values:survey}));
+    await assertError(await request(route,confirm),409,"ENERGY_MEASURE_STALE");
+    const plan:Board = await read({operation:"inspect",query:{}});
+    const items = plan.items;
+    assert(items.find(m=>m.code==="K-06")?.issue);
+    assert.equal(items.find(m=>m.code==="E-02")?.fields.find(f=>f.id==="lightingCount")?.state,"已填");
+    const update = {...confirm,query:plan.query,fingerprint:plan.fingerprint};
+    await assertError(await request(route,{...update,selected:["K-06"]}),400,"ENERGY_MEASURE_SELECTION");
+    assert.equal((await read({...update,selected:["E-11"]})).status,"confirmed");
+    await assertError(await request(route,{...update,selected:["E-11"]}),409,"ENERGY_MEASURE_STALE");
+    const {sessionId}=await (await request("/api/energy/agent?task="+taskId,{model:"fixture"})).json();
+    assert(sessionId);
+    const preview = JSON.parse(await modelCallsProjectTool(sessionId,"改造机会诊断只读核对现场问题","EnergyMeasureDiagnosis",{operation:"inspect"}));
+    assert.equal(preview.status,"preview");
+    const session = "/api/sessions/"+sessionId;
+    for (const cancel of [true,false]) {
+      const text = "改造机会诊断复核现场问题"+ (cancel?"取消":"打开测算");
+      const sample = { id:"diagnose-"+randomUUID(),name:"EnergyMeasureDiagnosis",input:{operation:"request_review"},receipt:undefined as string|undefined };
+      projectToolCases.set(text,sample);
+      try {
+        assert.equal((await request(session+"/messages",{text})).status,202);
+        let answered = false;
+        for(let n=0;n<300;n++) {
+          const state=await (await request(session)).json();
+          if (state.pending && !answered) {
+            const {id,request:question} = state.pending;
+            assert.equal(state.pending.kind,"question");
+            assert(question.energyMeasureDiagnosis.items.some((m:{code:string})=>m.code==="E-02"));
+            const reply = (code:string)=>request(session+"/respond",{id,answers:{measureChoice:JSON.stringify({selected:[code],open:true})}});
+            assert.equal((await reply("K-06")).status,400);
+            const result=cancel ? await request(session+"/respond",{id,answers:null}) : await reply("E-02");
+            assert.equal(result.status,200,await result.text());
+            answered=true;
+          }
+          if(!state.busy && sample.receipt) break;
+          await delay(50);
+        }
+        assert(answered, sample.receipt ?? logs.slice(-500));
+        const receipt=JSON.parse(sample.receipt!);
+        assert.equal(receipt.status,cancel?"cancelled":"confirmed");
+        const stored=await snapshot(await request("/api/energy?task="+taskId));
+        assert.equal(stored.state.values.lightingCount,"32");
+        assert.equal(stored.lightingOptimization?.status,cancel?undefined:"choose");
+        if (!cancel) {
+          assert.equal(receipt.card.operationId,stored.lightingOptimization!.id);
+          assert.equal(stored.lightingOptimization!.inputs.groups[0]?.count,32);
+          assert.equal(stored.lightingOptimization!.inputs.groups[0]?.beforeW,40);
+        }
+        assert.equal((await read()).history.length,cancel?1:2);
+      } finally {projectToolCases.delete(text);}
+    }
+    await stopApp();await startApp();cookie=await signIn(0);
+    assert.deepEqual((await read()).history.map((row:{selected:string[]})=>row.selected),[["E-02"],["E-11"]]);
+    console.log("PASS EnergyMeasureDiagnosis "+JSON.stringify({port,catalog:54,signals:28,review:"cancel, reject, confirm",card:"lighting choose",restart:true}));
+  }
+  async function verifyToolMetrics() {
+    const route = "/api/energy/tool-metrics";
+    async function metrics() {
+      const response = await request(route);
+      assert.equal(response.status, 200, await response.clone().text());
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      return response.json();
+    }
+    const initial = await metrics();
+    assert.equal(initial.accountHistory.sampleCount, 0);
+    assert.equal(initial.confirmedOperationHistory.sampleCount, 0);
+    assert.equal(initial.accountHistory.summary.successRate, null);
+    const testWorkspace = path.join(directory, "工具运行统计");
+    await mkdir(testWorkspace);
+    const select = async (target: string) => assert.equal((await request("/api/workspaces/select", { path: target })).status, 200);
+    await select(testWorkspace);
+    const { taskId } = await (await request("/api/energy/tasks", { buildingType: "office" })).json();
+    assert(taskId);
+    const card = "/api/energy/rainwater?task=" + taskId;
+    const feedback = "/api/energy/database/feedback?task=" + taskId;
+    const journal = async (query = "") => {
+      const response = await request(feedback + query);
+      assert.equal(response.status, 200, await response.clone().text());
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      return response.json() as Promise<Awaited<ReturnType<typeof queryFeedback>>>;
+    };
+    assert.equal((await request("/energy-feedback.js")).status, 200);
+    assert.equal((await request("/energy-rsi.js")).status, 200);
+    assert.equal((await journal()).counts.total, 0);
+    const rsiUrl = "/api/energy/rsi/samples?workspace=" + encodeURIComponent(testWorkspace);
+    await assertError(await request(rsiUrl + "wrong"), 409, "workspace_not_open");
+    await assertError(await request(rsiUrl + "&task=" + taskId), 409, "ENERGY_RSI_SCOPE");
+    const agent = "/api/energy/agent?task=" + taskId;
+    const estimate = async (areaM2: number) => {
+      const { sessionId } = await (await request(agent, { model: "fixture" })).json();
+      const result = await modelCallsProjectTool(sessionId, `请按屋顶面积 ${areaM2} 平方米估算光伏投资`,
+        "DistributedPhotovoltaic", { operation: "estimate_by_area", areaM2 });
+      assert.equal(JSON.parse(result).areaM2, areaM2);
+    };
+    await estimate(1234);
+    const samples = await request(rsiUrl + "&kind=routing");
+    assert.equal(samples.status, 200, await samples.clone().text());
+    assert.equal(samples.headers.get("cache-control"), "no-store");
+    assert.ok((await samples.json()).total >= 1);
+    const draft = (await snapshot(await request(card, { op: "start", revision: 0 }))).rainwater!;
+    const reviewed = (await snapshot(await request(card, {
+      op: "review", id: draft.id, rainwaterRevision: draft.revision,
+      inputs: { mode: "known", city: "测算市", baselineM3: 100, targetRatePct: 10, unitAnnualM3: 5, unitCost: 1500, maxUnits: 8 },
+    }))).rainwater!;
+    assert.equal((await metrics()).confirmedOperationHistory.sampleCount, 0);
+    assert.equal((await journal()).counts.total, 0);
+    const confirm = { op: "confirm", id: reviewed.id, rainwaterRevision: reviewed.revision };
+    const result = await snapshot(await request(card, confirm));
+    assert.equal(result.rainwater?.status, "done");
+    const confirmed = await journal("&tool=rainwater");
+    assert.equal(confirmed.counts.tool, 7, JSON.stringify(confirmed.items.map(row=>row.field)));
+    assert.ok(confirmed.items.every(row => row.change !== "清除"));
+    assert.equal(confirmed.items.find(row => row.field === "city")?.after, "测算市");
+    assert.ok(confirmed.items.every(row => row.operationId === draft.id && row.actor.startsWith("账号 ")));
+    const saveArea = async (revision: number, buildingArea: string) =>
+      snapshot(await request("/api/energy/database/surveys/save?task=" + taskId, { revision, values: { buildingArea } }));
+    const initialArea = await saveArea(result.state.revision, "1200");
+    const correctedArea = await saveArea(initialArea.state.revision, "1350");
+    const repeatedArea = await saveArea(correctedArea.state.revision, "1350");
+    const savedLog = await journal();
+    assert.equal(savedLog.counts.survey, 2);
+    assert.equal(savedLog.counts.total, 2 + confirmed.counts.tool);
+    const correction = await journal("&kind=survey&change=修正&q=buildingArea");
+    assert.equal(correction.counts.total, 1);
+    assert.equal(correction.items[0]?.before, "1200");
+    assert.equal(correction.items[0]?.after, "1350");
+    assert.equal((await journal("&limit=1&offset=1")).items[0]?.id, savedLog.items[1]?.id);
+    await assertError(await request(feedback + "&snapshot=" + confirmed.snapshot), 409, "ENERGY_FEEDBACK_CHANGED");
+    await assertError(await request(feedback + "&from=2026-02-30"), 400, "ENERGY_FEEDBACK_QUERY");
+    await assertError(await request(feedback + "&workspace=other"), 400, "invalid_workspace");
+    await assertError(await request(feedback + "&task=" + taskId), 409, "ENERGY_FEEDBACK_SCOPE");
+    const other = await (await request("/api/energy/tasks", { buildingType: "healthcare" })).json();
+    assert.ok(other.taskId);
+    assert.equal((await (await request("/api/energy/database/feedback?task=" + other.taskId)).json()).counts.total, 0);
+    for (const format of ["xlsx", "csv", "json", "print"]) {
+      const exported = await request(feedback + "&kind=survey&limit=1&snapshot=" + savedLog.snapshot + "&format=" + format);
+      assert.equal(exported.status, 200);
+      if (format !== "print") assert.ok(exported.headers.get("content-disposition")?.endsWith("." + format));
+      if (format === "xlsx") {
+        const sheet = readWorkbook(Buffer.from(await exported.arrayBuffer())).Sheets["数据回流日志"]!;
+        assert.equal(sheet.I2?.v, "1350");
+        assert.equal(sheet.I3?.v, "1200");
+        assert.equal(sheet.I4, undefined);
+      } else if (format === "csv") {
+        const text = await exported.text();
+        assert.match(text, /"1200","1350"/u);
+        assert.doesNotMatch(text, /测算市/u);
+      } else {
+        const data = await exported.json();
+        assert.equal(data.taskId, taskId);
+        assert.deepEqual(data.items, savedLog.items.filter(row => row.kind === "survey"));
+      }
+    }
+    const before = await metrics();
+    for (const [history, tool] of [[before.accountHistory, "DistributedPhotovoltaic"], [before.confirmedOperationHistory, "rainwater"]]) {
+      assert.equal(history.sampleCount, 1, JSON.stringify(history));
+      assert.equal(history.items[0].tool, tool);
+      assert.equal(history.summary.successRate, 1);
+      assert.equal(history.summary.outputValidationPassRate, 1);
+      assert.equal(history.summary.replayRate, 0);
+      assert.ok(Number.isFinite(history.summary.p95Ms));
+    }
+    assert.equal(before.items.length, 1);
+    assert.equal(before.confirmedOperations.length, 1);
+    const firstPid = app?.pid;
+    await stopApp();
+    await startApp();
+    cookie = await signIn(0);
+    await select(testWorkspace);
+    const restored = await metrics();
+    assert.deepEqual(restored.items, []);
+    assert.deepEqual(restored.confirmedOperations, []);
+    assert.deepEqual(restored.accountHistory, before.accountHistory);
+    assert.deepEqual(restored.confirmedOperationHistory, before.confirmedOperationHistory);
+    assert.deepEqual(await journal(), savedLog);
+    assert.equal((await snapshot(await request(card, confirm))).state.revision, repeatedArea.state.revision);
+    const restoredRsi = await request(rsiUrl + "&format=json&runId=" + draft.id);
+    assert.match(restoredRsi.headers.get("content-disposition") ?? "", /rsi-samples-v1\.json/u);
+    const restoredSamples = await restoredRsi.json();
+    assert.equal(restoredSamples.counts.measurement, 1);
+    assert.equal(restoredSamples.counts.correction, 7);
+    assert.deepEqual(await journal(), savedLog);
+    console.log("PASS feedback restart, replay, filters, exports and isolation " + JSON.stringify({ port, counts: savedLog.counts }));
+    await estimate(1567);
+    const after = await metrics();
+    assert.equal(after.confirmedOperationHistory.summary.replayRate, 0.5);
+    assert.equal(after.confirmedOperationHistory.summary.p95Ms, before.confirmedOperationHistory.summary.p95Ms);
+    assert.equal(after.confirmedOperationHistory.summary.outputValidationSamples, 1);
+    assert.equal(after.accountHistory.summary.outputValidationSamples, 2);
+    assert.equal(after.accountHistory.summary.latencySamples, 2);
+    assert.equal(after.accountHistory.summary.successRate, 1);
+    assert.equal(after.accountHistory.summary.outputValidationPassRate, 1);
+    assert.doesNotMatch(JSON.stringify(after), /测算市|areaM2|taskId|caller"|"inputs"|"result"/u);
+    await assertError(await request(route, undefined, await signIn(1)), 403, "ENERGY_ADMIN_REQUIRED");
+    console.log("PASS energy metrics restart " + JSON.stringify({ port, firstPid, secondPid: app?.pid,
+      restoredExactly: true, agent: after.accountHistory.summary, confirmed: after.confirmedOperationHistory.summary }));
+    if (!process.argv.includes("--tool-metrics-only")) {
+      const learning = "/api/energy/database/feedback/learning?task=" + taskId;
+      const inspect = async (route = learning, body?: unknown) => {
+        const response = await request(route, body);
+        assert.equal(response.status, 200, await response.clone().text());
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        return response.json();
+      };
+      assert.equal((await request("/energy-learning.js")).status, 200);
+      const reviewBoard = await inspect();
+      const price = reviewBoard.items.find((row: { field: string }) => row.field === "unitCost");
+      assert.equal(price.value, "1500");
+      assert.equal(price.latest, undefined);
+      assert.equal(price.samples.length, 1);
+      assert.doesNotMatch(JSON.stringify(reviewBoard), /测算市|buildingArea|baselineM3/);
+      const approve = { action: "approve", candidateId: price.id, previousId: null, note: "已核对报价编号" };
+      const secondTask = "/api/energy/database/feedback/learning?task=" + other.taskId;
+      await assertError(await request(secondTask, approve), 409, "ENERGY_LEARNING_CHANGED");
+      await assertError(await request(learning, { ...approve, value: "1" }), 400, "ENERGY_LEARNING_REVIEW");
+      const opened = (await snapshot(await request(card, { op: "start", revision: repeatedArea.state.revision }))).rainwater!;
+      const offers = learning + "&tool=rainwater&operationId=" + opened.id + "&cardRevision=" + opened.revision;
+      assert.deepEqual((await inspect(offers)).recommendations, []);
+      const denied = (await inspect(learning, { ...approve, action: "reject" })).history[0];
+      assert.equal(denied.action, "reject");
+      assert.deepEqual((await inspect(offers)).recommendations, []);
+      const approved = (await inspect(learning, { ...approve, previousId: denied.id })).history[0];
+      assert.equal(approved.action, "approve");
+      await assertError(await request(learning, approve), 409, "ENERGY_LEARNING_CHANGED");
+      const firstOffer = (await inspect(offers)).recommendations[0];
+      assert.equal(firstOffer.value, "1500");
+      assert.equal(firstOffer.before, String(opened.inputs.unitCost));
+      const revisit = async () => snapshot(await request("/api/energy?task=" + taskId));
+      assert.deepEqual((await revisit()).rainwater, opened);
+      const apply = { op: "apply-recommendations", id: opened.id, rainwaterRevision: opened.revision,
+        acceptRecommendations: true, recommendations: [firstOffer.token] };
+      await assertError(await request(card, { ...apply, acceptRecommendations: false }), 400, "ENERGY_LEARNING_CONSENT");
+      await assertError(await request(card, { ...apply, inputs: { unitCost: 10 } }), 400, "ENERGY_LEARNING_CONSENT");
+      await assertError(await request(card, { ...apply, recommendations: [firstOffer.token, "invalid"] }), 409, "ENERGY_LEARNING_CHANGED");
+      const revoke = (await inspect(learning, { ...approve, previousId: approved.id, action: "revoke" })).history[0];
+      assert.deepEqual((await inspect(offers)).recommendations, []);
+      await assertError(await request(card, apply), 409, "ENERGY_LEARNING_CHANGED");
+      const reapproved = await inspect(learning, { ...approve, previousId: revoke.id });
+      assert.deepEqual((await revisit()).rainwater, opened);
+      await stopApp();
+      await startApp();
+      cookie = await signIn(0);
+      await select(testWorkspace);
+      assert.deepEqual(await inspect(), reapproved);
+      await assertError(await request(card, apply), 409, "ENERGY_LEARNING_CHANGED");
+      const accepted = { ...apply, recommendations: [(await inspect(offers)).recommendations[0].token] };
+      const filled = (await snapshot(await request(card, accepted))).rainwater!;
+      assert.equal(filled.status, "choose");
+      assert.equal(filled.result, undefined);
+      assert.deepEqual(filled.inputs, { ...opened.inputs, unitCost: 1500 });
+      assert.match(filled.sources.unitCost!, /^学习推荐/u);
+      await assertError(await request(card, accepted), 409, "ENERGY_RAINWATER_REVISION");
+      assert.deepEqual(await journal(), savedLog);
+      assert.equal((await metrics()).confirmedOperationHistory.sampleCount, after.confirmedOperationHistory.sampleCount);
+      const ready = (await snapshot(await request(card, { op: "review", id: filled.id, rainwaterRevision: filled.revision,
+        inputs: { ...reviewed.inputs, unitCost: filled.inputs.unitCost } }))).rainwater!;
+      assert.equal(ready.status, "review");
+      assert.deepEqual(await journal(), savedLog);
+      const done = (await snapshot(await request(card, { op: "confirm", id: ready.id, rainwaterRevision: ready.revision }))).rainwater!;
+      assert.equal(done.status, "done");
+      const applied = (await journal("&q=学习推荐")).items;
+      assert.equal(applied.length, 1);
+      assert.equal(applied[0]?.before, String(opened.inputs.unitCost));
+      assert.equal(applied[0]?.after, "1500");
+      assert.equal(applied[0]?.recommendationSourceId, price.samples[0].id);
+      assert.equal(applied[0]?.reviewId, reapproved.history[0].id);
+      const final = await inspect();
+      assert.equal(final.history[0].action, "apply");
+      assert.equal(final.history[0].operationId, opened.id);
+      assert.equal(final.items.find((row: { field: string }) => row.field === "unitCost").samples.length, 1);
+      assert.deepEqual((await inspect(secondTask)).history, []);
+      console.log("PASS learning " + JSON.stringify({ port, approvalHistory: final.history.map((row: { action: string }) => row.action),
+        verified: ["consent", "restart", "isolation", "stale rejection", "draft only", "confirmed trace", "no self reinforcement"] }));
+      await verifyCrossProjectLearning(inspect, async () => {
+        await stopApp();
+        await startApp();
+        cookie = await signIn(0);
+        await select(testWorkspace);
+      });
+    }
+    await select(workspace);
+  }
+  async function verifyCrossProjectLearning(inspect: (route: string, body?: unknown) => Promise<any>, restart: () => Promise<void>) {
+    const create = async (projectName: string, fields: Record<string, string>, buildingType = "office") => {
+      const { taskId } = await (await request("/api/energy/tasks", { buildingType })).json();
+      assert(taskId);
+      const saved = await snapshot(await request("/api/energy/database/surveys/save?task=" + taskId, {
+        revision: 0, values: { projectName, projectAddress: "河南省郑州市金水区", ...fields },
+      }));
+      return { taskId, url: "/api/energy/database/feedback/learning?task=" + taskId, revision: saved.state.revision };
+    };
+    const cost = (board: { items: import("../energy/office-parameter-learning.js").Candidate[] }) =>
+      board.items.find(item => item.tool === "rainwater" && item.field === "unitCost")!;
+    const approve = async (url: string) => {
+      const row = cost(await inspect(url));
+      return cost(await inspect(url, { action: "approve", candidateId: row.id, previousId: row.latest?.id ?? null }));
+    };
+    const a = await create("来源单位甲", { rainUnitCost: "1700" });
+    const b = await create("来源单位乙", { rainUnitCost: "1900", projectAddress: "郑州市中原区" });
+    const source = await approve(a.url);
+    await approve(b.url);
+    await approve((await create("来源单位丙", { rainUnitCost: "7000", projectAddress: "西安市" })).url);
+    await approve((await create("来源单位丁", { rainUnitCost: "6000" }, "education")).url);
+    const target = await create("接收单位", { rainUnitAnnualM3: "5" });
+    const board = await inspect(target.url);
+    const proposal = cost(board);
+    assert.equal(proposal.peer?.projects, 2);
+    assert.equal(proposal.value, "1800");
+    assert.equal(proposal.latest, undefined);
+    assert.doesNotMatch(JSON.stringify(board), /来源单位|中原区|金水区/u);
+    assert(!JSON.stringify(board).includes(a.taskId));
+    const card = "/api/energy/rainwater?task=" + target.taskId;
+    const open = (await snapshot(await request(card, { op: "start", revision: target.revision }))).rainwater!;
+    const offers = target.url + "&tool=rainwater&operationId=" + open.id + "&cardRevision=" + open.revision;
+    assert.deepEqual((await inspect(offers)).recommendations, []);
+    await approve(target.url);
+    const offer = (await inspect(offers)).recommendations[0];
+    assert.equal(offer.peer.basis, proposal.peer!.basis);
+    const fill = { op: "apply-recommendations", id: open.id, rainwaterRevision: open.revision,
+      recommendations: [offer.token], acceptRecommendations: true };
+    await assertError(await request(card, { ...fill, acceptRecommendations: false }), 400, "ENERGY_LEARNING_CONSENT");
+    await inspect(a.url, { action: "revoke", candidateId: source.id, previousId: source.latest!.id });
+    assert.deepEqual((await inspect(offers)).recommendations, []);
+    await assertError(await request(card, fill), 409, "ENERGY_LEARNING_CHANGED");
+    const reduced = cost(await inspect(target.url));
+    assert.equal(reduced.peer?.projects, 1);
+    assert.equal(reduced.value, "1900");
+    assert.equal(reduced.latest, undefined);
+    await approve(a.url);
+    const restored = cost(await inspect(target.url));
+    assert.equal(restored.value, proposal.value);
+    assert.notEqual(restored.id, proposal.id);
+    assert.equal(restored.latest, undefined);
+    const approval = await approve(target.url);
+    await restart();
+    assert.deepEqual(cost(await inspect(target.url)), approval);
+    await assertError(await request(card, fill), 409, "ENERGY_LEARNING_CHANGED");
+    const current = (await inspect(offers)).recommendations[0];
+    const draft = await snapshot(await request(card, { ...fill, recommendations: [current.token] }));
+    const filled = draft.rainwater!;
+    assert.equal(filled.status, "choose");
+    assert.equal(filled.result, undefined);
+    assert.deepEqual(filled.inputs, { ...open.inputs, unitCost: 1800 });
+    assert.match(filled.sources.unitCost!, /^学习推荐 · 跨项目 · 办公建筑 · 河南省郑州市 · 2 个项目/u);
+    assert(!draft.state.values.rainUnitCost);
+    const ready = (await snapshot(await request(card, { op: "review", id: filled.id, rainwaterRevision: filled.revision,
+      inputs: { mode: "known", city: "郑州市", baselineM3: 100, targetRatePct: 10, unitAnnualM3: 5, unitCost: filled.inputs.unitCost, maxUnits: 8 },
+    }))).rainwater!;
+    const done = (await snapshot(await request(card, { op: "confirm", id: ready.id, rainwaterRevision: ready.revision }))).rainwater!;
+    assert.equal(done.status, "done");
+    const log = await inspect("/api/energy/database/feedback?task=" + target.taskId + "&q=" + encodeURIComponent("跨项目"));
+    assert.equal(log.items.length, 1);
+    assert.equal(log.items[0].recommendationSourceId, approval.peer!.basis);
+    assert.equal(log.items[0].reviewId, approval.latest!.id);
+    const final = await inspect(target.url);
+    assert.equal(final.history[0].action, "apply");
+    assert.equal(cost(final).peer?.projects, 2);
+    console.log("PASS cross-project learning " + JSON.stringify({ port, projects: proposal.peer!.projects,
+      median: proposal.value, afterRevoke: reduced.value, restored: filled.inputs.unitCost, status: done.status,
+      verified: ["building", "city", "review", "explicit consent", "restart", "stale rejection", "draft", "feedback"] }));
+  }
   const modelPreparesPortfolio = (sessionId: string, text: string) => modelCallsProjectTool(sessionId, text, "EnergyPortfolioWorkflow",
     { operation: "prepare", input: { ...portfolioRequest, preference: { orientation: "npv" } } });
   const documentWords = "[用户引用的工作区文件，请使用文件工具读取]\n- \"测算.xlsx\" (123 字节)\n[/用户引用的工作区文件]\n\n开始执行组合比选与敏感性分析";
@@ -550,11 +953,12 @@ try {
   const bundle = unzipSync(new Uint8Array(await exportResponse.arrayBuffer()));
   assert.ok(Object.keys(bundle).some(file => file.endsWith(".docx")) && Object.keys(bundle).some(file => file.endsWith(".xlsx")));
 
-  const recordEvidence = (sourceId: string) => ({ sourceId, sourceDate: "2027-01-10" });
+  const recordEvidence = (sourceId: string) => ({ sourceId, sourceDate: "2026-02-01" });
   const meterResponse = await request(databaseRoute("database/mv"), {
     schemeId: approvedScheme.id, schemeFingerprint: approvedScheme.fingerprint,
-    meterFile: { name: "运行抄表.csv", data: Buffer.from("介质,表计编号,开始日期,结束日期,计量单位,区间用量,凭证编号\n电力,E1,2026-01-01,2026-12-31,kWh,159600,READ-1\n").toString("base64") },
-    settlement: { periodStart: "2026-01-01", periodEnd: "2026-12-31", commodities: [{ commodity: "electricity", meters: ["E1"],
+    meterFile: { name: "运行抄表.csv", data: Buffer.from("介质,表计编号,开始日期,结束日期,计量单位,区间用量,凭证编号\n电力,E1,2026-01-01,2026-01-31,kWh,9600,READ-1\n").toString("base64") },
+    settlement: { periodStart: "2026-01-01", periodEnd: "2026-01-31", commodities: [{ commodity: "electricity", meters: ["E1"],
+      periodBaseline: { baselinePeriodStart: "2025-01-01", baselinePeriodEnd: "2025-01-31", amount: 10000, ...recordEvidence("SUBSET") },
       meterScopeSourceId: "METER-LED", adjustment: { direct: { amount: 0, ...recordEvidence("SAME-SCOPE") } },
       billing: { mode: "metered", unitRate: 0.8, ...recordEvidence("POWER-PRICE") } }],
     operatingCost: { amount: 12, ...recordEvidence("COST") }, actualInvestment: { amount: 1300, ...recordEvidence("INVOICE") },
@@ -565,13 +969,14 @@ try {
   const meter = JSON.parse(meterBody) as Awaited<ReturnType<EnergyWorkbench["execution"]["prepareSettlement"]>>;
   assert.equal(meter.result.status, "ready", JSON.stringify(meter.result.issues));
   assert.equal(meter.result.settlement.serviceProviderBenefit, 184.8);
-  await databaseJson("database/mv/approve", { id: meter.id, revision: meter.revision, fingerprint: meter.recordFingerprint, reason: "同口径年度表计与结算复查" });
+  const approvedMeter = await databaseJson<typeof meter>("database/mv/approve", { origin: "actual",
+    id: meter.id, revision: meter.revision, fingerprint: meter.recordFingerprint, reason: "同口径月度表计与结算复查" });
   const feedback = await databaseJson<Awaited<ReturnType<EnergyWorkbench["execution"]["settlementFeedback"]>>>("database/mv/feedback");
   assert.equal(feedback.versions[0]?.measuredPeriodSavings[0]?.quantity, 400);
   assert.equal(feedback.versions[0]?.investmentVariance, 100);
   const decision = approvedScheme.review.decision;
   assert(decision?.status === "evaluated");
-  const observation = { id: approvedScheme.id, fingerprint: approvedScheme.fingerprint, candidateId: decision.result.choice,
+  const observation = { origin: "actual", id: approvedScheme.id, fingerprint: approvedScheme.fingerprint, candidateId: decision.result.choice,
     accepted: true, observedAt: new Date(Date.parse(approvedScheme.approval!.approvedAt) + 1).toISOString(), sourceRef: "CLIENT-TEST-1" };
   const historicalRoute = "database/portfolio/customer-outcome-import";
   type OutcomeImport = Awaited<ReturnType<EnergyWorkbench["execution"]["outcomes"]["importHistorical"]>>;
@@ -586,6 +991,114 @@ try {
   assert.equal(wrongTask.rejected, 1);
   assert.equal((await databaseJson<OutcomeImport>(historicalRoute, { mode: "apply", observations: [observation] })).imported, 1);
   assert.equal((await databaseJson<OutcomeImport>(historicalRoute, { mode: "apply", observations: [observation] })).alreadyRecorded, 1);
+  assert.equal((await lookup()).outcome?.sourceRef, observation.sourceRef);
+  const linked = await request("/api/energy/rsi/samples?" + new URLSearchParams({ workspace: retiredProjectWorkspace, runId: approvedScheme.id }));
+  assert.equal(linked.status, 200, await linked.clone().text());
+  const linkedSamples = (await linked.json()).items as { kind: string; evidence: string; outcome: { accepted?: boolean; savings?: { quantity: number }[] } }[];
+  assert.equal(linkedSamples.length, 2);
+  assert.equal(linkedSamples.find(row => row.evidence === "customer")?.outcome.accepted, true);
+  assert.equal(linkedSamples.find(row => row.evidence === "measured")?.outcome.savings?.[0]?.quantity, 400);
+  const analysisRoute = "/api/energy/rsi/analysis?workspace=" + encodeURIComponent(retiredProjectWorkspace);
+  const initialAnalysis = await (await request(analysisRoute)).json();
+  assert.equal(initialAnalysis.coverage.periods, 1);
+  assert.equal(initialAnalysis.coverage.netVerified, 0);
+  const financialRoute = "database/mv/actuals";
+  const scopeParams = { workspace: retiredProjectWorkspace };
+  const financeActual = { origin: "actual", id: meter.id, fingerprint: approvedMeter.recordFingerprint, metric: "netBenefit",
+    sourceRef: "PRIVATE-FINANCE-001", sourceDate: "2026-02-12", amount: -1.25 };
+  await assertError(await request(databaseRoute(financialRoute, scopeParams), { ...financeActual, origin: "synthetic" }), 400, "ENERGY_ACTUAL_INPUT");
+  await assertError(await request(databaseRoute(financialRoute, scopeParams), { ...financeActual, fingerprint: meter.recordFingerprint }), 409, "ENERGY_ACTUAL_VERSION");
+  await databaseJson(financialRoute, financeActual, scopeParams);
+  await databaseJson(financialRoute, { ...financeActual, metric: "cashReceived", sourceRef: "BANK", amount: 0 }, scopeParams);
+  const getActuals = async (id?: string) => {
+    const response = await request(databaseRoute(financialRoute, { ...scopeParams, format: "json", ...(id && { id }) }));
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-disposition")!, /project-outcomes-.*json/);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return await response.json() as Awaited<ReturnType<EnergyWorkbench["execution"]["outcomeBundle"]>>;
+  };
+  for (const downloaded of [await getActuals(), await getActuals(meter.id)]) {
+    assert.equal(downloaded.decisions.find(d => d.schemeId === approvedScheme.id)?.customer?.finalCandidateId, decision.result.choice);
+    assert.deepEqual(downloaded.settlements[0]?.financial.map(f => f.amount), [-1.25, 0]);
+    assert.equal(downloaded.settlements[0]?.meter.result.settlement.netBenefit, 308);
+  }
+  const publicMeter = await request(databaseRoute("database/mv/download", { ...scopeParams, id: meter.id }));
+  assert.equal(publicMeter.status, 200);
+  assert.match(publicMeter.headers.get("content-disposition")!, /mv-settlement/);
+  assert.doesNotMatch(await publicMeter.text(), /PRIVATE-FINANCE|CLIENT-TEST/);
+  const actuals = await request("/api/energy/rsi/samples?" + new URLSearchParams({ ...scopeParams, origin: "actual", format: "json", runId: approvedScheme.id }));
+  assert.equal(actuals.status, 200);
+  assert.match(actuals.headers.get("content-disposition")!, /rsi-actuals-v1.json/);
+  const exported = await actuals.json();
+  assert.equal(exported.items.length, 4);
+  assert.equal(exported.counts.financial, 2);
+  assert.ok(exported.items.every((row: { origin: string }) => row.origin === "actual"));
+  assert.doesNotMatch(JSON.stringify(exported), /PRIVATE-FINANCE|CLIENT-TEST/);
+  await assertError(await request(analysisRoute + "&format=xlsx&snapshot=" + initialAnalysis.snapshot), 409, "ENERGY_RSI_CHANGED");
+  await assertError(await request(analysisRoute + "&limit=1"), 400, "ENERGY_RSI_FILTER");
+  const analysis = await (await request(analysisRoute)).json();
+  assert.equal(analysis.coverage.netVerified, 1);
+  assert.equal(analysis.rows.find((row: { metric: string }) => row.metric === "项目投资").delta, 100);
+  assert.equal(analysis.rows.find((row: { metric: string }) => row.metric === "节电量").delta, null);
+  const excel = async (route: string) => {
+    const response = await request(route + "&format=xlsx");
+    assert.equal(response.status, 200, route);
+    assert.match(response.headers.get("content-disposition")!, /attachment.*xlsx/);
+    assert.match(response.headers.get("content-type")!, /spreadsheetml/);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return readWorkbook(Buffer.from(await response.arrayBuffer()));
+  };
+  const workbook = await excel(analysisRoute + "&snapshot=" + analysis.snapshot);
+  assert.equal(workbook.Sheets["效果概览"]?.B2?.v, analysis.snapshot);
+  assert.ok(workbook.Sheets["分析源记录"] && workbook.Sheets["偏差明细"] && workbook.Sheets["改进建议"]);
+  assert.ok((await excel(analysisRoute.replace("analysis?", "samples?"))).Sheets["明细"]);
+  const projectBook = await excel(databaseRoute(financialRoute, scopeParams));
+  assert.equal(projectBook.Sheets["分项实测"]?.K2?.v, 400);
+  assert.equal(projectBook.Sheets["财务凭证"]?.G2?.v, -1.25);
+  assert.equal(projectBook.Sheets["财务凭证"]?.G3?.v, 0);
+  assert.equal(projectBook.Sheets["财务凭证"]?.J2?.v, "PRIVATE-FINANCE-001");
+  assert.notEqual(workbook.Sheets["财务凭证"]?.J2?.v, "PRIVATE-FINANCE-001");
+  const suggestion = analysis.workflow.pending.find((item: { kind: string }) => item.kind === "manual");
+  assert.ok(suggestion);
+  const approvalRequest = { id: suggestion.id, snapshot: analysis.snapshot, action: "approve", note: "核对凭证" };
+  await assertError(await request(analysisRoute, { ...approvalRequest, formula: "unsafe" }), 400, "ENERGY_RSI_REVIEW");
+  const reviewResponse = await request(analysisRoute, approvalRequest);
+  assert.equal(reviewResponse.status, 200);
+  const reviewed = await reviewResponse.json();
+  assert.equal(reviewed.workflow.history.at(-1).status, "approved");
+  await assertError(await request(analysisRoute, approvalRequest), 409, "ENERGY_RSI_CHANGED");
+  await assertError(await request(analysisRoute + "&format=xlsx&snapshot=" + analysis.snapshot), 409, "ENERGY_RSI_CHANGED");
+  const finishRequest = { ...approvalRequest, snapshot: reviewed.snapshot, note: "已完成人工复核" };
+  await assertError(await request(analysisRoute, { ...finishRequest, action: "apply" }), 409, "ENERGY_RSI_BLOCKED");
+  const finished = await (await request(analysisRoute, { ...finishRequest, action: "complete" })).json();
+  assert.equal(finished.workflow.history.at(-1).status, "completed");
+  const auditBook = await excel(analysisRoute + "&snapshot=" + finished.snapshot);
+  assert.equal(auditBook.Sheets["操作与回滚"]?.F3?.v, finishRequest.note);
+  assert.ok((await excel(databaseRoute("database/mv/download", { ...scopeParams, id: meter.id }))).Sheets["核验结算"]);
+  for (const action of ["feedback/learning", "portfolio/samples", "portfolio/feedback-signals",
+    "portfolio/calibration", "portfolio/customer-outcome"]) {
+    const response = await request(databaseRoute("database/" + action, { ...scopeParams, download: "1",
+      ...(action.endsWith("customer-outcome") && { id: approvedScheme.id }) }));
+    assert.equal(response.status, 200, action);
+    await excel(databaseRoute("database/" + action, { ...scopeParams, ...(action.endsWith("customer-outcome") && { id: approvedScheme.id }) }));
+    assert.match(response.headers.get("content-disposition")!, /attachment.*json/, action);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.ok(await response.json());
+  }
+  type Controls = { policy: { mode: string; revision: number; gate: { failures: string[] } } };
+  const policyRoute = "database/portfolio/policy-control";
+  const policyScope = { workspace: retiredProjectWorkspace };
+  const initial = await databaseJson<Controls>("database/portfolio/calibration");
+  assert.deepEqual(initial.policy.gate.failures, []);
+  const pause = { action: "pause", revision: initial.policy.revision };
+  await assertError(await request(databaseRoute(policyRoute), pause), 409, "ENERGY_RSI_SCOPE");
+  await assertError(await request(databaseRoute(policyRoute, policyScope), { ...pause, minConfidence: 0 }), 400, "ENERGY_RSI_CONTROL");
+  const paused = await databaseJson<Controls>(policyRoute, pause, policyScope);
+  assert.equal(paused.policy.mode, "paused");
+  await assertError(await request(databaseRoute(policyRoute, policyScope), pause), 409, "ENERGY_RSI_CHANGED");
+  const resumed = await databaseJson<Controls>(policyRoute, { action: "resume", revision: paused.policy.revision }, policyScope);
+  assert.equal(resumed.policy.mode, "auto");
+  assert.equal(resumed.policy.revision, initial.policy.revision + 2);
   assert.equal((await lookup()).outcome?.sourceRef, observation.sourceRef);
   const signals = await databaseJson<{
     projectCount: number; measurementCount: number; fallbackErrorProfiles: unknown[];
@@ -924,6 +1437,9 @@ try {
     await assertError(await request(adminRoute("proposal"), undefined, session), 403, "ENERGY_ADMIN_REQUIRED", /仅管理员可以进入编辑方案/u);
     await assertError(await request(adminRoute("finance"), undefined, session), 403, "ENERGY_ADMIN_REQUIRED", /仅管理员可以进入投资运营测算/u);
     await assertError(await request(conflictMetricsRoute, undefined, session), 403, "ENERGY_ADMIN_REQUIRED");
+    await assertError(await request("/api/energy/rsi/samples", undefined, session), 403, "ENERGY_ADMIN_REQUIRED");
+    await assertError(await request("/api/energy/rsi/analysis?format=xlsx", undefined, session), 403, "ENERGY_ADMIN_REQUIRED");
+    await assertError(await request("/api/energy/rsi/analysis", { action: "apply" }, session), 403, "ENERGY_ADMIN_REQUIRED");
     await assertError(await request(`/api/energy/${diagnosisRoute}`, undefined, session), 403, "ENERGY_ADMIN_REQUIRED");
     for (const [route, body] of [
       ["/api/energy/save", { revision, confirm: true, edits: { p96: "UNAUTHORIZED_PROPOSAL_CHANGE" } }],
@@ -935,7 +1451,11 @@ try {
       [`/api/energy/image?id=${image.assetId}`, undefined],
       ["/api/energy/calculate?surface=finance", { values: {}, financeValues: { financeIncome: "1" } }],
       ["/api/energy/library/graph?surface=finance", { formulaId: "totalInvestment" }],
+      ["/api/energy/database/mv/actuals", undefined],
+      ["/api/energy/database/mv/actuals", { origin: "actual" }],
       ["/api/energy/database/portfolio/customer-outcome-import", { mode: "preview", observations: [] }],
+      ["/api/energy/database/portfolio/policy-control", { action: "resume", revision: 0 }],
+      ["/api/energy/database/portfolio/calibration", undefined],
     ] as const) await assertError(await request(route, body, session), 403, "ENERGY_ADMIN_REQUIRED");
   }
 
@@ -1109,6 +1629,9 @@ try {
   const restoredHeat = await request(heatRoute, { revision: disabledHeatState.revision, enabled: true });
   assert.equal(restoredHeat.status, 200, await restoredHeat.clone().text());
   assert.deepEqual((await restoredHeat.json()).result, heatComparison.result);
+  const heatStats = (await (await request(taskRoute("tool-metrics"))).json()).confirmedOperationHistory.items
+    .find((row: { tool: string }) => row.tool === "heat-source-comparison");
+  assert.deepEqual([heatStats.calls, heatStats.succeeded, heatStats.rejectedRequests, heatStats.outputValidationSamples], [2, 1, 1, 1]);
   console.log("PASS heat-source comparison HTTP: project opt-in, same-service Atushi economics, stale-write protection and task isolation.");
 
   const weatherRoute = taskRoute("database/weather", { task: parallel.taskId });
@@ -1683,7 +2206,9 @@ try {
   }
   const exportFormats = process.argv.includes("--office") ? "Word/PDF exports" : "Word exports";
   console.log(`PASS energy Web workbench: login/deep link, per-file import and chapter report progress, model fallback, survey staging lifecycle, validated report numbers, scoped edits, read-only queries, formula linkage, finance, conflicts, outline and captions, ${exportFormats}, template migration, task rename and data removal, task/account/workspace isolation, administrator access, and retirement of the old project workflow.`);
-} finally {
+}
+
+async function stopApp() {
   if (app && app.exitCode === null) {
     const owned = app;
     const closed = once(owned, "close");
@@ -1695,6 +2220,12 @@ try {
     }, 8000);
     try { await closed; } finally { clearTimeout(timer); }
   }
+}
+
+try {
+  await testWorkbench();
+} finally {
+  await stopApp();
   await account.close();
   if (path.dirname(path.resolve(directory)) === temporaryParent && path.basename(directory).startsWith("ccagent-energy-http-")) await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

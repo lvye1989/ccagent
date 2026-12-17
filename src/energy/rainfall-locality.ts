@@ -33,3 +33,15 @@ export function projectRainfallLocality(address?: string, projectName?: string):
   }
   return projectName ? localityPrefix(projectName, false) : undefined;
 }
+
+/** For peer matching use the city, never a street or an ambiguous district alone. */
+export function projectLearningRegion(address?: string) {
+  if (!address?.trim()) return;
+  const place = localityPrefix(address, false);
+  if (!place) return;
+  if (/特别行政区$/u.test(place)) return { city: place, province: "" };
+  const prefix = province.exec(place)?.[0] ?? "";
+  const city = place.slice(prefix.length);
+  if (!/(?:市|自治州|地区|盟)$/u.test(city) || /^(?:某|未知|待核|待定|不详|测试|示例)/u.test(city)) return;
+  return { city, province: prefix };
+}

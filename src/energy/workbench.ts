@@ -1,37 +1,18 @@
-import path from "node:path";
-import { getPlatformHome } from "../platform/account.js";
 import type { AuditArchiveSource, AuditProcessingRun } from "../services/data/audit-report-processing.js";
-import { OfficeProductDatabase } from "./office-product-database.js";
-import { routeOfficeToolRequest } from "./office-chat-intent.js";
-import { OfficeStudy } from "./office-study.js";
-import { OfficeHeatSourceComparison } from "./office-heat-source-comparison.js";
-import { OfficeReportComposition, type OfficeReportCompositionRequest } from "./office-report-composition.js";
-import { OfficeReportDelivery } from "./office-report-delivery.js";
 import { EnergyError } from "./energy-error.js";
-import { OfficeProjectExecution } from "./office-project-execution.js";
-import { OfficeLibrary } from "./office-library.js";
-import { OfficeCoefficientLibrary } from "./office-coefficient-library.js";
-import { OfficeRetrievalCatalog } from "./office-data-retrieval.js";
-import { OfficeSurveyStaging } from "./office-survey-staging.js";
-import type { StoredEnergy } from "./office-draft-migration.js";
-import { OfficeDraftStore } from "./office-draft-store.js";
-import { OfficeDraftCommands, prepareOfficeDraftCommand } from "./office-draft-commands.js";
-import { RainfallDatabase } from "./rainfall-database.js";
-import { WeatherDatabase } from "./weather-database.js";
-import { OfficeProjectWeather } from "./office-project-weather.js";
-import { OfficeProjectRainfall } from "./office-project-rainfall.js";
-import type { EnergyChatProgress, EnergyImportProgress, EnergySnapshot, OfficeChatMode } from "./types.js";
-import {
-  progressId, energyWorkspaceFolder, type SourceUpload, type ImportProgressUpdate, type ChatProgressUpdate,
-  retiredProjectMode, type Context, type Body, checkRevision, sourceLimit,
-} from "./office-workbench-input.js";
-import { evaluateEnergy } from "./office-proposal-evaluation.js";
-import { OfficeMeasurementService } from "./office-measurement-service.js";
-import { OfficeSurveyEvidence } from "./office-survey-evidence.js";
-import { OfficeSurveyImport } from "./office-survey-import.js";
-import { OfficeProposalEditor } from "./office-proposal-editor.js";
-import { calculateOfficeProposal, calculateOfficeSurvey, officeProposalSnapshot } from "./office-proposal-read-model.js";
-import { OfficeProjectLibrary } from "./office-project-library.js";
+import type { OfficeProjectRainfall } from "./office-project-rainfall.js";
+import { calculateOfficeProposal, calculateOfficeSurvey } from "./office-proposal-read-model.js";
+import type { OfficeReportCompositionRequest } from "./office-report-composition.js";
+import type { OfficeReportDelivery } from "./office-report-delivery.js";
+import type { OfficeSurveyEvidence } from "./office-survey-evidence.js";
+import { retiredProjectMode, sourceLimit, type Context, type Body } from "./office-workbench-input.js";
+import { mutateOfficeWorkbench } from "./office-workbench-mutation.js";
+import { createOfficeWorkbenchServices } from "./office-workbench-services.js";
+import { queryFeedback } from "./office-feedback-log.js";
+import { measureRequest } from "./measure-diagnosis.js";
+import { readLearning, reviewLearning } from "./office-parameter-learning.js";
+import type { LearningPeers } from "./office-learning-peers.js";
+import type { EnergyChatProgress, EnergyImportProgress, EnergySnapshot } from "./types.js";
 
 export { OfficeEnergyTasks } from "./office-task-catalog.js";
 export { publicEnergySnapshot } from "./office-proposal-evaluation.js";
@@ -39,202 +20,170 @@ export { EnergyError } from "./energy-error.js";
 export { ENERGY_DRAFT_LIMIT, ENERGY_REQUEST_LIMIT, ENERGY_LOCAL_IMPORT_MODEL_TIMEOUT_MS, ENERGY_IMPORT_REQUEST_TIMEOUT_MS, type ProjectRainfallOffer } from "./office-workbench-input.js";
 
 export class EnergyWorkbench {
-  private readonly draft: OfficeDraftStore;
-  private readonly surveyStaging: OfficeSurveyStaging;
-  private readonly library: OfficeLibrary;
-  private readonly projectLibrary: OfficeProjectLibrary;
-  private readonly reportDelivery: OfficeReportDelivery;
-  readonly coefficients: OfficeCoefficientLibrary;
-  readonly products: OfficeProductDatabase;
-  readonly rainfall: RainfallDatabase;
-  private readonly projectRainfall: OfficeProjectRainfall;
-  readonly projectWeather: OfficeProjectWeather;
-  readonly retrievalCatalog: OfficeRetrievalCatalog;
-  readonly study: OfficeStudy;
-  readonly heatSourceComparison: OfficeHeatSourceComparison;
-  readonly execution: OfficeProjectExecution;
-  private readonly surveyEvidence: OfficeSurveyEvidence;
-  private readonly draftCommands: OfficeDraftCommands;
-  private readonly measurements: OfficeMeasurementService;
-  private latestImport?: { id: string; progress: EnergyImportProgress };
-  private latestChat?: { id: string; progress: EnergyChatProgress };
+  private readonly services;
+  readonly coefficients;
+  readonly products;
+  readonly rainfall;
+  readonly projectWeather;
+  readonly retrievalCatalog;
+  readonly study;
+  readonly heatSourceComparison;
+  readonly execution;
 
   constructor(accountHome: string, workspace: string, webRoot: string, taskId?: string,
-    profilesFor?: ConstructorParameters<typeof OfficeSurveyEvidence>[2], readonly declaredBuildingType?: string) {
-    if (taskId !== undefined && !progressId.test(taskId)) throw new EnergyError("合同能源任务编号无效。");
-    const folder = energyWorkspaceFolder(accountHome, workspace, taskId);
-    const workspaceFolder = energyWorkspaceFolder(accountHome, workspace);
-    this.draft = new OfficeDraftStore(folder);
-    const { file } = this.draft;
-    const read = () => this.draft.read();
-    this.surveyEvidence = new OfficeSurveyEvidence(file, read, profilesFor);
-    this.surveyStaging = new OfficeSurveyStaging(path.join(folder, "survey-staging"));
-    const library = new OfficeLibrary(path.join(folder, "project-library"));
-    this.library = library;
-    const database = path.join(workspaceFolder, "database");
-    this.retrievalCatalog = new OfficeRetrievalCatalog(path.join(database, "retrieval-catalog"));
-    this.coefficients = new OfficeCoefficientLibrary(path.join(database, "coefficients.json"));
-    this.products = new OfficeProductDatabase(path.join(database, "products.json"));
-    this.rainfall = new RainfallDatabase(path.join(database, "rainfall.json"), workspace);
-    this.projectWeather = new OfficeProjectWeather(folder, new WeatherDatabase(path.join(database, "weather.json")), read);
-    this.study = new OfficeStudy(folder, workspace);
-    this.heatSourceComparison = new OfficeHeatSourceComparison(folder);
-    this.execution = new OfficeProjectExecution(folder, workspace, () => this.databaseBaseline(), this.rainfall,
-      path.join(workspaceFolder, "customer-outcomes.json"));
-    this.projectRainfall = new OfficeProjectRainfall(folder, this.rainfall, read);
-    const survey = new OfficeSurveyImport(workspace, this.surveyStaging, library);
-    this.draftCommands = new OfficeDraftCommands(new OfficeProposalEditor(webRoot, library, this.products, survey, declaredBuildingType), survey);
-    this.measurements = new OfficeMeasurementService(file, this.rainfall, read, stored => this.snapshot(stored));
-    const templateKey = path.basename(workspaceFolder);
-    const reportComposition = new OfficeReportComposition(path.join(folder, "report-composition"),
-      path.join(getPlatformHome(), "energy-report-templates", `${templateKey}.json`),
-      path.join(webRoot, "energy", "office-template.docx"),
-      (values, dependencies, financeValues) => evaluateEnergy(values, financeValues, dependencies, false), declaredBuildingType);
-    this.projectLibrary = new OfficeProjectLibrary(folder, library, reportComposition, survey, read);
-    this.reportDelivery = new OfficeReportDelivery({
-      file, webRoot, read, imagePath: id => this.draft.imagePath(id), study: this.study,
-      library, survey, projectLibrary: this.projectLibrary, reportComposition, declaredBuildingType,
-    });
+    profilesFor?: ConstructorParameters<typeof OfficeSurveyEvidence>[2], readonly declaredBuildingType?: string, peers?: LearningPeers) {
+    const services = createOfficeWorkbenchServices({ accountHome, workspace, webRoot, taskId, profilesFor, declaredBuildingType, peers });
+    this.services = services;
+    this.coefficients = services.coefficients;
+    this.products = services.products;
+    this.rainfall = services.rainfall;
+    this.projectWeather = services.projectWeather;
+    this.retrievalCatalog = services.retrievalCatalog;
+    this.study = services.study;
+    this.heatSourceComparison = services.heatSourceComparison;
+    this.execution = services.execution;
   }
 
   importProgress(id: string | null): EnergyImportProgress | null {
-    return id && this.latestImport?.id === id ? this.latestImport.progress : null;
+    return this.services.progress.importProgress(id);
   }
 
   chatProgress(id: string | null): EnergyChatProgress | null {
-    return id && this.latestChat?.id === id ? this.latestChat.progress : null;
-  }
-
-  private startImport(id: unknown, files: SourceUpload[]): ImportProgressUpdate {
-    if (id === undefined) return () => {};
-    if (typeof id !== "string" || !progressId.test(id)) throw new EnergyError("调研资料导入编号无效。");
-    const now = new Date().toISOString();
-    const job = { id, progress: { totalFiles: files.length, fileIndex: 1, fileName: files[0]!.name,
-      completedFiles: 0, filled: 0, phase: "reading", startedAt: now, updatedAt: now } satisfies EnergyImportProgress };
-    this.latestImport = job;
-    return update => { Object.assign(job.progress, update, { updatedAt: new Date().toISOString() }); };
-  }
-
-  private startChat(id: unknown, mode: OfficeChatMode): ChatProgressUpdate | undefined {
-    if (id === undefined) return undefined;
-    if (typeof id !== "string" || !progressId.test(id)) throw new EnergyError("方案处理编号无效。");
-    const now = new Date().toISOString();
-    const job = { id, progress: { mode, phase: "preparing", startedAt: now, updatedAt: now } satisfies EnergyChatProgress };
-    this.latestChat = job;
-    return update => { Object.assign(job.progress, update, { updatedAt: new Date().toISOString() }); };
-  }
-
-  private async snapshot(stored: StoredEnergy): Promise<EnergySnapshot> {
-    return officeProposalSnapshot(stored, (await this.products.list()).items);
+    return this.services.progress.chatProgress(id);
   }
 
   async view(projectMode = false): Promise<EnergySnapshot> {
     if (projectMode) retiredProjectMode();
-    return this.snapshot(await this.draft.read());
+    return this.services.snapshot(await this.services.draft.read());
+  }
+
+  rsiDraft() {
+    return { file: this.services.draft.file, read: () => this.services.draft.read() };
   }
 
   async surveyConflicts() {
-    return (await this.draft.read()).state.conflicts;
+    return (await this.services.draft.read()).state.conflicts;
+  }
+
+  measures(input: unknown, ctx: Pick<Context, "signal" | "assertCurrent" | "actor">) {
+    return measureRequest(this.services.draft, this.declaredBuildingType, input, ctx);
+  }
+
+  async feedback(params: URLSearchParams, signal: AbortSignal) {
+    const draft = this.services.draft;
+    return queryFeedback(draft.file, (await draft.read()).feedbackLog, params, signal);
+  }
+
+  learning(params: URLSearchParams, signal: AbortSignal) {
+    return readLearning(this.services.draft, params, signal, this.services.learningContext);
+  }
+
+  reviewLearning(body: Body, ctx: Context) {
+    return reviewLearning(this.services.draft, body, ctx, this.services.learningContext);
   }
 
   agentWorkflow(signal?: AbortSignal) {
-    return this.surveyEvidence.agentWorkflow(signal);
+    return this.services.surveyEvidence.agentWorkflow(signal);
   }
 
   surveyReadiness(signal?: AbortSignal) {
-    return this.surveyEvidence.surveyReadiness(signal);
+    return this.services.surveyEvidence.surveyReadiness(signal);
   }
 
   databaseBaseline() {
-    return this.surveyEvidence.databaseBaseline();
+    return this.services.surveyEvidence.databaseBaseline();
   }
 
   projectRainfallOffer(signal: AbortSignal) {
-    return this.projectRainfall.projectRainfallOffer(signal);
+    return this.services.projectRainfall.projectRainfallOffer(signal);
   }
 
   acquireProjectRainfall(...args: Parameters<OfficeProjectRainfall["acquireProjectRainfall"]>) {
-    return this.projectRainfall.acquireProjectRainfall(...args);
+    return this.services.projectRainfall.acquireProjectRainfall(...args);
   }
 
   confirmDatabaseBaseline(body: Body, ctx: Pick<Context, "signal" | "assertCurrent">) {
-    return this.surveyEvidence.confirmDatabaseBaseline(body, ctx);
+    return this.services.surveyEvidence.confirmDatabaseBaseline(body, ctx);
   }
 
   confirmAgentWorkflow(body: Body, ctx: Pick<Context, "signal" | "assertCurrent">) {
-    return this.surveyEvidence.confirmAgentWorkflow(body, ctx);
+    return this.services.surveyEvidence.confirmAgentWorkflow(body, ctx);
   }
 
   composeReport(request: OfficeReportCompositionRequest, ctx: Pick<Context, "signal" | "assertCurrent" | "ask">) {
-    return this.reportDelivery.composeReport(request, ctx);
+    return this.services.reportDelivery.composeReport(request, ctx);
+  }
+
+  savedAuditWord(fingerprint:string) {
+    return this.services.reportComposition.savedAuditWord(fingerprint);
   }
 
   composeStudyReport(fingerprint: string, ctx: Pick<Context, "signal" | "assertCurrent">) {
-    return this.reportDelivery.composeStudyReport(fingerprint, ctx);
+    return this.services.reportDelivery.composeStudyReport(fingerprint, ctx);
   }
 
   exportComposedReport(id: string, signal: AbortSignal, format?: string) {
-    return this.reportDelivery.exportComposedReport(id, signal, format);
+    return this.services.reportDelivery.exportComposedReport(id, signal, format);
   }
 
   publishReportTemplate(revision: unknown, ctx: Pick<Context, "signal" | "assertCurrent">) {
-    return this.reportDelivery.publishReportTemplate(revision, ctx);
+    return this.services.reportDelivery.publishReportTemplate(revision, ctx);
   }
 
   hasProtectedContent() {
-    return this.draft.hasProtectedContent();
+    return this.services.draft.hasProtectedContent();
   }
 
   async agentSessionId(projectMode: boolean, connect?: (existing: string | null) => Promise<string>): Promise<string | null> {
     if (projectMode) retiredProjectMode();
-    return this.draft.agentSessionId(connect);
+    return this.services.draft.agentSessionId(connect);
   }
 
   async agentContext(projectMode: boolean, request: { section?: string; query?: string }, allowProposal = true) {
     if (request.section && !allowProposal) throw new EnergyError("仅管理员可以查看编辑方案中的章节。", 403, "ENERGY_ADMIN_REQUIRED");
     if (projectMode) retiredProjectMode();
-    const stored = await this.draft.read();
-    return this.projectLibrary.agentContext(await this.snapshot(stored), this.surveyEvidence.workflowState(stored).workflow, request, allowProposal);
+    const stored = await this.services.draft.read();
+    return this.services.projectLibrary.agentContext(await this.services.snapshot(stored), this.services.surveyEvidence.workflowState(stored).workflow, request, allowProposal);
   }
 
   syncToken() {
-    return this.draft.syncToken();
+    return this.services.draft.syncToken();
   }
 
   libraryList() {
-    return this.projectLibrary.libraryList();
+    return this.services.projectLibrary.libraryList();
   }
   databaseProjects(ctx: Pick<Context, "signal" | "assertCurrent">, administrator = false) {
-    return this.projectLibrary.databaseProjects(ctx, administrator);
+    return this.services.projectLibrary.databaseProjects(ctx, administrator);
   }
   databaseSurveySources(query = "", limit = sourceLimit) {
-    return this.projectLibrary.databaseSurveySources(query, limit);
+    return this.services.projectLibrary.databaseSurveySources(query, limit);
   }
   librarySearch(query: string, administrator = false, enabledOnly = false, signal?: AbortSignal) {
-    return this.projectLibrary.librarySearch(query, administrator, enabledOnly, signal);
+    return this.services.projectLibrary.librarySearch(query, administrator, enabledOnly, signal);
   }
   libraryAsset(id: string, kind: string, administrator = false) {
-    return this.projectLibrary.libraryAsset(id, kind, administrator);
+    return this.services.projectLibrary.libraryAsset(id, kind, administrator);
   }
   libraryRemove(id: unknown, ctx: Context, administrator = false) {
-    return this.projectLibrary.libraryRemove(id, ctx, administrator);
+    return this.services.projectLibrary.libraryRemove(id, ctx, administrator);
   }
   libraryToggle(body: Body, ctx: Context, administrator = false) {
-    return this.projectLibrary.libraryToggle(body, ctx, administrator);
+    return this.services.projectLibrary.libraryToggle(body, ctx, administrator);
   }
   libraryAdd(body: Body, ctx: Context) {
-    return this.projectLibrary.libraryAdd(body, ctx);
+    return this.services.projectLibrary.libraryAdd(body, ctx);
   }
   archiveAuditReport(source: AuditArchiveSource, ctx: Pick<Context, "signal" | "assertCurrent">) {
-    return this.projectLibrary.archiveAuditReport(source, ctx);
+    return this.services.projectLibrary.archiveAuditReport(source, ctx);
   }
   libraryGraph(body: Body, projectMode = false, allowProposal = true) {
-    return this.projectLibrary.libraryGraph(body, projectMode, allowProposal);
+    return this.services.projectLibrary.libraryGraph(body, projectMode, allowProposal);
   }
 
   async calculate(body: Body, projectMode = false) {
     if (projectMode) retiredProjectMode();
-    return calculateOfficeProposal(body, () => this.draft.read());
+    return calculateOfficeProposal(body, () => this.services.draft.read());
   }
 
   calculateSurvey(body: Body) {
@@ -243,12 +192,12 @@ export class EnergyWorkbench {
 
   async coefficientView() {
     const { coefficientView } = await import("./office-survey-completion.js");
-    return coefficientView(this.coefficients, await this.draft.read());
+    return coefficientView(this.coefficients, await this.services.draft.read());
   }
 
-  async fillSurveyCoefficients(body: Body, ctx: Pick<Context, "signal" | "assertCurrent">) {
+  async fillSurveyCoefficients(body: Body, ctx: Pick<Context, "signal" | "assertCurrent" | "actor">) {
     const { coefficientPlan } = await import("./office-survey-completion.js");
-    const plan = await coefficientPlan(this.coefficients, await this.draft.read(), {},
+    const plan = await coefficientPlan(this.coefficients, await this.services.draft.read(), {},
       { ids: body.ids, revision: body.revision, taskRevision: body.taskRevision });
     return this.applySurveyCompletion(plan, JSON.stringify(plan.card.choices.map(row => row.index)), ctx);
   }
@@ -256,62 +205,28 @@ export class EnergyWorkbench {
   async previewSurveyCompletion(request: import("./office-survey-completion.js").CompletionRequest,
     processing: import("./office-survey-completion.js").ProcessingSource, signal: AbortSignal) {
     const { previewSurveyCompletion } = await import("./office-survey-completion.js");
-    return previewSurveyCompletion(this, this.library, await this.draft.read(), request, processing, signal);
+    return previewSurveyCompletion(this, this.services.library, await this.services.draft.read(), request, processing, signal);
   }
 
   async applySurveyCompletion(plan: import("./office-survey-completion.js").CompletionPlan, selection: string,
-    ctx: Pick<Context, "signal" | "assertCurrent">) {
+    ctx: Pick<Context, "signal" | "assertCurrent" | "actor">) {
     const { applySurveyCompletion } = await import("./office-survey-completion.js");
-    return applySurveyCompletion(this.draft.file, () => this.draft.read(), this.library, plan, selection, ctx);
+    return applySurveyCompletion(this.services.draft.file, () => this.services.draft.read(), this.services.library, plan, selection, ctx);
   }
 
-  fillSurveyFromAudit(run: AuditProcessingRun, ctx: Pick<Context, "signal" | "assertCurrent">) {
-    return this.surveyEvidence.fillSurveyFromAudit(run, ctx);
+  fillSurveyFromAudit(run: AuditProcessingRun, ctx: Pick<Context, "signal" | "assertCurrent" | "actor">) {
+    return this.services.surveyEvidence.fillSurveyFromAudit(run, ctx);
   }
 
-  async mutate(action: string, body: Body, ctx: Context, projectMode = false): Promise<EnergySnapshot> {
-    if (projectMode || action === "project-plan" || action === "project-generate" || action === "chat" && body.quick !== undefined) retiredProjectMode();
-    if (action === "chat" && !ctx.officeToolRoute) ctx = { ...ctx, officeToolRoute: routeOfficeToolRequest(body.message) };
-    const measurement = await this.measurements.dispatch(action, body, ctx);
-    if (measurement) return measurement;
-    const stored = await this.draft.read();
-    checkRevision(body.revision, stored.state.revision);
-    const command = prepareOfficeDraftCommand(stored, action, body, ctx);
-    const { chat, files } = command;
-    const staged = new Map<string, Buffer>();
-    const progress = files ? this.startImport(body.importId, files) : undefined;
-    const chatProgress = chat ? this.startChat(body.chatId, chat.mode) : undefined;
-    const previousBatches = new Set(Object.values(stored.surveyBatches ?? {}));
-    let batch: string | undefined;
-    let committed = false;
-    try {
-      if (files) batch = await this.surveyStaging.begin();
-      await this.draftCommands.apply(command, ctx, { staged, batch, importProgress: progress, chatProgress });
-      progress?.({ phase: "applying" });
-      chatProgress?.({ phase: "applying" });
-      await this.draft.commit(stored, body.revision, ctx, staged,
-        chat?.mode === "report" ? () => this.reportDelivery.archiveProposal(stored, ctx) : undefined);
-      committed = true;
-      progress?.({ phase: "completed" });
-      const snapshot = await this.snapshot(stored);
-      return chat ? { ...snapshot, chatMode: chat.readOnly ? "query" : chat.mode } : snapshot;
-    } finally {
-      if (!committed) progress?.({ phase: "failed" });
-      const retained = new Set(Object.values(stored.surveyBatches ?? {}));
-      const obsolete = committed ? [...previousBatches, ...(batch ? [batch] : [])].filter(id => !retained.has(id)) : batch ? [batch] : [];
-      await Promise.all(obsolete.map(id => this.surveyStaging.remove(id).catch(() => {
-        console.warn("未能清理办公楼调研资料的临时批次目录。");
-      })));
-      chatProgress?.({ phase: committed ? "completed" : "failed" });
-    }
+  mutate(action: string, body: Body, ctx: Context, projectMode = false): Promise<EnergySnapshot> {
+    return mutateOfficeWorkbench(this.services, action, body, ctx, projectMode);
   }
 
   imageAsset(id: string) {
-    return this.draft.imageAsset(id);
+    return this.services.draft.imageAsset(id);
   }
 
   export(...args: Parameters<OfficeReportDelivery["export"]>) {
-    return this.reportDelivery.export(...args);
+    return this.services.reportDelivery.export(...args);
   }
-
 }

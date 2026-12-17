@@ -37,6 +37,7 @@ type AuditHumanReview = { reviewerId: string; reviewedAt: string; inputRevision:
   proposed: AuditSampleValue; alternatives: AuditSampleValue[]; verified?: AuditSampleValue };
 export type AuditProcessingField = AuditReportField & { status: FieldStatus; candidates?: AuditReportField[]; reviewedAt?: string; humanReview?: AuditHumanReview };
 export type AuditProcessingRun = {
+  sourceFingerprint?: string;
   id: string;
   name: string;
   status: "queued" | "parsing" | "extracting" | "completed" | "failed";
@@ -263,6 +264,10 @@ export class AuditReportProcessing {
 
   async list(scope: Scope) { return (await this.runs(scope)).map(summarize); }
 
+  async archivedExtractions(scope: Scope) {
+    return (await this.runs(scope)).filter(run => run.status === "completed" || run.status === "failed");
+  }
+
   async retrievalCatalog(scope: Scope) {
     return (await this.runs(scope)).filter(run => run.status === "completed").map(run => ({
       id: run.id, name: run.name, date: run.createdAt,
@@ -442,7 +447,8 @@ export class AuditReportProcessing {
   private async queue(directory: string, name: string, bytes: Buffer, model: Model, authorize: () => Promise<void>) {
     if (this.active.has(directory)) throw new AuditProcessingError("当前工作文件夹已有报告正在处理。", 409, "audit_processing_busy");
     const id = randomUUID(), now = new Date().toISOString();
-    const run: AuditProcessingRun = { id, name, status: "queued", createdAt: now, updatedAt: now, revision: 1, notices: [], fields: [] };
+    const run: AuditProcessingRun = { id, name, sourceFingerprint: createHash("sha256").update(bytes).digest("hex"),
+      status: "queued", createdAt: now, updatedAt: now, revision: 1, notices: [], fields: [] };
     const abort = new AbortController();
     this.active.set(directory, { id, abort });
     const source = runFile(directory, id, "source");

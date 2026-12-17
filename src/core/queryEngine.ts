@@ -23,11 +23,13 @@ import { formatMainModelIdentity } from "../context/modelIdentity.js";
 import { type TurnTimings, withTurnTimings, currentTurnTimings, snapshotTurnTimings } from "./turnTimings.js";
 import { reconcileSessionBilling } from "./queryEngine/commands/billing.js";
 import { recordExecution } from "../session/execution.js";
+import { isSessionPersistenceEnabled } from "../session/storage.js";
+import { beginLearningTurn } from "../learning/agent.js";
 import { compactMessages } from "../context/compaction.js";
 import { fitToolDefinitionsToContext } from "../context/toolDefinitions.js";
 import { deferMcpToolDefinitions } from "../tools/mcpToolSearch.js";
 import { autoCompactIfNeeded, calculateTokenWarningState, createAutoCompactState, resetAutoCompactFailures } from "../context/autoCompact.js";
-import { estimateToolDefinitionTokens, getContextWindowForModel, tokenCountWithEstimation } from "../utils/tokens.js";
+import { estimateToolDefinitionTokens, getContextWindowForModel, getTokenCountFromUsage, tokenCountWithEstimation } from "../utils/tokens.js";
 import { formatProjectSessionHistory } from "../session/history.js";
 import { fileHistoryMakeSnapshot } from "../session/fileHistory.js";
 import { getToolsApiParams } from "../tools/index.js";
@@ -753,9 +755,17 @@ export class QueryEngine {
       }
       const presentationTask = mentionsPresentation(promptToSubmit) || mentionsPresentation(this.messages);
       const activeContextWindow = await this.getActiveContextWindow();
+      const visibleTools = presentationTools(this.getActiveTools(), this.toolContext.scopedTools !== undefined || presentationTask);
+      const learning = !isSessionPersistenceEnabled() ? undefined : await beginLearningTurn({
+        cwd: turnExecutionContext.cwd, query: rawDirectUserText ?? trimmed, temporaryChat: turnExecutionContext.temporaryChat,
+        model: this.getActiveModel(), mode: this.currentPermissionMode, tools: visibleTools.map(tool => tool.name),
+        turnId: turnExecutionContext.executionScope!.turnId, recorder: turnExecutionContext.recordExecutionEvent,
+      }).catch(() => undefined);
+      if (learning) turnExecutionContext.recordExecutionEvent = learning.recorder;
       const turnSystemOptions = {
         cwd: this.toolContext.cwd,
         userQuery: promptToSubmit,
+        learningContext: learning?.guidance,
         presentationTask,
         temporaryChat: this.toolContext.temporaryChat,
         additionalInstructions: this.toolContext.sessionInstructions,
@@ -764,7 +774,6 @@ export class QueryEngine {
       };
       const previewSystemParts = await buildSystemPrompt({ ...turnSystemOptions, contextWindow: activeContextWindow });
       const previewSystemPrompt = renderSystemPrompt(previewSystemParts);
-      const visibleTools = presentationTools(this.getActiveTools(), this.toolContext.scopedTools !== undefined || presentationTask);
       const onDemandTools = deferMcpToolDefinitions(visibleTools, this.messages);
       const previewTools = this.toolContext.scopedTools === undefined
         ? fitToolDefinitionsToContext(onDemandTools, previewSystemPrompt, this.getActiveModel(), activeContextWindow)
@@ -1039,6 +1048,10 @@ export class QueryEngine {
       while (true) {
         const { value, done } = await loop.next();
         if (done) {
+          if (learning && !abortSignal.aborted && isSessionPersistenceEnabled() && this.currentPermissionMode === learning.mode) {
+            await learning.finish(value.reason, getTokenCountFromUsage(value.usage),
+              Date.now() - turnPreparingAt).catch(() => undefined);
+          }
           this.messages = [...value.state.messages];
           this.totalUsage = {
             input_tokens: this.totalUsage.input_tokens + value.usage.input_tokens,
@@ -1075,7 +1088,10 @@ export class QueryEngine {
           continue;
         }
 
-        if (value.type === "user_steering") this.messages = [...this.messages, value.message];
+        if (value.type === "user_steering") {
+          learning?.discard();
+          this.messages = [...this.messages, value.message];
+        }
         yield value;
 
         switch (value.type) {
@@ -1154,6 +1170,7 @@ export class QueryEngine {
   private commandContext(): CommandContext {
     return {
       cwd: this.toolContext.cwd,
+      temporaryChat: this.toolContext.temporaryChat,
       applicationProtection: this.toolContext.applicationProtection,
       sessionId: this.toolContext.sessionId,
       defaultModel: this.defaultModel,

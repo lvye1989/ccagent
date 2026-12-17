@@ -249,7 +249,7 @@ function compare(input: HeatSourceComparisonInput, base: Dispatch, current: Disp
   const name = original ? (existing.kind === "gas" ? "现状燃气锅炉" : "现状外购热力")
     : kind === "control" ? "既有热源控制优化" : "热泵与锅炉联供（" + switchC + "℃切换）";
   return {
-    ...current, id, name, switchTemperatureC: switchC, investment, annualOperatingCost,
+    ...current, saved, delta, id, name, switchTemperatureC: switchC, investment, annualOperatingCost,
     annualEnergyCost, annualCost, grossAnnualSaving, annualSaving, npv, paybackYears, carbonTons, carbonSavingTons,
     breakEvenElectricityPricePerKwh, breakEvenGasPricePerM3, effectiveHeatPumpCop, breakEvenHeatPumpCop,
     breakEvenInvestment: pv !== null && pv > 0 ? pv : null,

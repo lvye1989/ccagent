@@ -1,8 +1,13 @@
+import { webFingerprint } from "./src/energy/web-build";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { defineConfig } from "tsup";
 
+let revision = "source";
+try { revision = execFileSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch {}
+const build = { revision, time: new Date().toISOString(), assets: webFingerprint("web") };
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf-8")) as {
   version: string;
 };
@@ -103,6 +108,7 @@ export default defineConfig({
     ].join("\n"),
   },
   define: {
+    __ENERGY_BUILD__: JSON.stringify(build),
     __CCAGENT_VERSION__: JSON.stringify(pkg.version),
     __CCAGENT_HIGHS_WORKER__: JSON.stringify(highsWorker),
     __CCAGENT_HIGHS_WASM__: JSON.stringify(readFileSync(highsRuntime).toString("base64")),

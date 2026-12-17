@@ -44,11 +44,14 @@ import { writeStreamDebug } from "../../utils/streamDebug.js";
 import {
   classifyAPIError,
   getUserFacingErrorMessage,
+  isProviderSocketError,
+  ProviderConnectionInterruptedError,
   toFriendlyError,
 } from "./errors.js";
 import {
   callWithRetry,
   decideRetry,
+  getErrorRetryLimit,
   getMaxRetries,
   sleep,
   type QuerySource,
@@ -124,7 +127,12 @@ async function* streamOnce(
   // from the (possibly synthetic) profile.
   const profile = await resolveProfile(params.model ?? DEFAULT_MODEL);
   if (profile.protocol !== "anthropic") {
-    return yield* streamViaProvider(profile, params);
+    try {
+      return yield* streamViaProvider(profile, params);
+    } catch (error) {
+      if (isProviderSocketError(error)) throw new ProviderConnectionInterruptedError(error);
+      throw error;
+    }
   }
 
   const client = getAnthropicClientForProfile(profile);
@@ -516,7 +524,7 @@ export async function* streamMessage(
         yield {
           type: "retry",
           attempt,
-          maxRetries,
+          maxRetries: getErrorRetryLimit(error, maxRetries),
           delayMs: decision.delayMs,
           errorMessage: getUserFacingErrorMessage(error, model),
           category: classifyAPIError(error),

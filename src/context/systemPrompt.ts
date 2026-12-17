@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { loadAgentMdContext } from "./claudeMd.js";
 import { buildMemoryPromptInstructions, ensureMemoryDirExists, formatMemorySystemLocation, readMemoryEntrypoint, shouldIgnoreMemory } from "./memory/memdir.js";
+import { findRelevantMemories } from "./memory/findRelevantMemories.js";
 import { buildMemoryAccessGuidance, buildMemoryExclusionGuidance, buildMemoryPersistenceBoundaryGuidance, buildMemoryTypeGuidance, buildMemoryValidationGuidance } from "./memory/memoryTypes.js";
 import { formatSkillsSystemReminder, getSkillCharBudget } from "../services/skills/budget.js";
 import { getModelVisibleSkills } from "../services/skills/registry.js";
@@ -41,6 +42,7 @@ export interface RuntimeEnvironmentContext {
 export interface BuildSystemPromptOptions {
   cwd: string;
   additionalInstructions?: string;
+  learningContext?: string;
   userQuery?: string;
   presentationTask?: boolean;
   temporaryChat?: boolean;
@@ -158,6 +160,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions): Prom
     SYSTEM_PROMPT_STATIC_END,
   ];
 
+  const relevant = memoryEntrypoint && options.userQuery && process.env.CCAGENT_LEARNING !== "0"
+    ? findRelevantMemories(options.userQuery, memoryEntrypoint) : [];
   const memorySections = options.temporaryChat ? ["This is a temporary chat. Do not read or write project memory or retain this conversation for future chats."] : [
     ...formatMemorySystemLocation(memoryDir!),
     ...buildMemoryPromptInstructions(),
@@ -168,6 +172,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions): Prom
     ...buildMemoryPersistenceBoundaryGuidance(),
     ignoreMemory ? "Memory is disabled for this turn because the user asked not to use it." : "",
     memoryEntrypoint ? `Memory index:\n${memoryEntrypoint}` : "",
+    relevant.length ? "Relevant project memory references: " + JSON.stringify(relevant) : "",
+    !ignoreMemory && options.learningContext ? options.learningContext : "",
   ].filter(Boolean);
 
   // Skill discovery listing — see skills/budget.ts for the budget logic.

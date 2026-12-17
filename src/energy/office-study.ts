@@ -4,6 +4,8 @@ import path from "node:path";
 import { z } from "zod";
 import { AUDIT_PDF_BASE64, AUDIT_PDF_MB } from "../../web/audit-upload.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { contractInput, contractRequest } from "./office-contract-study.js";
+import type { OfficeHeatSourceComparison } from "./office-heat-source-comparison.js";
 import { EnergyError } from "./energy-error.js";
 import { diagnoseStudy, type StudyDiagnosis } from "./office-study-diagnostics.js";
 import { evaluateStudy, type StudyEvaluation } from "./office-study-evaluation.js";
@@ -27,9 +29,17 @@ const workspaceBody = z.discriminatedUnion("operation", [
   z.strictObject({ operation: z.literal("compare"), workspaceWorkbook: z.literal(true), digest: z.string().length(64),
     budget: quantity, minElectricitySavingKwh: quantity }),
 ]);
+const draftFields = z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9]{0,40}$/u),z.string().max(4096));
+const contractDraft = z.strictObject({
+  fingerprint:z.string().regex(/^[a-f0-9]{64}$/u),revision:z.number().int().nonnegative(),
+  mode:z.enum(["owner","shared","entrusted","guaranteed"]),fields:draftFields,
+  quotes:z.array(z.strictObject({id:z.string().max(140),fields:draftFields})).max(120),
+  specials:z.array(z.strictObject({kind:z.enum(["hot-water","envelope","heat-recovery","solar-storage"]),fields:draftFields})).max(4),
+  heat:z.strictObject({revision:z.number().int().positive(),fields:draftFields}).optional(),
+});
 const limit = 24 * 1024 * 1024;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-export type StudyRun = StudyEvaluation & { audit?: AuditRecord; fees?: ReturnType<typeof auditFees>; fingerprint: string; reassessedFrom?: string; digest: string; createdAt: string; elapsedMs: number; diagnoses: StudyDiagnosis[];
+export type StudyRun = StudyEvaluation & { contractCase?: z.infer<typeof contractRequest>; audit?: AuditRecord; fees?: ReturnType<typeof auditFees>; fingerprint: string; reassessedFrom?: string; digest: string; createdAt: string; elapsedMs: number; diagnoses: StudyDiagnosis[];
   timings: { parse: number; diagnosis: number; evaluation: number }; stages: string[]; status: "draft" | "pending" };
 
 function inspect(file: z.infer<typeof sourceSchema>) {
@@ -48,7 +58,7 @@ function inspect(file: z.infer<typeof sourceSchema>) {
   }
 }
 
-async function guard(ctx: OfficePortfolioContext) {
+async function guard(ctx: Pick<OfficePortfolioContext, "signal" | "assertCurrent">) {
   ctx.signal?.throwIfAborted();
   await ctx.assertCurrent?.();
   ctx.signal?.throwIfAborted();
@@ -74,14 +84,90 @@ export class OfficeStudy {
   }
 
   async read(fingerprint?: string) {
-    const info = await lstat(this.file).catch(error => {
+    return this.readFile(this.file, fingerprint);
+  }
+
+  private async readFile(file: string, fingerprint?: string) {
+    const info = await lstat(file).catch(error => {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     });
     if (!info) return null;
     if (!info.isFile() || info.nlink !== 1 || info.size > limit) throw new EnergyError("比选结果文件异常。", 409);
-    const run = JSON.parse(await readFile(this.file, "utf8")) as StudyRun;
+    const run = JSON.parse(await readFile(file, "utf8")) as StudyRun;
     verifyStudy(run);
     if (fingerprint && fingerprint !== run.fingerprint) throw new EnergyError("比选条件已变化，请刷新后下载。", 409, "ENERGY_STUDY_STALE");
+    return run;
+  }
+
+  private get draftFile() { return path.join(path.dirname(this.file),"contract-draft.json"); }
+
+  async readDraft(fingerprint:string) {
+    try {
+      const info = await lstat(this.draftFile);
+      if (!info.isFile() || info.nlink!==1 || info.size>262144) throw new EnergyError("复算暂存文件异常。",409);
+      const data = contractDraft.parse(JSON.parse(await readFile(this.draftFile,"utf8")));
+      return data.fingerprint===fingerprint ? data : undefined;
+    } catch(error) {
+      if ((error as NodeJS.ErrnoException).code==="ENOENT") return;
+      throw new EnergyError("无法读取复算暂存，已保留原文件。",409);
+    }
+  }
+
+  async saveDraft(value:unknown,ctx:Required<Pick<OfficePortfolioContext,"signal"|"assertCurrent">>) {
+    const parsed=contractDraft.safeParse(value);
+    if (!parsed.success || Buffer.byteLength(JSON.stringify(parsed.data,null,2))>250000) throw new EnergyError("请核对暂存参数与逐时曲线长度。",422);
+    const draft=parsed.data;
+    return withFileTransaction(this.file,async()=>{
+      await guard(ctx);
+      if (!(await this.read(draft.fingerprint))?.audit) throw staleStudy();
+      const previous=await this.readDraft(draft.fingerprint);
+      if (draft.revision!==(previous?.revision ?? 0)) throw new EnergyError("另一页面已修改合同参数，请刷新后核对。",409);
+      const revision=draft.revision+1;
+      await guard(ctx);
+      await writeJsonAtomically(this.draftFile,{...draft,revision});
+      return {revision};
+    });
+  }
+
+  private get contractFile() { return path.join(path.dirname(this.file), "contract.json"); }
+
+  async contract(value: unknown, heat: OfficeHeatSourceComparison, ctx: Required<Pick<OfficePortfolioContext,"signal" | "assertCurrent">>) {
+    const parsed = contractRequest.safeParse(value);
+    if (!parsed.success) throw new EnergyError("合同参数待核 " + parsed.error.issues.map(i => i.path.join(".")).slice(0,5).join("、"), 422);
+    const args = parsed.data;
+    const prior = await this.read(args.fingerprint);
+    if (!prior?.audit) throw staleStudy();
+    const before = await this.readFile(this.contractFile);
+    const start = performance.now();
+    const input = contractInput(prior, args, args.heat ? await heat.read(ctx) : undefined);
+    const diagnoses = diagnoseStudy(input);
+    const elapsed = () => Math.round(performance.now() - start);
+    const diagnosis = elapsed();
+    const evaluation = await evaluateStudy(input, ctx.signal);
+    const record = { ...evaluation, diagnoses, digest: prior.digest, contractCase: args,
+      createdAt: new Date().toISOString(), elapsedMs: elapsed(), timings: { parse:0, diagnosis, evaluation:elapsed()-diagnosis },
+      status: evaluation.candidates.length ? "draft" as const : "pending" as const,
+      stages: ["核对审计版本","复核合同与报价","逐年财务复算","目标排序"] };
+    const run = { ...record, fingerprint: hash(record) };
+    if (Buffer.byteLength(JSON.stringify(run,null,2)) >= limit) throw new EnergyError("合同组合过多，请收紧预算。",413);
+    return withFileTransaction(this.file, async () => {
+      await guard(ctx);
+      await this.read(args.fingerprint);
+      if (args.heat && (await heat.read(ctx)).revision !== args.heat.revision) throw staleStudy();
+      const current = await this.readFile(this.contractFile);
+      if (current && resultKey(current) === resultKey(run)) return current;
+      if (current?.fingerprint !== before?.fingerprint) throw staleStudy();
+      await guard(ctx);
+      await writeJsonAtomically(this.contractFile, run);
+      return run;
+    });
+  }
+
+  async readContract(heat: OfficeHeatSourceComparison, ctx: Required<Pick<OfficePortfolioContext,"signal" | "assertCurrent">>, fingerprint?: string) {
+    const run = await this.readFile(this.contractFile, fingerprint);
+    if (!run?.contractCase) throw new EnergyError("请先复算合同情景。",409);
+    const args = run.contractCase;
+    if (!(await this.read(args.fingerprint)) || args.heat && (await heat.read(ctx)).revision !== args.heat.revision) throw staleStudy();
     return run;
   }
 

@@ -125,7 +125,6 @@ export function createRouteTests(options: { fetch?: typeof fetch; imageTransport
           phase = 'query'; const task = await client.query(created.taskId, controller.signal, { model: plan.route.upstreamModel, resolution: '1K' });
           if (task.state === 'fail') { result = { ...initial, status: 'failed', publicCostMicro: '0', code: 'IMAGE_GENERATION_FAILED', message: '供应商确认测试任务失败，未自动重试。' }; break; }
           if (task.state === 'success') {
-            if (task.credits !== undefined && task.credits !== 6) throw new Error('IMAGE_USAGE_UNCONFIRMED');
             phase = 'download'; await client.download(task.urls[0]!, controller.signal);
             phase = 'cost';
             const quantities = { output_images_1k: 1n, output_images_2k: 0n, output_images_4k: 0n }, quote = quoteDefinition(plan.selection.definition, plan.selection.currency, quantities, startedAt, plan.selection.usdCny ?? undefined);

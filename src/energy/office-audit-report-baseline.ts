@@ -21,7 +21,7 @@ export type AuditSiteFacts = {
 };
 
 function readQuota(lines: string, text: string, page: number): AuditQuota | undefined {
-  const title = "表5-15主要能耗指标对标分析表";
+  const title = "主要能耗指标对标分析表";
   const table = text.split(title)[1]?.split("从表中")[0];
   if (!table?.includes("约束值基准值引导值") || !table.includes("非供暖能耗") ||
       !table.includes("人均综合能耗") || !table.includes("电耗")) return;
@@ -30,7 +30,7 @@ function readQuota(lines: string, text: string, page: number): AuditQuota | unde
   const scope = /总建筑面积为(\d+(?:\.\d+)?)m2,属([大中小]型)党政机关,按照([\p{Script=Han}]{2,8})地区能耗定额/u.exec(text);
   if (!year || !standard || !scope || +scope[1] <= 0) return;
   // Depending on the PDF text layer, a wrapped indicator label can precede or follow its numeric row.
-  const section = lines.split(/表\s*5-15\s*主要能耗指标对标分析表/u)[1]?.split("从表中")[0];
+  const section = lines.split(/主要能耗指标对标分析表/u)[1]?.split("从表中")[0];
   if (!section) return;
   const rows = new Map<string, QuotaRow>();
   for (const match of section.matchAll(/(kgce\/m2|kgce\/\(p·a\)|kWh\/m2)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(未?达到(?:引导|基准|约束)值)/gu)) {
@@ -105,8 +105,8 @@ export function auditSiteFacts(pages: readonly EnergyPdfPage[]): AuditSiteFacts 
     if (exchanger) { add("exchangerCount", +exchanger[1]); add("exchangerType", exchanger[2]); }
     add("waterSupplier", /所用自来水由([^,。]{2,50})提供/u.exec(text)?.[1]);
     add("fuelTypes", /消耗的主要能源种类有([^。]{2,60})。/u.exec(text)?.[1]);
-    if (text.includes("表4-1能源计量器具配备率表")) add("meters", readMeters(lines));
-    if (text.includes("表5-15")) add("quota", readQuota(lines, text, index + 1));
+    if (text.includes("能源计量器具配备率表")) add("meters", readMeters(lines));
+    if (text.includes("主要能耗指标对标分析表")) add("quota", readQuota(lines, text, index + 1));
     const coal = /^电力\s+kW[·.]?h\s+[\d.]+\s+[\d.]+\s+3600\s+(0\.\d+)\s/mu.exec(lines);
     if (coal && text.includes("能源折标系数表")) add("coalKgPerKwh", +coal[1]);
     const years = /(\d{4})年(\d{4})年(\d{4})年三年平均/u.exec(text)?.slice(1).map(Number);
@@ -156,10 +156,10 @@ export function auditQuota(run: StudyRun): { paragraphs: Record<string,string>; 
     "比审计原值" + (delta > 0 ? "高" : "低") + Math.abs(delta).toFixed(2) + " kWh/㎡，需核对购电范围、面积及修正系数";
   return {
     paragraphs: {
-      p160: "审计报告第" + quota.page + "页表5-15按" + quota.climate + "地区" + quota.size + "党政机关对标，表头列明" +
+      p160: "审计报告第" + quota.page + "页按" + quota.climate + "地区" + quota.size + "党政机关对标，表头列明" +
         quota.standard + "。表1-10、表1-11保留审计原值及评价。供热量及折标口径待核，本方案不作达标认定。",
       p161: "表1-10  单位建筑面积非供暖能耗对标（kgce/㎡）",
-      p163: "另据表5-15，单位建筑面积电耗原列" + original + " kWh/㎡。按" + e.year + "年逐月账单合计购电量" +
+      p163: "另据对标表，单位建筑面积电耗原列" + original + " kWh/㎡。按" + e.year + "年逐月账单合计购电量" +
         fmt.format(e.electricityKwh) + " kWh除以总建筑面积" + fmt.format(e.areaM2) + "㎡，复算为" +
         calculated.toFixed(2) + " kWh/㎡，" + comparison + "。面积电耗与非供暖能耗分项列示。",
       p164: "表1-11  人均综合能耗对标（kgce/人·年）",
@@ -193,7 +193,7 @@ function monthly(e: AuditEvidence, resource: "electricity" | "water") {
 
 function electricityBreakdown(e: AuditEvidence) {
   const sourcePage = e.sources.find(s => s.id === "balance")?.pages[0];
-  const source = sourcePage ? "审计第" + sourcePage + "页表5-11" : "审计能源平衡表";
+  const source = sourcePage ? "审计第" + sourcePage + "页" + (e.balanceCaption ?? "能源平衡表") : "审计能源平衡表";
   const amounts = [e.acKwh, e.lightingKwh, e.officeKwh, e.waterSystemKwh, e.otherKwh, e.lossKwh];
   const labels = ["空调通风", "照明", "办公系统", "水系统", "其他", "配电损耗"];
   const total = amounts.every((n): n is number => n !== undefined) ? amounts.reduce((a,b) => a+b, 0) : undefined;

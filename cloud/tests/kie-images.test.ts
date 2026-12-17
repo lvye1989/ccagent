@@ -9,6 +9,23 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { defaultRoutes } from '../src/core/service-defaults';
 
+test('Kie query accepts the 3-credit rate only for Flare 1K text-to-image', async () => {
+  const flare = 'gpt-image-2-5-flare-text-to-image';
+  const query = (creditsConsumed: unknown, resolution: '1K' | '2K' | '4K' = '1K', model = flare) => {
+    const client = createKieClient('fixture', async () => Response.json({ code: 200, data: {
+      taskId: 'task_1', state: 'success', model, creditsConsumed,
+      resultJson: JSON.stringify({ resultUrls: ['https://example.com/1.png'] }),
+    } }));
+    return client.query('task_1', AbortSignal.timeout(5000), { model, resolution });
+  };
+  for (const credits of [3, 6, undefined]) assert.equal((await query(credits)).credits, credits);
+  assert.equal((await query(10, '2K')).credits, 10);
+  assert.equal((await query(16, '4K')).credits, 16);
+  for (const credits of [0, -1, null, '3', 3.5, 4, 999]) await assert.rejects(query(credits), /IMAGE_USAGE_UNCONFIRMED/);
+  for (const model of kieImageModels.filter(name => name !== flare)) await assert.rejects(query(3, '1K', model), /IMAGE_USAGE_UNCONFIRMED/);
+  for (const size of ['2K', '4K'] as const) await assert.rejects(query(3, size), /IMAGE_USAGE_UNCONFIRMED/);
+});
+
 test('reference uploads use exact multipart byte length and keep supplier errors safe', async () => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFe0AAAAASUVORK5CYII=', 'base64');
   const originalLookup = dns.lookup;

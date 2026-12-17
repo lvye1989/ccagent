@@ -90,7 +90,7 @@ export function createKieClient(secret: string, transport: KieTransport = kieTra
       }
       return { rejected: false, taskId: typeof taskId === 'string' && /^[a-zA-Z0-9_-]{1,200}$/.test(taskId) ? taskId : null };
     },
-    async query(taskId: string, signal: AbortSignal, expected?: { model: string; resolution: string }) {
+    async query(taskId: string, signal: AbortSignal, expected?: { model: string; resolution: ImageTaskInput['resolution'] }) {
       const response = await transport(`${kieBaseUrl}/jobs/recordInfo?taskId=${encodeURIComponent(taskId)}`, { headers, signal, redirect: 'error' }, ['api.kie.ai']);
       const payload = await json(response), data = record(payload.data);
       if (!response.ok || payload.code !== 200 || data.taskId !== taskId) throw new Error('IMAGE_QUERY_UNCONFIRMED');
@@ -109,7 +109,17 @@ export function createKieClient(secret: string, transport: KieTransport = kieTra
       }
       const result = typeof data.resultJson === 'string' ? record(JSON.parse(data.resultJson)) : {};
       const urls = z.array(z.string().url().max(4096)).min(1).max(1).parse(result.resultUrls);
-      const credits = typeof data.creditsConsumed === 'number' && Number.isFinite(data.creditsConsumed) && data.creditsConsumed >= 0 ? data.creditsConsumed : undefined;
+      const credits = data.creditsConsumed;
+      if (credits !== undefined) {
+        if (typeof credits !== 'number' || !Number.isSafeInteger(credits) || credits <= 0) throw new Error('IMAGE_USAGE_UNCONFIRMED');
+        // Flare T2I has a verified 3-credit 1K tariff in addition to the original 6.
+        // Supplier usage is distinct from the immutable customer price snapshot.
+        if (expected) {
+          const standard = { '1K': 6, '2K': 10, '4K': 16 }[expected.resolution];
+          const discounted = expected.model === 'gpt-image-2-5-flare-text-to-image' && expected.resolution === '1K' && credits === 3;
+          if (credits !== standard && !discounted) throw new Error('IMAGE_USAGE_UNCONFIRMED');
+        }
+      }
       return { state: 'success' as const, urls, credits };
     },
     async download(url: string, signal: AbortSignal) {

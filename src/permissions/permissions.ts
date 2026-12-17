@@ -922,12 +922,13 @@ export async function checkPermission(params: PermissionCheckParams): Promise<Pe
     return { behavior: "allow", reason: "reviewing a private copy without publishing workspace files", request };
   }
 
-  const energyInspection = ((params.tool.name === "EnergyReportCompose" || params.tool.name === "EnergySurveyReview") &&
+  const energyInspection = (params.tool.name === "EnergyMeasureDiagnosis" && params.input.operation !== "request_review") ||
+    ((params.tool.name === "EnergyReportCompose" || params.tool.name === "EnergySurveyReview") &&
     (params.input.operation === "inspect" || params.tool.name === "EnergySurveyReview" && params.input.operation === undefined)) ||
     (params.tool.name === "TransformerEfficiency" && (params.input.operation === "calculate" || params.input.operation === "read_result")) ||
     (params.tool.name === "EnergyPortfolioWorkflow" && (params.input.operation === "list" || params.input.operation === "read"));
   const localEnergyTool = ["WaterSavingRetrofit", "RainwaterReuse", "LightingOptimization", "MonitoringPlatform",
-    "DistributedPhotovoltaic", "TransformerEfficiency", "EnergyReportCompose", "EnergySurveyReview", "EnergySurveyComplete", "EnergyPortfolioWorkflow"].includes(params.tool.name);
+    "DistributedPhotovoltaic", "TransformerEfficiency", "EnergyReportCompose", "EnergySurveyReview", "EnergySurveyComplete", "EnergyMeasureDiagnosis", "EnergyPortfolioWorkflow"].includes(params.tool.name);
   if (localEnergyTool && (mode !== "plan" || energyInspection)) {
     if (matchesAnyRule(sessionRules.deny, params.tool.name, params.input) || matchesAnyRule(settings.deny, params.tool.name, params.input)) {
       return { behavior: "deny", reason: "matched deny rule", request };

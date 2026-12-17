@@ -6,7 +6,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "node:crypto";
 import { executionHash, recordExecution, type ExecutionScope } from "../session/execution.js";
 import { PlatformServiceError, type PlatformCallReceipt } from "../platform/gatewayClient.js";
-import { APIError } from "@anthropic-ai/sdk";
+import { APIConnectionError, APIError } from "@anthropic-ai/sdk";
 import { requirePlatformScope } from "../platform/account.js";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
 import { latestParkingConfirmation } from "../cad/parking_mode/questions.js";
@@ -28,6 +28,7 @@ import { streamMessage } from "../services/api/streaming.js";
 import { assertApplicationProtection } from "../permissions/applicationProtection.js";
 import { DEFAULT_MAX_TOKENS, ESCALATED_MAX_TOKENS, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT } from "../services/api/client.js";
 import { DeepSeekStreamError } from "../services/api/providers/deepseekChat.js";
+import { ProviderConnectionInterruptedError } from "../services/api/errors.js";
 import { canAdaptThinkingAfterLimit } from "../utils/thinking.js";
 import type { QuerySource } from "../services/api/withRetry.js";
 import type { LiveTurnInput, SteeringPrompt } from "./liveTurn.js";
@@ -1802,11 +1803,13 @@ export async function* query(
     const platformError = failure instanceof PlatformServiceError ? failure : undefined;
     const apiError = failure?.cause instanceof APIError ? failure.cause : failure instanceof APIError ? failure : undefined;
     const streamProtocolError = failure?.cause instanceof DeepSeekStreamError ? failure.cause : undefined;
+    const providerTransportError = failure?.cause instanceof ProviderConnectionInterruptedError ? failure.cause : undefined;
     const providerErrorBody = apiError?.error as { code?: unknown; error?: { code?: unknown } } | undefined;
     const providerCode = providerErrorBody?.error?.code ?? providerErrorBody?.code;
-    // Provider responses can contain prompt data. Keep only this known diagnostic code.
-    const failureCode = platformError?.code ?? streamProtocolError?.code ??
-      (providerCode === "invalid_json_schema" ? "INVALID_JSON_SCHEMA" : undefined);
+    // Provider responses can contain prompt data. Keep only known diagnostic codes.
+    const failureCode = platformError?.code ?? streamProtocolError?.code ?? providerTransportError?.code ??
+      (providerCode === "invalid_json_schema" ? "INVALID_JSON_SCHEMA"
+        : apiError instanceof APIConnectionError ? "PROVIDER_CONNECTION_INTERRUPTED" : undefined);
     const httpStatus = platformError?.status ?? apiError?.status;
     await recordExecution(executionContext, { phase: "request_end", model,
       status: params.abortSignal?.aborted ? "aborted" : updateSignal?.aborted ? "superseded" : streamError ? "error" : stopReason === "max_tokens" ? "output_limit" : "response_complete",
@@ -1814,7 +1817,7 @@ export async function* query(
       ...(activePlatformReceipt.current ? { platformReceipt: activePlatformReceipt.current } : {}),
       durationMs: Date.now() - activeRequestStartedAt,
       ...(failure ? { requestError: {
-        source: platformError ? "gateway" : apiError || streamProtocolError ? "provider" : "unknown",
+        source: platformError ? "gateway" : apiError || streamProtocolError || providerTransportError ? "provider" : "unknown",
         ...(failureCode && /^[A-Z][A-Z0-9_]{0,79}$/.test(failureCode) ? { code: failureCode } : {}),
         ...(typeof httpStatus === "number" && Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? { httpStatus } : {}),
       } } : { usage: { ...lastCallUsage } }) });

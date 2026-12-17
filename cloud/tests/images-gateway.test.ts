@@ -112,6 +112,35 @@ test('Kie asynchronous tasks preserve account isolation, idempotency and real is
       const bill = await ownedCallStatus(new Request(`${process.env.AUTH_URL}/api/account/calls/once`, { headers: { cookie } }), 'once'); assert.equal(JSON.stringify(bill, (_name, value) => typeof value === 'bigint' ? value.toString() : value).includes('task_1'), false);
       const finish = await database().db.select().from(tables.ledger).where(and(eq(tables.ledger.userId, userId), eq(tables.ledger.reference, `usage:${task.id}:finish`))); assert.equal(finish.length, 1);
     });
+    await t.test('Flare 1K recovers a pending receipt at 3 credits with one download and exactly one settlement', async () => {
+      const before = { creates, downloads, frozen: (await walletFor(userId)).frozen };
+      const ref = 'flare-1k-original';
+      try {
+        await start(ref);
+        const held = await reservation(ref);
+        consumed = 999;
+        const unclear = await (await get(held.id)).json();
+        assert.equal(unclear.code, 'IMAGE_USAGE_UNCONFIRMED');
+        assert.equal((await reservation(ref)).status, 'pending');
+        assert.equal(downloads, before.downloads);
+        consumed = 3;
+        const result = await (await get(held.id)).json();
+        assert.equal(result.status, 'succeeded');
+        assert.equal(result.call_id, ref);
+        assert.equal(result.images.length, 1);
+        assert.deepEqual(await (await get(held.id)).json(), result);
+        const final = await reservation(ref);
+        assert.equal(final.status, 'settled');
+        assert.equal(final.charged, held.authorized);
+        assert.ok(final.charged > 0n && final.charged <= 300000n);
+        assert.equal(final.resultBlobId, result.images[0].file_id);
+        assert.equal((await walletFor(userId)).frozen, before.frozen);
+        const finish = await database().db.select().from(tables.ledger).where(and(eq(tables.ledger.userId, userId), eq(tables.ledger.reference, `usage:${held.id}:finish`)));
+        assert.equal(finish.length, 1);
+        assert.equal(creates, before.creates + 1);
+        assert.equal(downloads, before.downloads + 1);
+      } finally { consumed = 6; }
+    });
     await t.test('image editing validates owner file and uploads multipart once, forwarding only documented Kie fields', async () => {
       const id = randomUUID(), prefix = createHash('sha256').update(userId).digest('hex').slice(0, 32);
       await database().db.insert(tables.blobs).values({ id, userId, pathname: `ccagent/users/${prefix}/image/${id}.png`, purpose: 'image', contentType: 'image/png', size: image.length, status: 'ready', expiresAt: new Date(Date.now() + 900000) });

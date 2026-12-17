@@ -132,8 +132,6 @@ export function createImagesGateway(options: {
       } else if (result.state !== 'success') {
         await update(value, { version: 1, status: result.state === 'generating' ? 'processing' : 'queued', upstreamTaskId: state.upstreamTaskId });
       } else {
-        const expectedCredits = { '1K': 6, '2K': 10, '4K': 16 }[image.resolution];
-        if (result.credits !== undefined && result.credits !== expectedCredits) throw new Error('IMAGE_USAGE_UNCONFIRMED');
         const images: ImageResult[] = [];
         for (const url of result.urls) {
           const downloaded = await client.download(url, controller.signal), saved = await saveResult(value.userId, downloaded.data, downloaded.mime);
@@ -147,9 +145,10 @@ export function createImagesGateway(options: {
         await settle({ userId: value.userId, reservationId: value.id, charged: charge, usage: { imageTask: completed,
           quantities: Object.fromEntries(Object.entries(quantities(image.resolution)).map(([name, quantity]) => [name, quantity.toString()])), publicCostMicro: quote.publicCostMicro.toString(), calculatedChargeMicro: quote.chargeMicro.toString() } });
       }
-    } catch {
+    } catch (error) {
       // Query/download failures do not prove generation failed and never create another supplier job.
-      await update(value, completedState ? { ...completedState, leaseId: undefined, leaseUntil: undefined } : { version: 1, status: 'unknown', upstreamTaskId: state.upstreamTaskId, code: 'IMAGE_RESULT_UNCONFIRMED' });
+      const code = error instanceof Error && error.message === 'IMAGE_USAGE_UNCONFIRMED' ? 'IMAGE_USAGE_UNCONFIRMED' : 'IMAGE_RESULT_UNCONFIRMED';
+      await update(value, completedState ? { ...completedState, leaseId: undefined, leaseUntil: undefined } : { version: 1, status: 'unknown', upstreamTaskId: state.upstreamTaskId, code });
     } finally { clearTimeout(timer); }
     return json(view(await read(value.id, value.userId, value.keyId)));
   }

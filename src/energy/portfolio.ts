@@ -152,6 +152,14 @@ function portfolioModel(input: PortfolioInput) {
   for (const id of new Set(settings.requiredMeasures ?? [])) {
     row(`required:${id}`, `必须包含措施（${id}）`, select((measureGroups.get(id) ?? []).map(item => item.id)), ">=", 1);
   }
+  // Until separately metered incremental savings are available, avoid crediting the same heating or motor load twice.
+  for (const pair of [["heat-source", "heating-climate-compensation"], ["central-ac", "variable-drive"],
+    ["envelope","heat-source"], ["envelope","heating-climate-compensation"], ["envelope","ac-control"],
+    ["heat-recovery","hot-water"], ["heat-recovery","heat-source"], ["heat-recovery","envelope"],
+    ["heat-recovery","heating-climate-compensation"], ["solar-storage","solar-pv"]]) {
+    const groups = pair.map(id => measureGroups.get(id) ?? []);
+    if (groups.every(g => g.length)) row("service:" + pair.join(":"), "共用负荷互斥", select(groups.flat().map(t => t.id)), "<=", 1);
+  }
   for (const { id, tierIds } of input.mutualExclusions ?? []) {
     const terms = select(tierIds);
     if (terms.size > 1) row(`exclusive:${id}`, `跨措施互斥（${id}）`, terms, "<=", 1);

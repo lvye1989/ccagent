@@ -21,6 +21,9 @@ import {
   MEMORY_ENTRYPOINT,
 } from "../../../context/memory/memdir.js";
 import { getGlobalAgentMdPath } from "../../../utils/paths.js";
+import { projectLearningReport } from "../../../learning/agent.js";
+import { warmup, windowSize } from "../../../learning/rollout.js";
+import { isSessionPersistenceEnabled } from "../../../session/storage.js";
 import type { QueryEngineEvent } from "../types.js";
 import type { CommandContext } from "./context.js";
 
@@ -29,6 +32,41 @@ interface MemoryTarget {
   path: string;
   exists: boolean;
   size: number;
+}
+
+function formatLearningReport(groups: Awaited<ReturnType<typeof projectLearningReport>>) {
+  const lines = ["项目工具复盘 · 按任务和运行环境分组",
+    "完成率按正常结束且没有未恢复的工具错误统计。一次通过率要求全程无工具错误。两项均不能证明答案正确。"];
+  const percent = (rate: number) => (rate * 100).toFixed(1) + "%";
+  const delta = (value: number) => (value > 0 ? "+" : "") + value.toFixed(1);
+  const reasons = { validated: "连续两批验证通过", prediction: "预测误差上升", outcomes: "完成率或一次通过率下降", resources: "耗时或用量上升" };
+  for (const group of groups) {
+    lines.push("", `${group.intent} · ${group.scope}`);
+    for (const row of group.strategies) {
+      lines.push(`  ${row.strategy} 起步 · ${row.samples} 轮 · 完成率 ${percent(row.successRate)} · 一次通过率 ${percent(row.qualityRate)}`
+        + ` · 平均 ${Math.round(row.meanTokens!)} tokens / ${Math.round(row.meanDurationMs!)} ms`);
+      const diff = row.comparison;
+      if (diff) lines.push(`    对比 ${diff.baseline} · 完成率 ${delta(diff.successDelta * 100)} 个百分点`
+        + ` · 一次通过率 ${delta(diff.qualityDelta * 100)} 个百分点 · ${delta(diff.tokensDelta!)} tokens / ${delta(diff.durationDeltaMs!)} ms`);
+      if (group.intent === "other") continue;
+      const p = row.policy;
+      const status = process.env.CCAGENT_LEARNING_AUTO === "0" ? "自动切换已暂停"
+        : row.samples < warmup ? `积累样本 ${row.samples}/${warmup}`
+        : p.cooldown ? `回滚冷却剩余 ${p.cooldown} 批`
+        : `${p.active === "recent-v2" ? "监测" : "验证"} ${p.pending}/${windowSize}${p.wins ? " · 上批通过" : ""}`;
+      lines.push(`    召回策略 ${p.effective} · r${p.revision} · ${status}`);
+      if (p.latest) {
+        const { baseline, candidate } = p.latest;
+        lines.push(`    上批 Brier 均值（越低越好） · V1 ${((baseline.success + baseline.quality) / 2).toFixed(3)}`
+          + ` · V2 ${((candidate.success + candidate.quality) / 2).toFixed(3)}`);
+      }
+      for (const change of p.changes) {
+        lines.push(`    ${new Date(change.at).toISOString()} · r${change.revision} ${change.from} → ${change.to} · ${reasons[change.reason]}`);
+      }
+    }
+    if (group.guidance) lines.push(group.guidance);
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -107,6 +145,16 @@ export async function* handleMemoryCommand(
 ): AsyncGenerator<QueryEngineEvent, { handled: boolean }> {
   const cwd = ctx.cwd;
   const first = (args[0] ?? "").toLowerCase();
+  if (first === "learning") {
+    if (ctx.temporaryChat || !isSessionPersistenceEnabled() || process.env.CCAGENT_LEARNING === "0") {
+      yield { type: "command", kind: "info", message: "当前会话未启用经验学习。" };
+      return { handled: true };
+    }
+    const report = await projectLearningReport(cwd).catch(() => null);
+    yield { type: "command", kind: report ? "info" : "error", message: !report ? "项目经验记录不可读。"
+      : report.length ? formatLearningReport(report) : "当前项目暂无工具复盘记录。" };
+    return { handled: true };
+  }
 
   const formatSize = (n: number): string =>
     n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`;
@@ -173,6 +221,7 @@ export async function* handleMemoryCommand(
     lines.push(
       "",
       "Usage: /memory edit <n>   open a file in $EDITOR (set $EDITOR or $VISUAL)",
+      "       /memory learning   review tool strategies and outcomes for this project",
     );
     yield { type: "command", kind: "info", message: lines.join("\n") };
     return { handled: true };

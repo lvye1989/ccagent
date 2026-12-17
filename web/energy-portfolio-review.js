@@ -140,8 +140,48 @@ function calibrationOutcome(title, { raw, calibrated }) {
   return section;
 }
 
+function showPolicies(policy, update) {
+  const body = node("section");
+  const modes = { auto: "按组自动验收", paused: "管理员已暂停", quarantined: "已自动回退，等待管理员恢复",
+    disabled: "运行环境已禁用", unavailable: "版本记录异常，已安全回退" };
+  const suites = { extraction: "抽取", routing: "路由", calibration: "决策校准", reports: "报告预检",
+    baseline: "基线指纹", retrieval: "召回切换", evaluation: "评测执行" };
+  const labels = failures => failures.map(key => suites[key] ?? key).join("、");
+  body.append(node("h3", "工作区策略 · r" + policy.revision + " · " + modes[policy.mode]));
+  if (policy.gate) {
+    const result = policy.gate.failures.length ? "未通过：" + labels(policy.gate.failures) : "四组基线与召回回归通过";
+    body.append(node("p", result + " · 基线 " + policy.gate.baseline.slice(0, 12)));
+  }
+  body.append(node("p", "仅控制本工作区的历史召回与概率校准。回退后使用全部历史项目，停止应用校准概率，保留人工审定。已保存方案不变。"));
+  if (["auto", "paused", "quarantined"].includes(policy.mode)) {
+    const pause = policy.mode === "auto";
+    const control = button(pause ? "暂停并回退" : "重新验收并恢复", async () => {
+      control.disabled = true;
+      notice.textContent = "正在核验工作区策略…";
+      try { await update({ action: pause ? "pause" : "resume", revision: policy.revision }); }
+      catch (error) { notice.textContent = error.message; control.disabled = false; }
+    });
+    const notice = node("span", "", "energy-database-status");
+    notice.setAttribute("role", "status");
+    body.append(control, notice);
+  }
+  const why = { validated: "验证通过", holdout_failed: "留出验证失败", insufficient_projects: "样本不足",
+    insufficient_outcome_balance: "正反样本不足", outcomes: "实绩下降", prediction: "预测误差增加",
+    removed: "分组已移除", regression: "回归失败", pause: "管理员暂停", resume: "管理员恢复",
+    disabled: "环境禁用", recheck: "重新核验", review: "建议审核与执行", auto_rollback: "审核策略自动回滚" };
+  const version = value => value.retrieval + " / " + (value.calibration?.slice(0, 12) ?? "未校准");
+  if (policy.history.length) {
+    const history = table(["修订", "时间", "分组", "原版本", "生效版本", "原因"], [...policy.history].reverse().map(row =>
+      ["r" + row.revision, new Date(row.at).toLocaleString("zh-CN"), row.group?.slice(0, 10) ?? "工作区",
+        version(row.from), version(row.to), [why[row.reason], labels(row.failures)].filter(Boolean).join(" · ")]));
+    body.append(block("策略变更记录", history));
+  }
+  return body;
+}
+
 function showCalibration(groups) {
   const content = node("div");
+  content.append(node("p","同一模型及策略按项目去重，至少需 40 个训练项目和 20 个留出项目，两组均需有正反例。"));
   if (!groups.length) {
     content.append(node("p", "当前工作区暂无符合校准条件的项目答复，决策建议仍需人工复核。"));
     return content;
@@ -152,6 +192,31 @@ function showCalibration(groups) {
     const body = node("div");
     const status = calibrationStatuses[group.status];
     body.append(node("p", `独立项目 ${group.projects} · 训练 ${group.trainingProjects} · 留出 ${group.holdoutProjects}`));
+    if (group.release) {
+      const id = group.release.calibration?.slice(0, 12);
+      body.append(node("p", "分组 " + group.release.group.slice(0, 10) + " · " + (id ? "生效校准 " + id : "未启用校准，需人工复核")));
+    }
+    const review = group.experience;
+    const policyState = group.retrieval;
+    if (policyState) {
+      const release = policyState.effective === "recent-v2" ? "近期项目 V2" : "全部项目 V1";
+      body.append(node("p", `历史召回策略 · ${release} · r${policyState.revision}。比选时排除当前项目后重新验证，推荐门槛保持不变。`));
+      const reasons = { validated: "连续两批验证通过", outcomes: "接受率或同意率下降", prediction: "预测误差上升" };
+      for (const event of policyState.changes) {
+        body.append(node("p", `r${event.revision} · ${event.from} → ${event.to} · ${reasons[event.reason]} · ${event.samples} 个验证项目`));
+      }
+    }
+    if (review) {
+      body.append(node("p", `全部历史项目中，客户接受率 ${formatPercent(review.successRate)}，工程师同意率 ${formatPercent(review.qualityRate)}。`));
+      const delta = review.comparison;
+      if (delta) {
+        const points = value => `${value > 0 ? "+" : ""}${(value * 100).toFixed(1)} 个百分点`;
+        body.append(node("p", `与 ${delta.baseline}（${delta.baselineSamples} 项）相比，客户接受率变化 ${points(delta.successDelta)}，工程师同意率变化 ${points(delta.qualityDelta)}。项目构成可能不同，仅供复盘。`));
+      }
+    }
+    if (group.status==="insufficient_projects") {
+      body.append(node("p","当前分组训练还缺 "+Math.max(0,40-group.trainingProjects)+" 项，留出还缺 "+Math.max(0,20-group.holdoutProjects)+" 项。新增数据后按时间重分。"));
+    }
     if (group.choice && group.acceptance && group.highConfidence) {
       body.append(node("p", `留出集达到置信度及接受概率门槛 ${group.highConfidence.count} 项，工程师同意且客户接受 ${group.highConfidence.successful} 项。`),
         calibrationOutcome("工程师同意推荐方案", group.choice), calibrationOutcome("客户接受推荐方案", group.acceptance));
@@ -190,6 +255,14 @@ function showDecision(decision) {
   content.append(node("p", `${result.calibrated ? "已校准" : "未经真实项目标注校准，仅供参考"} · ${result.gate.autoRecommend ? "达到推荐门槛" : "需人工复核"}`));
   content.append(node("p", `置信度 ${format(result.confidence * 100)}% · 估计接受概率 ${format(result.acceptanceProbability * 100)}%`));
   for (const reason of result.gate.reasons) content.append(node("p", reason));
+  if (decision.history) {
+    const { projects, accepted, agreed } = decision.history;
+    if (decision.history.retrieval) {
+      const selection = decision.history.retrieval === "recent-v2" ? `近期 ${projects} / ${decision.history.available} 项` : "全部符合条件的项目";
+      content.append(node("p", `历史召回 · ${decision.history.retrieval} · r${decision.history.revision} · ${selection}`));
+    }
+    content.append(node("p", `同策略的其他 ${projects} 个项目中，客户接受推荐 ${accepted} 次，工程师同意 ${agreed} 次。历史结果仅供参考。`));
+  }
   content.append(table(["候选", "决策评分（0–10）", "相对选择概率", "待核项"], result.rows.map(row => [
     row.candidateId, format(row.score), `${format(row.probability * 100)}%`, row.reasons.join("、") || "—",
   ])));
@@ -469,6 +542,17 @@ export function createPortfolioPanel(options, record) {
     reason.input.focus();
   }
 
+  function feedbackDownload(title, view, params) {
+    const control = button(title, async () => {
+      if (!options.canInteract(record) || !options.canRecordCustomerOutcome?.(record)) return;
+      control.disabled = true;
+      try { await options.downloadFeedbackView(record, resource + "/" + view, params); }
+      catch (error) { notify(error.message, true); }
+      finally { control.disabled = false; }
+    });
+    return control;
+  }
+
   async function openCalibration() {
     if (!options.canInteract(record) || !options.canRecordCustomerOutcome?.(record)) return;
     const owner = sequence;
@@ -478,9 +562,18 @@ export function createPortfolioPanel(options, record) {
     modal.append(feedback);
     options.openModal("决策校准验收", modal);
     try {
-      const { groups } = await options.request(record, `${resource}/calibration`);
-      if (owner !== sequence || !modal.isConnected || !options.canInteract(record) || !options.canRecordCustomerOutcome?.(record)) return;
-      modal.replaceChildren(showCalibration(groups));
+      const current = () => owner === sequence && modal.isConnected && options.canInteract(record) && options.canRecordCustomerOutcome?.(record);
+      const render = ({ groups, policy }) => {
+        if (!current()) return;
+        const controls = policy ? [showPolicies(policy, async body => {
+          if (!current()) return;
+          render(await options.request(record, resource + "/policy-control", { workspace: record.workspace }, body));
+        })] : [];
+        if (options.downloadFeedbackView) controls.push(feedbackDownload("下载校准与策略记录", "calibration"),
+          feedbackDownload("下载项目学习样本", "samples"), feedbackDownload("下载跨项目反馈统计", "feedback-signals"));
+        modal.replaceChildren(...controls, showCalibration(groups));
+      };
+      render(await options.request(record, resource + "/calibration"));
     } catch (error) {
       if (owner !== sequence || !modal.isConnected) return;
       feedback.textContent = error.message;
@@ -557,7 +650,7 @@ export function createPortfolioPanel(options, record) {
     const feedback = node("p", undefined, "energy-database-status");
     feedback.setAttribute("role", "status");
     const details = node("div");
-    form.append(file.container, preview, apply, feedback, details);
+    form.append(node("p", '每条答复须包含 "origin": "actual" 及真实凭证编号。禁止提交模拟或评测数据。'), file.container, preview, apply, feedback, details);
     let observations;
     let busy = false;
 
@@ -611,13 +704,15 @@ export function createPortfolioPanel(options, record) {
       const { outcome } = await options.request(record, resourcePath, { id: run.id });
       if (owner !== sequence || !options.canInteract(record)) return;
       if (outcome) {
-        options.openModal("客户选择记录", node("p",
-          `${outcome.accepted ? "接受" : "拒绝"} ${outcome.candidateId} · ${new Date(outcome.observedAt).toLocaleString("zh-CN")} · ${outcome.sourceRef}`));
+        const summary = node("p",
+          `${outcome.accepted ? "接受" : "拒绝"} ${outcome.candidateId} · ${new Date(outcome.observedAt).toLocaleString("zh-CN")} · ${outcome.sourceRef} · 最终候选 ${outcome.accepted ? outcome.candidateId : outcome.selectedCandidateId ?? "未明确"}`);
+        if (options.downloadFeedbackView) summary.append(feedbackDownload("下载客户选择记录", "customer-outcome", { id: run.id }));
+        options.openModal("客户选择记录", summary);
         return;
       }
       const form = node("form", undefined, "energy-database-form");
       const candidate = run.review.decision.result.choice;
-      form.append(node("p", `记录客户对已呈交方案 ${candidate} 的明确答复。`));
+      form.append(node("p", `仅记录客户对已呈交方案 ${candidate} 的真实答复。请核对凭证，禁止提交模拟数据。`));
       const selectionLabel = node("label", "客户答复", "energy-database-field");
       const selection = node("select", undefined, "energy-modal-input");
       for (const [value, label] of [["", "请选择"], ["accepted", "接受"], ["rejected", "拒绝"]]) {
@@ -654,7 +749,7 @@ export function createPortfolioPanel(options, record) {
         submit.disabled = true;
         error.textContent = "";
         try {
-          await options.request(record, resourcePath, {}, { id: run.id, fingerprint: run.fingerprint, candidateId: candidate,
+          await options.request(record, resourcePath, {}, { origin: "actual", id: run.id, fingerprint: run.fingerprint, candidateId: candidate,
             accepted: selection.value === "accepted", observedAt: observedAt.toISOString(), sourceRef: source.input.value.trim(),
             ...(selection.value === "rejected" && selected.value && { selectedCandidateId: selected.value }) });
           options.closeModal(form);

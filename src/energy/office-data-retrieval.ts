@@ -55,7 +55,7 @@ export class OfficeRetrievalCatalog {
   }
 }
 
-type RetrievalWorkbench = Pick<EnergyWorkbench, "librarySearch" | "coefficients" | "products" | "rainfall" | "projectWeather" | "retrievalCatalog">;
+export type RetrievalWorkbench = Pick<EnergyWorkbench, "librarySearch" | "coefficients" | "products" | "rainfall" | "projectWeather" | "retrievalCatalog">;
 
 async function catalogEntries(workbench: RetrievalWorkbench, processing: () => Promise<ProcessingCatalog>, signal: AbortSignal) {
   const sources = await Promise.allSettled([

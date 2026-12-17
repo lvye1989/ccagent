@@ -79,6 +79,7 @@ import { isMcpServerEnabled, loadMcpPreferences, saveMcpServerState } from "../s
 import { GoogleWorkspaceOAuthProvider } from "../services/mcp/googleOAuth.js";
 import { loadMcpConfigs } from "../services/mcp/config.js";
 import { clearServerCache, getActiveMcpConnections } from "../services/mcp/client.js";
+import { webBuild } from "../energy/web-build.js";
 import { VERSION } from "../version.js";
 import { getCCAgentPath } from "../utils/paths.js";
 import { WebModelFiles, type ModelFile } from "./webModelFiles.js";
@@ -123,7 +124,7 @@ import { energyBuildingTypeEntries } from "../energy/energy-building-fields.js";
 import type { CompletedEnergyMeasurement, EnergySnapshot } from "../energy/types.js";
 import type { EnergyWorkbenchRequest, EnergyWorkbenchResponse } from "../tools/energyWorkbenchRequest.js";
 import { routeOfficeToolRequest, officeToolPreparationQuestion, type OfficeToolRoute, officeChatMode } from "../energy/office-chat-intent.js";
-import { chooseOfficeToolFromClarification, classifyOfficeToolRequest, needsOfficeToolClassification,
+import { chooseOfficeToolFromClarification, classifyOfficeToolRequest, needsOfficeToolClassification, routeOfficeToolFollowup,
   withOfficeRoutingFallback } from "../energy/office-tool-routing.js";
 import { isOfficeSurveySearchRequest } from "../energy/office-survey-search.js";
 import { enableWaterSavingRetrofitTool } from "../tools/waterSavingRetrofitTool.js";
@@ -139,14 +140,24 @@ import { portfolioPreparationIntent, studyIntent } from "../energy/office-study-
 import { exportOfficePortfolioBundle } from "../energy/office-portfolio-export.js";
 import { buildReportChecklist, reportPreflightMetrics, ReportPreflightError } from "../energy/report-checklist.js";
 import { officeFeedbackSignals } from "../energy/office-feedback-signals.js";
+import { recordRoute } from "../energy/office-rsi-journal.js";
+import { rsiArchive } from "../energy/office-rsi-archive.js";
+import { OfficeCustomerOutcomes } from "../energy/office-project-feedback.js";
+import { energyWorkspaceFolder } from "../energy/office-workbench-input.js";
+import { analyzeRsi, type RsiAnalysis } from "../energy/office-rsi-analysis.js";
+import { rsiWorkbook } from "../energy/office-rsi-excel.js";
+import { buildFeedbackExport } from "../energy/office-feedback-export.js";
 import { searchOfficeDiagnosisCases } from "../energy/office-diagnosis-cases.js";
 import { officeSurveyConflictMetrics } from "../energy/office-survey-conflict-metrics.js";
-import { getToolExecutionMetrics } from "../tools/tool-execution-observability.js";
-import { officeToolMetrics } from "../energy/office-tool-runtime.js";
+import { getArchivedToolExecutionMetrics, getToolExecutionMetrics } from "../tools/tool-execution-observability.js";
+import { officeConfirmedToolArchive } from "../energy/office-tool-runtime.js";
 import { officeTemplate } from "../energy/template.js";
 import { MAX_MV_UPLOAD_REQUEST } from "../energy/office-project-execution.js";
 import { enableEnergyReportComposeTool, type EnergyReportComposeRequest } from "../tools/energyReportComposeTool.js";
 import { enableEnergySurveyCompleteTool } from "../tools/energySurveyCompleteTool.js";
+import { enableEnergyMeasureDiagnosisTool, type MeasureInput } from "../tools/energyMeasureDiagnosisTool.js";
+import { checkDiagnosisSelection } from "../energy/measure-diagnosis.js";
+import { toolCards } from "../energy/office-tool-runtime.js";
 import { selectedRows, type CompletionRequest } from "../energy/office-survey-completion.js";
 import { enableEnergySurveyReviewTool, type EnergySurveyReviewRequest } from "../tools/energySurveyReviewTool.js";
 import { energyAsk } from "../energy/agent.js";
@@ -217,6 +228,12 @@ const energyDatabaseRoutes = new Map([
 
 function validatePublicEnergyBody(action: string, body: Record<string, unknown>): void {
   const allowed = publicEnergyInputs[action]!;
+  if (body.op === "apply-recommendations" && allowed.includes("op")) {
+    if (Object.keys(body).some(key => !["revision", "acceptRecommendations", "recommendations"].includes(key) && !allowed.includes(key))) {
+      throw new EnergyError("推荐参数只能根据当前卡片中的选项填入。");
+    }
+    return;
+  }
   if (Object.keys(body).some(key => key !== "revision" && !allowed.includes(key))) throw energyAdminError("proposal");
 }
 
@@ -334,6 +351,14 @@ async function retrySessionWrite(action: () => Promise<unknown>): Promise<void> 
       await new Promise((resolve) => setTimeout(resolve, 75 * (attempt + 1)));
     }
   }
+}
+
+function feedbackExcel(res: ServerResponse, name: string, data: unknown, analysis?: RsiAnalysis) {
+  const bytes = rsiWorkbook(name, data, analysis);
+  res.writeHead(200, { "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "content-disposition": "attachment; filename*=UTF-8''" + name + ".xlsx",
+    "content-length": bytes.length, "cache-control": "no-store", "x-content-type-options": "nosniff" });
+  res.end(bytes);
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -660,6 +685,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
   enableEnergyReportComposeTool();
   enableEnergySurveyReviewTool();
   enableEnergySurveyCompleteTool();
+  enableEnergyMeasureDiagnosisTool();
   // Source-mode entrypoints and the packaged binary have different parents.
   const chartsPath = path.join(webRoot, "../dist/charts.js");
 
@@ -672,7 +698,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     "water-saving": "节水改造比选", rainwater: "雨水回用测算", "lighting-optimization": "照明系统优化",
     "monitoring-platform": "能源监测平台系统", "solar-pv": "分布式光伏测算", "transformer-efficiency": "变压器能效提升测算",
   };
-  const energyTurnRoutes = new WeakMap<WebSession, { route: OfficeToolRoute; text: string }>();
+  const energyTurnRoutes = new WeakMap<WebSession, { route: OfficeToolRoute; text: string; routeRunId?: string }>();
   const preparedEnergyTools = new WeakMap<WebSession, {
     turnId: string; tasks: Map<string, Promise<WorkbenchToolOpened>>; task?: Promise<WorkbenchTask>;
   }>();
@@ -934,8 +960,38 @@ export async function runWebWorker(args: string[]): Promise<void> {
     await ctx.assertCurrent();
     if (!response) return { status: "cancelled", revision: summary.revision, applied: 0 };
     const receipt = await energyTasks.use(scope.taskId, true, bench =>
-      bench.applySurveyCompletion(plan, response.answers.energySurveySelection!, ctx));
+      bench.applySurveyCompletion(plan, response.answers.energySurveySelection!, { ...ctx, actor: user.id }));
     return { ...summary, ...receipt };
+  }
+
+  async function runMeasureDiagnosis(session: WebSession, request: MeasureInput, signal = new AbortController().signal) {
+    const scope = session.energyScope;
+    if (!scope || scope.projectMode) throw new EnergyError("请在当前合同能源任务中诊断改造机会。");
+    const { operation, ...query } = request;
+    const ctx = energyToolTurn(session,signal);
+    await ctx.assertCurrent();
+    const {user} = await requirePlatformScope();
+    const preview = await energyTasks.use(scope.taskId,false, bench => bench.measures({operation:"inspect",query},ctx));
+    await ctx.assertCurrent();
+    if (preview.status !== "preview") throw new EnergyError("诊断预览无效。");
+    if (operation !== "request_review" || !preview.items.some(row=>!row.issue)) return preview;
+    const answer = await waitForQuestion(session,{questions:[],energyMeasureDiagnosis:preview});
+    await ctx.assertCurrent();
+    if (!answer) return {...preview, status:"cancelled",items:[]};
+    const {selected,open,rows} = checkDiagnosisSelection(preview,JSON.parse(answer.answers.measureChoice!));
+    const result = await energyTasks.use(scope.taskId,true,bench => bench.measures({
+      operation:"confirm",query,selected,accept:true,fingerprint:preview.fingerprint
+    },{...ctx,actor:user.id}));
+    await ctx.assertCurrent();
+    if (!open || result.status!=="confirmed") return result;
+    const tool = rows[0]!.card as WorkbenchTool;
+    const snapshot = await energyTasks.use(scope.taskId,false,workbench=>workbench.view());
+    const current = snapshot[toolCards[tool]];
+    if (snapshot.state.revision !== result.revision || current?.status==="choose" || current?.status==="review") {
+      return {...result,message:"选择已保存，调研已更新或存在待处理的参数卡，请先核对。"};
+    }
+    const card = await runEnergyWorkbench<unknown>(session,tool,{operation:"prepare"},s=>s[toolCards[tool]],signal,result.revision);
+    return {...result,card};
   }
 
   const pendingSurveyReviews = new WeakMap<WebSession, Promise<unknown>>();
@@ -1015,7 +1071,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
 
   async function runEnergyWorkbench<Result>(
     session: WebSession, action: WorkbenchTool, request: EnergyWorkbenchRequest,
-    card: (snapshot: EnergySnapshot) => WorkbenchToolCard<Result> | undefined, signal = new AbortController().signal,
+    card: (snapshot: EnergySnapshot) => WorkbenchToolCard<Result> | undefined, signal = new AbortController().signal, diagnosisRevision?: number,
   ): Promise<EnergyWorkbenchResponse<Result>> {
     const context = energyToolTurn(session, signal);
     const { assertCurrent, turnId } = context;
@@ -1047,19 +1103,19 @@ export async function runWebWorker(args: string[]): Promise<void> {
       return { status: "pending_confirmation", taskId, operationId: current.id, message: `该任务的${title}尚未确认测算。` };
     }
 
-    const officeToolRoute = energyTurnRoutes.get(session)?.route;
+    // The authenticated card answer authorizes only the selected tool and exact reviewed revision.
+    const officeToolRoute: OfficeToolRoute | undefined = diagnosisRevision === undefined
+      ? energyTurnRoutes.get(session)?.route : {kind:"open", tool:action, parameters:{}};
     const question = officeToolPreparationQuestion(officeToolRoute, action);
-    if (question) throw new EnergyError(question, 400, "ENERGY_TOOL_CLARIFICATION");
+    if (question) return { status: "needs_clarification", message: question };
     let prepared = preparedEnergyTools.get(session);
     if (prepared?.turnId !== turnId) {
       prepared = { turnId, tasks: new Map() };
       preparedEnergyTools.set(session, prepared);
     }
-    const preparationKey = `${action}:${explicitTask ?? ""}`;
-    const previous = prepared.tasks.get(preparationKey);
-    if (previous) return previous;
     const open = async (workbench: EnergyWorkbench, revision: number) =>
-      card(await workbench.mutate(action, { op: "start", revision }, { ...context, officeToolRoute, measurementProjectOnly: true }))?.id;
+      card(await workbench.mutate(action, { op: "start", revision }, { ...context, officeToolRoute,
+        routeRunId: energyTurnRoutes.get(session)?.routeRunId, measurementProjectOnly: true }))?.id;
     const choose = async (): Promise<WorkbenchTask> => {
       const { tasks } = await energyTasks.list();
       const selected = await selectToolProject(session, tasks, context);
@@ -1072,13 +1128,16 @@ export async function runWebWorker(args: string[]): Promise<void> {
       return { id: created.taskId, title: created.tasks.find(item => item.id === created.taskId)?.title,
         initialCard: { tool: action, operationId } };
     };
+    const selected: WorkbenchTask = explicitTask === undefined
+      ? await (prepared.task ??= choose())
+      : { id: explicitTask, title: (await energyTasks.list()).tasks.find(item => item.id === explicitTask)?.title };
+    const { id: taskId, title: taskTitle, initialCard } = selected;
+    const preparationKey = `${action}:${taskId}`;
+    const previous = prepared.tasks.get(preparationKey);
+    if (previous) return previous;
     const task = (async (): Promise<WorkbenchToolOpened> => {
-      const selected: WorkbenchTask = explicitTask === undefined
-        ? await (prepared.task ??= choose())
-        : { id: explicitTask, title: (await energyTasks.list()).tasks.find(item => item.id === explicitTask)?.title };
-      const { id: taskId, title: taskTitle, initialCard } = selected;
       const operationId = initialCard?.tool === action ? initialCard.operationId
-        : await energyTasks.use(taskId, true, async workbench => open(workbench, (await workbench.view()).state.revision));
+        : await energyTasks.use(taskId, true, async workbench => open(workbench, diagnosisRevision ?? (await workbench.view()).state.revision));
       if (!operationId) throw new EnergyError(`暂时无法打开${title}参数卡，请重试。`, 500);
       await assertCurrent();
       const existing = session.energyWorkbenchCards ?? [];
@@ -1161,6 +1220,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         previewEnergyTiers: (request, signal) => previewEnergyTiers(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         completeEnergySurvey: (request, signal) => completeEnergySurvey(session, request, signal),
+        runMeasureDiagnosis: (request, signal) => runMeasureDiagnosis(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
         recordExecutionEvent: observeExecution(() => session, createExecutionRecorder(sessionWorkspace, id)),
         findUnresolvedExecutions: createExecutionReplayFence(sessionWorkspace, id),
@@ -1240,6 +1300,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         previewEnergyTiers: (request, signal) => previewEnergyTiers(session, request, signal),
         composeEnergyReport: (request, signal) => composeEnergyReport(session, request, signal),
         completeEnergySurvey: (request, signal) => completeEnergySurvey(session, request, signal),
+        runMeasureDiagnosis: (request, signal) => runMeasureDiagnosis(session, request, signal),
         runEnergySurveyReview: (request, signal) => runEnergySurveyReview(session, request, signal),
         findUnresolvedExecutions: journal.findUnresolvedExecutions,
         recordExecutionEvent: observeExecution(() => session, journal.recordExecutionEvent),
@@ -1425,7 +1486,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
     rainfallOffer?: ProjectRainfallOffer, weatherOffer?: ProjectWeatherOffer): Promise<boolean> {
     const isPrompt = classifyUserInput(input).isLlmTriggering;
     const instruction = webUserInstruction(input);
-    energyTurnRoutes.set(session, { route: routeOfficeToolRequest(instruction), text: instruction });
+    const directRoute = routeOfficeToolRequest(instruction);
+    const followupRoute = directRoute.kind === "none" && isPrompt && !session.scheduled && !session.energyScope?.projectMode
+      ? routeOfficeToolFollowup(instruction, session.nextPrompt?.context.user) : undefined;
+    energyTurnRoutes.set(session, { route: followupRoute ?? directRoute, text: instruction });
     const liveTurn = isPrompt || rainfallOffer || weatherOffer ? new LiveTurnInput() : undefined;
     let settleTurn!: () => void;
     session.liveTurn = liveTurn;
@@ -1468,9 +1532,11 @@ export async function runWebWorker(args: string[]): Promise<void> {
       if (canvas) activeCadcraftToken = cadcraft.start(canvas.token, { accountId: canvas.accountId, sessionId: session.id, turnId: session.execution!.id });
       await syncWebSecrets();
       const teamInstructions = [await sessionTeamInstructions(session.team), session.energyScope && !session.energyScope.projectMode
-        ? "用户请求从数据库或文档补填调研报告时，直接使用 EnergySurveyComplete 发起复核，用户指定文件时传文件名。用户请求从系数库补填时，source 传通用系数参数库或指定的 CF- 编号。只读查询系数使用 EnergyProjectContext 的 coefficients 集合。EnergyReportCompose 的 set_fields 仅写编排草稿。" : ""].filter(Boolean).join("\n");
-      const turnInstructions = process.platform === "win32"
-        ? [WINDOWS_WEB_TOOL_GUIDANCE, teamInstructions].filter(Boolean).join("\n\n") : teamInstructions;
+        ? "用户询问现场问题、改造机会或适用措施时使用 EnergyMeasureDiagnosis。仅分析用 inspect，发起诊断或选择措施用 request_review，observation 保留否定条件。等待用户确认，已打开卡片时勿重复调用。用户请求从数据库或文档补填调研报告时，直接使用 EnergySurveyComplete 发起复核，用户指定文件时传文件名。用户请求从系数库补填时，source 传通用系数参数库或指定的 CF- 编号。只读查询系数使用 EnergyProjectContext 的 coefficients 集合。EnergyReportCompose 的 set_fields 仅写编排草稿。" : ""].filter(Boolean).join("\n");
+      const followupGuidance = followupRoute?.kind === "open"
+        ? `本轮专项测算方向为「${workbenchToolTitles[followupRoute.tool]}」。使用对应工具准备参数卡，并保留正常参数复核与确认流程。` : "";
+      const turnInstructions = [process.platform === "win32" ? WINDOWS_WEB_TOOL_GUIDANCE : "",
+        teamInstructions, followupGuidance].filter(Boolean).join("\n\n");
       session.engine.selectSessionTeam(session.team !== "off", turnInstructions);
       await configureFileHistory(workspace, session.id, session.temporary);
       if (session.restoredSnapshots.length) restoreFileHistorySnapshots(session.restoredSnapshots);
@@ -1495,36 +1561,44 @@ export async function runWebWorker(args: string[]): Promise<void> {
         return false;
       }
       if (isPrompt && liveTurn && session.energyScope && !session.energyScope.projectMode && !session.scheduled &&
-        studyIntent(instruction).kind === "none") {
+        !/EnergyMeasureDiagnosis|改造机会诊断|诊断改造机会/iu.test(instruction) && studyIntent(instruction).kind === "none") {
         const signal = liveTurn.stopSignal;
-        const direct = energyTurnRoutes.get(session)?.route;
-        let route = await classifyEnergyIntake(instruction, session.model, signal);
+        let route = followupRoute ?? await classifyEnergyIntake(instruction, session.model, signal);
         if (signal.aborted) {
           await finishTurn("stopped_before_request");
           return false;
         }
+        const prediction = route;
+        let routeRunId: string | undefined;
+        const archive = async (selected?: string) => {
+          if (!session.temporary && session.energyScope && !signal.aborted) {
+            routeRunId = await energyTasks.use(session.energyScope.taskId, true,
+              async () => recordRoute("agent", instruction, prediction, selected));
+          }
+        };
         if (route.kind === "clarify" && route.reason === "intent" && route.choices?.length) {
           const choices = route.choices.slice(0, 3);
           const question = route.question;
           const response = await waitForQuestion(session, { questions: [{ header: "选择测算", question,
             options: [...choices.map(id => ({ label: workbenchToolTitles[id] })), { label: "暂不开卡" }] }] });
           const choice = choices.find(id => workbenchToolTitles[id] === response?.answers[question]);
+          await archive(choice);
           if (!choice || signal.aborted) {
             await finishTurn("stopped_before_request");
             return false;
           }
           route = chooseOfficeToolFromClarification(choice, instruction);
-        }
+        } else await archive();
         if (route.kind === "clarify" && route.reason) {
           publish(session, { type: "notice", tone: "info", message: route.question });
           await finishTurn("completed");
           return true;
         }
-        if (route.kind === "open" && (direct?.kind !== "open" || direct.tool !== route.tool)) {
+        if (!followupGuidance && route.kind === "open" && (directRoute.kind !== "open" || directRoute.tool !== route.tool)) {
           const guidance = `本轮专项测算方向为「${workbenchToolTitles[route.tool]}」。使用对应工具准备参数卡，并保留正常参数复核与确认流程。`;
           session.engine.selectSessionTeam(session.team !== "off", [turnInstructions, guidance].filter(Boolean).join("\n\n"));
         }
-        energyTurnRoutes.set(session, { route, text: instruction });
+        energyTurnRoutes.set(session, { route, text: instruction, routeRunId });
       }
       const run = session.engine.submitMessage(input, queueMs, liveTurn);
       measured = isTimedTurn(input);
@@ -1644,7 +1718,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
       const route = url.pathname;
       if (req.method === "POST" && req.headers["x-ccagent-web"] !== "1") return json(res, 403, { error: "Missing local request header" });
 
-      if (req.method === "GET" && route === "/api/health") return json(res, 200, { ok: true, version: VERSION });
+      if (req.method === "GET" && route === "/api/health") return json(res, 200, { ok: true, version: VERSION, build: webBuild(webRoot) });
       const account = await requirePlatformScope();
       if (route === AMAP_CONFIG_PATH && (req.method === "GET" || req.method === "POST")) {
         if (req.headers["x-ccagent-web"] !== "1") return json(res, 403, { error: "Missing local request header" });
@@ -1777,6 +1851,76 @@ export async function runWebWorker(args: string[]): Promise<void> {
           }, controller.signal, { buildingType });
           return json(res, 200, created);
         }
+        if (req.method === "GET" && action === "tool-metrics") {
+          await requireEnergyAdmin("proposal");
+          const agent = getCCAgentPath("energy", "tool-execution");
+          const cards = officeConfirmedToolArchive(getCCAgentPath());
+          const [accountHistory, confirmedOperationHistory] = await Promise.all([
+            getArchivedToolExecutionMetrics(agent), getArchivedToolExecutionMetrics(cards),
+          ]);
+          await requirePlatformScope(0);
+          await requireEnergyAdmin("proposal");
+          res.setHeader("cache-control", "no-store");
+          // Keep the original process-only fields and never mix Agent subcalculations into card confirmations.
+          const confirmedOperations = getToolExecutionMetrics(cards).map(row => ({
+            ...row, requests: row.calls, completed: row.succeeded, executed: row.latencySamples,
+          }));
+          return json(res, 200, { scope: "process-local", items: getToolExecutionMetrics(agent),
+            confirmedOperations, accountHistory, confirmedOperationHistory });
+        }
+        if ((req.method === "GET" && (action === "rsi/samples" || action === "rsi/analysis")) ||
+            (req.method === "POST" && action === "rsi/analysis")) {
+          await requireEnergyAdmin("proposal");
+          const analysis = action === "rsi/analysis";
+          if (analysis && ([...url.searchParams.keys()].some(key => !["workspace","projectId","snapshot","format"].includes(key)) ||
+              url.searchParams.has("format") && !["json","xlsx"].includes(url.searchParams.get("format")!))) {
+            throw new EnergyError("请按工作区或项目查询完整实绩。", 400, "ENERGY_RSI_FILTER");
+          }
+          if (url.searchParams.getAll("workspace").length !== 1 || url.searchParams.get("workspace") !== workspace ||
+              url.searchParams.has("task") || pluginMutationBusy) {
+            throw new EnergyError("请核对样本查询工作区，按项目查询请使用 projectId。", 409, "ENERGY_RSI_SCOPE");
+          }
+          const controller = new AbortController();
+          res.once("close", () => controller.abort());
+          const scope = { workspace, accountId: account.user.id };
+          const authorize = async () => {
+            controller.signal.throwIfAborted();
+            if ((await requirePlatformScope(0)).user.id !== scope.accountId || workspace !== scope.workspace || pluginMutationBusy) {
+              throw new EnergyError("样本查询范围已切换。", 409, "ENERGY_RSI_SCOPE");
+            }
+            await requireEnergyAdmin("proposal");
+          };
+          const params = new URLSearchParams(url.searchParams);
+          if (analysis && (params.getAll("snapshot").length > 1 || req.method === "POST" && (params.has("format") || params.has("snapshot")))) {
+            throw new EnergyError("审核请求请使用看板当前版本。", 400, "ENERGY_RSI_FILTER");
+          }
+          const body = req.method === "POST" ? await readJson(req, 4096) : undefined;
+          if (analysis) params.delete("snapshot");
+          const data = await rsiArchive(energyTasks, () => dataProcessing.archivedExtractions(scope), params, controller.signal, analysis);
+          let report: RsiAnalysis | undefined;
+          if (analysis) {
+            if (params.has("projectId") && !data.projects.some(p => p.projectId === params.get("projectId"))) {
+              throw new EnergyError("未找到当前工作区内的分析项目。", 409, "ENERGY_RSI_SCOPE");
+            }
+            const metrics = analyzeRsi(data);
+            const ledger = new OfficeCustomerOutcomes(path.join(energyWorkspaceFolder(getCCAgentPath(), workspace), "customer-outcomes.json"));
+            const workflow = await ledger.reviewSuggestions(metrics, params.get("projectId"),
+              { actor: account.user.id, signal: controller.signal, assertCurrent: authorize }, body);
+            report = { ...metrics, workflow, snapshot: workflow.snapshot };
+            if (url.searchParams.has("snapshot") && url.searchParams.get("snapshot") !== report.snapshot) {
+              throw new EnergyError("实绩或审核状态已更新，请刷新看板。", 409, "ENERGY_RSI_CHANGED");
+            }
+          }
+          await authorize();
+          res.setHeader("cache-control", "no-store");
+          res.setHeader("x-content-type-options", "nosniff");
+          const label = analysis ? "rsi-analysis" : url.searchParams.has("origin") ? "rsi-actuals" : "rsi-samples";
+          if (url.searchParams.get("format") === "xlsx") return feedbackExcel(res, label, data, report);
+          if (url.searchParams.get("format") === "json") {
+            res.setHeader("content-disposition", "attachment; filename*=UTF-8''" + label + "-v1.json");
+          }
+          return json(res, 200, report ?? data);
+        }
         if (req.method === "GET" && action === "survey-conflict-metrics") {
           await requireEnergyAdmin("proposal");
           const { tasks } = await energyTasks.list();
@@ -1830,10 +1974,6 @@ export async function runWebWorker(args: string[]): Promise<void> {
             res.setHeader("cache-control", "no-store");
             res.setHeader("content-disposition", 'attachment; filename="report-checklist.json"');
             return json(res, 200, buildReportChecklist(officeTemplate));
-          }
-          if (req.method === "GET" && action === "tool-metrics") {
-            await requireEnergyAdmin("proposal");
-            return json(res, 200, { scope: "process-local", items: getToolExecutionMetrics(), confirmedOperations: officeToolMetrics() });
           }
           if (action === "agent" && (req.method === "GET" || req.method === "POST")) {
             const taskId = url.searchParams.get("task") ?? "default";
@@ -1895,8 +2035,53 @@ export async function runWebWorker(args: string[]): Promise<void> {
               return json(res, 200, await energy.archiveAuditReport(source, { signal, assertCurrent }));
             }
             const result = await dataProcessing.withCompletedRun(scope, runId, revision as number,
-              run => energy.fillSurveyFromAudit(run, { signal, assertCurrent }), signal);
+              run => energy.fillSurveyFromAudit(run, { signal, assertCurrent, actor: account.user.id }), signal);
             return json(res, 200, result);
+          }
+          if (action === "database/measures" && (req.method === "GET" || req.method === "POST")) {
+            res.setHeader("cache-control","no-store");
+            if (url.searchParams.getAll("task").length>1 || url.searchParams.getAll("workspace").length>1 ||
+                url.searchParams.has("workspace") && url.searchParams.get("workspace")!==workspace) {
+              throw new EnergyError("当前任务或工作区已切换，请刷新技术措施库。",409);
+            }
+            const result = await energy.measures(req.method==="GET" ? undefined : await readJson(req, 16384),
+              {signal,assertCurrent,actor:account.user.id});
+            await assertCurrent();
+            signal.throwIfAborted();
+            return json(res,200,result);
+          }
+          if (action === "database/feedback" && req.method === "GET" ||
+              action === "database/feedback/learning" && (req.method === "GET" || req.method === "POST")) {
+            res.setHeader("cache-control", "no-store");
+            res.setHeader("x-content-type-options", "nosniff");
+            const params = url.searchParams;
+            if (params.getAll("task").length > 1 || params.getAll("workspace").length > 1 ||
+              params.has("workspace") && params.get("workspace") !== workspace) {
+              throw new EnergyError("工作文件夹或任务已切换，请重新打开回流日志。", 409, "ENERGY_FEEDBACK_SCOPE");
+            }
+            if (action === "database/feedback/learning") {
+              const download = req.method === "GET" && params.get("download") === "1";
+              const query = new URLSearchParams(params);
+              query.delete("download");
+              query.delete("format");
+              const learning = req.method === "POST"
+                ? await energy.reviewLearning(await readJson(req, 4096), { signal, assertCurrent, actor: account.user.id })
+                : await energy.learning(query, signal);
+              await assertCurrent();
+              signal.throwIfAborted();
+              if (req.method === "GET" && params.get("format") === "xlsx") return feedbackExcel(res, "parameter-reviews", learning);
+              if (download) res.setHeader("content-disposition", "attachment; filename*=UTF-8''parameter-reviews.json");
+              return json(res, 200, learning);
+            }
+            const result = { ...await energy.feedback(params, signal), taskId: taskId ?? "default", buildingType: energy.declaredBuildingType };
+            const format = params.get("format");
+            const file = format === "json" || format === "csv" || format === "xlsx" ? buildFeedbackExport(result, format) : undefined;
+            await assertCurrent();
+            signal.throwIfAborted();
+            if (!file) return json(res, 200, result);
+            res.writeHead(200, { "content-type": file.mime, "content-length": file.data.length,
+              "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}` });
+            return res.end(file.data);
           }
           if (action === "database/surveys/sources" && req.method === "GET") {
             const query = url.searchParams.get("q") ?? "";
@@ -1935,7 +2120,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
             await assertCurrent();
             if (action === "database/portfolio/study" && req.method === "GET") {
               res.setHeader("cache-control", "no-store");
-              return json(res, 200, { run: await energy.study.read() });
+              const run = await energy.study.read();
+              const savedWord = run?.audit ? await energy.savedAuditWord(run.fingerprint).catch(() => undefined) : undefined;
+              await assertCurrent();
+              return json(res, 200, { run, savedWord });
             }
             if (action === "database/portfolio/study" && req.method === "POST") {
               const payload = await readJson(req, AUDIT_BODY_BYTES, () =>
@@ -1943,6 +2131,20 @@ export async function runWebWorker(args: string[]): Promise<void> {
               const result = await energy.study.execute(payload, context);
               await assertCurrent();
               return json(res, 200, result);
+            }
+            if (action === "database/portfolio/study/draft" && (req.method==="POST" || req.method==="GET")) {
+              res.setHeader("cache-control","no-store");
+              const answer = req.method==="POST" ? await energy.study.saveDraft(await readJson(req,65536),context)
+                : {draft:await energy.study.readDraft(url.searchParams.get("fingerprint") ?? "")};
+              await assertCurrent();
+              return json(res,200,answer);
+            }
+            if (action === "database/portfolio/study/contract" && (req.method === "POST" || req.method === "GET")) {
+              const run = req.method === "POST" ? await energy.study.contract(await readJson(req, 65536), energy.heatSourceComparison, context)
+                : await energy.study.readContract(energy.heatSourceComparison, context);
+              await assertCurrent();
+              res.setHeader("cache-control", "no-store");
+              return json(res, 200, { run });
             }
             if (action === "database/portfolio/study/compose" && req.method === "POST") {
               const { fingerprint } = await readJson(req, 1024);
@@ -1953,18 +2155,22 @@ export async function runWebWorker(args: string[]): Promise<void> {
               const { message, localStudy } = await readJson(req, 8192);
               const intent = typeof message === "string" ? studyIntent(message) : { kind: "none" as const };
               if (localStudy !== true && intent.kind === "study" && !intent.audit && !(await energy.study.read()) && (await execution.review.list()).length) {
+                recordRoute("study", message, { kind: "formal", objective: intent.objective });
                 return json(res, 200, { kind: "formal", objective: intent.objective });
               }
+              recordRoute("study", message, intent);
               return json(res, 200, intent);
             }
             if (req.method === "GET" && action === "database/portfolio/study/export") {
               const fingerprint = url.searchParams.get("fingerprint"), code = url.searchParams.get("objective");
               const objective = objectiveSchema.safeParse(code);
               if (!fingerprint || (!objective.success && code !== "all")) throw new EnergyError("请选择有效的比选版本和目标。");
-              const run = await energy.study.read(fingerprint);
+              const readRun = () => url.searchParams.get("contract") === "1"
+                ? energy.study.readContract(energy.heatSourceComparison, context, fingerprint) : energy.study.read(fingerprint);
+              const run = await readRun();
               if (!run) throw new EnergyError("请先完成方案比选。", 409);
               const file = await exportStudyForWeb(run, objective.success ? objective.data : "all", signal);
-              if (!await energy.study.read(fingerprint)) throw new EnergyError("当前比选已失效，请重新比选。", 409, "ENERGY_STUDY_STALE");
+              if (!await readRun()) throw new EnergyError("当前比选已失效，请重新比选。", 409, "ENERGY_STUDY_STALE");
               await assertCurrent();
               signal.throwIfAborted();
               res.writeHead(200, { "content-type": file.mimeType, "content-length": file.bytes.length,
@@ -1992,13 +2198,21 @@ export async function runWebWorker(args: string[]): Promise<void> {
               await assertCurrent();
               return json(res, 200, { items });
             }
+            const feedbackView = (name: string, data: unknown) => {
+              if (url.searchParams.get("format") === "xlsx") return feedbackExcel(res, name, data);
+              if (url.searchParams.get("download") === "1") {
+                res.setHeader("content-disposition", "attachment; filename*=UTF-8''" + name + ".json");
+                res.setHeader("x-content-type-options", "nosniff");
+              }
+              return json(res, 200, data);
+            };
             if (req.method === "GET" && action === "database/portfolio/samples") {
               await requireEnergyAdmin("proposal");
               res.setHeader("cache-control", "no-store");
               const samples = await execution.learningFeedback();
               await assertCurrent();
               await requireEnergyAdmin("proposal");
-              return json(res, 200, samples);
+              return feedbackView("project-samples", samples);
             }
             if (req.method === "GET" && action === "database/portfolio/feedback-signals") {
               await requireEnergyAdmin("proposal");
@@ -2007,7 +2221,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
               const { inputCompleteness } = await energy.agentWorkflow(signal);
               await assertCurrent();
               await requireEnergyAdmin("proposal");
-              return json(res, 200, { ...feedback, inputCompleteness });
+              return feedbackView("feedback-signals", { ...feedback, inputCompleteness });
             }
             if (req.method === "GET" && action === "database/portfolio/diagnosis-cases") {
               await requireEnergyAdmin("proposal");
@@ -2030,10 +2244,24 @@ export async function runWebWorker(args: string[]): Promise<void> {
             if (req.method === "GET" && action === "database/portfolio/calibration") {
               await requireEnergyAdmin("proposal");
               res.setHeader("cache-control", "no-store");
-              const { groups } = await execution.outcomes.calibration();
+              const { groups, policy } = await execution.outcomes.calibration();
               await assertCurrent();
               await requireEnergyAdmin("proposal");
-              return json(res, 200, { groups });
+              return feedbackView("decision-calibration", { groups, policy });
+            }
+            if (req.method === "POST" && action === "database/portfolio/policy-control") {
+              const authorize = async () => {
+                await assertCurrent();
+                await requireEnergyAdmin("proposal");
+                if (url.searchParams.getAll("workspace").length !== 1 || url.searchParams.get("workspace") !== workspace) {
+                  throw new EnergyError("策略所属工作区已切换，请重新打开校准验收。", 409, "ENERGY_RSI_SCOPE");
+                }
+              };
+              await authorize();
+              res.setHeader("cache-control", "no-store");
+              const result = await execution.outcomes.controlPolicy(await readJson(req, 1024),
+                { ...context, actor: account.user.id, assertCurrent: authorize });
+              return json(res, 200, result);
             }
             if (req.method === "GET" && action === "database/portfolio/customer-outcome" && id) {
               await requireEnergyAdmin("proposal");
@@ -2042,7 +2270,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
               const outcome = await execution.outcomes.get(run.id, run.fingerprint);
               await assertCurrent();
               await requireEnergyAdmin("proposal");
-              return json(res, 200, { outcome });
+              return feedbackView("customer-choice", { outcome });
             }
             if (req.method === "POST" && action === "database/portfolio/customer-outcome") {
               const authorize = async () => { await assertCurrent(); await requireEnergyAdmin("proposal"); };
@@ -2067,6 +2295,36 @@ export async function runWebWorker(args: string[]): Promise<void> {
             if (req.method === "POST" && action === "database/portfolio/approve") {
               return json(res, 200, await execution.approve(await readJson(req, ENERGY_DRAFT_LIMIT), context));
             }
+            if (action === "database/mv/actuals" || action === "database/mv/download") {
+              const detailed = action === "database/mv/actuals";
+              const authorize = async () => {
+                await assertCurrent();
+                if (detailed) await requireEnergyAdmin("proposal");
+                if (url.searchParams.getAll("workspace").length !== 1 || url.searchParams.get("workspace") !== workspace ||
+                    url.searchParams.getAll("task").length > 1 || url.searchParams.getAll("id").length > 1 || id === "") {
+                  throw new EnergyError("工作区或任务已切换，请重新打开核验记录。", 409, "ENERGY_RSI_SCOPE");
+                }
+              };
+              res.setHeader("cache-control", "no-store");
+              res.setHeader("x-content-type-options", "nosniff");
+              await authorize();
+              if (req.method === "POST" && detailed) {
+                const row = await execution.actuals.record(await readJson(req, 4096),
+                  { ...context, actor: account.user.id, assertCurrent: authorize });
+                return json(res, 200, row);
+              }
+              if (req.method === "GET") {
+                const data = detailed ? await execution.outcomeBundle(id ?? undefined)
+                  : id ? await execution.readSettlement(id) : await execution.settlementFeedback();
+                await authorize();
+                const label = detailed ? "project-outcomes" : "mv-settlement";
+                if (url.searchParams.get("format") === "xlsx") return feedbackExcel(res, label, data);
+                if (!detailed || url.searchParams.get("format") === "json") {
+                  res.setHeader("content-disposition", "attachment; filename*=UTF-8''" + label + "-" + (id ?? "all") + ".json");
+                }
+                return json(res, 200, data);
+              }
+            }
             if (req.method === "GET" && action === "database/mv") return json(res, 200, id ? await execution.readSettlement(id) : { items: await execution.listSettlements() });
             if (req.method === "GET" && action === "database/mv/feedback") return json(res, 200, await execution.settlementFeedback());
             if (req.method === "POST" && action === "database/mv") return json(res, 201, await execution.prepareSettlement(await readJson(req, MAX_MV_UPLOAD_REQUEST), context));
@@ -2079,7 +2337,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
             if (req.method === "POST") {
               const body = await readJson(req, 3 * 1024 * 1024);
               return json(res, 200, body.action === "fill"
-                ? await energy.fillSurveyCoefficients(body, { signal, assertCurrent })
+                ? await energy.fillSurveyCoefficients(body, { signal, assertCurrent, actor: account.user.id })
                 : await energy.coefficients.change(body, { signal, assertCurrent }));
             }
           }
@@ -2277,6 +2535,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
           const selectedModel = typeof body.model === "string" && body.model ? body.model : model;
           const officeToolRoute = action === "chat" ? await classifyEnergyIntake(body.message, selectedModel, signal)
             : chat ? routeOfficeToolRequest(body.message) : undefined;
+          const routeRunId = officeToolRoute && recordRoute("chat", body.message, officeToolRoute);
           if (officeToolRoute?.kind === "clarify" || officeToolRoute?.kind === "multiple") {
             throw new EnergyError(officeToolRoute.question, 400, "ENERGY_TOOL_CLARIFICATION");
           }
@@ -2293,7 +2552,8 @@ export async function runWebWorker(args: string[]): Promise<void> {
             isPublic ? publicEnergySnapshot(snapshot) : { ...snapshot, canAdmin: true });
           const modelOperation = !toolRequest && ["chat", "import", "visualize"].includes(operation);
           if (!modelOperation) return sendSnapshot(await energy.mutate(operation, body, {
-            signal, assertCurrent: authorize, officeToolRoute,
+            signal, assertCurrent: authorize, officeToolRoute, routeRunId, actor: account.user.id,
+            measurementProjectOnly: measurement && url.searchParams.get("from")==="measures",
             ...(measurement && { commitMeasurement: <T>(commit: () => Promise<T>) => energyTasks.use(taskId, true, commit) }),
           }));
           if (activeTurn || scheduleDispatching || pluginMutationBusy || teamOwner || getActiveTeam() || getRunningAsyncAgents().length) throw new EnergyError("请等待当前任务完成后再操作合同能源方案。", 409, "ENERGY_BUSY");
@@ -2616,7 +2876,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         }
         const activeOnly = [...sessions.values()].filter((item) => !item.temporary && !stored.some((row) => row.sessionId === item.id));
         return json(res, 200, {
-          version: VERSION, workspace, model, defaultMode: permissions.mode, activeTurn, storageUnavailable,
+          version: VERSION, build: webBuild(webRoot), workspace, model, defaultMode: permissions.mode, activeTurn, storageUnavailable,
           sessions: [...activeOnly.map((item) => ({ sessionId: item.id, firstPrompt: "", updatedAt: new Date().toISOString(), model: item.model })), ...stored],
         });
       }
@@ -3134,6 +3394,13 @@ export async function runWebWorker(args: string[]): Promise<void> {
           } else {
             const answers = body.answers;
             if (answers !== null && (!answers || typeof answers !== "object" || Array.isArray(answers))) return json(res, 400, { error: "Invalid answers" });
+            if (answers !== null && pending.payload.energyMeasureDiagnosis) {
+              const value = (answers as Record<string,unknown>).measureChoice;
+              try {
+                if (typeof value!=="string" || Object.keys(answers).length!==1) throw new Error();
+                checkDiagnosisSelection(pending.payload.energyMeasureDiagnosis,JSON.parse(value));
+              } catch { return json(res,400,{error:"诊断选择无效，请重新勾选可用措施。"}); }
+            }
             if (answers !== null && pending.payload.energySurveyCompletion) {
               const selection = (answers as Record<string, unknown>).energySurveySelection;
               if (typeof selection !== "string" || Object.keys(answers).length !== 1) return json(res, 400, { error: "请选择补全项。" });

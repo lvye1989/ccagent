@@ -23,7 +23,7 @@ export const distributedPhotovoltaicTool: Tool = {
     properties: {
       operation: { type: "string", enum: ["prepare", "read_result", "estimate_by_area", "compare_methods"], description: "打开参数卡用 prepare（默认）。读取已确认结果用 read_result。按面积测算装机与投资用 estimate_by_area。面积法与负荷法对比用 compare_methods。" },
       areaM2: { type: "number", description: "estimate_by_area 必填：可利用总面积（㎡），屋顶、地面或墙面面积。" },
-      mountType: { type: "string", enum: ["屋顶", "地面", "建筑墙面"], description: "estimate_by_area 铺设方式，缺省屋顶。" },
+      mountType: { type: "string", enum: ["屋顶", "地面", "建筑墙面"], description: "仅用于估算和比较的面积法。打开参数卡时在卡片中核对铺设方式。" },
       usableRatio: { type: "number", description: "estimate_by_area 可铺装面积占比（0–1），缺省屋顶 0.65、地面 0.5、墙面 0.85。" },
       unitCostYuanPerW: { type: "number", description: "estimate_by_area 综合单价（元/W），缺省屋顶 1.9、地面 2.7；建筑墙面必须填写。" },
       solarAnnualElectricityKwh: { type: "string", description: "compare_methods 负荷法参数：年均用电量（kWh），可附 solarDaytimeLoadPct、solarTargetDaytimeCoveragePct、solarMountType 等负荷法字段。" },

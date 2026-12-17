@@ -1,4 +1,5 @@
 import { channel } from "node:diagnostics_channel";
+import { capturedRequestId, isOfflineEvaluation, recordPreflight } from "./office-rsi-journal.js";
 import { readFile } from "node:fs/promises";
 import { energyExhibitOrder, energyOutlineEntries, type EnergyOutlineEntry } from "../../web/energy-outline.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
@@ -419,7 +420,7 @@ const preflightEvents = channel("ccagent.energy.report.preflight");
 type Phase = "assembly" | "export";
 type Format = "word" | "xlsx" | "pptx";
 type ReportPreflightLogRecord = { phase: Phase; quality: ReportChecklistQuality; validation: ReportValidation; variantId?: string; format?: Format };
-type ReportPreflightLogEntry = Omit<ReportPreflightLogRecord, "validation"> & { at: string; validation: ReportValidation };
+type ReportPreflightLogEntry = Omit<ReportPreflightLogRecord, "validation"> & { at: string; validation: ReportValidation; requestId?: string };
 const recent: { quality: ReportChecklistQuality; phase: Phase; format: Format; blocked: boolean; issues: string[] }[] = [];
 
 export async function readReportPreflightLog(file: string): Promise<ReportPreflightLogEntry[]> {
@@ -434,7 +435,7 @@ export async function appendReportPreflightLog(file: string, { validation, ...re
   return withFileTransaction(file, async () => {
     const entries = await readReportPreflightLog(file);
     const publicIssue = ({ code, itemId, location, message }: ReportChecklistIssue) => ({ code, itemId, location, message });
-    entries.push({ ...record, at: new Date().toISOString(), validation: { passed: validation.passed,
+    entries.push({ ...record, requestId: capturedRequestId(), at: new Date().toISOString(), validation: { passed: validation.passed,
       missing: validation.missing.map(publicIssue), warnings: validation.warnings.map(publicIssue) } });
     await writeJsonAtomically(file, entries.slice(-40));
   });
@@ -457,9 +458,12 @@ export function enforceReportValidation(validation: ReportValidation, quality: R
   const blocked = quality === "formal" && !validation.passed;
   const issues = [...validation.missing, ...validation.warnings].map(issue => `${issue.code}:${issue.itemId}`);
   const event = { quality, phase, format, blocked, issues };
-  recent.push(event);
-  if (recent.length > 256) recent.shift();
-  if (preflightEvents.hasSubscribers) preflightEvents.publish(event);
+  if (!isOfflineEvaluation()) {
+    recordPreflight(event);
+    recent.push(event);
+    if (recent.length > 256) recent.shift();
+    if (preflightEvents.hasSubscribers) preflightEvents.publish(event);
+  }
   if (blocked) throw new ReportPreflightError(validation);
   return validation;
 }

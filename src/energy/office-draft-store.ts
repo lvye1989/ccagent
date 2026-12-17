@@ -7,6 +7,7 @@ import { EnergyError } from "./energy-error.js";
 import { checkRevision, progressId, type Context } from "./office-workbench-input.js";
 import { officeTemplate } from "./template.js";
 import type { EnergyImage } from "./types.js";
+import { recordSurveyFeedback, surveyBefore } from "./office-feedback-log.js";
 
 const calculationWorkerId = randomUUID();
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -32,16 +33,20 @@ export class OfficeDraftStore {
     }
   }
 
-  async commit(stored: StoredEnergy, revision: unknown, ctx: Pick<Context, "signal" | "assertCurrent">,
-    staged: ReadonlyMap<string, Buffer>, beforeWrite?: () => Promise<void>) {
+  async commit(stored: StoredEnergy, revision: unknown, ctx: Pick<Context, "signal" | "assertCurrent" | "actor">,
+    staged: ReadonlyMap<string, Buffer>, beforeWrite?: () => Promise<void>,
+    feedbackReason?: string) {
     ctx.signal.throwIfAborted();
     await withFileTransaction(this.file, async () => {
-      checkRevision(revision, (await this.read()).state.revision);
+      const previous = await this.read();
+      checkRevision(revision, previous.state.revision);
       await ctx.assertCurrent();
       ctx.signal.throwIfAborted();
       await this.writeImages(staged);
       ctx.signal.throwIfAborted();
       await beforeWrite?.();
+      if (feedbackReason) await recordSurveyFeedback(this.file, stored, surveyBefore(previous), feedbackReason, ctx.actor);
+      ctx.signal.throwIfAborted();
       stored.state.revision++;
       await writeJsonAtomically(this.file, stored);
     });

@@ -50,6 +50,33 @@ export const PROMPT_TOO_LONG_MESSAGE = "Prompt is too long";
 export const SERVER_OVERLOAD_MESSAGE =
   "The API is temporarily overloaded (529). Please try again in a moment.";
 
+export class ProviderConnectionInterruptedError extends Error {
+  readonly code: string = "PROVIDER_CONNECTION_INTERRUPTED";
+
+  constructor(cause: unknown, message = "与模型服务的连接中断。请检查网络后在原对话继续。") {
+    super(message, { cause });
+  }
+}
+
+export class ProviderTlsConnectionResetError extends ProviderConnectionInterruptedError {
+  readonly code = "PROVIDER_TLS_CONNECTION_RESET";
+
+  constructor(cause: unknown) {
+    super(cause, "连接模型服务时，TLS 握手尚未完成就断开。请检查网络后重试。");
+  }
+}
+
+const providerSocketErrors = new Set([
+  "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EPIPE", "ETIMEDOUT",
+  "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET",
+]);
+
+export function isProviderSocketError(error: unknown): boolean {
+  if (!(error instanceof TypeError) || !(error.cause instanceof Error)) return false;
+  const code = (error.cause as NodeJS.ErrnoException).code;
+  return code !== undefined && providerSocketErrors.has(code);
+}
+
 // ─── Predicates ────────────────────────────────────────────────────
 
 /**
@@ -122,6 +149,7 @@ export function getRetryAfterMs(error: unknown): number | null {
  * the categories CCAGENT can actually act on.
  */
 export function classifyAPIError(error: unknown): APIErrorCategory {
+  if (error instanceof ProviderConnectionInterruptedError) return "connection_error";
   if (error instanceof Error && error.name === "AbortError") return "aborted";
   if (
     error instanceof Error &&
@@ -186,7 +214,7 @@ export function isRetryableError(error: unknown): boolean {
   // Never retry an aborted request.
   if (classifyAPIError(error) === "aborted") return false;
 
-  if (error instanceof APIConnectionError) return true;
+  if (error instanceof APIConnectionError || error instanceof ProviderTlsConnectionResetError) return true;
 
   if (error instanceof APIError) {
     const status = error.status;
@@ -211,6 +239,7 @@ export function getUserFacingErrorMessage(
   error: unknown,
   model?: string,
 ): string {
+  if (error instanceof ProviderConnectionInterruptedError) return `${API_ERROR_MESSAGE_PREFIX}: ${error.message}`;
   const category = classifyAPIError(error);
   const rawMessage =
     error instanceof Error ? error.message : String(error);

@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { evaluateStrategies, recallStrategies, type StrategyReview } from "../learning/strategies.js";
+import { effectiveVersion, replayReleases, selectHistory } from "../learning/rollout.js";
 
 export type ProbabilitySample = { predicted: number; observed: boolean };
 export type DecisionCalibrationSample = {
@@ -87,6 +89,20 @@ function measurable(raw: ReturnType<typeof probabilityDiagnostics>, adjusted: Re
     && adjusted.ece !== null && adjusted.ece <= 0.12;
 }
 
+function reviewPolicies(rows: DecisionCalibrationSample[]) {
+  return evaluateStrategies(rows.map(row => ({
+    strategy: row.policyVersion, success: row.customerAccepted, quality: row.engineerAgreed,
+  })));
+}
+
+// Retrieval uses past customer and engineering outcomes only. It cannot change the decision gate.
+function historyRelease(rows: DecisionCalibrationSample[]) {
+  const { state, pending } = replayReleases(rows.map(row => ({
+    success: row.customerAccepted, quality: row.engineerAgreed, time: Date.parse(row.observedAt),
+  })));
+  return { ...state, pending, effective: effectiveVersion(state) };
+}
+
 export function buildDecisionCalibration(records: readonly DecisionCalibrationSample[]) {
   const ordered = [...records].sort((a, b) => Date.parse(a.observedAt) - Date.parse(b.observedAt) || a.id.localeCompare(b.id));
   const groups = new Map<string, Map<string, DecisionCalibrationSample>>();
@@ -97,8 +113,40 @@ export function buildDecisionCalibration(records: readonly DecisionCalibrationSa
     groups.set(key, projects);
   }
   const byKey = new Map([...groups].map(([key, rows]) => [key, calibrateGroup([...rows.values()])]));
+  // Derive reviews from the same verified, deduplicated records. Never duplicate the customer ledger.
+  const families = new Map<string, DecisionCalibrationSample[]>();
+  for (const rows of groups.values()) {
+    const first = rows.values().next().value!;
+    const family = JSON.stringify([first.scope, first.backend, first.model]);
+    const peers = families.get(family) ?? [];
+    peers.push(...rows.values());
+    families.set(family, peers);
+  }
+  const reviews = new Map<string, StrategyReview>();
+  for (const peers of families.values()) {
+    for (const review of reviewPolicies(peers)) {
+      reviews.set(decisionCalibrationGroup({ ...peers[0]!, policyVersion: review.strategy }), review);
+    }
+  }
   return {
-    groups: [...byKey].map(([key, { report }]) => ({ key, ...report })),
+    groups: [...byKey].map(([key, { report }]) => ({
+      key, ...report, experience: reviews.get(key), retrieval: historyRelease([...groups.get(key)!.values()]),
+    })),
+    recall(key: DecisionCalibrationKey, currentProject: string, allowRecent = true) {
+      const projects = groups.get(decisionCalibrationGroup(key));
+      if (!projects || !currentProject) return;
+      const other = [...projects.values()].filter(row => row.project !== currentProject);
+      const [review] = recallStrategies(reviewPolicies(other));
+      if (!review) return;
+      // Exclude the current project before learning the version as well as before counting outcomes.
+      const policy = historyRelease(other);
+      const retrieval = allowRecent ? policy.effective : "history-v1";
+      const history = selectHistory(other, retrieval);
+      const accepted = history.filter(row => row.customerAccepted).length;
+      const agreed = history.filter(row => row.engineerAgreed).length;
+      return { projects: history.length, accepted, agreed, retrieval,
+        revision: policy.revision, available: review.samples };
+    },
     score: (key: DecisionCalibrationKey, choiceProbability: number, acceptanceProbability: number) =>
       byKey.get(decisionCalibrationGroup(key))?.score?.(choiceProbability, acceptanceProbability),
   };

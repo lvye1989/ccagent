@@ -12,7 +12,9 @@ import { appendUserMessageContent, createComposerTools } from "./composer-tools.
 import { createVisualizationUI } from "./visualization.js";
 import { createCloudTVUI } from "./cloudtv.js";
 import { createEnergyUI, isEnergyTaskLinkId } from "./energy.js";
+import { attachCardRecommendations } from "./energy-learning.js";
 import { createEnergySurveyReviewCard, createEnergySurveyCompletionCard } from "./energy-survey-review-card.js";
+import { createDiagnosisCard } from "./energy-measures.js";
 import { createEnergyRainwaterCard } from "./energy-rainwater.js";
 import { createEnergyWaterSavingCard } from "./energy-water-saving.js";
 import { createEnergyLightingOptimizationCard } from "./energy-lighting-optimization.js";
@@ -1137,6 +1139,9 @@ function showChatEnergyToolCard(tool, receipt, native = true) {
     status.textContent = "";
     let updating = false;
     const ui = type.render(card, update);
+    attachCardRecommendations(ui.element, card, tool,
+      params => api(`/api/energy/database/feedback/learning?${query}&${new URLSearchParams(params)}`),
+      extra => update("apply-recommendations", extra));
     async function update(op, extra) {
       if (!current() || updating) return;
       updating = true;
@@ -1295,11 +1300,11 @@ function showEnergyReportPreflight(row, content) {
 }
 
 function refreshReviewedEnergySurvey(row, content) {
-  if (!["EnergySurveyReview", "EnergySurveyComplete"].includes(row.querySelector(".tool-name")?.textContent) || !energyThread?.sessionId ||
+  if (!["EnergySurveyReview", "EnergySurveyComplete", "EnergyMeasureDiagnosis"].includes(row.querySelector(".tool-name")?.textContent) || !energyThread?.sessionId ||
       energyThread.sessionId !== state.sessionId || row.dataset.energySurveyRefreshed || typeof content !== "string") return;
   let report;
   try { report = JSON.parse(content); } catch { return; }
-  if (!["verified", "updated"].includes(report?.workflow?.status ?? report?.status)) return;
+  if (!["verified", "updated", "confirmed"].includes(report?.workflow?.status ?? report?.status)) return;
   row.dataset.energySurveyRefreshed = "true";
   void energyThread.onTool();
 }
@@ -1615,6 +1620,19 @@ const quotaGuidance = {
   UPSTREAM_INSUFFICIENT_BALANCE: "模型供应商额度不足，请联系管理员补充供应商额度后继续。",
 };
 
+const providerFailureGuidance = {
+  INVALID_JSON_SCHEMA: "模型服务拒绝了工具参数定义。请在原对话切换兼容模型后继续。",
+  PROVIDER_CONNECTION_INTERRUPTED: "与模型服务的连接中断。请检查网络后在原对话继续。",
+  PROVIDER_TLS_CONNECTION_RESET: "连接模型服务时，TLS 握手尚未完成就断开。请检查网络后重试。",
+};
+
+function providerFailureMessage(failure) {
+  if (failure?.source !== "provider") return "";
+  if (Object.hasOwn(providerFailureGuidance, failure.code)) return providerFailureGuidance[failure.code];
+  if (failure.httpStatus === 403) return "模型服务拒绝了访问。请在模型接入设置核对当前 API Key 的模型权限，或在原对话切换到可用模型。";
+  return "";
+}
+
 function setResumableTurn(turnId) {
   if (state.resumableTurnId !== turnId) $("thread-continue").disabled = false;
   state.resumableTurnId = turnId;
@@ -1637,7 +1655,8 @@ function syncThreadProgress() {
   const failure = !state.busy && state.lastTurnReason === "model_error" ? state.lastTurnFailure : null;
   const quota = failure?.source === "gateway" && Object.hasOwn(quotaGuidance, failure.code) ? quotaGuidance[failure.code] : "";
   const needsBillingReview = failure && ["pending", "held", "unverified"].includes(failure.billingStatus);
-  const guidance = quota || (needsBillingReview ? "请先在用户中心核对原调用的处理和扣费状态。" : failure?.legacy ? "请先核对原调用状态和已完成的操作。" : "");
+  const guidance = quota || providerFailureMessage(failure) || (needsBillingReview ? "请先在用户中心核对原调用的处理和扣费状态。"
+    : failure?.legacy ? "请先核对原调用状态和已完成的操作。" : "");
   const service = failure?.source === "gateway" ? "官方服务" : failure?.source === "provider" ? "模型服务" : "";
   const detail = failure ? [guidance, failure.step > 0 && `第 ${failure.step} 次模型请求`, service, failure.httpStatus && `HTTP ${failure.httpStatus}`,
     failure.code, failure.requestId && `请求编号 ${failure.requestId}`].filter(Boolean).join(" · ")
@@ -1654,7 +1673,7 @@ function syncThreadProgress() {
     energySurveyInteraction = null;
   }
   $("thread-interaction").hidden = !state.pending || !$("interaction-overlay").classList.contains("hidden");
-  $("thread-interaction").textContent = energySurveyInteraction ? "查看调研数据复核" : parkingInteraction ? "查看停车条件" : "查看待处理请求";
+  $("thread-interaction").textContent = energySurveyInteraction ? (state.pending?.request?.energyMeasureDiagnosis ? "查看改造机会诊断" : "查看调研数据复核") : parkingInteraction ? "查看停车条件" : "查看待处理请求";
   const recoverSteering = $("thread-steering-drafts");
   recoverSteering.hidden = !state.steeringDrafts?.length || Boolean(loadedSteering.length);
   const label = $("thread-status-label"), detailNode = $("thread-status-detail");
@@ -1860,11 +1879,11 @@ function showInteraction(pending) {
   syncThreadProgress();
   const request = pending.request;
   const question = pending.kind === "question";
-  if (question && (request.energySurveyReview || request.energySurveyCompletion)) {
+  if (question && (request.energySurveyReview || request.energySurveyCompletion || request.energyMeasureDiagnosis)) {
     $("interaction-overlay").classList.add("hidden");
     energyThread?.onSubmit();
-    const factory = request.energySurveyCompletion ? createEnergySurveyCompletionCard : createEnergySurveyReviewCard;
-    const card = factory(request.energySurveyCompletion ?? request.energySurveyReview, {
+    const factory = request.energyMeasureDiagnosis ? createDiagnosisCard : request.energySurveyCompletion ? createEnergySurveyCompletionCard : createEnergySurveyReviewCard;
+    const card = factory(request.energyMeasureDiagnosis ?? request.energySurveyCompletion ?? request.energySurveyReview, {
       onSubmit: signer => state.pending?.id === pending.id && answerInteraction(true, signer),
       onCancel: () => state.pending?.id === pending.id && answerInteraction(false),
     });
@@ -1934,6 +1953,10 @@ async function answerInteraction(allow, structuredAnswer) {
   else if (pending.request.parking) {
     if (!structuredAnswer) return;
     body = { id: pending.id, answers: { parking: JSON.stringify(structuredAnswer) } };
+  }
+  else if (pending.request.energyMeasureDiagnosis) {
+    if (!structuredAnswer?.selected?.length) return;
+    body = { id: pending.id, answers: { measureChoice: JSON.stringify(structuredAnswer) } };
   }
   else if (pending.request.energySurveyCompletion) {
     if (!Array.isArray(structuredAnswer) || !structuredAnswer.length) return;
@@ -2515,7 +2538,9 @@ async function refreshSessions({ includeProjects = true } = {}) {
     $("version-label").textContent = `v${state.version}`;
     $("about-workspace").textContent = state.workspace;
     $("about-model").textContent = modelLabel(state.model);
-    $("about-version").textContent = `v${state.version}`;
+    $("about-version").textContent = "v" + state.version + (data.build
+      ? " · " + data.build.revision + " · " + new Date(data.build.time).toLocaleString() + (data.build.matched ? "" : " · 网页已变化，请重新构建")
+      : "");
     renderSessions();
     if (includeProjects) void refreshProjectChats();
   } catch (error) {

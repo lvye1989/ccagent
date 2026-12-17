@@ -86,12 +86,13 @@ test("approved baseline flows through real tier computation, engineering approva
     assert.equal(JSON.parse(strFromU8(manifest)).candidateId, candidateId);
     assert.equal(JSON.parse(strFromU8(manifest)).reviewFingerprint, approved.fingerprint);
 
-    const sourceEvidence = (sourceId: string) => ({ sourceId, sourceDate: "2027-01-05" });
-    const meterCsv = "介质,表计编号,开始日期,结束日期,计量单位,区间用量,凭证编号\n电力,E1,2026-01-01,2026-12-31,kWh,100000,READ-1\n";
+    const sourceEvidence = (sourceId: string) => ({ sourceId, sourceDate: "2026-02-05" });
+    const meterCsv = "介质,表计编号,开始日期,结束日期,计量单位,区间用量,凭证编号\n电力,E1,2026-01-01,2026-01-31,kWh,10000,READ-1\n";
     const settleRequest = { schemeId: run.id, schemeFingerprint: approved.fingerprint,
       meterFile: { name: "运行台账.csv", data: Buffer.from(meterCsv, "utf8").toString("base64") },
-      settlement: { periodStart: "2026-01-01", periodEnd: "2026-12-31",
+      settlement: { periodStart: "2026-01-01", periodEnd: "2026-01-31",
         commodities: [{ commodity: "electricity", meters: ["E1"], meterScopeSourceId: "METER-SCOPE",
+          periodBaseline: { baselinePeriodStart: "2025-01-01", baselinePeriodEnd: "2025-01-31", amount: 30000, ...sourceEvidence("SUBSET") },
           adjustment: { direct: { amount: 0, ...sourceEvidence("ZERO-ADJUSTMENT") } },
           billing: { mode: "metered", unitRate: 0.8, ...sourceEvidence("POWER-TARIFF") }, emissionFactor: { amount: 0.6, ...sourceEvidence("GRID-FACTOR") } }],
         operatingCost: { amount: 200, ...sourceEvidence("OPEX-1") }, actualInvestment: { amount: 1500, ...sourceEvidence("ACTUAL-CAPEX-1") },
@@ -108,7 +109,8 @@ test("approved baseline flows through real tier computation, engineering approva
     assert.equal(meterRecord.result.actualInvestment?.amount, 1500);
     project = open();
     assert.deepEqual((await project.readSettlement(meterRecord.id)).result.lines, meterRecord.result.lines);
-    const sign = (record: typeof meterRecord) => ({ id: record.id, revision: record.revision, fingerprint: record.recordFingerprint, reason: "同边界实测年度结算审核" });
+    const sign = (record: typeof meterRecord) => ({ origin: "actual", id: record.id, revision: record.revision, fingerprint: record.recordFingerprint, reason: "同边界实测月度结算审核" });
+    await assert.rejects(project.approveSettlement({ ...sign(meterRecord), origin: "simulated" }, actor), { status: 400 });
     const approvedMeterRecord = await project.approveSettlement(sign(meterRecord), actor);
     assert.equal(approvedMeterRecord.approval?.reviewer, actor.actor);
     const learning = await open().learningFeedback();
@@ -127,6 +129,18 @@ test("approved baseline flows through real tier computation, engineering approva
     const duplicate = await project.prepareSettlement(settleRequest, actor);
     await assert.rejects(project.approveSettlement(sign(duplicate), actor), { code: "ENERGY_MV_OVERLAP" });
 
+    const actual = { id: approvedMeterRecord.id, fingerprint: approvedMeterRecord.recordFingerprint, origin: "actual",
+      metric: "netBenefit", amount: -100.12, sourceRef: "PRIVATE-ACCOUNTS", sourceDate: "2026-02-06" };
+    const [saved, replay] = await Promise.all([project, open()].map(p => p.actuals.record(actual, actor)));
+    assert.deepEqual(saved, replay);
+    const outcomes = await open().outcomeBundle(approvedMeterRecord.id);
+    assert.equal(outcomes.settlements[0]?.financial.length, 1);
+    assert.equal(outcomes.settlements[0]?.financial[0]?.amount, -100.12);
+    assert.equal(outcomes.settlements[0]?.meter.result.settlement.netBenefit, 15800);
+    assert.equal(outcomes.decisions[0]?.customer, null);
+    assert.equal((await open().learningFeedback()).measured[0]?.financial[0]?.amount, -100.12);
+    assert.doesNotMatch(JSON.stringify(await project.settlementFeedback()), /PRIVATE-ACCOUNTS/);
+    assert.deepEqual(await open().readSettlement(meterRecord.id), approvedMeterRecord);
     const nextRun = await project.prepare(portfolioRequest, actor);
     const updated = { ...survey, revision: 2, versions: [baseline], values: { ...survey.values, electricityPrice: "0.9" } };
     const updatedBaseline = approveOfficeDatabaseBaseline(updated, { ...signed, revision: 2, evidence: { ...signed.evidence, electricityPrice: evidence("POWER-TARIFF-NEW") } });

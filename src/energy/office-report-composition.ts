@@ -86,20 +86,32 @@ async function readSharedTemplate(file: string): Promise<SharedTemplate> {
   return { ...template, edits };
 }
 
-function checkFields(fields: CompositionField[] = []): Record<string, string> {
+function checkFields(fields: CompositionField[] = []): { values: Record<string, string>; skippedFieldIds: string[] } {
   if (!Array.isArray(fields) || fields.length > 60) throw new EnergyError("每次最多录入 60 个调研字段。");
   const values: Record<string, string> = {};
+  const seen = new Set<string>();
+  const skippedFieldIds: string[] = [];
   for (const entry of fields) {
     const definition = entry && fieldsById.get(entry.id);
-    if (!definition || !surveyIds.has(entry.id) || Object.hasOwn(values, entry.id) ||
+    if (!definition || !surveyIds.has(entry.id) || seen.has(entry.id) ||
       typeof entry.value !== "string" || entry.value.length > 3000 || entry.value.includes("\0")) {
       throw new EnergyError("请使用报告编排工具返回的调研字段编号。", 400, "ENERGY_REPORT_FIELD");
     }
-    const value = entry.value.trim() ? normalizeEnergyValue(entry.value, definition) : "";
+    seen.add(entry.id);
+    const input = entry.value.trim().replace(/^【([^】]*)】$/u, "$1").trim();
+    if (/^(?:待核(?:实|定)?|待确认|待填|待补|待定|未知|未确认)$/u.test(input)) {
+      skippedFieldIds.push(entry.id);
+      continue;
+    }
+    const years = entry.id === "statisticsPeriod"
+      ? /^([1-9]\d{3})(?:年度?)?\s*[-–—~至到]\s*([1-9]\d{3})(?:年度?)?$/u.exec(input.normalize("NFKC"))
+      : null;
+    let value = entry.value.trim() ? normalizeEnergyValue(entry.value, definition) : "";
+    if (years && Number(years[2]) >= Number(years[1])) value = String(Number(years[2]) - Number(years[1]) + 1);
     if (value === undefined) throw new EnergyError(`请核对「${definition.label}」的数值或单位。`, 400, "ENERGY_REPORT_FIELD");
     values[entry.id] = value;
   }
-  return values;
+  return { values, skippedFieldIds };
 }
 
 function mergeSurvey(survey: Record<string, string>, overrides: Record<string, string>) {
@@ -227,6 +239,14 @@ export class OfficeReportComposition {
       chapterCount: reportEntries(template).filter(entry => entry.heading).length };
   }
 
+  async savedAuditWord(fingerprint: string) {
+    const file = path.join(path.dirname(this.draftFile), "audit.json");
+    const draft = await readStored<{fingerprint?:string;reportId?:string;anchorFingerprint?:string}>(file,{});
+    if (draft.fingerprint !== fingerprint || !draft.reportId) return;
+    const meta = await this.outputMetadata(draft.reportId);
+    if (meta && meta.anchorFingerprint === draft.anchorFingerprint && meta.formats.includes("docx")) return draft.reportId;
+  }
+
   private async inspect(request: Extract<OfficeReportCompositionRequest, { operation: "inspect" }>, survey: Record<string, string>, study?: StudyRun) {
     const template = await readSharedTemplate(this.templateFile);
     const draft = study ? { values: auditReportFields(study) } : await readStored<CompositionDraft>(this.draftFile, { values: {} });
@@ -269,9 +289,11 @@ export class OfficeReportComposition {
       ctx.signal.throwIfAborted();
       return this.anchorReceipt(anchors, request.factIds);
     }
-    const updates = checkFields(request.operation === "anchors" ? undefined : request.fields);
+    const fields = request.operation === "anchors" ? undefined : request.fields;
+    const { values: updates, skippedFieldIds } = checkFields(fields);
+    const skippedFields = skippedFieldIds.length ? { skippedFieldIds } : {};
     // A single-source audit must never inherit an earlier survey, manual composition draft or workbook defaults.
-    if (study && (request.operation === "set_fields" || Object.keys(updates).length)) throw new EnergyError("审计比选只支持独立编排。", 400);
+    if (study && (request.operation === "set_fields" || fields?.length)) throw new EnergyError("审计比选只支持独立编排。", 400);
     const draftFile = study ? path.join(path.dirname(this.draftFile), "audit.json") : this.draftFile;
     const execute = async () => {
       await ctx.assertCurrent();
@@ -284,7 +306,7 @@ export class OfficeReportComposition {
       }
       if (request.operation === "set_fields") {
         await writeJsonAtomically(this.draftFile, draft);
-        return { status: "updated" as const, updated: Object.keys(updates).length };
+        return { status: "updated" as const, updated: Object.keys(updates).length, ...skippedFields };
       }
       const template = await readSharedTemplate(this.templateFile);
       if (study && (template.outline?.added.length || template.outline?.removed.length || Object.keys(template.edits).length)) {
@@ -323,7 +345,7 @@ export class OfficeReportComposition {
         const draftState = officeReportEdition({ ...state, reportEvidence: previous?.evidence,
           edits: { ...state.edits, ...previous?.edits } }, undefined, building, { audit: Boolean(study), anchors });
         return { status: "preflight" as const, templateVersion: template.version, anchorFingerprint: anchors.fingerprint,
-          effectiveBuildingType: building?.id, ...validateReport({ template: wordTemplate, state: draftState, calculations, ...preflight,
+          effectiveBuildingType: building?.id, ...skippedFields, ...validateReport({ template: wordTemplate, state: draftState, calculations, ...preflight,
             problemEvidence: problemEvidence(draftState, anchors) }) };
       }
       const used = reportFields(reportEntries(template), template, dependencies);
@@ -409,8 +431,8 @@ export class OfficeReportComposition {
         compilation: output.compilation, anchorFingerprint: anchors.fingerprint, generatedAt, templateVersion: template.version,
       });
       const elapsedMs = Math.round(performance.now() - start);
-      return variants ? { status: "variants_completed" as const, reports: prepared.map(receipt), anchorFingerprint: anchors.fingerprint, elapsedMs }
-        : { status: "completed" as const, ...receipt(prepared[0]!), elapsedMs };
+      return variants ? { status: "variants_completed" as const, reports: prepared.map(receipt), anchorFingerprint: anchors.fingerprint, elapsedMs, ...skippedFields }
+        : { status: "completed" as const, ...receipt(prepared[0]!), elapsedMs, ...skippedFields };
     };
     return request.operation === "anchors" || request.operation === "preflight" ? execute() : withFileTransaction(draftFile, execute);
   }

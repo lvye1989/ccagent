@@ -8,6 +8,7 @@ import { exportEnergySectionsWord } from "./finance-export.js";
 import { verifyOfficeOutputPackage } from "./office-output-package.js";
 import { evaluateObjectives, irrReason, type Objective } from "./office-objectives.js";
 import { entrustedAnnualServiceFee } from "./office-portfolio-finance.js";
+import { verifyStudyNumbers } from "./office-study-checks.js";
 import { verifyStudy, type StudyRun } from "./office-study.js";
 import { studyFundingSections } from "./office-study-funding.js";
 import { reviewStudyTiers, type StudyCandidate } from "./office-study-evaluation.js";
@@ -42,7 +43,9 @@ const weights = (run: StudyRun) => Object.entries(run.weights).filter(([, value]
 function contractSummary({ input, audit }: StudyRun) {
   if (audit) return "税前自投情景，按业主取得全部节省额估算。未签订的托管合同、未报价的附属工程和未确认的税费不计入本次现金流。";
   const { contract, projectMaintenance } = input.financialReview;
-  const fee = contract.type === "shared" ? "效益分享型，服务方分成 " + format.format(contract.companySharePct) + "%"
+  const fee = input.guarantee ? "节能量保证型，业主保留全部节省并按约定核算差额补偿"
+    : input.boundary.startsWith("业主自投 ·") ? "业主自主投资，保留全部节省"
+    : contract.type === "shared" ? "效益分享型，服务方分成 " + format.format(contract.companySharePct) + "%"
     : "能源托管型，年托管费 " + amount(entrustedAnnualServiceFee(contract)) + "，基准电费 " + amount(contract.baselinePowerCost)
     + "，其他基准能源费 " + amount(contract.baselineUtilitiesCost);
   return fee + "。首年公共运维费" + (projectMaintenance === undefined ? "未单列" : "为 " + amount(projectMaintenance)) + "。";
@@ -156,6 +159,13 @@ function measurementPlan(tier: PortfolioTier) {
     "solar-pv": ["分别计量发电、上网及自用电量，购电抵减以实际自用为准", "并网验收核对表计，按月对照逆变器记录及电网账单"],
     "monitoring-platform": ["校验分项表、总表及采集时间，不重复计入节约量", "调试时复核采集与告警，按月归档缺数和补录记录"],
     "transformer-efficiency": ["核验铭牌损耗和产权边界，按相同负载比较损耗", "投运前后记录负载曲线，按月复核电量及运行时数"],
+    "heat-source": ["核实逐温段热负荷、配电容量、锅炉出力与切换温度", "分表记录增购电量、燃气与外购热，按相同室温和气象条件复核"],
+    "central-ac": ["核对主机和系统供冷量、电耗、部分负荷效率", "按负荷档对照冷量与电表"],
+    envelope: ["复测传热系数和保温面积", "按采暖度日与同等室温修正供暖电量"],
+    "solar-storage": ["核实弃光与并网合同", "逐时核对充放电、购电、弃光和电池余量"],
+    "hot-water": ["核实供水量与温升", "同步计量水量、水温及主辅机电耗"],
+    "heat-recovery": ["核对余热温位与负荷同时率", "分表核实换热量、替代电量和辅机电耗"],
+    "variable-drive": ["核对风量和水量调节要求", "分档记录运行功率与年时长"],
     "heating-climate-compensation": ["核实热表、收费方式、室温及供回水温度", "供暖季每日留存气温与热量，按月归一后对账"],
     "ac-control": ["核对空调回路电量、设定温度与运行时段", "按月留存电表、室温和天气记录，校正运行工况"],
     "office-control": ["按分项回路核实待机功率与运行时长", "调试时测试启停策略，每月留存分项用电记录"],
@@ -304,6 +314,18 @@ function workbook(run: StudyRun, decisions: Decision[], byId: Map<string, StudyC
         balanced.get(c.id) ?? "指标不足", m.annualElectricitySavingKwh, m.annualWaterSavingM3, m.annualHeatSavingGj, m.annualGasSavingM3,
         m.investment, m.annualGrossBenefit, m.annualOperatingCost, f.sourceIds.join("、")];
     }));
+  if (run.contractCase) {
+    const params = run.contractCase;
+    add("合同复算条件", ["项目", "数值或说明"], [["依据", params.basis], ["合同情景", input.boundary],
+      ["审计比选版本", params.fingerprint], ["公共运维费（元/年）", params.maintenance], ["人工（元/年）", params.payroll],
+      ["资本金比例（%）",params.equity], ["贷款利率（%）",params.bankRate ?? "—"], ["期限（年）",params.bankTerm ?? "—"],
+      ["所得税（%）",params.incomeTax], ["销项税（%）",params.vat], ["结算",contractSummary(run)],
+      ...input.notes.map(n => ["说明",n])]);
+    if (params.specials?.length) add("专项复核参数",["专项","参数","数值或说明"], params.specials.flatMap(({inputs,maintenance,source}) =>
+      Object.entries({...inputs,maintenance,source}).map(([key,value]) =>
+        [inputs.kind,key,typeof value==="number" ? value : JSON.stringify(value)])));
+
+  }
   add("决策依据", ["目标", "排序", "候选编号", "指标值", "单位", "归一得分", "全投资 NPV（元）", "总投资（元）", "取舍"],
     decisions.flatMap(g => g.ranking.map((r, i) => [g.label, i + 1, r.id, r.value, unit[g.code], r.score, r.npv, r.cost,
       i === 0 ? "优先复核" : r.value === g.value ? "同值，按净现值、投资、编号排序" : "该目标次于 " + g.candidateId])));
@@ -469,6 +491,7 @@ type StudyFile = { bytes: Uint8Array; mimeType: string; name: string };
 
 function* studyFiles(run: StudyRun, objective: Objective | "all"): Generator<void, StudyFile> {
   verifyStudy(run);
+  verifyStudyNumbers(run);
   if (run.status !== "draft" || !run.candidates.length) {
     throw new EnergyError("未找到通过约束和财务复核的方案，请核对项目资料。", 409, "ENERGY_STUDY_PENDING");
   }

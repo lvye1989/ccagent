@@ -8,6 +8,7 @@ import { accountHome, configurePlatform, getDefaultPlatformOrigin, getPlatformAc
 import { AccountError, normalizePlatformOrigin, type AccountSession, type PlatformAccountClient, type VerifiedAccountCheck } from "../platform/accountClient.js";
 import { WEB_ASSET_MIME } from "./webAssets.js";
 import { localGatewayTicket } from "../services/localGateway.js";
+import { webBuild } from "../energy/web-build.js";
 import { VERSION } from "../version.js";
 import { resolveWorkingFolder } from "./webWorkspaces.js";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
@@ -379,7 +380,7 @@ export async function runWebServer(args: string[]): Promise<void> {
       if (req.headers.origin && ![`http://127.0.0.1:${port}`, `http://localhost:${port}`].includes(req.headers.origin)) return json(res, 403, { error: "Invalid origin" });
       if (!["GET", "HEAD"].includes(req.method ?? "") && (req.headers["x-ccagent-web"] !== "1" || (!native && !req.headers.origin))) return json(res, 403, { error: "Local origin and request header required" });
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`), route = url.pathname;
-      if (req.method === "GET" && route === "/api/health") return json(res, 200, { ok: true, version: VERSION });
+      if (req.method === "GET" && route === "/api/health") return json(res, 200, { ok: true, version: VERSION, build: webBuild(webRoot) });
       if (req.method === "GET" && publicAssets[route]) {
         const [file, mime] = publicAssets[route]!;
         res.writeHead(200, { "content-type": mime, "cache-control": "no-store", "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" });

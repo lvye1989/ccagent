@@ -71,7 +71,9 @@ export async function evaluateStudy(value: unknown, signal?: AbortSignal, weight
     if (issues.length) { exclusions.push({ tierIds: metrics.tierIds, issues }); continue; }
     const issue = outsideBoundary(input, metrics);
     if (issue) { exclusions.push({ tierIds: metrics.tierIds, issues: [issue] }); continue; }
-    const finance = simulateCandidateFinance(metrics, portfolio, financialReview);
+    const g = input.guarantee;
+    const compensation = g ? Math.min(g.cap, Math.max(0, g.guaranteedKwh - metrics.annualElectricitySavingKwh) * g.compensationPerKwh) : 0;
+    const finance = simulateCandidateFinance(metrics, portfolio, financialReview, compensation);
     if (finance.status === "pending") { exclusions.push({ tierIds: metrics.tierIds, issues: finance.issues }); continue; }
     candidates.push({ id: "C" + (index + 1), metrics, financialReview: finance });
   }

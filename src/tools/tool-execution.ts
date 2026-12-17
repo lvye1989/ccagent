@@ -162,9 +162,11 @@ export async function executeTool<Input, Output>(
   let attempts = 0;
   let uncertain = false;
   let issueFields: string[] | undefined;
+  let outputValid: boolean | undefined;
 
   const checkOutput = (value: unknown): Output => {
     const result = tool.outputSchema.safeParse(value);
+    outputValid = result.success;
     if (result.success) {
       checkDeadline();
       return result.data;
@@ -277,11 +279,11 @@ export async function executeTool<Input, Output>(
       hint: outcome.executionOutcome === "unknown" ? "请先核对已有成果和操作状态，再决定是否重试。" : outcome.error.hint } };
   }
   if (!outcome.ok && outcome.error.code === "OUTPUT_INVALID") issueFields ??= outcome.error.field ? [outcome.error.field] : [];
-  const archiveDirectory = context.archiveDirectory ?? context.idempotencyDirectory;
   recordToolExecution({ tool: tool.name, caller: context.caller, taskId: context.taskId, timeoutMs,
     durationMs: performance.now() - start, success: outcome.ok, code: outcome.ok ? undefined : outcome.error.code,
-    attempts, idempotencyHit: outcome.ok && outcome.idempotencyHit, outputIssueFields: issueFields,
-    archiveDirectory });
-  if (issueFields && archiveDirectory) await flushToolExecutionArchive();
+    attempts, idempotencyHit: outcome.ok && outcome.idempotencyHit, outputIssueFields: issueFields, outputValid,
+    cancelledByCaller: !outcome.ok && outcome.error.code === "TIMEOUT" && context.signal?.aborted === true,
+    archiveDirectory: context.archiveDirectory, issueDirectory: context.idempotencyDirectory });
+  if (context.archiveDirectory || (issueFields && context.idempotencyDirectory)) await flushToolExecutionArchive();
   return outcome;
 }

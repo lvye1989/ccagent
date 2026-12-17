@@ -10,6 +10,7 @@ const modal = document.createElement("div");
 document.body.append(modal);
 const project = { workspace: "核验测试" };
 let current = true, approved = false, settlement, uploads = 0;
+const downloads = [], financial = [];
 const schemeId = "00000000-0000-4000-8000-000000000001";
 const fingerprint = "1".repeat(64), resultId = "00000000-0000-4000-8000-000000000002";
 const reads = "介质,表计编号,开始日期,结束日期,单位,来源编号,区间用量\n电,E1,2026-01-01,2026-12-31,kWh,表计-1,200\n";
@@ -22,6 +23,8 @@ function item() {
 
 const { panel, refresh, close } = createMvPanel({
   canInteract(record) { return current && record === project; },
+  canRecordCustomerOutcome() { return current; },
+  downloadOutcomes(record, id, detailed) { assert.equal(record, project); downloads.push([id, detailed]); },
   openModal(title, form) { modal.dataset.title = title; modal.replaceChildren(form); },
   closeModal(form) { if (modal.contains(form)) modal.replaceChildren(); },
   async request(record, resource, params, body) {
@@ -51,8 +54,14 @@ const { panel, refresh, close } = createMvPanel({
           settlement: { grossBenefit: 100, operatingCost: { amount: 0 }, netBenefit: 100, customerBenefit: 65, serviceProviderBenefit: 35, retainedDeficit: 0 } } };
     }
     if (resource === "database/mv/approve") {
-      assert.deepEqual(body, { id: resultId, revision: 1, fingerprint, reason: "表计边界与合同已复核" });
+      assert.deepEqual(body, { id: resultId, revision: 1, fingerprint, origin: "actual", reason: "表计边界与合同已复核" });
       return settlement = { ...settlement, revision: 2, approval: { reviewer: "工程师甲", reason: body.reason } };
+    }
+    if (resource === "database/mv/actuals") {
+      if (!body) return { settlements: [{ meter: settlement, financial }], decisions: [] };
+      assert.equal(params.workspace, project.workspace);
+      financial.push(body);
+      return body;
     }
     assert.fail(resource);
   },
@@ -117,6 +126,20 @@ try {
   assert.match(panel.textContent, /工程师甲/);
   await waitFor(() => panel.textContent.includes("已签认结果回流"));
   assert.match(panel.textContent, /电力 200 kWh/);
+  lookup(panel, "下载项目回流数据").click();
+  lookup(panel, "下载核验明细").click();
+  lookup(panel, "下载本期回流数据").click();
+  assert.deepEqual(downloads, [[undefined, true], [resultId, false], [resultId, true]]);
+  lookup(panel, "客户选择与财务实绩").click();
+  await waitFor(() => modal.textContent.includes("尚未登记客户答复"));
+  set("本期最终金额（元）", "-17.23");
+  set("财务凭证日期", "2027-01-01");
+  set("财务凭证编号", "FIN-1");
+  lookup(modal, "确认登记真实金额").click();
+  await waitFor(() => modal.textContent.includes("FIN-1"));
+  assert.deepEqual(financial, [{ origin: "actual", id: resultId, fingerprint, metric: "netBenefit",
+    amount: -17.23, sourceDate: "2027-01-01", sourceRef: "FIN-1" }]);
+  assert.equal(modal.querySelector("select").value, "cashReceived");
   current = false;
   close();
   console.log("运行核验界面检查通过：基线方案选择、表计上传、结果和证据展示、工程师签认。");

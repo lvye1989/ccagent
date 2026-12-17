@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { strFromU8, unzipSync } from "fflate";
+import { readEnergyWordBody, WORD_NS, wordParagraphText } from "../energy/sourceDocuments.js";
 import type { EnergySnapshot } from "../energy/types.js";
 import { accountHome } from "../platform/account.js";
 import type { EnergyWorkbenchCard as WorkbenchCard } from "../session/storage.js";
@@ -38,6 +38,10 @@ const solarTurns = {
   result: "请读取已确认的光伏投资和年发电量。",
   foreign: "帮我读取另一项合同能源任务的光伏结果。",
   restored: "继续读取上次确认的分布式光伏测算结果。",
+  formula: "光伏有几种计算公式",
+  afterFormula: "请弹出应用参数输入卡片",
+  investment: "帮我计算光伏的投资",
+  afterInvestment: "请弹出参数卡片",
 } as const;
 type SolarTurn = keyof typeof solarTurns;
 const solarComplete = (turn: SolarTurn) => `ENERGY_SOLAR_PV_${turn}_COMPLETE`;
@@ -98,7 +102,9 @@ const reportToolName = "EnergyReportCompose";
 const reportTurns = {
   inspect: { marker: "ENERGY_REPORT_INSPECT_COMPLETE", status: "inspected" },
   set_fields: { marker: "ENERGY_REPORT_UPDATE_COMPLETE", status: "updated" },
+  set_pending: { marker: "ENERGY_REPORT_PENDING_COMPLETE", status: "updated" },
   compose: { marker: "ENERGY_REPORT_COMPOSE_COMPLETE", status: "completed" },
+  anchors: { marker: "ENERGY_REPORT_ANCHORS_COMPLETE", status: "anchors" },
   wrong_task: { marker: "ENERGY_REPORT_WRONG_TASK_REJECTED" },
 } as const;
 const surveyReviewTool = "EnergySurveyReview";
@@ -117,6 +123,9 @@ type TransformerReceipt = Omit<ToolReceipt, "result"> & { result?: TransformerRe
 type ReportToolReceipt = {
   status: string;
   fields?: { id: string; value: string }[];
+  updated?: number;
+  skippedFieldIds?: string[];
+  facts?: { id: string; value: string | number | null; status: string }[];
   taskId?: string;
   reportId?: string;
   projectDocumentId?: string;
@@ -134,6 +143,7 @@ let readResult: { status: string; taskId: string; result?: { investment: number 
 let energyTaskId: string;
 let foreignTaskId: string;
 let standaloneRainTaskId: string;
+let contextualSolarTaskId: string;
 const energyReceipts = new Map<string, ToolReceipt>();
 const solarReceipts = new Map<SolarTurn, SolarReceipt>();
 const transformerReceipts = new Map<TransformerTurn, TransformerReceipt>();
@@ -244,6 +254,11 @@ const model = createServer(async (req, res) => {
       sendModelDelta(res, { content: "已复核调研资料和各项测算，继续核对当前任务。" });
       return;
     }
+    if (!availableTools.size && latestUserText.includes(solarTurns.formula) &&
+        body.messages.some(message => message.role === "system" && message.content.includes("你只给合同能源管理的请求分类"))) {
+      sendModelDelta(res, { content: JSON.stringify({ intent: "query", confidence: "high", tools: [] }) });
+      return;
+    }
     if (body.messages.some(message => message.role === "system" && message.content.includes("你负责提取能源调研资料"))) {
       sendModelDelta(res, { content: JSON.stringify({ facts: [] }) });
       return;
@@ -331,15 +346,21 @@ const model = createServer(async (req, res) => {
     }
     const solarTurn = (Object.keys(solarTurns) as SolarTurn[]).find(turn => latestUserText.includes(JSON.stringify(solarTurns[turn])));
     if (solarTurn) {
+      if (solarTurn === "formula" || solarTurn === "investment") {
+        sendModelDelta(res, { content: "分布式光伏测算需要选择公式并核对参数。" + solarComplete(solarTurn) });
+        return;
+      }
       const toolId = `energy-solar-pv-${solarTurn}`;
       const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
       if (!receipt) {
         assert(availableTools.has(solarToolName), "The standard model must receive the distributed PV tool");
+        const opensCard = ["standalone", "named", "prepare", "afterFormula", "afterInvestment"].includes(solarTurn);
         sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function", function: {
           name: solarToolName,
           arguments: JSON.stringify({
-            operation: solarTurn === "standalone" || solarTurn === "named" || solarTurn === "prepare" ? "prepare" : "read_result",
+            operation: opensCard ? "prepare" : "read_result",
             ...(solarTurn === "foreign" && { taskId: foreignTaskId }),
+            ...(solarTurn === "afterFormula" && { taskId: contextualSolarTaskId, mountType: "屋顶" }),
           }),
         } }] }, true);
       } else {
@@ -464,16 +485,27 @@ const model = createServer(async (req, res) => {
       }
       return;
     }
-    const reportOperation = /ENERGY_REPORT_TOOL_(inspect|set_fields|compose|wrong_task)/u.exec(latestUserText)?.[1] as keyof typeof reportTurns | undefined;
+    const reportOperation = /ENERGY_REPORT_TOOL_(inspect|set_fields|set_pending|compose|anchors|wrong_task)/u.exec(latestUserText)?.[1] as keyof typeof reportTurns | undefined;
     if (reportOperation) {
       const toolId = `energy-report-${reportOperation}`;
       const turn = reportTurns[reportOperation];
       const receipt = body.messages.find(message => message.role === "tool" && message.tool_call_id === toolId);
       if (!receipt) {
         assert(availableTools.has(reportToolName), "Energy chat must expose the report composition tool");
-        const input = { operation: reportOperation === "wrong_task" ? "inspect" : reportOperation,
+        const input = { operation: reportOperation === "wrong_task" ? "inspect" : reportOperation === "set_pending" ? "set_fields" : reportOperation,
           ...(reportOperation === "inspect" && { section: "1.1", offset: 0 }),
-          ...(reportOperation === "set_fields" && { fields: [{ id: "projectAddress", value: reportProjectAddress }] }),
+          ...(reportOperation === "set_fields" && { fields: [
+            { id: "projectAddress", value: reportProjectAddress }, { id: "statisticsPeriod", value: "2023—2025年" },
+          ] }),
+          ...(reportOperation === "set_pending" && { fields: [
+            { id: "projectAddress", value: "待核实" }, { id: "transformerInBaseline", value: "待核" },
+            { id: "facilityUse", value: "办公" },
+          ] }),
+          ...(reportOperation === "compose" && { mode: "draft", buildingType: "office", formats: ["docx"], fields: [
+            { id: "facilityUse", value: "办公" }, { id: "electricityKwh", value: "123400" }, { id: "roofType", value: "待核实" },
+          ] }),
+          ...(reportOperation === "anchors" && { reportId: reportReceipts.get("compose")?.reportId,
+            factIds: ["projectAddress", "statisticsPeriod", "transformerInBaseline", "roofType", "electricityKwh"] }),
           ...(reportOperation === "wrong_task" && { taskId: foreignTaskId }),
         };
         sendModelDelta(res, { tool_calls: [{ index: 0, id: toolId, type: "function",
@@ -1123,9 +1155,14 @@ try {
   assert.equal(inspected.fields.find(field => field.id === "projectName")?.value, boundProjectName);
   assert(inspected.fields.some(field => field.id === "projectAddress"));
   await runTurn(linked.sessionId, "ENERGY_REPORT_TOOL_set_fields 请把已确认的项目地址写入报告", reportTurns.set_fields.marker);
+  assert.equal(reportReceipts.get("set_fields")?.updated, 2);
+  await runTurn(linked.sessionId, "ENERGY_REPORT_TOOL_set_pending 记录本批资料中的待核字段", reportTurns.set_pending.marker);
+  assert.equal(reportReceipts.get("set_pending")?.updated, 1);
+  assert.deepEqual(reportReceipts.get("set_pending")?.skippedFieldIds, ["projectAddress", "transformerInBaseline"]);
   await runTurn(linked.sessionId, "ENERGY_REPORT_TOOL_compose 请按本任务的调查资料编排 Word 报告", reportTurns.compose.marker);
   const report = reportReceipts.get("compose");
   assert.equal(report?.taskId, energyTaskId);
+  assert.deepEqual(report?.skippedFieldIds, ["roofType"]);
   assert.match(report?.reportId ?? "", /^[0-9a-f-]{36}$/u);
   assert(report?.downloadUrl, "The tool must return a report download URL");
   assert(report.downloadUrl.startsWith("/api/energy/database/projects/report-output?"));
@@ -1136,11 +1173,17 @@ try {
   const word = await fetch(download, { headers: downloadHeaders, signal: AbortSignal.timeout(30_000) });
   assert.equal(word.status, 200);
   assert.match(word.headers.get("content-type") ?? "", /application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document/u);
-  const xml = unzipSync(new Uint8Array(await word.arrayBuffer()))["word/document.xml"];
-  assert(xml, "The report must be a readable Word document");
-  const text = strFromU8(xml);
+  const body = readEnergyWordBody(new Uint8Array(await word.arrayBuffer()));
+  const text = Array.from(body.getElementsByTagNameNS(WORD_NS, "p"), wordParagraphText).join("\n");
   assert(text.includes(boundProjectName), "Word must contain the selected task's existing survey project name");
   assert(text.includes(reportProjectAddress), "Word must contain the survey address entered through the agent tool");
+  await runTurn(linked.sessionId, "ENERGY_REPORT_TOOL_anchors 核验已导出的报告事实", reportTurns.anchors.marker);
+  const archivedFacts = new Map(reportReceipts.get("anchors")?.facts?.map(fact => [fact.id, fact]));
+  assert.equal(archivedFacts.get("projectAddress")?.value, reportProjectAddress);
+  assert.equal(archivedFacts.get("statisticsPeriod")?.value, "3");
+  assert.equal(archivedFacts.get("electricityKwh")?.value, "123400");
+  assert.equal(archivedFacts.get("transformerInBaseline")?.status, "missing");
+  assert.equal(archivedFacts.get("roofType")?.status, "missing");
   const archived = await request<{ items: { id: string; name: string }[] }>("/api/energy/database/projects" + bindingQuery);
   assert(archived.items.some(item => item.id === report.projectDocumentId && item.name.includes(boundProjectName)));
   const reportSearch = await request<{ results: { documentId: string }[] }>("/api/energy/database/projects/search" +
@@ -1728,6 +1771,24 @@ try {
   await runTurn(solarSessionId, solarTurns.restored, solarComplete("restored"));
   assert.deepEqual(solarReceipts.get("restored")?.result, solarResult);
   assert.deepEqual((await request<EnergySnapshot>(solarSnapshotRoute)).state.values, savedSolarSurvey.state.values);
+  contextualSolarTaskId = solarTaskId;
+  for (const [prior, followUp] of [["formula", "afterFormula"], ["investment", "afterInvestment"]] as const) {
+    await runTurn(solarSessionId, solarTurns[prior], solarComplete(prior));
+    await runTurn(solarSessionId, solarTurns[followUp], solarComplete(followUp));
+    const receipt = solarReceipts.get(followUp);
+    assert.equal(receipt?.status, "awaiting_confirmation");
+    assert.equal(receipt.taskId, solarTaskId);
+    assert(receipt.operationId);
+    assertWorkbenchCard((await request<SessionState>("/api/sessions/" + solarSessionId)).energyWorkbenchCards,
+      "solar-pv", solarTaskId, receipt.operationId);
+    const pendingCard = (await request<EnergySnapshot>(solarSnapshotRoute)).solarPv;
+    assert(pendingCard);
+    assert.equal(pendingCard.id, receipt.operationId);
+    assert.equal(pendingCard.status, "choose");
+    assert.equal(pendingCard.result, undefined);
+    assert.deepEqual(pendingCard.previousResult?.result, solarResult);
+  }
+  console.log("PASS Web opens the PV parameter card after the original contextual prompts and retains the confirmed result.");
   assert.equal((await request<{ sessionId: string }>(transformerBinding)).sessionId, transformerSessionId);
   assertWorkbenchCard((await request<SessionState>(`/api/sessions/${transformerSessionId}`)).energyWorkbenchCards,
     "transformer-efficiency", transformerTaskId, transformerStart.id);

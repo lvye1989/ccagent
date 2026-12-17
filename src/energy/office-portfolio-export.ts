@@ -430,7 +430,26 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
   const tag = `${finance ? "审定" : "技术筛选草案"}-${run.id}-r${run.revision}${settlementFingerprint ? `-实施-${settlementFingerprint.slice(0, 12)}` : ""}`;
   const reportName = `${tag}-方案报告.docx`, workbookName = `${tag}-${finance ? "测算与逐年现金流" : "测算五表"}.xlsx`;
   const checksum = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-  const bytes = zipSync({ [reportName]: report, [workbookName]: workbook,
+  const products: Record<string,Uint8Array> = { [reportName]:report, [workbookName]:workbook };
+  if (revisions.length) {
+    const yuan = (value?:number|null)=>value == null ? "待核" : value.toFixed(2)+" 元";
+    products[tag+"-实施核验与结算单.docx"] = exportEnergySectionsWord({
+      title:"实施核验与结算单", subtitle:version+" · "+contractLabel,
+      sections:revisions.map(item=>({
+        title:item.periodStart+" 至 "+item.periodEnd+" · "+item.id+" / r"+item.version,
+        paragraphs:[
+          "基线版本 "+item.baselineVersion+" · 审定方案 "+decision.id+" · 合同依据 "+audit.contractSource,
+          "计划投资 "+yuan(item.plannedInvestment)+"，实际投资 "+yuan(item.actualInvestment?.amount)+"，偏差 "+yuan(item.investmentVariance),
+          ...item.measuredPeriodSavings.map(m=>(settlementLabels[m.commodity] ?? m.commodity)+" "+(m.quantity ?? "待核")+" "+m.unit+" · 依据 "+m.sourceIds.join("、")),
+          "本期毛收益 "+yuan(item.settlement?.grossBenefit)+"，净收益 "+yuan(item.settledNetBenefit),
+          "服务方 "+yuan(item.settlement?.serviceProviderBenefit)+"，用能单位 "+yuan(item.settlement?.customerBenefit)+"，留存亏损 "+yuan(item.settlement?.retainedDeficit),
+          "签认人 "+item.approval!.reviewer+" · "+item.approval!.approvedAt+" · "+item.approval!.reason,
+          "资料编号 "+item.sourceIds.join("、"), "核验指纹 "+item.fingerprint,
+          "本单记录核验与收益分配，不证明实际收付款。"
+        ]}))
+    });
+  }
+  const bytes = zipSync({ ...products,
     [`${tag}-出件记录.json`]: strToU8(JSON.stringify({ reviewId: run.id, revision: run.revision,
       reviewFingerprint: run.fingerprint, baselineVersion: run.baseline.version, baselineFingerprint: run.baseline.fingerprint,
       coefficientFingerprint: run.coefficientTable.fingerprint, contractType: audit.contractType,
@@ -439,8 +458,8 @@ export function exportOfficePortfolioBundle(run: OfficePortfolioRun, feedback: r
       annualNetBenefit: money(decision.metrics.annualNetBenefit), npv: money(finance?.projectNpv ?? decision.metrics.npv),
       npvBasis: finance ? "project_after_tax" : "screening", screeningNpv: money(decision.metrics.npv),
       financialReview: finance ?? null, financeEvidence: run.financialReview ?? null, sourceIds: finance?.sourceIds ?? decision.metrics.sourceIds,
-      objectives: run.review.objectives, preference: run.review.preference, decision: run.review.decision, approval, settlementFingerprint, settlementVersions: revisions, files: [reportName, workbookName],
+      objectives: run.review.objectives, preference: run.review.preference, decision: run.review.decision, approval, settlementFingerprint, settlementVersions: revisions, files: Object.keys(products),
       preflight,
-      fileFingerprints: { [reportName]: checksum(report), [workbookName]: checksum(workbook) } }, null, 2)) }, { level: 5 });
+      fileFingerprints: Object.fromEntries(Object.entries(products).map(([name,bytes])=>[name,checksum(bytes)])) }, null, 2)) }, { level: 5 });
   return { name: `${tag}-联合出件.zip`, mimeType: "application/zip", bytes };
 }

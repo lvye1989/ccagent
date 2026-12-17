@@ -118,14 +118,14 @@ export function baselineConsumptionIssues(candidate: PortfolioCandidate, baselin
 
 // This verifies arithmetic and tier references only. Approval must go through reviewCandidateFinance.
 export function simulateCandidateFinance(candidate: PortfolioCandidate, portfolio: PortfolioInput,
-  input: PortfolioFinanceInputs): PortfolioFinanceReview {
+  input: PortfolioFinanceInputs, compensation = 0): PortfolioFinanceReview {
   const parsed = portfolioFinanceReviewSchema.safeParse(input);
   if (!parsed.success) return { status: "pending", issues: parsed.error.issues.map(issue => issue.path.join(".") + " " + issue.message) };
-  return calculateCandidateFinance(candidate, portfolio, parsed.data);
+  return calculateCandidateFinance(candidate, portfolio, parsed.data, undefined, compensation);
 }
 
 function calculateCandidateFinance(candidate: PortfolioCandidate, portfolio: PortfolioInput, input: PortfolioFinanceInputs,
-  signed?: { baseline: OfficeDatabaseBaselineVersion; coefficients: EnergyTierCoefficientTable }): PortfolioFinanceReview {
+  signed?: { baseline: OfficeDatabaseBaselineVersion; coefficients: EnergyTierCoefficientTable }, compensation = 0): PortfolioFinanceReview {
   const { contract, costs, values } = input;
   const { analysisYears, discountRatePct } = portfolio.finance;
   const issues: string[] = [];
@@ -159,7 +159,7 @@ function calculateCandidateFinance(candidate: PortfolioCandidate, portfolio: Por
   }
   if (Math.abs(avoidedPower + avoidedUtilities - candidate.annualGrossBenefit) > 0.005) issues.push("组合收益与分项合计不一致。");
   if (issues.length) return { status: "pending", issues };
-  const income = contract.type === "shared" ? candidate.annualGrossBenefit * contract.companySharePct / 100 : entrustedAnnualServiceFee(contract);
+  const income = contract.type === "shared" ? candidate.annualGrossBenefit * contract.companySharePct / 100 + compensation : entrustedAnnualServiceFee(contract);
   const power = contract.type === "entrusted" ? contract.baselinePowerCost - avoidedPower : 0;
   const utilities = contract.type === "entrusted" ? contract.baselineUtilitiesCost - avoidedUtilities : 0;
   if ([power, utilities, income].some(amount => !Number.isFinite(amount) || amount < 0)) return { status: "pending", issues: ["请核对节约费用与签认托管范围或分享收益。"] };
@@ -194,6 +194,7 @@ function calculateCandidateFinance(candidate: PortfolioCandidate, portfolio: Por
   }
   if (issues.length) return { status: "pending", issues };
   const assumptions = [];
+  if (compensation) assumptions.push("首年节电量差额补偿 " + compensation.toFixed(2) + " 元，仅计现金流。");
   if (contract.type === "entrusted" && contract.costPlus) assumptions.push("年托管费按签认年成本和加成比例计列。");
   if (!signed) assumptions.push("情景试算，未核验签认基线及档位系数表");
   if (!values.financeDepreciationYears) assumptions.push("摊销期默认与运营期一致");

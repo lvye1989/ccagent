@@ -36,6 +36,15 @@ const directions: Record<OfficeEnergyDirection, { quantity?: Quantity; focus: st
     quantity: "annualHeatSavingGj", focus: "节热量能否转化为费用节约取决于供热结算方式。",
     action: "核对热量表和计费合同，按室外温度调整供水曲线并校验室内舒适度。",
   },
+  "heat-source": { focus: "需在相同供暖服务下比较增电、减气与外购热变化。", action: "核对逐温段供热能力、电力余量和原合同退出条款。" },
+  "ac-control": { quantity: "annualElectricitySavingKwh", focus: "核实挂牌空调和分项计量。", action: "对照试点和基准运行时长、气温及室温。" },
+  "office-control": { quantity: "annualElectricitySavingKwh", focus: "核实非工作时间待机负荷。", action: "排除常供电设备和混合回路。" },
+  "central-ac": { quantity: "annualElectricitySavingKwh", focus: "核实负荷与冷站效率。", action: "核对分档供冷量、系统电耗与基准运行条件。" },
+  envelope: { quantity:"annualElectricitySavingKwh", focus:"核对电采暖传热损失。", action:"分构件复核面积、传热系数、采暖度日与季节效率。" },
+  "solar-storage": { quantity:"annualElectricitySavingKwh", focus:"核对既有弃光与夜间购电。", action:"复核逐时净负荷、储能可用容量、寿命及上网合同。" },
+  "hot-water": { quantity:"annualElectricitySavingKwh", focus:"核对生活热水电耗。", action:"在相同水量和温升下核验热泵季节效率与辅机电耗。" },
+  "heat-recovery": { quantity:"annualElectricitySavingKwh", focus:"核对可用余热与用热时段。", action:"复核热源温位、换热效率与同步利用小时数。" },
+  "variable-drive": { quantity: "annualElectricitySavingKwh", focus: "核实风量、流量与变频前后功率。", action: "按相同服务工况和运行时长积分。" },
   "transformer-efficiency": {
     quantity: "annualElectricitySavingKwh", focus: "总购电量无法单独识别空载和负载损耗。",
     action: "结合铭牌损耗、负载曲线和产权计量边界，核算运行调整与设备替换的收益。",
@@ -82,7 +91,9 @@ export function diagnoseStudy(input: StudyInput): StudyDiagnosis[] {
   const { eligible, excluded } = reviewStudyTiers(input);
   const sources = new Map(input.sources.map(source => [source.id, source.kind]));
   const baseline = input.baselineSourceId && sources.has(input.baselineSourceId) ? input.baselineSourceId : undefined;
-  return officeEnergyDirections.map(({ id: measureId, label }) => {
+  const enabled = new Set(input.portfolio.tiers.map(t => t.measureId));
+  return officeEnergyDirections.filter(d => !["heat-source","ac-control","office-control","central-ac","variable-drive","envelope","solar-storage","hot-water","heat-recovery"].includes(d.id)
+    || enabled.has(d.id)).map(({ id: measureId, label }) => {
     const { quantity, focus, action } = directions[measureId];
     const { base, unit, label: usage } = siteContext(input, quantity);
     const context = base === undefined ? "基准" + usage + "待补。"

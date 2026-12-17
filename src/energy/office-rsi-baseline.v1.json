@@ -1,0 +1,223 @@
+{
+  "schemaVersion": 1,
+  "scope": "offline-only",
+  "extraction": {
+    "dataset": "audit-frozen-v1",
+    "digest": "de109e06032a75944cb5a8631496505333d324fe496252c3f9d2b6c7846f5275",
+    "cases": 9,
+    "expected": 19,
+    "accepted": 19,
+    "correct": 19,
+    "precision": 1,
+    "recall": 1,
+    "falseAcceptanceRate": 0,
+    "reviewCases": 9,
+    "misses": []
+  },
+  "routing": {
+    "tools": {
+      "dataset": "authored-office-v1",
+      "digest": "5d11b75fdf3f51b9c5dac2eab86a0a5481efc4043cdb57f20e92c8222e7d1da5",
+      "total": 132,
+      "correct": 132,
+      "accuracy": 1,
+      "falseStarts": 0,
+      "clarifications": 10,
+      "clarificationRecall": 1,
+      "parameterCases": 12,
+      "exactParameters": 12,
+      "misses": []
+    },
+    "study": {
+      "dataset": "authored-study-v1",
+      "digest": "9e8f2e49fc3fcb5cb81d34522b48af031da0372da311d27cb95a99fb8283ed39",
+      "total": 182,
+      "correct": 182,
+      "accuracy": 1,
+      "falseStarts": 0,
+      "clarifications": 21,
+      "clarificationRecall": 1,
+      "parameterCases": 0,
+      "exactParameters": 0,
+      "misses": []
+    }
+  },
+  "calibration": {
+    "dataset": "synthetic-calibration-v1",
+    "digest": "7e927f8e26a75638d2a2f793a04eed89007cf70ce9cc336a39ead457f44fab85",
+    "projects": 90,
+    "training": 60,
+    "holdout": 30,
+    "status": "validated",
+    "choice": {
+      "raw": {
+        "brier": 0.1449,
+        "samples": 30,
+        "ece": 0.2366666667,
+        "bins": [
+          {
+            "range": "[0.0, 0.2)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.2, 0.4)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.4, 0.6)",
+            "count": 10,
+            "meanPredicted": 0.57,
+            "observedRate": 0.1
+          },
+          {
+            "range": "[0.6, 0.8)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.8, 1.0]",
+            "count": 20,
+            "meanPredicted": 0.83,
+            "observedRate": 0.95
+          }
+        ]
+      },
+      "calibrated": {
+        "brier": 0.065,
+        "samples": 30,
+        "ece": 0.0333333333,
+        "bins": [
+          {
+            "range": "[0.0, 0.2)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.2, 0.4)",
+            "count": 10,
+            "meanPredicted": 0.2,
+            "observedRate": 0.1
+          },
+          {
+            "range": "[0.4, 0.6)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.6, 0.8)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.8, 1.0]",
+            "count": 20,
+            "meanPredicted": 0.95,
+            "observedRate": 0.95
+          }
+        ]
+      }
+    },
+    "acceptance": {
+      "raw": {
+        "brier": 0.1354,
+        "samples": 30,
+        "ece": 0.1466666667,
+        "bins": [
+          {
+            "range": "[0.0, 0.2)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.2, 0.4)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.4, 0.6)",
+            "count": 10,
+            "meanPredicted": 0.48,
+            "observedRate": 0.4
+          },
+          {
+            "range": "[0.6, 0.8)",
+            "count": 20,
+            "meanPredicted": 0.77,
+            "observedRate": 0.95
+          },
+          {
+            "range": "[0.8, 1.0]",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          }
+        ]
+      },
+      "calibrated": {
+        "brier": 0.115,
+        "samples": 30,
+        "ece": 0.0333333333,
+        "bins": [
+          {
+            "range": "[0.0, 0.2)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.2, 0.4)",
+            "count": 10,
+            "meanPredicted": 0.3,
+            "observedRate": 0.4
+          },
+          {
+            "range": "[0.4, 0.6)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.6, 0.8)",
+            "count": 0,
+            "meanPredicted": null,
+            "observedRate": null
+          },
+          {
+            "range": "[0.8, 1.0]",
+            "count": 20,
+            "meanPredicted": 0.95,
+            "observedRate": 0.95
+          }
+        ]
+      }
+    },
+    "highConfidence": {
+      "count": 20,
+      "successful": 18
+    },
+    "reversedStatus": "holdout_failed"
+  },
+  "reports": {
+    "dataset": "formal-checklist-v1",
+    "digest": "656ba2053ebe5e4bcc429763f54160ca615185efba1cec43592553634f8ce059",
+    "total": 9,
+    "invalid": 6,
+    "blocked": 6,
+    "blockRate": 0.6666666667,
+    "missed": 0,
+    "missRate": 0,
+    "falseBlocks": 0,
+    "falseBlockRate": 0,
+    "misses": []
+  }
+}

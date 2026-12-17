@@ -307,6 +307,11 @@ test("joint DOCX and Excel issue use the same approved investment, NPV, sources 
     assert.match(strFromU8(actualWord["word/document.xml"]!), /ACTUAL-POWER/u);
     const actualManifest = JSON.parse(strFromU8(Object.entries(audited).find(([name]) => name.endsWith(".json"))![1]));
     assert.equal(actualManifest.settlementVersions[0].fingerprint, feedback.fingerprint);
+    const receipt = actualManifest.files.find((name:string)=>name.endsWith("结算单.docx"));
+    assert.ok(receipt && actualManifest.fileFingerprints[receipt]);
+    const receiptText=strFromU8(unzipSync(audited[receipt]!)["word/document.xml"]!);
+    assert.match(receiptText,/ACTUAL-POWER/);
+    assert.match(receiptText,/36\.00 元/);
     assert.equal(actualManifest.reviewFingerprint, approved.fingerprint);
     assert.throws(() => exportOfficePortfolioBundle(approved, [{ ...feedback, schemeFingerprint: "0".repeat(64) }]), { code: "ENERGY_PORTFOLIO_EXPORT_MV" });
     assert.throws(() => exportOfficePortfolioBundle(approved, [{ ...feedback, settlement: { ...feedback.settlement!, customerBenefit: 1 } }]), { code: "ENERGY_PORTFOLIO_EXPORT_MV" });

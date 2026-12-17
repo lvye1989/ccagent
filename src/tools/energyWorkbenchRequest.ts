@@ -2,6 +2,7 @@ import type { CompletedEnergyMeasurement } from "../energy/types.js";
 
 export type EnergyWorkbenchRequest = { operation: "prepare" | "read_result"; taskId?: string };
 export type EnergyWorkbenchResponse<Result> =
+  | { status: "needs_clarification"; message: string }
   | { status: "awaiting_confirmation"; taskId: string; taskTitle?: string; operationId: string; sequence?: number; message: string }
   | ({ status: "completed"; taskId: string; pendingOperationId?: string; message?: string } & CompletedEnergyMeasurement<Result>)
   | { status: "pending_confirmation"; taskId: string; operationId: string; message: string }

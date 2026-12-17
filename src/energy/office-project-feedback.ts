@@ -3,16 +3,20 @@ import { lstat, readFile } from "node:fs/promises";
 import { z } from "zod";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { EnergyError } from "./energy-error.js";
-import { buildDecisionCalibration } from "./office-decision-calibration.js";
+import { OfficePolicyRegistry, type ManagedCalibration } from "./office-rsi-policy.js";
+import { exposureSchema } from "./office-rsi-review.js";
+import type { RsiAnalysis } from "./office-rsi-analysis.js";
 import type { OfficePortfolioRun } from "./office-portfolio-review.js";
 
 const shortText = z.string().trim().min(1).max(200).regex(/^[^\u0000-\u001f\u007f]+$/u);
 const hash = z.string().regex(/^[a-f0-9]{64}$/u);
 const timestamp = z.iso.datetime({ offset: true });
-const request = z.strictObject({ id: z.uuid(), fingerprint: hash, candidateId: shortText, accepted: z.boolean(),
+const request = z.strictObject({ origin: z.literal("actual"), id: z.uuid(), fingerprint: hash, candidateId: shortText, accepted: z.boolean(),
   selectedCandidateId: shortText.optional(), observedAt: timestamp, sourceRef: shortText });
 const historicalRequest = z.strictObject({ mode: z.enum(["preview", "apply"]), observations: z.array(z.unknown()).min(1).max(100) });
-const storedOutcome = request.extend({ kind: z.literal("verified_customer_selection"), project: hash,
+// Previously verified records predate explicit origin declarations.
+const storedOutcome = request.partial({ origin: true }).extend({ kind: z.literal("verified_customer_selection"), project: hash,
+  exposure: exposureSchema.optional(), issuedAt: timestamp.optional(),
   recordedAt: timestamp, verifiedBy: shortText, scope: z.enum(["technical", "financial"]), backend: z.enum(["rule", "jev"]), model: shortText,
   policyVersion: shortText, choiceProbability: z.number().min(0).max(1), engineerAgreed: z.boolean(),
   acceptanceProbability: z.number().min(0).max(1), candidateCount: z.number().int().min(1).max(64) });
@@ -53,7 +57,7 @@ async function verifyOutcome(observation: Observation, actor: string, readRun: R
     throw feedbackError("客户结果时间须晚于工程审定且不晚于当前时间。", 400);
   }
   if (previous) {
-    if (Object.entries(observation).every(([key, value]) => previous[key as keyof Outcome] === value) &&
+    if (Object.entries(observation).every(([key, value]) => key === "origin" || previous[key as keyof Outcome] === value) &&
       previous.selectedCandidateId === observation.selectedCandidateId) return previous;
     throw feedbackError("该比选已登记独立客户结果，请保留原始记录。");
   }
@@ -64,8 +68,15 @@ async function verifyOutcome(observation: Observation, actor: string, readRun: R
   if (!project) throw feedbackError("客户选择须关联已签认名称的项目。");
   return storedOutcome.parse({ ...observation, kind: "verified_customer_selection", verifiedBy: actor,
     project, recordedAt: now.toISOString(), scope: decision.scope, backend, model, policyVersion,
+    ...(decision.policyRelease?.exposure && { exposure: decision.policyRelease.exposure, issuedAt: run.createdAt }),
     choiceProbability, engineerAgreed: approval.candidateId === observation.candidateId,
     acceptanceProbability: rawAcceptanceProbability ?? acceptanceProbability, candidateCount: rows.length });
+}
+
+export function customerChoice(row: Outcome) {
+  return { origin: row.origin ?? "legacy_verified",
+    finalCandidateId: row.accepted ? row.candidateId : row.selectedCandidateId ?? null,
+    choiceStatus: row.accepted ? "accepted" : row.selectedCandidateId ? "alternative" : "rejected" };
 }
 
 function checkCapacity(records: Outcome[]) {
@@ -86,7 +97,10 @@ export function signedFeedbackProjectKey(run: OfficePortfolioRun) {
 }
 
 export class OfficeCustomerOutcomes {
-  constructor(private readonly file: string) {}
+  private readonly policies: OfficePolicyRegistry;
+  constructor(private readonly file: string) {
+    this.policies = new OfficePolicyRegistry(file);
+  }
 
   private async read(): Promise<Outcome[]> {
     try {
@@ -101,20 +115,61 @@ export class OfficeCustomerOutcomes {
     }
   }
 
+  async byScheme() {
+    return new Map((await this.read()).map(row => [row.id + "/" + row.fingerprint, row]));
+  }
+
   async get(id: string, fingerprint: string) {
     return (await this.read()).find(item => item.id === id && item.fingerprint === fingerprint) ?? null;
   }
 
-  async calibration() {
-    const records = await this.read();
+  private samples(records: Outcome[]) {
     // Engineering approval, measured savings and silence are never labels for customer acceptance.
-    return buildDecisionCalibration(records.filter(record => record.candidateCount > 1)
-      .map(({ accepted, ...record }) => ({ ...record, customerAccepted: accepted })));
+    return records.filter(record => record.candidateCount > 1)
+      .map(({ accepted, ...record }) => ({ ...record, customerAccepted: accepted }));
+  }
+
+  async calibration() {
+    return withFileTransaction(this.file, async () => this.policies.synchronize(this.samples(await this.read())));
+  }
+
+  async commitPolicyUse(policy: ManagedCalibration["policy"], save: () => Promise<void>) {
+    return withFileTransaction(this.file, async () => {
+      await this.policies.verifyCurrent(policy, this.samples(await this.read()));
+      await save();
+    });
+  }
+
+  async reviewSuggestions(report: RsiAnalysis, projectId: string | null, context: Context, body?: unknown) {
+    return withFileTransaction(this.file, async () => {
+      await assertCurrent(context);
+      const rows = this.samples(await this.read());
+      return this.policies.review(rows, report, projectId, body === undefined ? undefined :
+        { body, actor: context.actor, authorize: () => assertCurrent(context) });
+    });
+  }
+
+  async controlPolicy(body: unknown, context: Context) {
+    return withFileTransaction(this.file, async () => {
+      await assertCurrent(context);
+      const { groups, policy } = await this.policies.synchronize(this.samples(await this.read()), {
+        body, actor: context.actor, authorize: () => assertCurrent(context),
+      });
+      return { groups, policy };
+    });
+  }
+
+  private async commit(records: Outcome[]) {
+    await writeJsonAtomically(this.file, records);
+    // A policy failure must not turn a committed customer reply into a failed submission.
+    // The decision path independently rechecks before any learned version can be used.
+    try { await this.policies.synchronize(this.samples(records)); }
+    catch { console.warn("客户答复已保存，策略将在下一次比选前重新验证。"); }
   }
 
   async record(input: unknown, context: Context, readRun: ReadRun) {
     const parsed = request.safeParse(input), actor = shortText.safeParse(context.actor);
-    if (!parsed.success || !actor.success) throw feedbackError("请提供工程审定版本、客户选择、证据编号和实际观察时间。", 400);
+    if (!parsed.success || !actor.success) throw feedbackError("仅接受 origin 为 actual 的真实客户答复，请核对审定版本、选择、证据编号和实际时间。", 400);
     const observation = parsed.data;
     return withFileTransaction(this.file, async () => {
       await assertCurrent(context);
@@ -125,7 +180,7 @@ export class OfficeCustomerOutcomes {
       if (previous) return previous;
       const next = [...records, record];
       checkCapacity(next);
-      await writeJsonAtomically(this.file, next);
+      await this.commit(next);
       return record;
     });
   }
@@ -147,7 +202,7 @@ export class OfficeCustomerOutcomes {
         const row = index + 1;
         try {
           const observation = request.safeParse(value);
-          if (!observation.success) throw feedbackError("请提供工程审定版本、客户选择、证据编号和实际观察时间。", 400);
+          if (!observation.success) throw feedbackError("仅接受 origin 为 actual 的真实客户答复，请核对审定版本、选择、证据编号和实际时间。", 400);
           const { id } = observation.data;
           if (seen.has(id)) throw feedbackError("该比选在本批次中重复。", 400);
           seen.add(id);
@@ -166,7 +221,7 @@ export class OfficeCustomerOutcomes {
       const combined = [...records, ...next];
       if (canApply && ready > 0) checkCapacity(combined);
       await assertCurrent(context);
-      if (write) await writeJsonAtomically(this.file, combined);
+      if (write) await this.commit(combined);
       return { mode, canApply, rejected, ready: write ? 0 : ready,
         alreadyRecorded: observations.length - ready - rejected, imported: write ? ready : 0,
         results: write ? results.map(result => result.status === "ready" ? { ...result, status: "imported" as const } : result) : results };

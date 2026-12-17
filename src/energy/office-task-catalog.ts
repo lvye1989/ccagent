@@ -4,10 +4,12 @@ import path from "node:path";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { energyBuildingTypeId } from "./energy-building-fields.js";
 import { EnergyError } from "./energy-error.js";
+import { OfficeDraftStore } from "./office-draft-store.js";
 import { OfficeFallbackProfileSource } from "./office-fallback-profile-source.js";
 import { resolveOfficeBuildingType } from "./office-report-variants.js";
 import { progressId, energyWorkspaceFolder } from "./office-workbench-input.js";
 import { EnergyWorkbench } from "./workbench.js";
+import { captureRsi } from "./office-rsi-journal.js";
 
 
 type OfficeEnergyTask = { id: string; title: string; buildingType?: string };
@@ -75,7 +77,29 @@ export class OfficeEnergyTasks {
 
   private openWorkbench({ id, buildingType }: OfficeEnergyTask) {
     return new EnergyWorkbench(this.accountHome, this.workspace, this.webRoot, id === legacyOfficeTask.id ? undefined : id,
-      (projectName, signal) => this.profilesFor(id, projectName, signal), buildingType);
+      (projectName, signal) => this.profilesFor(id, projectName, signal), buildingType,
+      signal => this.learningPeers(id, signal));
+  }
+
+  // Read only catalogued tasks in this account and workspace. Atomic drafts
+  // can be inspected without acquiring a second task lock.
+  private async *learningPeers(current: string, signal: AbortSignal) {
+    const { tasks, deleting } = await this.read();
+    if (!tasks.some(task => task.id === current) || this.deleting.has(current)) return;
+    const root = await officeDataPath(this.accountHome, "energy-proposals");
+    if (!root) return;
+    for (const { id, buildingType } of tasks) {
+      signal.throwIfAborted();
+      if (id === current || deleting.includes(id) || this.deleting.has(id)) continue;
+      const folder = energyWorkspaceFolder(this.accountHome, this.workspace, id === legacyOfficeTask.id ? undefined : id);
+      const owned = await officeDataPath(root, path.basename(folder));
+      const file = owned && await officeDataPath(owned, "office.json");
+      if (!file || !owned) continue;
+      const info = await lstat(file);
+      if (!info.isFile() || info.nlink !== 1) throw new EnergyError("项目参数存储异常。", 409, "ENERGY_STORAGE");
+      const stored = await new OfficeDraftStore(owned).read();
+      if (stored.feedbackLog && !this.deleting.has(id)) yield { file, stored, buildingType };
+    }
   }
 
   private profilesFor(taskId: string, projectName: string | undefined, signal?: AbortSignal) {
@@ -214,7 +238,7 @@ export class OfficeEnergyTasks {
         // The legacy draft shares its directory with the current task catalog.
         const owned = await officeDataPath(root, path.basename(folder));
         const draftFiles = /^office\.json(?:\.transaction(?:\.lock)?|\.[a-f0-9-]{36}\.tmp)?$/u;
-        const directories = new Set(["images", "survey-staging", "project-library", "report-composition", "schemes", "mv", "office.json.transaction.lock"]);
+        const directories = new Set(["images", "survey-staging", "project-library", "report-composition", "schemes", "mv", "feedback-log", "rsi-v1", "office.json.transaction.lock"]);
         if (owned) for (const name of await readdir(owned)) {
           if (draftFiles.test(name) || directories.has(name)) await removeOfficePath(owned, name, directories.has(name));
         }
@@ -262,7 +286,8 @@ export class OfficeEnergyTasks {
         const cached = this.workbenches.get(id);
         const workbench = cached && cached.declaredBuildingType === task.buildingType ? cached : this.openWorkbench(task);
         this.workbenches.set(id, workbench);
-        return run(workbench);
+        const folder = energyWorkspaceFolder(this.accountHome, this.workspace, id === legacyOfficeTask.id ? undefined : id);
+        return captureRsi(folder, () => run(workbench));
       };
       if (!write) return await access();
       // Check again after the lease is acquired in case another process deleted the task.

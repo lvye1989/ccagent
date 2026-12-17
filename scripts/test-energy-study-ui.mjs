@@ -209,6 +209,101 @@ try {
   assert.ok([...unavailable.panel.querySelectorAll("button")].find(item => item.textContent === "生成所选报告").hidden);
   unavailable.update("all");
   assert.equal(unavailable.panel.querySelector("input[type=radio]:checked").value, "balanced");
+  let terms;
+  const auditRun = { ...run, audit:{fileName:"审计报告.pdf",pages:1,evidence:{issues:[],missing:[],bills:[],annual:[],electricityCost:1000,waterCost:200},analysis:[]} };
+  const preview = createStudyPanel({ ...options, async request(item,route,params,payload) {
+    if (route === "database/portfolio/study") return {run:auditRun};
+    assert.equal(route,"database/portfolio/study/contract");
+    terms=payload;
+    return {run:{...run,contractCase:payload}};
+  } },record);
+  document.body.append(preview.panel);
+  await preview.refresh();
+  const form = expand(preview.panel,"合同情景").querySelector("form");
+  const mode = form.querySelector("select");
+  mode.value="entrusted";
+  mode.dispatchEvent(new window.Event("change"));
+  form.querySelector("[name=basis]").value="test-contract";
+  form.querySelector("[name=fee]").value="1800";
+  const specialty=expand(form,"专项改造");
+  specialty.querySelector("input[value=envelope]").click();
+  for(const [name,value] of Object.entries({baselineKwh:2000,area:10,beforeU:2,afterU:1,heatingDegreeDays:2000,cop:2,unitPrice:10,installation:0,maintenance:0,source:"样例"})) {
+    specialty.querySelector("[name="+name+"]").value=String(value);
+  }
+  specialty.querySelector("input[type=checkbox][required]").click();
+  assert.equal(form.querySelector("[name=power]").value,"1000");
+  [...form.querySelectorAll("button")].find(b=>b.textContent==="复算九项目标").click();
+  await waitFor(()=>preview.panel.textContent.includes("返回审计初筛"));
+  assert.deepEqual(terms.terms,{mode:"entrusted",power:1000,utilities:200,fee:1800});
+  assert.equal(terms.fingerprint,run.fingerprint);
+  assert.equal(terms.specials[0].inputs.kind,"envelope");
+  assert.equal(terms.specials[0].inputs.area,10);
+  let lastDraft;
+  const draftPanel=()=>createStudyPanel({...options,persistStudyDraft:true,async request(item,route,params,payload){
+    if (route.endsWith("/draft")){
+      if (!payload) return {draft:lastDraft};
+      lastDraft={...payload,revision:payload.revision+1};
+      return {revision:lastDraft.revision};
+    }
+    return {run:auditRun};
+  }},record);
+  const a=draftPanel();
+  document.body.append(a.panel);
+  await a.refresh();
+  const firstForm=expand(a.panel,"合同情景").querySelector("form");
+  await waitFor(()=>!firstForm.inert);
+  firstForm.querySelector("input[name=basis]").value="回归试算";
+  const firstSpecial=expand(firstForm,"专项改造");
+  firstSpecial.querySelector("input[value=envelope]").click();
+  firstSpecial.querySelector("[name=area]").value="123";
+  firstSpecial.querySelector("input[required][type=checkbox]").click();
+  firstForm.dispatchEvent(new window.Event("change"));
+  await waitFor(()=>lastDraft?.specials[0]?.fields.area==="123");
+  const actualClick=window.HTMLInputElement.prototype.click;
+  window.HTMLInputElement.prototype.click=function(){
+    if (this.isConnected) actualClick.call(this);
+  };
+  const b=draftPanel();
+  document.body.append(b.panel);
+  await b.refresh();
+  const secondForm=expand(b.panel,"合同情景").querySelector("form");
+  await waitFor(()=>secondForm.textContent.includes("已恢复暂存参数"));
+  await waitFor(()=>secondForm.querySelector("[name=area]"));
+  assert.equal(secondForm.querySelector("[name=area]").value,"123");
+  assert.equal(secondForm.querySelector("input[name=basis]").value,"回归试算");
+  assert.equal(secondForm.querySelector("input[required][type=checkbox]").checked,false);
+  window.HTMLInputElement.prototype.click=actualClick;
+  let issued = "";
+  const chained = createStudyPanel({ ...options, async request(item,route,params,payload) {
+    if (route.endsWith("/compose")) {
+      assert.equal(payload.fingerprint,auditRun.fingerprint);
+      return {id:"archived",fingerprint:auditRun.fingerprint};
+    }
+    return {run:auditRun};
+  }, async downloadComposedStudy(item,id,signal) {
+    assert.equal(item,record); signal.throwIfAborted(); issued = id;
+  } },record);
+  document.body.append(chained.panel);
+  chained.update({audit:true,compose:true,file:new window.File(["pdf"],"审计报告.pdf")});
+  await waitFor(()=>issued === "archived");
+  assert.ok(chained.panel.textContent.includes("已按编辑方案模板"));
+  let attempts = 0, generations = 0;
+  const recovering = createStudyPanel({...options, async request(item,route){
+    if (route.endsWith("/compose")) { generations++; return {id:"stored",fingerprint:auditRun.fingerprint}; }
+    return {run:auditRun,savedWord:generations ? "stored" : undefined};
+  },async downloadComposedStudy(item,id) {
+    assert.equal(id,"stored");
+    if (!attempts++) throw Error("offline");
+  }},record);
+  document.body.append(recovering.panel);
+  recovering.update({audit:true,compose:true,file:new window.File(["pdf"],"audit.pdf")});
+  await waitFor(()=>recovering.panel.textContent.includes("下载中断"));
+  await recovering.refresh();
+  const resume = [...recovering.panel.querySelectorAll("button")].find(b=>b.textContent==="下载已生成 Word");
+  assert.equal(resume.hidden,false);
+  resume.click();
+  await waitFor(()=>recovering.panel.textContent.includes("已下载本版报告"));
+  assert.equal(generations,1);
   console.log("Study UI passed import, progress, cancellation, nine objectives, reports, stale constraints, saved runs and large-list pagination.");
 } finally {
   globalThis.document = original;

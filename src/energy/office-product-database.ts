@@ -1,3 +1,4 @@
+import { regionalPrices } from "./office-regional-prices.js";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
@@ -48,7 +49,7 @@ const request = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("update"), revision: z.number().int().nonnegative(), id: identifier, product: editableProduct }).strict(),
   z.object({ operation: z.literal("delete"), revision: z.number().int().nonnegative(), id: identifier }).strict(),
 ]);
-type Catalog = { revision: number; items: EnergyProduct[] };
+type Catalog = { regionalPrices?:typeof regionalPrices; revision: number; items: EnergyProduct[] };
 type StoredCatalog = Catalog & { seedVersion: number };
 type WriteContext = { signal: AbortSignal; assertCurrent: () => Promise<void> };
 
@@ -103,7 +104,7 @@ export class OfficeProductDatabase {
 
   async list(): Promise<Catalog> {
     const { revision, items } = await this.load();
-    return { revision, items };
+    return { revision, items, regionalPrices };
   }
 
   async search(query: string, limit = 16, category?: EnergyProductCategory) {
@@ -152,7 +153,7 @@ export class OfficeProductDatabase {
       data.revision++;
       ctx.signal.throwIfAborted();
       await writeJsonAtomically(this.file, data);
-      return { revision: data.revision, items: data.items };
+      return { revision: data.revision, items: data.items, regionalPrices };
     });
   }
 }

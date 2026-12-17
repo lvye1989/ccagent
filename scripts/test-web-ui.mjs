@@ -183,6 +183,7 @@ globalThis.fetch = async (route, options = {}) => {
   else if (route === "/api/energy/tasks") data = { tasks: [
     { id: "default", title: "原有任务" }, { id: secondEnergyTaskId, title: "独立能源任务" },
   ] };
+  else if (route.startsWith("/api/energy/database/feedback/learning?")) data = { recommendations: [] };
   else if (route.startsWith("/api/energy/database/portfolio/intent")) data = portfolioIntents.get(payload?.message) ?? { kind: "none" };
   else if (route.startsWith("/api/energy/database/portfolio/study") && !payload) data = { run: null };
   else if (route === "/api/energy/agent" || route.startsWith("/api/energy/agent?")) {
@@ -745,6 +746,13 @@ try {
   emit({ type: "execution_state", execution: null, lastTurnReason: "model_error", lastTurnFailure: { step: 26, requestId: sessionId }, resumableTurnId: null });
   assert.equal($("thread-continue").hidden, true);
   assert.doesNotMatch($("thread-status-detail").textContent, /余额|HTTP 402/);
+  emit({ type: "execution_state", execution: null, lastTurnReason: "model_error", resumableTurnId: null,
+    lastTurnFailure: { step: 1, requestId: sessionId, source: "provider", httpStatus: 403, billingStatus: "unverified" } });
+  assert.match($("thread-status-detail").textContent, /拒绝了访问.*模型权限.*HTTP 403/);
+  assert.doesNotMatch($("thread-status-detail").textContent, /核对原调用.*扣费状态/);
+  emit({ type: "execution_state", execution: null, lastTurnReason: "model_error", resumableTurnId: null,
+    lastTurnFailure: { step: 2, requestId: sessionId, source: "provider", code: "PROVIDER_CONNECTION_INTERRUPTED" } });
+  assert.match($("thread-status-detail").textContent, /连接中断.*原对话继续.*PROVIDER_CONNECTION_INTERRUPTED/);
   const recoveryHistory = [...document.querySelectorAll(".tool-history")].at(-1);
   assert.equal(recoveryHistory.open, false);
   assert.match(recoveryHistory.querySelector("summary").textContent, /1 项需关注/, "Incomplete results stay discoverable without expanded rows");
@@ -1030,7 +1038,8 @@ try {
   recoveredSessionSnapshot = { ...recoveredSessionSnapshot, lastTurnReason: "approval_expired", resumableTurnId: interruptedApprovalTurn };
   const beforeExpiredClick = calls.length;
   $("interaction-allow").click(); $("interaction-allow").click(); await settle();
-  assert.deepEqual(calls.slice(beforeExpiredClick).map(({ route }) => route).filter(route => !route.startsWith("/api/energy?")),
+  assert.deepEqual(calls.slice(beforeExpiredClick).map(({ route }) => route)
+    .filter(route => !route.startsWith("/api/energy?") && !route.startsWith("/api/energy/database/feedback/learning?")),
     [`/api/sessions/${sessionId}/respond`, `/api/sessions/${sessionId}`]);
   assert.equal(location.href, originalUrl);
   assert($("interaction-overlay").classList.contains("hidden"));
@@ -1060,7 +1069,8 @@ try {
   emit({ type: "execution_state", execution: null, lastTurnReason: "approval_expired", resumableTurnId: "restart-detected-on-reconnect" });
   await settle();
   assert.deepEqual(calls.slice(beforeApprovalReconnect).map(({ route }) => route)
-    .filter(route => route !== "/api/workspaces/chats" && !route.startsWith("/api/energy?")), [`/api/sessions/${sessionId}`]);
+    .filter(route => route !== "/api/workspaces/chats" && !route.startsWith("/api/energy?")
+      && !route.startsWith("/api/energy/database/feedback/learning?")), [`/api/sessions/${sessionId}`]);
   assert($("interaction-overlay").classList.contains("hidden"));
   assert.equal($("thread-continue").hidden, false);
   assert.equal(location.href, originalUrl);
@@ -1930,6 +1940,20 @@ try {
     } },
   });
   const reviewDialog = () => document.querySelector(".energy-survey-review-dialog[open]");
+  energyAgentPending = {type:"interaction",kind:"question",id:"measure-test",request:{questions:[],energyMeasureDiagnosis:{
+    status:"preview",version:"1.0",revision:18,query:{observation:"夜间基础负荷偏高"},items:[
+      {code:"K-06",name:"分体空调群控",issue:"现场无分体空调",reasons:[],fields:[],status:"暂排除"},
+      {code:"E-11",name:"能源监测",card:"monitoring-platform",status:"待补证",reasons:[],fields:[]}
+    ]}}};
+  emit(energyAgentPending);
+  const diagnosis=$("timeline").querySelector(".measure-card");
+  assert(diagnosis.querySelector('input[value="K-06"]').disabled);
+  diagnosis.querySelector('input[value="E-11"]').click();
+  [...diagnosis.querySelectorAll("button")].find(b=>b.textContent.includes("确认并打开")).click();
+  await settle();
+  assert.deepEqual(calls.findLast(({route})=>route.endsWith("/respond")).payload,
+    {id:"measure-test",answers:{measureChoice:JSON.stringify({selected:["E-11"],open:true})}});
+  assert.equal($("timeline").querySelector(".measure-card"),null);
   energyAgentPending = surveyReviewPrompt("energy-survey-review");
   emit(energyAgentPending);
   const reviewForm = reviewDialog().querySelector("form");

@@ -24,9 +24,13 @@ const saved = { id, revision: 1, projectName: "验收项目", baseline: { versio
   coefficientTable: { sourceCatalog: { "PV-QUOTE": "含税报价单" } }, review: { ranking: [candidate] }, result: { scenarios: [{ orientation: "npv", status: "infeasible",
     conflicts: { conflicts: [{ id: "budget", label: "预算", limit: 45000, relaxation: { status: "feasible", suggestedLimit: 50000 } }], notes: [] } }],
   sensitivity: null, excludedTiers: [] } };
-const record = {};
+const record = { workspace: "test-workspace" };
 let run = saved, launched = false, downloaded, posted, modal, customerOutcome, modalTitle;
 let feedbackAdmin = true, calibrationGroups = [], calibrationRequests = 0, diagnosisCases = [];
+const policy = { revision: 1, mode: "auto", gate: { baseline: "a".repeat(64), failures: [] }, history: [{
+  revision: 1, at: "2026-01-01T00:00:00.000Z", group: "b".repeat(64), reason: "outcomes", failures: [],
+  from: { retrieval: "recent-v2", calibration: null }, to: { retrieval: "history-v1", calibration: null },
+}] };
 const historicalCalls = [];
 const diagnosisQueries = [];
 const options = { canInteract: value => value === record, launchPortfolio: value => { assert.equal(value, record); launched = true; },
@@ -56,7 +60,15 @@ const options = { canInteract: value => value === record, launchPortfolio: value
       assert(feedbackAdmin);
       assert.equal(body, undefined);
       calibrationRequests++;
-      return { groups: calibrationGroups };
+      return { groups: calibrationGroups, policy };
+    }
+    if (route.endsWith("policy-control")) {
+      assert(feedbackAdmin);
+      assert.equal(params.workspace, record.workspace);
+      assert.deepEqual(body, { revision: policy.revision, action: policy.mode === "auto" ? "pause" : "resume" });
+      policy.mode = body.action === "pause" ? "paused" : "auto";
+      policy.revision++;
+      return { groups: calibrationGroups, policy };
     }
     if (route.endsWith("diagnosis-cases")) {
       assert(feedbackAdmin);
@@ -141,9 +153,12 @@ try {
   assert.match(view.panel.textContent, /未纳入目标排序/u);
   run.fingerprint = "a".repeat(64);
   run.review.decision = { status: "evaluated", scope: "financial", eligibleCount: 1, evaluatedCount: 1,
+    history: { projects: 8, accepted: 6, agreed: 7, retrieval: "history-v1", revision: 2, available: 8 },
     result: { choice: "C1", backend: "rule", model: "fixture", policyVersion: "fixture", calibrated: false,
       confidence: 0.7, acceptanceProbability: 0.45, gate: { autoRecommend: false, reasons: [] }, rows: [] } };
   await view.refresh();
+  assert.match(view.panel.textContent, /其他 8 个项目中，客户接受推荐 6 次，工程师同意 7 次/u);
+  assert.match(view.panel.textContent, /历史召回 · history-v1 · r2/u);
   click(view.panel, "客户选择记录");
   await delay(0);
   assert.equal(modalTitle, "登记客户选择");
@@ -152,7 +167,7 @@ try {
   input("核实的客户答复证据编号").value = "CLIENT-SIGN-1";
   modal.dispatchEvent(new window.Event("submit", { cancelable: true, bubbles: true }));
   await delay(0);
-  assert.deepEqual(customerOutcome, { id, fingerprint: run.fingerprint, candidateId: "C1", accepted: true,
+  assert.deepEqual(customerOutcome, { origin: "actual", id, fingerprint: run.fingerprint, candidateId: "C1", accepted: true,
     observedAt: new Date("2026-12-12T13:30").toISOString(), sourceRef: "CLIENT-SIGN-1" });
   assert.match(view.panel.textContent, /客户选择已登记/u);
   click(view.panel, "客户选择记录");
@@ -193,6 +208,10 @@ try {
     { range: "[0.8, 1.0]", count: 12, meanPredicted: 0.95, observedRate: 0.8 },
   ]) };
   calibrationGroups = [{ key: groupKey("financial", "jev"), status: "validated", projects: 60, trainingProjects: 40, holdoutProjects: 20,
+    retrieval: { effective: "recent-v2", revision: 1, changes: [
+      { revision: 1, from: "history-v1", to: "recent-v2", reason: "validated", samples: 10 }] },
+    experience: { successRate: 0.75, qualityRate: 0.9, comparison: {
+      baseline: "earlier-policy", baselineSamples: 18, successDelta: 0.1, qualityDelta: -0.05 } },
     choice: cohort, acceptance: cohort, highConfidence: { count: 12, successful: 11 } }, {
     key: groupKey("technical", "rule"), status: "insufficient_projects", projects: 4, trainingProjects: 0, holdoutProjects: 0,
   }];
@@ -200,6 +219,9 @@ try {
   await delay(0);
   assert.match(modal.textContent, /财务复算 · Jev · fixture-model · fixture-policy · 留出验证通过/u);
   assert.match(modal.textContent, /独立项目 60 · 训练 40 · 留出 20/u);
+  assert.match(modal.textContent, /客户接受率 75%.*工程师同意率 90%/u);
+  assert.match(modal.textContent, /近期项目 V2 · r1.*history-v1 → recent-v2 · 连续两批验证通过/u);
+  assert.match(modal.textContent, /earlier-policy.*\+10\.0 个百分点.*-5\.0 个百分点/u);
   assert.match(modal.textContent, /客户接受 11 项/u);
   assert.match(modal.textContent, /工程师同意推荐方案/u);
   assert.match(modal.textContent, /客户接受推荐方案/u);
@@ -210,6 +232,14 @@ try {
   assert.equal(modal.querySelectorAll('canvas[aria-hidden="true"]').length, 2);
   assert.equal(plottedReliabilityPoints.length, 8);
   assert.equal(calibrationRequests, 2);
+  assert.match(modal.textContent, /四组基线与召回回归通过/u);
+  assert.match(modal.textContent, /策略变更记录.*recent-v2 \/ 未校准.*history-v1 \/ 未校准.*实绩下降/u);
+  click(modal, "暂停并回退");
+  await delay(0);
+  assert.match(modal.textContent, /r2 · 管理员已暂停/u);
+  click(modal, "重新验收并恢复");
+  await delay(0);
+  assert.match(modal.textContent, /r3 · 按组自动验收/u);
   options.closeModal();
 
   click(view.panel, "历史诊断案例");

@@ -3,6 +3,7 @@ import { auditBaselineTables, auditQuota } from "./office-audit-report-baseline.
 import { auditReportFields } from "./office-audit-report-fields.js";
 import { auditImplementation } from "./office-audit-report-implementation.js";
 import type { OfficeReportVariant } from "./office-report-variants.js";
+import { verifyStudyNumbers } from "./office-study-checks.js";
 import type { StudyRun } from "./office-study.js";
 import { officeTemplate } from "./template.js";
 import type { EnergyGraphic, EnergyState } from "./types.js";
@@ -41,6 +42,7 @@ export function prepareAuditReport(run: StudyRun) {
   if (!audit || run.input.reference || !fields.projectName) {
     throw new EnergyError("请先上传审计 PDF 并完成多目标比选。", 409);
   }
+  verifyStudyNumbers(run);
   const basis = { fields, baselineTables: auditBaselineTables(run, fields), quota: auditQuota(run) };
   return (variant?: AuditEdition) => renderAuditReport(run, audit, basis, variant);
 }
@@ -105,13 +107,13 @@ function renderAuditReport(run: StudyRun, audit: NonNullable<StudyRun["audit"]>,
     p112: "按" + e.bills.length + "条月度水电账单逐年汇总，电量、电费与水量、水费分别核对。" + (e.issues.find(t => t.includes("三年均值")) ?? ""),
     p114: site?.coalKgPerKwh ? "注：购电折标系数采用审计值" + site.coalKgPerKwh + " kgce/kWh，折标结果不含供热及车辆燃料。" : "注：电力折标系数以审计依据为准。",
     p115: note(/^各措施以/u),
-    p117: "基准年购电" + n(e.electricityKwh) + " kWh，支出" + n(e.electricityCost) + "元。" + (el ? el.month + "月用电最高，达" + n(el.quantity) + " kWh。" : "") + (analysis.find(s => s.includes("相较")) ?? ""),
+    p117: "基准年购电" + n(e.electricityKwh) + " kWh，支出" + n(e.electricityCost) + "元。" + (el ? el.month + "月用电最高，达" + n(el.quantity) + " kWh。" : "") + (analysis.find(s => s.includes("相较")) ?? "") + analysis.filter(t => /^用电(?:费用同比|同比增量)/u.test(t)).join(""),
     p118: "表1-4  " + e.year + "年逐月用电量及占比",
     p119: "注：" + cite("bills") + "。" + (e.issues.find(t => t.includes("电量列")) ?? ""),
     p121: [e.acKwh && "空调通风用电" + n(e.acKwh) + " kWh，占全年购电的" + pct(e.acKwh * 100 / e.electricityKwh),
       e.lightingKwh && "照明用电" + n(e.lightingKwh) + " kWh"].filter(Boolean).join("，") + "。分项用电决定各措施可计入的节电上限。",
     p123: "注：" + cite("balance") + "。各项占比按未取整的电量计算。",
-    p125: "基准年用水" + n(e.waterM3) + " m³，水费" + n(e.waterCost) + "元。" + (water ? water.month + "月用量最高，达" + n(water.quantity) + " m³。" : "") + "宜对照抄表周期、绿化与补水记录排查峰值成因。",
+    p125: "基准年用水" + n(e.waterM3) + " m³，水费" + n(e.waterCost) + "元。" + (water ? water.month + "月用量最高，达" + n(water.quantity) + " m³。" : "") + analysis.filter(t => /^用水(?:费用同比|同比增量)/u.test(t)).join(""),
     p126: "表1-6  " + e.year + "年逐月用水量及占比",
     p127: "注：" + (e.issues.find(t => t.includes("用水") && t.includes("账单")) ?? "用水量以逐月账单为准。"),
     p129: (site?.heatSource ? "供暖热源为" + site.heatSource + "。" : "") + (e.heatUnpaid ? "审计记录的应付热费尚未缴纳，不能将节热量直接折为现金收入。" : "") + "车辆用油与本期改造无直接关联。",

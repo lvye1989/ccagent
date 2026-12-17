@@ -115,3 +115,9 @@
 .study-reports .energy-button { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
 .energy-study .study-details { overflow-wrap:anywhere; }
 .energy-study .energy-database-panel-header, .energy-study .energy-database-actions { flex-wrap:wrap; }
+
+.study-contract { display: grid; gap: 12px; padding: 12px 0; }
+.study-contract-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr)); gap: 10px; align-items: end; }
+.study-contract-grid:empty { display: none; }
+.study-contract input[type=checkbox] { accent-color: var(--study-accent); }
+.study-contract .energy-modal-input { width: 100%; min-width: 0; }

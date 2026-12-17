@@ -2,6 +2,8 @@ import { createDataProcessingUI } from "./data-processing.js";
 import { createStudyPanel } from "./energy-study.js";
 import { createPortfolioPanel } from "./energy-portfolio-review.js";
 import { createMvPanel } from "./energy-mv-records.js";
+import { createFeedbackPanel } from "./energy-feedback.js";
+import { createMeasurePanel } from "./energy-measures.js";
 import { createHeatSourcePanel } from "./energy-heat-source.js";
 import { createWeatherPanel, datasetFileActions } from "./energy-weather.js";
 
@@ -9,8 +11,51 @@ import { createWeatherPanel, datasetFileActions } from "./energy-weather.js";
 // Queue a task after the frame callback. A second rAF can cost a full extra second
 // in an occluded Chrome window. This estimates presentation, not compositor timing.
 const controlTimings = new WeakMap();
+const foregroundSamples = [];
+function responseHistory() {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem("energy-response-v1") ?? "[]");
+    if (Array.isArray(parsed)) return parsed.filter(pair=>Array.isArray(pair) && pair.length===2 &&
+      pair.every(n=>Number.isFinite(n) && n>=0)).slice(-100);
+  } catch {}
+  return foregroundSamples;
+}
+function showReliability(options,record) {
+  const box = element("div","energy-database-scroll");
+  const rows = responseHistory();
+  const p95 = i => rows.map(pair=>pair[i]).sort((a,b)=>a-b)[Math.ceil(rows.length*.95)-1];
+  box.append(element("p","",rows.length ? "本标签页前台操作 "+rows.length+" 次"+(rows.length<20?"（样本不足）":"")+" · 首次反馈 P95 "+p95(0)+" ms · 结果显示 P95 "+p95(1)+" ms" : "本标签页暂无前台操作样本。"));
+  const status = element("p","","正在读取工具记录…");
+  box.append(status);
+  options.openModal("运行监测",box);
+  void options.request(record,"tool-metrics").then(result=>{
+    status.textContent="当前账户历史 · 成功率按有效调用统计，幂等重放单列。";
+    for(const [title,archive] of [["Agent 工具",result.accountHistory],["用户确认操作",result.confirmedOperationHistory]]) {
+      box.append(element("h3","",title));
+      if (!archive?.available || !archive.sampleCount) {
+        box.append(element("p","",archive?.available ? "暂无调用记录。" : "记录暂不可用。")); continue;
+      }
+      box.append(element("p","energy-database-muted",archive.from+" — "+archive.through));
+      box.append(table(["工具","有效调用","成功率","P95 (ms)","重试","重放","提示"],[archive.summary,...archive.items].map(r=>[
+        r.tool==="all"?"合计":r.tool,r.reliabilitySamples,r.successRate==null?"—":(100*r.successRate).toFixed(2)+"%",
+        r.p95Ms==null?"—":Math.ceil(r.p95Ms),r.retries,r.idempotencyHits,
+        [...(r.reliabilitySamples<100?["不足 100 次"]:[]),...r.alerts.map(a=>a==="low_success_rate"?"成功率低于 99%":"耗时偏高")].join(" · ") || "—"
+      ])));
+    }
+  }).catch(error=>{status.textContent=error.status===403 ? "工具历史仅管理员可见。" : error.message || "监测记录读取失败";});
+}
 function afterFrame() {
-  return new Promise(resolve => requestAnimationFrame(() => setTimeout(() => resolve(performance.now()), 0)));
+  return new Promise(resolve => requestAnimationFrame(() => {
+    // A task after the frame avoids clamped timers. Still include time waiting for the frame itself.
+    if (typeof MessageChannel==="undefined") return setTimeout(()=>resolve(performance.now()),0);
+    const {port1,port2}=new MessageChannel();
+    port1.onmessage=()=>{
+      port1.close();
+      port2.close();
+      resolve(performance.now());
+    };
+    port2.postMessage(null);
+  }));
 }
 
 export function measureEnergyResponse(control) {
@@ -26,6 +71,12 @@ export function measureEnergyResponse(control) {
       recent.push({ feedback: first - start, updated: updated - start, total: ready - start, foreground });
       if (recent.length > 100) recent.shift();
       controlTimings.set(control, recent);
+      if (foreground && document.hasFocus()) {
+        const rows = responseHistory();
+        rows.push([Math.ceil(first-start),Math.ceil(ready-start)]);
+        if (rows.length>100) rows.shift();
+        try { sessionStorage.setItem("energy-response-v1",JSON.stringify(rows)); } catch {}
+      }
       const p95 = key => Math.ceil(recent.map(row => row[key]).sort((a, b) => a - b)[Math.ceil(recent.length * 0.95) - 1]);
       const unfocused = recent.filter(row => !row.foreground).length;
       const scope = unfocused ? `（含 ${unfocused} 次非焦点窗口）` : "";
@@ -318,13 +369,33 @@ function createProductPanel(options, record) {
   const add = button("新增产品", () => editProduct(), "energy-button energy-primary");
   const reload = button("刷新", () => void refresh());
   tools.append(reload, add);
-  content.append(filters, list);
+  const regional = element("details","study-details");
+  content.append(filters, regional, list);
   let catalog, loading = false, after, focusedId;
 
   function render() {
     add.disabled = !catalog || loading;
     reload.disabled = loading;
     const terms = search.value.normalize("NFKC").toLowerCase().split(/[\s,，、]+/u).filter(Boolean);
+    const references = (catalog?.regionalPrices ?? []).filter(r=>
+      (!category.value || category.value===r.category) && terms.every(t=>Object.values(r).join(" ").normalize("NFKC").toLowerCase().includes(t)));
+    regional.hidden = !references.length;
+    regional.replaceChildren(element("summary","","地区成交价 · "+references.length));
+    for (const r of references) {
+      const line = element("div","energy-database-actions");
+      const link = element("a","",r.region+" · "+r.date);
+      link.href=r.url;
+      link.target="_blank";
+      link.rel="noopener noreferrer";
+      const title = r.brand+" "+r.type+" "+r.model;
+      line.append(link,element("strong","",title),element("span","",r.price+" "+r.unit),button("引用到产品库",()=>editProduct({
+        type:title,category:r.category,referenceOnly:true,source:r.id,usage:r.basis,
+        parameters:[{label:"品牌",value:r.brand},{label:"型号",value:r.model},{label:"成交地区",value:r.region},{label:"公告日期",value:r.date}],
+        marketReference:{price:r.price,unit:r.unit,pricingBasis:r.region+" "+r.date+" "+r.basis,
+          quotes:[{label:"中国政府采购网 "+r.id,url:r.url}]}
+      })));
+      regional.append(line,element("p","energy-database-muted",r.basis));
+    }
     const matches = (catalog?.items ?? []).filter(product => {
       if (focusedId) return product.id === focusedId;
       if (category.value && product.category !== category.value) return false;
@@ -335,7 +406,7 @@ function createProductPanel(options, record) {
       return terms.every(term => text.includes(term));
     });
     list.replaceChildren();
-    if (catalog && !matches.length) list.append(element("p", "energy-products-empty", terms.length || category.value ? "没有匹配的产品。" : "产品库暂无记录。"));
+    if (catalog && !matches.length && !references.length) list.append(element("p", "energy-products-empty", terms.length || category.value ? "没有匹配的产品。" : "产品库暂无记录。"));
     for (const product of matches) {
       const card = element("article", "energy-product");
       const hasIllustration = /^\/energy\/[a-z0-9._-]+\.(png|jpe?g|webp)$/i.test(product.image);
@@ -432,7 +503,7 @@ function createProductPanel(options, record) {
     const form = element("form", "energy-database-form");
     const id = textField("产品编号", { value: product?.id, placeholder: "留空由系统分配", maxLength: 64 });
     id.input.pattern = String.raw`[A-Za-z0-9][A-Za-z0-9._\-]{0,63}`;
-    id.input.readOnly = Boolean(product);
+    id.input.readOnly = Boolean(product?.id);
     const type = textField("产品名称或类型", { value: product?.type, required: true, maxLength: 120 });
     const group = element("label", "energy-database-field", "改造类别");
     const groupInput = productCategorySelect("改造类别", "未分类", product?.category);
@@ -485,13 +556,13 @@ function createProductPanel(options, record) {
       if (amount && (!/^\d+(?:\.\d+)?(?:\s*(?:—|–|~|至|-)\s*\d+(?:\.\d+)?)?$/u.test(amount) || !unit || !basis)) {
         throw new Error("请输入单个价格或价格区间，并填写计价单位和报价口径。");
       }
-      return { operation: product ? "update" : "create", revision, ...(product && { id: product.id }),
+      return { operation: product?.id ? "update" : "create", revision, ...(product?.id && { id: product.id }),
         product: { ...(id.input.value.trim() && { id: id.input.value.trim() }), type: name,
           ...(groupInput.value && { category: groupInput.value }), ...(referenceOnly.checked && { referenceOnly: true }),
           ...(amount ? { marketReference: { price: amount, unit, pricingBasis: basis, quotes } } : reference && { marketReference: null }),
           parameters, usage: usage.input.value.trim(), source: source.input.value.trim(), image: product?.image ?? "" } };
     });
-    options.openModal(product ? "编辑产品" : "新增产品", form);
+    options.openModal(product?.id ? "编辑产品" : "新增产品", form);
     type.input.focus();
   }
 
@@ -993,7 +1064,13 @@ function createProcessingPanel({ api, getWorkspace, request, canInteract, getTas
 
 export function createEnergyDatabasePanels(options) {
   const builders = { coefficients: createCoefficientPanel, products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel, weather: createWeatherPanel,
-    study: createStudyPanel, heatSource: createHeatSourcePanel, portfolio: createPortfolioPanel, mv: createMvPanel };
+    study: (options,record)=>{
+      const view = createStudyPanel({...options,measureResponse:measureEnergyResponse},record);
+      const monitor = button("运行监测",()=>showReliability(options,record));
+      monitor.title = "工具历史仅管理员可读";
+      view.panel.querySelector("h2").append(" ",monitor);
+      return view;
+    }, heatSource: createHeatSourcePanel, portfolio: createPortfolioPanel, mv: createMvPanel, feedback: createFeedbackPanel, measures: createMeasurePanel };
   const pages = new WeakMap();
   let processing;
   function pageFor(page, record) {

@@ -1,3 +1,4 @@
+import { monthlyFindings } from "./office-study-checks.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { AUDIT_PDF_BASE64, AUDIT_PDF_BYTES, AUDIT_PDF_MB } from "../../web/audit-upload.js";
@@ -43,6 +44,7 @@ export function auditOverview(e: AuditEvidence) {
       "热力按报告所列单位折算为 " + fmt.format(e.heatGj * e.heatCarbonTonsPerTj / 1000) +
       " tCO₂。若适用 JS/T 303—2026 第 8.3 条外购热力缺省因子 0.11 tCO₂/GJ，同一热量对应 " +
       fmt.format(e.heatGj * 0.11) + " tCO₂。需先核实供热量与适用因子，本次不计供热减排。"] : []),
+    ...monthlyFindings(e),
     ...e.diagnostics,
   ].filter(Boolean);
   return { analysis, ledger: { electricity, water, historicalFee } };
@@ -95,7 +97,7 @@ export function auditFees(audit: AuditRecord, input: StudyInput, candidates: Stu
 }
 
 export function auditDiagnoses(input: StudyInput, e: AuditEvidence): StudyDiagnosis[] {
-  const rows = diagnoseStudy(input);
+  const rows = diagnoseStudy(input).filter(row => !["ac-control", "office-control"].includes(row.measureId));
   const describe = (id: StudyDiagnosis["measureId"], label: string, consumption: number | undefined, action: string) => {
     const tiers = input.portfolio.tiers.filter(t => t.measureId === id && t.status !== "pending");
     const sources = new Set(tiers.flatMap(t => t.sourceIds ?? []));

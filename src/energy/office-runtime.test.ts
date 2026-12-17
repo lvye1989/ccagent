@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { getArchivedToolExecutionMetrics } from "../tools/tool-execution-observability.js";
 import { EnergyError, RetryableEnergyError } from "./energy-error.js";
 import { calculateLightingOptimization, reviewLightingOptimizationInputs } from "./lighting-optimization.js";
 import { calculateMonitoringPlatform, reviewMonitoringPlatformInputs } from "./monitoring-platform.js";
@@ -12,7 +13,8 @@ import type { StoredEnergy } from "./office-draft-migration.js";
 import { monitoringPlatformTool } from "./office-measurement-inputs.js";
 import { OfficeMeasurementService } from "./office-measurement-service.js";
 import { evaluateEnergy } from "./office-proposal-evaluation.js";
-import { officeToolMetrics, recordToolOutcome, runOfficeToolCalculation, validateOfficeToolResult } from "./office-tool-runtime.js";
+import { officeConfirmedToolArchive, officeToolMetrics, recordToolOutcome, runOfficeToolCalculation,
+  validateOfficeToolResult } from "./office-tool-runtime.js";
 import type { Context } from "./office-workbench-input.js";
 import { RainfallDatabase } from "./rainfall-database.js";
 import { calculateRainwater, reviewRainwaterInputs } from "./rainwater.js";
@@ -57,15 +59,16 @@ async function measurement(t: TestContext) {
   const write = (value: StoredEnergy) => withFileTransaction(file, () => writeJsonAtomically(file, value));
   await write(draft());
   const rainfall = new RainfallDatabase(path.join(folder, "rainfall.json"), folder);
+  const archive = officeConfirmedToolArchive(path.join(folder, "account"));
   const service = new OfficeMeasurementService(file, rainfall, read, async ({ state }) => ({
     state, rainwater: state.rainwater, template: officeTemplate, products: [], surveyFields: [],
     surveySources: {}, ...evaluateEnergy(state.values),
-  }));
-  return { service, read, write, completedFiles };
+  }), archive);
+  return { service, read, write, completedFiles, archive };
 }
 
 test("two concurrent confirms commit one revision and a subsequent replay returns the same result", { timeout: 10_000 }, async t => {
-  const { service, read, completedFiles } = await measurement(t);
+  const { service, read, completedFiles, archive } = await measurement(t);
   const outcomes: unknown[] = [];
   const events = channel("ccagent.energy.tool");
   const observe = (event: unknown) => { outcomes.push(event); };
@@ -97,10 +100,22 @@ test("two concurrent confirms commit one revision and a subsequent replay return
   }
   assert.deepEqual(outcomes.map(event => (event as { outcome: string }).outcome).sort(), ["completed", "duplicate", "duplicate"]);
   assert.doesNotMatch(JSON.stringify(outcomes), /测试项目|试点市|rain-test/u);
+  const { items } = await getArchivedToolExecutionMetrics(archive);
+  const timing = items.find(item => item.tool === "rainwater");
+  assert.deepEqual([timing?.calls, timing?.executed, timing?.succeeded, timing?.idempotencyHits], [3, 1, 1, 2]);
+  assert.equal(timing?.successRate, 1);
+  assert.equal(timing?.outputValidationSamples, 1);
+  assert.equal(timing?.outputValidationPassRate, 1);
+  assert.equal(timing?.replayRate, 2 / 3);
+  assert.ok(timing?.p95Ms !== null && timing?.p95Ms !== undefined);
+  const raw = await readFile(path.join(archive, "tool-timing-window.json"), "utf8");
+  assert.doesNotMatch(raw, /测试项目|试点市|rain-test|"taskId"|"caller"|"inputs"|"result"/u);
+  const other = officeConfirmedToolArchive(path.resolve(archive, "..", "..", "..", "other-account"));
+  assert.deepEqual((await getArchivedToolExecutionMetrics(other)).items, []);
 });
 
 test("aborting after calculation and before commit leaves the reviewed card untouched", async t => {
-  const { service, read } = await measurement(t);
+  const { service, read, archive } = await measurement(t);
   const controller = new AbortController();
   const before = await read();
   await assert.rejects(service.dispatch("rainwater", confirm, {
@@ -108,6 +123,10 @@ test("aborting after calculation and before commit leaves the reviewed card unto
     commitMeasurement: async commit => { controller.abort(); return commit(); },
   }), { name: "AbortError" });
   assert.deepEqual(await read(), before);
+  const timing = (await getArchivedToolExecutionMetrics(archive)).items.find(item => item.tool === "rainwater");
+  assert.equal(timing?.callerCancellations, 1);
+  assert.equal(timing?.failed, 0);
+  assert.equal(timing?.p95Ms, null);
 });
 
 test("a card cancellation wins over its in-flight confirmation", async t => {
@@ -125,7 +144,7 @@ test("a card cancellation wins over its in-flight confirmation", async t => {
 });
 
 test("a concurrent draft edit rejects the stale calculation without overwriting any newer fields", async t => {
-  const { service, read, write } = await measurement(t);
+  const { service, read, write, archive } = await measurement(t);
   const edited = await read();
   edited.state.values.projectName = "其他页面已修改";
   edited.state.revision++;
@@ -133,10 +152,15 @@ test("a concurrent draft edit rejects the stale calculation without overwriting 
     ...active, commitMeasurement: async commit => { await write(edited); return commit(); },
   }), { code: "ENERGY_REVISION", status: 409 });
   assert.deepEqual(await read(), edited);
+  const timing = (await getArchivedToolExecutionMetrics(archive)).items.find(item => item.tool === "rainwater");
+  assert.equal(timing?.rejectedRequests, 1);
+  assert.equal(timing?.failed, 0);
+  assert.equal(timing?.p95Ms, null);
+  assert.match(await readFile(path.join(archive, "tool-timing-window.json"), "utf8"), /"code": "ENERGY_REVISION"/u);
 });
 
 test("a failed output check prevents commit, preserves the review and counts as a failed execution", async t => {
-  const { service, read, write } = await measurement(t);
+  const { service, read, write, archive } = await measurement(t);
   const reviewed = await read();
   const inputs = reviewMonitoringPlatformInputs({ meterRows: [{ id: "meter1", target: 10, installed: 7 }] });
   reviewed.state.monitoringPlatform = { id: "meters", revision: 1, status: "review", inputs, sources: {} };
@@ -153,10 +177,18 @@ test("a failed output check prevents commit, preserves the review and counts as 
   const metrics = officeToolMetrics().find(row => row.tool === "monitoring-platform");
   assert.equal(metrics?.executed, 1);
   assert.equal(metrics.successRate, 0);
+  const timing = (await getArchivedToolExecutionMetrics(archive)).items.find(item => item.tool === "monitoring-platform");
+  assert.equal(timing?.outputRejections, 1);
+  assert.equal(timing?.outputValidationSamples, 1);
+  assert.equal(timing?.outputValidationPassRate, 0);
+  assert.equal(timing?.failed, 1);
+  const issues = JSON.parse(await readFile(path.join(archive, "tool-output-issues.json"), "utf8"));
+  assert.deepEqual(issues.map(({ tool, code, fields }: { tool: string; code: string; fields: string[] }) => ({ tool, code, fields })),
+    [{ tool: "monitoring-platform", code: "ENERGY_TOOL_OUTPUT", fields: [] }]);
 });
 
 test("a confirmation retries a transient calculation before its only commit", async t => {
-  const { service, read, write } = await measurement(t);
+  const { service, read, write, archive } = await measurement(t);
   const stored = await read();
   const inputs = reviewMonitoringPlatformInputs({ meterRows: [{ id: "meter1", target: 10, installed: 7 }] });
   stored.state.monitoringPlatform = { id: "retry-card", revision: 1, status: "review", inputs, sources: {} };
@@ -179,6 +211,8 @@ test("a confirmation retries a transient calculation before its only commit", as
   assert.deepEqual(await service.dispatch("monitoring-platform", request, ctx), confirmed);
   assert.equal(attempts, 2);
   assert.equal(commits, 1);
+  const timing = (await getArchivedToolExecutionMetrics(archive)).items.find(item => item.tool === "monitoring-platform");
+  assert.deepEqual([timing?.succeeded, timing?.retries, timing?.idempotencyHits], [1, 1, 1]);
 });
 
 test("a cancelled confirmation cannot commit even if the calculation returns later", async t => {

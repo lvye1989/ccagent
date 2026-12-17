@@ -30,6 +30,7 @@ import { assembleStreamResult } from "../streamResult.js";
 import { APIError } from "@anthropic-ai/sdk";
 
 import { requestOutputTokens } from "../client.js";
+import { ProviderTlsConnectionResetError } from "../errors.js";
 import type { StreamRequestParams, StreamResult } from "../streaming.js";
 import type { ModelProfile } from "./profile.js";
 import type {
@@ -261,7 +262,7 @@ export function prepareRequest(profile: ModelProfile, params: StreamRequestParam
     if (Array.isArray(body.tools)) {
       body.tools = body.tools.map(tool => tool.type === "function" &&
         (tool.name === "CadCraftParkingPreview" || tool.name === "CadCraftParkingQuestions" ||
-          tool.name === "EnergySurveyComplete" || tool.name === "EnergyProjectContext" || tool.name === "HeatingClimateCompensation" || tool.name === "EnergyWeatherData" ||
+          tool.name === "EnergyMeasureDiagnosis" || tool.name === "EnergySurveyComplete" || tool.name === "EnergyProjectContext" || tool.name === "HeatingClimateCompensation" || tool.name === "EnergyWeatherData" ||
           tool.name === "HeatSourceComparison" || tool.name === "EnergyPortfolioComparison" ||
           tool.name === "EnergyTierCoefficientTable" || tool.name === "EnergyPortfolioWorkflow" ||
           schemaUsesRegexLookaround(tool.parameters))
@@ -343,6 +344,21 @@ function parserFor(provider: ProviderType): (s: ReadableStream) => AsyncGenerato
   }
 }
 
+async function fetchProvider(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    const cause = error instanceof TypeError ? error.cause : undefined;
+    // A reset at this point precedes the HTTP request. Other socket resets can
+    // occur after the provider received the request, so do not treat them alike.
+    if (cause instanceof Error && (cause as NodeJS.ErrnoException).code === "ECONNRESET"
+        && cause.message === "Client network socket disconnected before secure TLS connection was established") {
+      throw new ProviderTlsConnectionResetError(error);
+    }
+    throw error;
+  }
+}
+
 // ─── Core: one streaming attempt against a non-Anthropic provider ──────────
 
 /**
@@ -376,7 +392,7 @@ export async function* streamViaProvider(
   }) : local ? await platformRequest(url, {
     method: "POST", headers: prepared.headers, body: Buffer.from(JSON.stringify(prepared.body)),
     signal: params.signal, timeoutMs: params.localRequestTimeoutMs,
-  }) : await fetch(prepared.url, {
+  }) : await fetchProvider(prepared.url, {
     method: "POST",
     headers: prepared.headers,
     body: JSON.stringify(prepared.body),

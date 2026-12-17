@@ -1,4 +1,5 @@
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
+import { recordSurveyFeedback, surveyBefore } from "./office-feedback-log.js";
 import { auditReportFieldSchema, extractLiteralAuditFields } from "../services/data/audit-report-fields.js";
 import { extractVerifiedMonthlyBills } from "../services/data/audit-report-monthly-bills.js";
 import type { AuditReportProcessing } from "../services/data/audit-report-processing.js";
@@ -6,14 +7,13 @@ import { extractLabeledFacts, normalizeEnergyValue } from "./agent.js";
 import { coefficientLibraryName, type OfficeCoefficientLibrary } from "./office-coefficient-library.js";
 import { EnergyError } from "./energy-error.js";
 import { extractAuditEvidence } from "./office-audit-extraction.js";
-import { searchOfficeRetrieval } from "./office-data-retrieval.js";
+import { searchOfficeRetrieval, type RetrievalWorkbench } from "./office-data-retrieval.js";
 import type { StoredEnergy } from "./office-draft-migration.js";
 import { officeLibraryId, type OfficeLibrary, type OfficeLibraryItem } from "./office-library.js";
 import { evaluateSurvey } from "./office-proposal-evaluation.js";
 import { baselineAuditFields } from "./office-survey-evidence.js";
 import { checkRevision, equivalent, fieldById, importFields, type Context } from "./office-workbench-input.js";
 import { readEnergyPdfPages } from "./sourceDocuments.js";
-import type { EnergyWorkbench } from "./workbench.js";
 
 export type CompletionRequest = { source?: string; fieldIds?: string[] };
 export type ProcessingSource = {
@@ -143,7 +143,7 @@ export async function coefficientPlan(library: OfficeCoefficientLibrary, stored:
   return { card, checks: [async () => (await library.list()).revision === view.revision], documents: [] as string[], coefficients: true };
 }
 
-export async function previewSurveyCompletion(bench: EnergyWorkbench, library: OfficeLibrary, stored: StoredEnergy,
+export async function previewSurveyCompletion(bench: RetrievalWorkbench, library: OfficeLibrary, stored: StoredEnergy,
   request: CompletionRequest, processing: ProcessingSource, signal: AbortSignal) {
   const origin = request.source?.trim().replace(/^《(.+)》$/u, "$1");
   if (origin === coefficientLibraryName || origin?.startsWith("CF-"))
@@ -311,7 +311,7 @@ export function selectedRows(card: CompletionCard, selection: string) {
 }
 
 export async function applySurveyCompletion(file: string, read: () => Promise<StoredEnergy>, library: OfficeLibrary,
-  plan: CompletionPlan, selection: string, ctx: Pick<Context, "signal" | "assertCurrent">) {
+  plan: CompletionPlan, selection: string, ctx: Pick<Context, "signal" | "assertCurrent" | "actor">) {
   const rows = selectedRows(plan.card, selection);
   return withFileTransaction(file, async () => {
     const stored = await read();
@@ -327,6 +327,7 @@ export async function applySurveyCompletion(file: string, read: () => Promise<St
     const years = [next.historyYear1, next.historyYear2, next.historyYear3].map(Number);
     if (rows.some(row => /^historyYear/u.test(row.field)) && years.some((year, i) =>
       year && years.slice(i + 1).some(later => later && later <= year))) throw new EnergyError("近三年账单年度须按从早到晚排列。");
+    const prior = surveyBefore(stored);
     for (const row of rows) {
       state.values[row.field] = row.value;
       const source = row.name + "（" + row.locator + "）";
@@ -337,6 +338,7 @@ export async function applySurveyCompletion(file: string, read: () => Promise<St
     const { calculations } = evaluateSurvey(state.values);
     const linked = Object.fromEntries(Object.entries(calculations).filter(([, result]) => typeof result.value === "number" &&
       !result.issues?.length && !result.missing.length).map(([key, result]) => [key, result.value]));
+    await recordSurveyFeedback(file, stored, prior, "确认补填", ctx.actor);
     state.revision++;
     state.savedAt = null;
     delete state.surveySavedAt;

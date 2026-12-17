@@ -167,9 +167,15 @@ type DraftArchive = {
 };
 
 export type StoredEnergy = {
+  measureReviews?: import("./measure-diagnosis.js").DiagnosisRecord[];
+  feedbackLog?: import("./office-feedback-log.js").FeedbackJournal;
+  rsiCards?: import("./office-rsi-journal.js").RsiJournal;
+  rsiAuditLinks?: Record<string, number>;
+  parameterLearning?: import("./office-parameter-learning.js").LearningEvent[];
+  pendingFeedback?: import("./office-feedback-log.js").PendingFeedback;
   agentSessions?: { standard?: string; project?: string };
   agentReview?: OfficeAgentReview;
-  measurementBases?: Partial<Record<import("./office-tool-routing.js").OfficeToolId, { operationId: string; fingerprint: string; projectOnly: boolean }>>;
+  measurementBases?: Partial<Record<import("./office-tool-routing.js").OfficeToolId, { operationId: string; fingerprint: string; projectOnly: boolean; routeRunId?: string }>>;
   databaseBaselines?: OfficeDatabaseBaselineVersion[];
   project?: unknown;
   state: EnergyState;

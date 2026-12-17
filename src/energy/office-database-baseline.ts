@@ -73,6 +73,15 @@ export const officeEnergyDirections = [
   { id: "solar-pv", label: "分布式光伏" },
   { id: "monitoring-platform", label: "能源监测平台" },
   { id: "heating-climate-compensation", label: "供热气候补偿" },
+  { id: "heat-source", label: "热源改造" },
+  { id: "ac-control", label: "分体空调控制" },
+  { id: "office-control", label: "办公回路控制" },
+  { id: "central-ac", label: "中央空调优化" },
+  { id: "envelope", label: "围护结构保温" },
+  { id: "solar-storage", label: "既有光伏配储" },
+  { id: "hot-water", label: "生活热水热泵" },
+  { id: "heat-recovery", label: "余热回收" },
+  { id: "variable-drive", label: "水泵与风机变频" },
   { id: "transformer-efficiency", label: "变压器能效提升" },
 ] as const;
 export type OfficeEnergyDirection = typeof officeEnergyDirections[number]["id"];

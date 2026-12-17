@@ -24,6 +24,7 @@ import {
   getRetryAfterMs,
   is529Error,
   isRetryableError,
+  ProviderTlsConnectionResetError,
 } from "./errors.js";
 
 /**
@@ -51,6 +52,10 @@ export function getMaxRetries(): number {
     if (Number.isFinite(parsed) && parsed >= 0) return parsed;
   }
   return DEFAULT_MAX_RETRIES;
+}
+
+export function getErrorRetryLimit(error: unknown, maxRetries: number): number {
+  return error instanceof ProviderTlsConnectionResetError ? Math.min(1, maxRetries) : maxRetries;
 }
 
 /**
@@ -128,7 +133,7 @@ export function decideRetry(
     return { retry: false, delayMs: 0, consecutive529 };
   }
 
-  if (attempt >= options.maxRetries + 1) {
+  if (attempt > getErrorRetryLimit(error, options.maxRetries)) {
     return { retry: false, delayMs: 0, consecutive529 };
   }
 

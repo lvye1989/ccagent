@@ -29,6 +29,7 @@ export type Body = Record<string, unknown>;
 export type SourceUpload = { name: string; mimeType: string; bytes: Buffer; extension: string; kind: EnergySource["kind"] };
 type ImportModel = { label: string; local: boolean; timeoutMs: number; ask: (signal: AbortSignal) => EnergyAsk };
 export type Context = {
+  actor?: string;
   ask?: EnergyAsk;
   importModel?: ImportModel;
   model?: string;
@@ -36,6 +37,7 @@ export type Context = {
   signal: AbortSignal;
   assertCurrent: () => Promise<void>;
   officeToolRoute?: import("./office-chat-intent.js").OfficeToolRoute;
+  routeRunId?: string;
   measurementProjectOnly?: boolean;
   commitMeasurement?: <T>(commit: () => Promise<T>) => Promise<T>;
 };

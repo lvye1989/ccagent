@@ -5,8 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { withFileTransaction, writeJsonAtomically } from "../utils/fileTransaction.js";
 import { createJevDecisionBackend, decideScheme, type DecisionBackend, type DecisionBackendKind, type SchemeDecisionResult, type SchemePreferences } from "./decision-layer.js";
-import type { OfficeDecisionCalibration } from "./office-decision-calibration.js";
-import type { OfficeCustomerOutcomes } from "./office-project-feedback.js";
+import type { ManagedCalibration } from "./office-rsi-policy.js";
+import { feedbackProjectNameKey, type OfficeCustomerOutcomes } from "./office-project-feedback.js";
 import { EnergyError } from "./energy-error.js";
 import { parseFinanceNumber } from "./finance-math.js";
 import { officeContractTypeSchema, resolveOfficeContractType, type OfficeContractType } from "./office-contract-type.js";
@@ -45,7 +45,10 @@ type DecisionScope = "technical" | "financial";
 export type OfficePortfolioDecision =
   | { status: "unavailable"; scope: DecisionScope; eligibleCount: 0; evaluatedCount: 0 }
   | { status: "evaluated"; scope: DecisionScope; eligibleCount: number; evaluatedCount: number;
-      result: SchemeDecisionResult; fallback?: "jev_unavailable" };
+      result: SchemeDecisionResult; fallback?: "jev_unavailable";
+      policyRelease?: { revision: number; mode: string; snapshot: string; exposure?: import("./office-rsi-review.js").Exposure };
+      history?: { projects: number; accepted: number; agreed: number;
+        retrieval?: import("../learning/rollout.js").HistoryVersion; revision?: number; available?: number } };
 export type OfficePortfolioRun = {
   id: string; schemaVersion: 1; revision: number; fingerprint: string;
   projectName: string; createdAt: string; createdBy: string;
@@ -133,7 +136,7 @@ function configuredJevBackend() {
 
 async function assessCandidates(ranking: RankedCandidate[], scope: DecisionScope, portfolio: PortfolioInput,
   baseline: OfficeDatabaseBaselineVersion, requested: Preference | undefined, backend: DecisionBackendKind | undefined,
-  context: OfficePortfolioContext, objective?: ObjectiveResult, calibration?: OfficeDecisionCalibration): Promise<OfficePortfolioDecision> {
+  context: OfficePortfolioContext, objective?: ObjectiveResult, calibration?: ManagedCalibration): Promise<OfficePortfolioDecision> {
   // Secondary advice can break an IRR tie within the financial shortlist.
   const irrLeaders = objective && isIrrObjective(objective.code) ? new Set(objective.ties) : undefined;
   const eligible = ranking.filter(({ id, metrics, risk, financialReview }) =>
@@ -160,9 +163,10 @@ async function assessCandidates(ranking: RankedCandidate[], scope: DecisionScope
     };
   });
   const preferences = decisionPreferences(requested);
+  const project = feedbackProjectNameKey(baseline.projectData.fields.find(field => field.id === "projectName")?.value);
   const gate = { calibrate: ({ backend, model, policyVersion, choiceProbability, acceptanceProbability }: {
     backend: DecisionBackendKind; model: string; policyVersion: string; choiceProbability: number; acceptanceProbability: number;
-  }) => calibration?.score({ scope, backend, model, policyVersion }, choiceProbability, acceptanceProbability) };
+  }) => project ? calibration?.score({ scope, backend, model, policyVersion }, choiceProbability, acceptanceProbability, project) : undefined };
   const summary = { status: "evaluated" as const, scope, eligibleCount: eligible.length, evaluatedCount: candidates.length };
   if (backend === "jev" && candidates.length > 1) {
     try {
@@ -340,12 +344,31 @@ export class OfficePortfolioReview {
     const objective = "objectives" in review ? review.objectives?.find(goal => goal.code === review.preference.orientation) : undefined;
     const calibration = await this.outcomes?.calibration().catch(() => undefined);
     const decision = await assessCandidates(review.ranking, financialReview ? "financial" : "technical", portfolio, baseline, effectivePreference, decisionBackend, context, objective, calibration);
+    const project = feedbackProjectNameKey(baseline.projectData.fields.find(field => field.id === "projectName")?.value);
+    if (decision.status === "evaluated" && calibration) {
+      const { revision, mode, snapshot } = calibration.policy;
+      decision.policyRelease = { revision, mode, snapshot };
+    }
+    if (decision.status === "evaluated" && calibration && project) {
+      const key = { scope: decision.scope, ...decision.result };
+      const history = calibration.recall(key, project);
+      const choice = key.rows.find(r => r.candidateId === key.choice);
+      if (decision.policyRelease && choice && key.rows.length > 1) {
+        const exposure = calibration.exposure(key, project, choice.probability, key.rawAcceptanceProbability ?? key.acceptanceProbability);
+        if (exposure) decision.policyRelease.exposure = exposure;
+      }
+      if (history) decision.history = history;
+    }
     const run = signed({ id: randomUUID(), schemaVersion: 1, revision: 1,
       projectName: projectName ?? baseline.projectData.fields.find(field => field.id === "projectName")?.value ?? "合同能源项目",
       createdAt: new Date().toISOString(), createdBy: actor, baseline, coefficientTable, portfolio,
       result, ...(contractType && { contractType }), ...(financialReview && { financialReview }), review: { ...review, decision } });
     const file = this.filename(run.id);
-    await withFileTransaction(file, async () => { await current(context); await this.save(file, run); });
+    const save = () => withFileTransaction(file, async () => { await current(context); await this.save(file, run); });
+    if (this.outcomes && calibration && decision.status === "evaluated" &&
+        (decision.result.calibrated || decision.history?.retrieval === "recent-v2" || decision.policyRelease?.exposure)) {
+      await this.outcomes.commitPolicyUse(calibration.policy, save);
+    } else await save();
     return run;
   }
 
