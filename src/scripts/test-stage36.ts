@@ -292,12 +292,9 @@ try {
     "web/energy-lighting-optimization.js",
     "web/energy-monitoring-platform.js",
     "web/energy-mv-records.js",
-<<<<<<< HEAD
     "web/energy-feedback.js",
     "web/energy-rsi.js",
     "web/energy-learning.js",
-=======
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
     "web/energy-measures.js",
     "web/energy-outline.js",
     "web/energy-portfolio-review.js",

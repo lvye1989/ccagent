@@ -308,7 +308,6 @@
 .measure-panel input[type=checkbox], .measure-card input[type=checkbox] { accent-color: #285642; width: 16px; height: 16px; min-height: 16px; flex: none; }
 .measure-entry input[type=checkbox] { margin-top: 11px; }
 .measure-badge { display: inline-block; border-radius: 5px; padding: 2px 7px; font-size: 12px; color: #275744; background: #eaf3ed; }
-<<<<<<< HEAD
 .energy-feedback { --energy-accent: #285642; container-type: inline-size; }
 .energy-feedback-format { margin-left: auto; color: var(--energy-muted); font-size: 12px; }
 .energy-feedback-format select { width: auto; padding: 4px 8px; }
@@ -419,8 +418,6 @@
   .energy-feedback-print td, .energy-feedback-print th { border: 1px solid #aaa; padding: 5px; overflow-wrap: anywhere; }
   .energy-feedback-print tr { break-inside: avoid; }
 }
-=======
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
 .energy-database-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
 .energy-database-actions > :is(input:not([type="checkbox"]), select) { width: min(100%, 310px); }
 .energy-database .energy-product-search { max-width: 360px; }

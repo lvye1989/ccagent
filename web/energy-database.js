@@ -2,10 +2,7 @@ import { createDataProcessingUI } from "./data-processing.js";
 import { createStudyPanel } from "./energy-study.js";
 import { createPortfolioPanel } from "./energy-portfolio-review.js";
 import { createMvPanel } from "./energy-mv-records.js";
-<<<<<<< HEAD
 import { createFeedbackPanel } from "./energy-feedback.js";
-=======
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
 import { createMeasurePanel } from "./energy-measures.js";
 import { createHeatSourcePanel } from "./energy-heat-source.js";
 import { createWeatherPanel, datasetFileActions } from "./energy-weather.js";
@@ -1067,7 +1064,6 @@ function createProcessingPanel({ api, getWorkspace, request, canInteract, getTas
 
 export function createEnergyDatabasePanels(options) {
   const builders = { coefficients: createCoefficientPanel, products: createProductPanel, baseline: createBaselinePanel, rainfall: createRainfallPanel, weather: createWeatherPanel,
-<<<<<<< HEAD
     study: (options,record)=>{
       const view = createStudyPanel({...options,measureResponse:measureEnergyResponse},record);
       const monitor = button("运行监测",()=>showReliability(options,record));
@@ -1075,9 +1071,6 @@ export function createEnergyDatabasePanels(options) {
       view.panel.querySelector("h2").append(" ",monitor);
       return view;
     }, heatSource: createHeatSourcePanel, portfolio: createPortfolioPanel, mv: createMvPanel, feedback: createFeedbackPanel, measures: createMeasurePanel };
-=======
-    study: createStudyPanel, heatSource: createHeatSourcePanel, portfolio: createPortfolioPanel, mv: createMvPanel, measures: createMeasurePanel };
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
   const pages = new WeakMap();
   let processing;
   function pageFor(page, record) {

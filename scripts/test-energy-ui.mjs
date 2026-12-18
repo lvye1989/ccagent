@@ -249,7 +249,6 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         items:[{...m,check:m.survey,status:"待补证",fields:[{id:"area",label:"建筑面积",state:"待补"}],
           reasons:[{signal:"灯具老旧",cause:m.cause,source:"本次描述",rule:"T13-17"}]}]};
     }
-<<<<<<< HEAD
     if (pathname === "/api/energy/database/feedback/learning") {
       const peer = { region: "郑州市", building: "办公建筑", projects: 2, minimum: "1400", maximum: "1600", basis: "peer-test-basis" };
       if (url.searchParams.has("tool")) {
@@ -282,8 +281,6 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
       return { items, counts: { total: items.length, survey: items.length, tool: 0, corrections: items.length },
         snapshot: "event-32", tools: { rainwater: "雨水回用测算" }, limit: 30, offset: 0 };
     }
-=======
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
     if (pathname === "/api/energy/database/heat-source-comparison") {
       assert.equal(url.searchParams.get("workspace"), workspace);
       const scope = taskScope(taskId);
@@ -1216,17 +1213,11 @@ assert.match(survey.textContent, /历史绝对偏差 P90 为 24 百分点（5 �
 assert.match(survey.textContent, /基准年电费缺少输入/u);
 showSurveyReadiness = false;
 assert.deepEqual([...root.querySelectorAll(".energy-database-nav button")].map(item => item.textContent),
-<<<<<<< HEAD
   ["调研报告", "技术措施库", "数据检索", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算", "数据回流与学习"]);
 assert.deepEqual([...root.querySelectorAll("#energy-database-library .energy-data-search-nav button")].map(item => item.textContent),
   ["资料检索", "数据处理", "产品库", "通用系数参数库", "气象数据", "降水数据"]);
 openDatabasePage("数据回流与学习");
 await wait(5);
-=======
-  ["调研报告", "技术措施库", "数据检索", "项目数据包与基线核定", "多目标比选", "热源比选", "组合与方案审定", "实施核验与结算"]);
-assert.deepEqual([...root.querySelectorAll("#energy-database-library .energy-data-search-nav button")].map(item => item.textContent),
-  ["资料检索", "数据处理", "产品库", "通用系数参数库", "气象数据", "降水数据"]);
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
 openDatabasePage("技术措施库");
 await wait(10);
 const measuresHost = root.querySelector("#energy-database-measures");
@@ -1248,7 +1239,6 @@ measureClick("确认所选措施");
 await wait(10);
 assert.match(measuresHost.querySelector(".measure-card").textContent,/已确认排查范围.*打开照明优化参数卡/u);
 assert.match(measuresHost.textContent,/最近 1 条.*test.*E-02.*重新核查/u);
-<<<<<<< HEAD
 openDatabasePage("数据回流与学习");
 await wait(5);
 const feedbackHost = root.querySelector("#energy-database-feedback");
@@ -1300,8 +1290,6 @@ learningButton("查看原记录").click();
 await wait(5);
 assert.equal(feedbackSearch.value, "event-32");
 assert.equal(feedbackDownload.hidden, false);
-=======
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
 openDatabasePage("通用系数参数库");
 await wait(5);
 const coefficientHost = root.querySelector("#energy-database-coefficients");

@@ -1,28 +1,17 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-<<<<<<< HEAD
-import catalog from "./energy-measures.json" with { type: "json" };
-=======
 import sourceCatalog from "./energy-measures.json" with { type: "json" };
 import { officeEnergyDirections } from "./office-database-baseline.js";
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
 import { EnergyError } from "./energy-error.js";
 import type { StoredEnergy } from "./office-draft-migration.js";
 import type { OfficeDraftStore } from "./office-draft-store.js";
 import { surveyWritableFields, type Context } from "./office-workbench-input.js";
-<<<<<<< HEAD
 import { feedbackActor } from "./office-feedback-log.js";
 import { effectiveOfficeReportBuilding } from "./office-report-variants.js";
 
-=======
-
-import { effectiveOfficeReportBuilding } from "./office-report-variants.js";
-
-const feedbackActor = (actor?: string) => actor ? "账号 " + createHash("sha256").update(actor).digest("hex").slice(0, 8) : "本机用户";
-
 // A pack can reference specialist modules not installed in this build. Keep their
 // evidence and original associations, but only offer routes the workbench supports.
-const available = new Set<string>([...officeEnergyDirections.map(d => d.id), "heat-source", "ac-control", "office-control"]);
+const available = new Set<string>(officeEnergyDirections.map(d => d.id));
 const catalog = { ...sourceCatalog, measures: sourceCatalog.measures.map(m => {
   const directions = m.directions.filter(id => available.has(id));
   const manual = m.directions.length > 0 && !directions.length;
@@ -30,7 +19,6 @@ const catalog = { ...sourceCatalog, measures: sourceCatalog.measures.map(m => {
     capability: manual ? "先诊断或专项核查" : m.capability,
     note: manual ? "本版本需专项核查，不自动测算。" + m.note : m.note };
 }) };
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
 export const measureCatalog = catalog;
 const codes = new Set(catalog.measures.map(m => m.code));
 const code = z.string().refine(s => codes.has(s));

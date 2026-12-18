@@ -13,15 +13,9 @@ test("54 unique measures map to supported directions and survey fields, with per
   assert.equal(new Set(db.measures.map(m=>m.code)).size,54);
   assert.deepEqual(["W","H","K","E","G","M","S"].map(id=>db.measures.filter(m=>m.code.startsWith(id)).length),[11,6,7,16,6,4,4]);
   assert.equal(new Set(db.measures.flatMap(m=>m.needs)).size,8);
-<<<<<<< HEAD
-  assert.equal(new Set(db.measures.flatMap(m=>m.directions)).size,16);
-  for (const m of db.measures) {
-    assert(m.conditions && m.criteria && m.survey && m.signal && m.exclude && m.note.endsWith("。"),m.code);
-    assert(m.fields.length && m.fields.every(id=>surveyWritableFields.has(id)),m.code);
-    assert(m.directions.every(id=>officeEnergyDirections.some(row=>row.id===id)));
-=======
   assert.equal(new Set(db.measures.flatMap(m=>m.originalDirections)).size,16);
-  const available = new Set<string>([...officeEnergyDirections.map(d=>d.id),"ac-control","office-control","heat-source"]);
+  const available = new Set<string>(officeEnergyDirections.map(d=>d.id));
+  assert.deepEqual(new Set(db.measures.flatMap(m=>m.directions)),available);
   for (const m of db.measures) {
     assert(m.conditions && m.criteria && m.survey && m.signal && m.exclude && m.note.endsWith("。"),m.code);
     assert(m.fields.length && m.fields.every(id=>surveyWritableFields.has(id)),m.code);
@@ -30,7 +24,6 @@ test("54 unique measures map to supported directions and survey fields, with per
       assert.equal(m.capability,"先诊断或专项核查");
       assert(!m.card);
     }
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
     assert(!m.card || Object.hasOwn(toolCards,m.card));
     assert(from(m.signal).items.some(row=>row.code===m.code),m.code);
     const result=diagnoseMeasures(fixture(),{observation:m.exclude, codes:[m.code]},"task");

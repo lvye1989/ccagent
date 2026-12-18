@@ -1533,15 +1533,10 @@ export async function runWebWorker(args: string[]): Promise<void> {
       await syncWebSecrets();
       const teamInstructions = [await sessionTeamInstructions(session.team), session.energyScope && !session.energyScope.projectMode
         ? "用户询问现场问题、改造机会或适用措施时使用 EnergyMeasureDiagnosis。仅分析用 inspect，发起诊断或选择措施用 request_review，observation 保留否定条件。等待用户确认，已打开卡片时勿重复调用。用户请求从数据库或文档补填调研报告时，直接使用 EnergySurveyComplete 发起复核，用户指定文件时传文件名。用户请求从系数库补填时，source 传通用系数参数库或指定的 CF- 编号。只读查询系数使用 EnergyProjectContext 的 coefficients 集合。EnergyReportCompose 的 set_fields 仅写编排草稿。" : ""].filter(Boolean).join("\n");
-<<<<<<< HEAD
       const followupGuidance = followupRoute?.kind === "open"
         ? `本轮专项测算方向为「${workbenchToolTitles[followupRoute.tool]}」。使用对应工具准备参数卡，并保留正常参数复核与确认流程。` : "";
       const turnInstructions = [process.platform === "win32" ? WINDOWS_WEB_TOOL_GUIDANCE : "",
         teamInstructions, followupGuidance].filter(Boolean).join("\n\n");
-=======
-      const turnInstructions = process.platform === "win32"
-        ? [WINDOWS_WEB_TOOL_GUIDANCE, teamInstructions].filter(Boolean).join("\n\n") : teamInstructions;
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
       session.engine.selectSessionTeam(session.team !== "off", turnInstructions);
       await configureFileHistory(workspace, session.id, session.temporary);
       if (session.restoredSnapshots.length) restoreFileHistorySnapshots(session.restoredSnapshots);
@@ -2055,7 +2050,6 @@ export async function runWebWorker(args: string[]): Promise<void> {
             signal.throwIfAborted();
             return json(res,200,result);
           }
-<<<<<<< HEAD
           if (action === "database/feedback" && req.method === "GET" ||
               action === "database/feedback/learning" && (req.method === "GET" || req.method === "POST")) {
             res.setHeader("cache-control", "no-store");
@@ -2089,8 +2083,6 @@ export async function runWebWorker(args: string[]): Promise<void> {
               "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}` });
             return res.end(file.data);
           }
-=======
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
           if (action === "database/surveys/sources" && req.method === "GET") {
             const query = url.searchParams.get("q") ?? "";
             if (query.length > 300) throw new EnergyError("检索词过长。");
@@ -2560,11 +2552,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
             isPublic ? publicEnergySnapshot(snapshot) : { ...snapshot, canAdmin: true });
           const modelOperation = !toolRequest && ["chat", "import", "visualize"].includes(operation);
           if (!modelOperation) return sendSnapshot(await energy.mutate(operation, body, {
-<<<<<<< HEAD
             signal, assertCurrent: authorize, officeToolRoute, routeRunId, actor: account.user.id,
-=======
-            signal, assertCurrent: authorize, officeToolRoute,
->>>>>>> 0f0d86f3fa3aa8a88a840056ea3a2f7c96c18f06
             measurementProjectOnly: measurement && url.searchParams.get("from")==="measures",
             ...(measurement && { commitMeasurement: <T>(commit: () => Promise<T>) => energyTasks.use(taskId, true, commit) }),
           }));
