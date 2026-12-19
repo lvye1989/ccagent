@@ -11,6 +11,11 @@
 
 .app-shell { min-height: 480px; }
 .icon-rail { width: 52px; flex-basis: 52px; padding: 8px 7px 9px; gap: 10px; background: #f7f7f7; border-right: 0; }
+/* Keep the full navigation and account control reachable on short screens. */
+@media (max-height: 780px) {
+  .app-shell .icon-rail { max-height: 100dvh; overflow-y: auto; scrollbar-width: none; gap: clamp(2px, 5.5dvh - 33px, 10px); }
+  .icon-rail :is(.rail-avatar, .rail-divider) { flex-shrink: 0; }
+}
 .rail-button { width: 36px; height: 36px; border-radius: 10px; color: #777; }
 .rail-button:first-child { margin-bottom: 12px; }
 .rail-button:hover, .rail-button.selected { background: #ededed; color: #202020; }

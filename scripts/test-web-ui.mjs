@@ -495,6 +495,17 @@ try {
   assert.match($("recent-list").textContent, /保留的历史任务/, "Removing task search preserves history");
   assert.equal($("cloudtv-entry").querySelector("img").getAttribute("src"), "/cloudtv-logo.jpg");
   assert.equal($("city-renewal-entry").querySelector("img").getAttribute("src"), "/caiyunjian-logo.jpg");
+  assert.equal($("energy-entry").nextElementSibling, $("mdhd-entry"));
+  assert.equal(document.querySelector('.icon-rail [data-view="energy"]').nextElementSibling, $("mdhd-rail"));
+  assert.equal($("mdhd-entry").nextElementSibling, $("city-renewal-entry"));
+  for (const entry of [$("mdhd-entry"), $("mdhd-rail")]) {
+    assert.equal(entry.href, "https://pilot-mdhd-qinzhen-beta.354551265.workers.dev/mobile");
+    assert.equal(entry.target, "_blank");
+    assert.equal(entry.getAttribute("rel"), "noopener noreferrer");
+    assert.equal(entry.getAttribute("referrerpolicy"), "no-referrer");
+    assert.match(entry.getAttribute("aria-label"), /门当户对/);
+    assert.equal(entry.querySelector("use").getAttribute("href"), "#mdhd-mark");
+  }
   for (const selector of ["#home-file", "#workspace-files-toggle", '[data-view="library"]']) assert(document.querySelector(`${selector} .folder-icon`));
   const removeRecent = '[aria-label="删除记录：待删除任务"]';
   window.confirm = () => false;
