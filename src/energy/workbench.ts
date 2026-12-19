@@ -9,7 +9,7 @@ import { retiredProjectMode, sourceLimit, type Context, type Body } from "./offi
 import { mutateOfficeWorkbench } from "./office-workbench-mutation.js";
 import { createOfficeWorkbenchServices } from "./office-workbench-services.js";
 import { queryFeedback } from "./office-feedback-log.js";
-import { measureRequest } from "./measure-diagnosis.js";
+import { measureRequest,type MeasureContext } from "./measure-diagnosis.js";
 import { readLearning, reviewLearning } from "./office-parameter-learning.js";
 import type { LearningPeers } from "./office-learning-peers.js";
 import type { EnergyChatProgress, EnergyImportProgress, EnergySnapshot } from "./types.js";
@@ -65,8 +65,14 @@ export class EnergyWorkbench {
     return (await this.services.draft.read()).state.conflicts;
   }
 
-  measures(input: unknown, ctx: Pick<Context, "signal" | "assertCurrent" | "actor">) {
-    return measureRequest(this.services.draft, this.declaredBuildingType, input, ctx);
+  measures(input: unknown, ctx: MeasureContext) {
+    return measureRequest(this.services.draft, this.declaredBuildingType, input, {...ctx,
+      checkSettlement:async (id,start,end)=>{
+        for await(const {meter} of this.execution.signedPeriods(id)) {
+          if(meter.approval?.origin==="actual" && meter.result.periodStart===start && meter.result.periodEnd===end) return;
+        }
+        throw new EnergyError("请选择本项目已签认实测结算，且起止日应与实绩一致。",409);
+      }}, this.services.learningContext);
   }
 
   async feedback(params: URLSearchParams, signal: AbortSignal) {

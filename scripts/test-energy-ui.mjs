@@ -51,6 +51,9 @@ let testRecommendation, testCardOffer = false;
 const archivedDocuments = new Map();
 const taskCatalogs = new Map();
 const measurePack = JSON.parse(await readFile(new URL("../src/energy/energy-measures.json", import.meta.url), "utf8"));
+let estimateCalls=[];
+const measureEstimateMock={kind:"light",mode:"初算",formula:"同一范围节电",carrier:"electricity",
+  fields:[{id:"power",label:"功率",max:100},{id:"price",label:"电价",max:999}]};
 const buildingPacks = JSON.parse(await readFile(new URL("../src/energy/office-building-type-packs.json", import.meta.url), "utf8"));
 const buildingEntries = Object.entries(buildingPacks).map(([id, pack]) => ({ id, label: pack.label,
   entryLabel: pack.entryLabel ?? `${pack.label}合同能源管理` }));
@@ -237,7 +240,17 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
     const publicSnapshot = () => structuredClone({ ...current, ...projectCalculation(state.values, current.projectDefaults), products: undefined, template: { ...current.template, blocks: [] },
       state: { ...state, edits: {}, exhibits: [], outline: undefined, financeValues: undefined } });
     if (pathname === "/api/energy/database/measures") {
-      if (!body) return {...measurePack,history:[]};
+      if (!body) return {...measurePack,history:[],revision:state.revision,calculators:{"E-03":measureEstimateMock,
+        "E-07":{mode:"实测核验",formula:"按功率差核验",projectedFormula:"按电机效率初算",carrier:"electricity",
+          fields:[{id:"before",basis:"measured",label:"原输入功率",max:1000},
+            {id:"shaft",basis:"projected",label:"轴输出功率",max:1000},
+            {id:"verified",basis:"projected",label:"已核实负载点",check:true}]}},defaults:{"E-03":{price:0.8}},
+        learning:{note:"按项目去重",priorities:[],stats:[]},estimates:[]};
+      if (body.operation==="estimate") {
+        estimateCalls.push(body);
+        return {result:{code:"E-03",mode:"初算",carrier:"electricity",unit:"kWh",annualSaving:250,investment:900,annualNetBenefit:180,npv:900,
+          source:body.calc.source,boundary:body.calc.boundary,detail:"复核实测功率"}};
+      }
       const m=measurePack.measures.find(row=>row.code==="E-02");
       const confirmed=body.operation==="confirm";
       if (confirmed) {
@@ -245,7 +258,7 @@ const energy = createEnergyUI({ root, getWorkspace: () => workspace, getModels: 
         assert.deepEqual(body.selected,["E-02"]);
       }
       return {status:confirmed?"confirmed":"preview",revision:state.revision,fingerprint:"123",version:measurePack.version,query:body.query,
-        receipt:confirmed?{time:new Date().toISOString(),actor:"test",selected:body.selected,version:measurePack.version,revision:state.revision,query:body.query}:undefined,
+        receipt:confirmed?{time:new Date().toISOString(),actor:"test",selected:[...body.selected,"E-03","E-07"],fingerprint:"123",version:measurePack.version,revision:state.revision,query:body.query}:undefined,
         items:[{...m,check:m.survey,status:"待补证",fields:[{id:"area",label:"建筑面积",state:"待补"}],
           reasons:[{signal:"灯具老旧",cause:m.cause,source:"本次描述",rule:"T13-17"}]}]};
     }
@@ -1239,6 +1252,38 @@ measureClick("确认所选措施");
 await wait(10);
 assert.match(measuresHost.querySelector(".measure-card").textContent,/已确认排查范围.*打开照明优化参数卡/u);
 assert.match(measuresHost.textContent,/最近 1 条.*test.*E-02.*重新核查/u);
+measureClick("E-07 专项测算");
+const motorForm=measuresHost.querySelector("form.measure-card");
+const motorField=name=>motorForm.querySelector("[name="+name+"]");
+assert.match(motorForm.textContent,/按电机效率初算/);
+assert.equal(motorField("before").disabled,true);
+for(const [name,value] of [["shaft","2"],["source","P1"],["boundary","东楼"]])motorField(name).value=value;
+motorField("same").click();
+measureClick("预览测算");await wait(5);
+assert.equal(estimateCalls.length,0);
+motorField("verified").click();
+measureClick("预览测算");await wait(10);
+assert.deepEqual(estimateCalls.pop().calc.values,{shaft:2,verified:1});
+motorField("projected").click();
+assert.match(motorForm.textContent,/按功率差核验/);
+assert.doesNotMatch(motorForm.textContent,/确认保存本次测算/);
+assert.equal(motorField("verified").disabled,true);
+motorField("before").value="3";
+measureClick("预览测算");await wait(10);
+assert.deepEqual(estimateCalls.pop().calc.values,{before:3});
+measureClick("E-03 专项测算");
+const estimation=measuresHost.querySelector("form.measure-card");
+assert.equal(estimation.querySelector("[name=price]").value,"0.8");
+for(const [name,value] of [["power","2"],["source","A-1"],["boundary","东楼回路"]])estimation.querySelector("[name="+name+"]").value=value;
+estimation.querySelector("[name=same]").click();
+measureClick("预览测算");
+await wait(10);
+assert.match(estimation.textContent,/250 kWh.*180/);
+assert.deepEqual(estimateCalls.map(call=>call.accept),[false]);
+estimation.querySelector("[name=power]").dispatchEvent(new Event("input",{bubbles:true}));
+assert(!estimation.textContent.includes("确认保存本次测算"));
+measureClick("预览测算");await wait(10);measureClick("确认保存本次测算");await wait(15);
+assert.deepEqual(estimateCalls.map(call=>call.accept),[false,false,true]);
 openDatabasePage("数据回流与学习");
 await wait(5);
 const feedbackHost = root.querySelector("#energy-database-feedback");

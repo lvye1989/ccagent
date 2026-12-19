@@ -98,7 +98,7 @@ export class OfficeEnergyTasks {
       const info = await lstat(file);
       if (!info.isFile() || info.nlink !== 1) throw new EnergyError("项目参数存储异常。", 409, "ENERGY_STORAGE");
       const stored = await new OfficeDraftStore(owned).read();
-      if (stored.feedbackLog && !this.deleting.has(id)) yield { file, stored, buildingType };
+      if ((stored.feedbackLog || stored.measureReviews?.length) && !this.deleting.has(id)) yield { file, stored, buildingType };
     }
   }
 

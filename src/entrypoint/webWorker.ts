@@ -157,6 +157,7 @@ import { enableEnergyReportComposeTool, type EnergyReportComposeRequest } from "
 import { enableEnergySurveyCompleteTool } from "../tools/energySurveyCompleteTool.js";
 import { enableEnergyMeasureDiagnosisTool, type MeasureInput } from "../tools/energyMeasureDiagnosisTool.js";
 import { checkDiagnosisSelection } from "../energy/measure-diagnosis.js";
+import { calculateMeasure } from "../energy/measure-calculation.js";
 import { toolCards } from "../energy/office-tool-runtime.js";
 import { selectedRows, type CompletionRequest } from "../energy/office-survey-completion.js";
 import { enableEnergySurveyReviewTool, type EnergySurveyReviewRequest } from "../tools/energySurveyReviewTool.js";
@@ -967,13 +968,19 @@ export async function runWebWorker(args: string[]): Promise<void> {
   async function runMeasureDiagnosis(session: WebSession, request: MeasureInput, signal = new AbortController().signal) {
     const scope = session.energyScope;
     if (!scope || scope.projectMode) throw new EnergyError("请在当前合同能源任务中诊断改造机会。");
-    const { operation, ...query } = request;
+    const { operation, calculation, ...query } = request;
+    if (calculation) query.codes=[calculation.code];
     const ctx = energyToolTurn(session,signal);
     await ctx.assertCurrent();
     const {user} = await requirePlatformScope();
     const preview = await energyTasks.use(scope.taskId,false, bench => bench.measures({operation:"inspect",query},ctx));
     await ctx.assertCurrent();
     if (preview.status !== "preview") throw new EnergyError("诊断预览无效。");
+    if (operation==="calculate" && calculation) {
+      const item=preview.items.find(m=>m.code===calculation.code);
+      if(!item || item.issue) throw new EnergyError("措施已排除或当前不可用。",422);
+      return {...preview,estimate:calculateMeasure(calculation)};
+    }
     if (operation !== "request_review" || !preview.items.some(row=>!row.issue)) return preview;
     const answer = await waitForQuestion(session,{questions:[],energyMeasureDiagnosis:preview});
     await ctx.assertCurrent();
@@ -2044,9 +2051,13 @@ export async function runWebWorker(args: string[]): Promise<void> {
                 url.searchParams.has("workspace") && url.searchParams.get("workspace")!==workspace) {
               throw new EnergyError("当前任务或工作区已切换，请刷新技术措施库。",409);
             }
-            const result = await energy.measures(req.method==="GET" ? undefined : await readJson(req, 16384),
-              {signal,assertCurrent,actor:account.user.id});
-            await assertCurrent();
+            const body=req.method==="GET" ? undefined : await readJson(req, 65536);
+            const admin=body?.operation==="review" || body?.operation==="outcome" ||
+              (req.method==="GET" && requestedSurface==="proposal");
+            if(admin)await requireEnergyAdmin("proposal");
+            const authorize=async()=>{await assertCurrent(); if(admin)await requireEnergyAdmin("proposal");};
+            const result = await energy.measures(body,{signal,assertCurrent:authorize,actor:account.user.id,admin});
+            await authorize();
             signal.throwIfAborted();
             return json(res,200,result);
           }

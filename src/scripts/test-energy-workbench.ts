@@ -584,6 +584,38 @@ async function testWorkbench() {
     }
     await stopApp();await startApp();cookie=await signIn(0);
     assert.deepEqual((await read()).history.map((row:{selected:string[]})=>row.selected),[["E-02"],["E-11"]]);
+    const calc={code:"E-03",source:"MTR-3",boundary:"东楼照明",sameService:true,
+      values:{baseline:3200,power:2,before:1500,after:1000,investment:900,price:0.8,carbon:0.5,maintenance:50,years:10,discount:0}};
+    const agentCalc=JSON.parse(await modelCallsProjectTool(sessionId,"改造机会诊断只读试算照明控制","EnergyMeasureDiagnosis",{operation:"calculate",calculation:calc}));
+    assert.equal(agentCalc.estimate?.annualNetBenefit,750);
+    const motor={...calc,code:"E-07",boundary:"东楼电机",values:{baseline:3200,shaft:1.8,annualHours:1000,
+      originalEff:72,newEff:90,verified:1,investment:900,price:0.8,carbon:0.5,maintenance:50,years:10,discount:0}};
+    const motorPreview=JSON.parse(await modelCallsProjectTool(sessionId,"高效电机改造前初算","EnergyMeasureDiagnosis",{operation:"calculate",calculation:motor}));
+    assert.equal(motorPreview.estimate?.mode,"初算");
+    assert.equal(motorPreview.estimate?.annualNetBenefit,350);
+    assert.equal((await read()).estimates.length,0);
+    const next=await read({operation:"inspect",query:{codes:["E-03","E-07","E-02"]}});
+    const chosen=await read({operation:"confirm",fingerprint:next.fingerprint,selected:["E-03","E-07","E-02"],accept:true,query:next.query});
+    assert(chosen.plan.order.indexOf("E-02")<chosen.plan.order.indexOf("E-03"));
+    const previewCalc={operation:"estimate",review:next.fingerprint,revision:chosen.revision,calc,accept:false};
+    assert.equal((await read(previewCalc)).result.npv,6600);
+    assert.equal((await read()).estimates.length,0);
+    const saved=await read({...previewCalc,accept:true});
+    await assertError(await request(route,{...previewCalc,accept:true}),409,"ENERGY_REVISION");
+    const mark={operation:"outcome",revision:saved.revision,evidence:{review:next.fingerprint,code:"E-03",source:"年度对账-3",
+      boundary:calc.boundary,start:"2024-01-01",end:"2024-12-31",predicted:750,actual:680,independent:true,reason:"节假日时长调整"}};
+    const pending=await read(mark);
+    await assertError(await request(route,{...mark,revision:pending.revision}),422,"MEASURE_EVIDENCE");
+    await read({operation:"review",revision:pending.revision,id:pending.id,approved:true,note:"已复核年度分表及结算单"});
+    await stopApp();await startApp();cookie=await signIn(0);
+    const publicData=await read();
+    assert.equal(publicData.admin,false);
+    assert.deepEqual(publicData.outcomes,[]);
+    const retained=await (await request(route+"&surface=proposal")).json();
+    assert.equal(retained.estimates[0].result.annualSaving,1000);
+    assert(retained.outcomes[0].decision.approved);
+    assert.equal(retained.learning.priorities[0].code,"E-07");
+    console.log("PASS measure planning, Agent calculation, preview, revision, duplicate prevention, review, priority and restart");
     console.log("PASS EnergyMeasureDiagnosis "+JSON.stringify({port,catalog:54,signals:28,review:"cancel, reject, confirm",card:"lighting choose",restart:true}));
   }
   async function verifyToolMetrics() {

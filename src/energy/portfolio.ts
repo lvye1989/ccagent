@@ -1,4 +1,5 @@
 import { EnergyError } from "./energy-error.js";
+import { implementationPlan } from "./measure-rules.js";
 import { netPresentValue } from "./finance-math.js";
 import { solveHighs } from "./highs.js";
 import { energyPortfolioInputSchema, type PortfolioBenefit, type PortfolioInput, type PortfolioTier } from "./portfolio-input.js";
@@ -9,6 +10,7 @@ type Measure = Pick<PortfolioTier, "id" | "measureId" | "name" | "capacity" | "c
 type Check = { id: string; label: string; value: number | null; limit: number; relation: "<=" | ">="; passed: boolean };
 export type PortfolioCandidate = {
   tierIds: string[]; measures: Measure[]; sourceIds: string[];
+  implementation?: ReturnType<typeof implementationPlan>;
   investment: number; annualOperatingCost: number; annualGrossBenefit: number; annualNetBenefit: number;
   annualElectricitySavingKwh: number; annualWaterSavingM3: number; annualHeatSavingGj: number;
   annualGasSavingM3: number; annualCarbonReductionTons: number; pvGenerationKwh: number; pvRoofAreaM2: number; pvCapacityKw: number;
@@ -160,6 +162,20 @@ function portfolioModel(input: PortfolioInput) {
     const groups = pair.map(id => measureGroups.get(id) ?? []);
     if (groups.every(g => g.length)) row("service:" + pair.join(":"), "共用负荷互斥", select(groups.flat().map(t => t.id)), "<=", 1);
   }
+  for (const t of tiers) for (const prior of t.incrementalAfter ?? []) {
+    const terms:Terms=select([t.id]);
+    const x=tierVariables.get(prior);
+    if (x) terms.set(x,-1);
+    row("prerequisite:"+t.id+":"+prior,"增量收益须包含前置档位 "+prior,terms,"<=",0);
+  }
+  for (const rule of implementationPlan([...measureGroups.keys()]).rules) {
+    if (rule.kind==="sequence") continue;
+    for (const a of measureGroups.get(rule.before)!) for (const b of measureGroups.get(rule.after)!) {
+      if (rule.kind==="increment" && (b.incrementalAfter?.includes(a.id) || !a.benefits.length || !b.benefits.length ||
+          b.benefits.every(c=>c.overlapKey && a.benefits.some(d=>d.overlapKey===c.overlapKey)))) continue;
+      row("coupling:"+a.id+":"+b.id,rule.before+" / "+rule.after+" "+rule.reason,select([a.id,b.id]),"<=",1);
+    }
+  }
   for (const { id, tierIds } of input.mutualExclusions ?? []) {
     const terms = select(tierIds);
     if (terms.size > 1) row(`exclusive:${id}`, `跨措施互斥（${id}）`, terms, "<=", 1);
@@ -201,7 +217,9 @@ function evaluate(model: Model, ids: readonly string[], rows = model.constraints
   });
   const measures = tiers.map(({ id, measureId, name, capacity, capacityUnit, pv }) => ({ id, measureId, name: name ?? id,
     capacity: capacity ?? pv?.capacityKw, capacityUnit: capacityUnit ?? (capacity === undefined && pv?.capacityKw !== undefined ? "kW" : undefined) }));
-  return { tierIds: tiers.map(tier => tier.id), measures, sourceIds: [...new Set(tiers.flatMap(tier => tier.sourceIds))], ...totals, npv, paybackYears, checks, overlaps };
+  const plan=implementationPlan(measures.map(m=>m.measureId));
+  return { tierIds: tiers.map(tier => tier.id), measures, sourceIds: [...new Set(tiers.flatMap(tier => tier.sourceIds))], ...totals, npv, paybackYears, checks, overlaps,
+    ...(plan.rules.length ? {implementation:plan} : {}) };
 }
 
 /** Full financial reviews need every eligible combination, including those that win no linear objective. */

@@ -308,6 +308,13 @@
 .measure-panel input[type=checkbox], .measure-card input[type=checkbox] { accent-color: #285642; width: 16px; height: 16px; min-height: 16px; flex: none; }
 .measure-entry input[type=checkbox] { margin-top: 11px; }
 .measure-badge { display: inline-block; border-radius: 5px; padding: 2px 7px; font-size: 12px; color: #275744; background: #eaf3ed; }
+.measure-grid { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,230px),1fr)); gap:12px; margin:14px 0; }
+.measure-grid label,.measure-learning label { display:flex; flex-direction:column; gap:5px; justify-content:end; font-size:13px; }
+.measure-grid label:has(input[type=checkbox]) { flex-direction:row-reverse; justify-content:flex-end; align-items:center; }
+.measure-grid input:not([type=checkbox]),.measure-grid textarea,.measure-learning input { width:100%; max-width:100%; min-width:0; box-sizing:border-box; padding:9px; background:white; color:#203b32; border:1px solid #ccd9d0; border-radius:8px; }
+.measure-sequence:not(:empty),.measure-learning[open] { margin:10px 0; padding:12px; border-radius:10px; background:#f3f8f5; }
+.measure-learning .energy-button,.measure-card .energy-button { margin:3px 5px 3px 0; }
+.measure-panel form .measure-caution:empty { display:none; }
 .energy-feedback { --energy-accent: #285642; container-type: inline-size; }
 .energy-feedback-format { margin-left: auto; color: var(--energy-muted); font-size: 12px; }
 .energy-feedback-format select { width: auto; padding: 4px 8px; }

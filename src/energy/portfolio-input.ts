@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { implementationPlan } from "./measure-rules.js";
 
 const limit = 1e12;
 const signed = z.number().min(-limit).max(limit);
@@ -36,6 +37,7 @@ export const energyPortfolioInputSchema = z.strictObject({
   tiers: z.array(z.strictObject({
     id: id.describe("全局唯一档位编号。"),
     measureId: id.describe("措施方向编号，同方向最多选择一个档位。"),
+    incrementalAfter: z.array(id).min(1).max(20).optional().describe("增量收益所依据的前置档位 ID，须提供复测来源，按技术措施编号校验。"),
     name: id.optional(),
     status: z.enum(["confirmed", "pending"]).optional().describe("项目信息待核或只可初算时填 pending。"),
     capacity: nonnegative.optional().describe("用于敏感性的已核实规模，如光伏装机、设备套数、灯具数量。"),
@@ -63,6 +65,14 @@ export const energyPortfolioInputSchema = z.strictObject({
   input.tiers.forEach((tier, index) => {
     if (tierIds.has(tier.id)) ctx.addIssue({ code: "custom", path: ["tiers", index, "id"], message: "档位编号不能重复。" });
     tierIds.add(tier.id);
+    if (tier.incrementalAfter) {
+      const ids=tier.incrementalAfter;
+      const ok=ids.every(previous=>input.tiers.some(t=>t.id===previous &&
+        implementationPlan([t.measureId,tier.measureId]).rules.some(r=>r.after===tier.measureId && r.kind==="increment")));
+      if (!ok || !tier.sourceIds?.length || new Set(ids).size!==ids.length) {
+        ctx.addIssue({code:"custom",path:["tiers",index,"incrementalAfter"],message:"增量收益须注明复测来源，并引用不重复的有效前置档位。"});
+      }
+    }
     const keys = (tier.benefits ?? []).flatMap(benefit => benefit.overlapKey ? [benefit.overlapKey] : []);
     if (new Set(keys).size !== keys.length) ctx.addIssue({ code: "custom", path: ["tiers", index, "benefits"], message: "同一档位的重合收益编号不能重复。" });
     if (tier.investment != null && (tier.pv?.variableInvestment ?? 0) > tier.investment) {

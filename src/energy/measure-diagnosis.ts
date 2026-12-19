@@ -8,6 +8,10 @@ import type { OfficeDraftStore } from "./office-draft-store.js";
 import { surveyWritableFields, type Context } from "./office-workbench-input.js";
 import { feedbackActor } from "./office-feedback-log.js";
 import { effectiveOfficeReportBuilding } from "./office-report-variants.js";
+import { buildingSignals,implementationPlan } from "./measure-rules.js";
+import { calculators } from "./measure-calculation.js";
+import { actionSchema,batchCheck,experience,projectKey,recordMeasureAction } from "./measure-learning.js";
+import type { LearningContext } from "./office-learning-peers.js";
 
 // A pack can reference specialist modules not installed in this build. Keep their
 // evidence and original associations, but only offer routes the workbench supports.
@@ -17,7 +21,7 @@ const catalog = { ...sourceCatalog, measures: sourceCatalog.measures.map(m => {
   const manual = m.directions.length > 0 && !directions.length;
   return { ...m, originalDirections: m.directions, directions,
     capability: manual ? "先诊断或专项核查" : m.capability,
-    note: manual ? "本版本需专项核查，不自动测算。" + m.note : m.note };
+    note: manual && !calculators[m.code] ? "本版本需专项核查，不自动测算。" + m.note : m.note };
 }) };
 export const measureCatalog = catalog;
 const codes = new Set(catalog.measures.map(m => m.code));
@@ -72,7 +76,7 @@ const observed = ["waterIssue","electricityIssue","lightingIssue","heatingIssue"
   "heatingSurvey","lightingSurvey","transformerSurvey","targetDescription","heatBillingMode","waterReuseStatus","equipmentLedger"];
 const missing = /^(?:待核定?|待填写|未知|不详|待确认|[-—]+)$/u;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const pack = hash(catalog);
+const pack = hash([catalog,"diagnosis-2",calculators]);
 
 export function diagnoseMeasures(stored: StoredEnergy, query: DiagnosisQuery, taskScope: string, declared?: string) {
   const { values, revision, conflicts } = stored.state;
@@ -83,8 +87,10 @@ export function diagnoseMeasures(stored: StoredEnergy, query: DiagnosisQuery, ta
     const v = values[id]?.trim();
     return !v || missing.test(v) || blocked.has(id) ? "" : v;
   };
-  const building = effectiveOfficeReportBuilding(undefined, declared, value("facilityUse"))?.label;
-  const evidence = observed.flatMap(id => value(id) ? [{ id, text: value(id), label: surveyWritableFields.get(id)!.label }] : []);
+  const buildingPack = effectiveOfficeReportBuilding(undefined, declared, value("facilityUse"));
+  const building = buildingPack?.label;
+  const evidence = [...new Set([...observed,"buildingComposition","mainEnergySystems","meteringMethod","acType","coolingType","heatSource","waterUse"])]
+    .flatMap(id => value(id) ? [{ id, text: value(id), label: surveyWritableFields.get(id)?.label??id }] : []);
   if (query.observation) evidence.unshift({ id: "observation", text: query.observation, label: "本次描述" });
   const matches = new Map<string, { source: string; signal: string; cause: string; rule: string }[]>();
   function add(id: string, source: string, signal: string, cause: string, rule: string) {
@@ -95,6 +101,7 @@ export function diagnoseMeasures(stored: StoredEnergy, query: DiagnosisQuery, ta
   for (const {text,label} of evidence) {
     for (const part of text.normalize("NFKC").split(/[。；;\n]/u)) {
       const positive = part.replace(/(?:没有|不存在|无)(?:管网)?(?:漏水|漏损|过热|异常|雨水回用需求|待机耗电)/gu,"").replace(/(?:未发现|已排除|否认|不存在|没有出现|并无|未出现)[^,，、]{1,80}/gu,"");
+      for(const r of buildingSignals(buildingPack?.id,positive)) add(r.code,building+" · "+label,part.trim().slice(0,150),r.cause,r.id);
       for (const rule of patterns) if (positive.includes(rule.signal.normalize("NFKC")) || rule.match.test(positive)) {
         for (const id of rule.codes) add(id, label, part.trim().slice(0,150), rule.cause, rule.id);
       }
@@ -136,21 +143,29 @@ export function diagnoseMeasures(stored: StoredEnergy, query: DiagnosisQuery, ta
     const issue = negative ? negative.label+"中存在排除条件，请核对「"+m.exclude+"」" : "";
     const warning = m.code==="H-01" && !/按热量|热量计费|按计量热量/u.test(value("heatBillingMode"))
       ? "计费合同待核，仅可初算节热量，不计可结算收益。" : "";
-    return [{code:m.code,name:m.name, reasons:reasons.length ? reasons.slice(0,5) : [{source:"主动筛选",signal:query.need ?? m.name,cause:m.cause,rule:m.code}],
+    const calc=calculators[m.code];
+    const defaults=Object.fromEntries((calc?.fields??[]).flatMap(f=>{
+      const raw=f.survey && value(f.survey);
+      return raw && /^\d+(\.\d+)?$/u.test(raw) && Number(raw)<=f.max ? [[f.id,Number(raw)]] : [];
+    }));
+    return [{code:m.code,name:m.name,calc,defaults, reasons:reasons.length ? reasons.slice(0,5) : [{source:"主动筛选",signal:query.need ?? m.name,cause:m.cause,rule:m.code}],
       issue, warning, fields, conditions:m.conditions, check:m.survey, exclude:m.exclude, note:m.note,
-      capability:m.capability, directions:m.directions, route:m.route, card:m.card, table:m.table,
+      capability:calc?.fields.some(f=>f.basis)?"初算与实测核验":calc?.mode??m.capability,
+      directions:m.directions, route:m.route, card:m.card, table:m.table,
       status:issue ? "暂排除" : fields.some(f=>f.state!=="已填") ? "待补证" : m.card ? "可复核参数" : "需专项复核" }];
   });
   const order = [...matches.keys()];
   const rank = (id:string) => matches.has(id) ? order.indexOf(id) : order.length;
   items.sort((a,b)=>Number(!!a.issue)-Number(!!b.issue) || rank(a.code)-rank(b.code));
   const fingerprint = hash([pack,taskScope,revision,building,query,items]);
-  return { status:"preview" as const, revision, fingerprint, version:catalog.version, building, query, items };
+  return { status:"preview" as const, revision, fingerprint, version:catalog.version, building, query, items,
+    plan:implementationPlan(items.filter(m=>!m.issue).map(m=>m.code)) };
 }
 
 export type Diagnosis = ReturnType<typeof diagnoseMeasures>;
 export type DiagnosisRecord = { time: string; actor: string; version: string; fingerprint: string;
-  query: DiagnosisQuery; selected: string[]; revision: number };
+  query: DiagnosisQuery; selected: string[]; revision: number; candidates?:string[];project?:string;
+  plan?:ReturnType<typeof implementationPlan>;reasons?:Record<string,string[]> };
 const choice = z.strictObject({ selected:z.array(code).min(1).max(54), open:z.boolean().optional() });
 export function checkDiagnosisSelection(preview:Diagnosis, raw: unknown) {
   const parsed = choice.safeParse(raw);
@@ -162,10 +177,34 @@ export function checkDiagnosisSelection(preview:Diagnosis, raw: unknown) {
   throw new EnergyError("请勾选本次诊断中未排除的措施。打开参数卡时只选一项可用措施。",400,"ENERGY_MEASURE_SELECTION");
 }
 
+export type MeasureContext=Pick<Context,"assertCurrent"|"signal"|"actor"> & {
+  admin?:boolean; checkSettlement?:(id:string,start:string,end:string)=>Promise<void> };
 export async function measureRequest(draft: OfficeDraftStore, declared: string | undefined, input: unknown,
-  ctx: Pick<Context,"assertCurrent"|"signal"|"actor">) {
+  ctx: MeasureContext, learning:LearningContext={buildingType:declared}) {
   const stored = await draft.read();
-  if (input === undefined) return { status:"catalog" as const, ...catalog, history:(stored.measureReviews ?? []).slice(-20).reverse() };
+  const estimates=stored.measureEstimates??[];
+  const history=(stored.measureReviews ?? []).slice(-20).reverse();
+  if (input === undefined) return { status:"catalog" as const, ...catalog, history, revision:stored.state.revision,
+    calculators,defaults:Object.fromEntries(diagnoseMeasures(stored,{codes:[...codes]},draft.file,declared).items.map(m=>[m.code,m.defaults])),
+    learning:await experience(stored,learning,ctx.signal), estimates:estimates.slice(-40).reverse(),
+    checks:batchCheck(estimates.filter(e=>e.review===history[0]?.fingerprint),history[0]?.selected),
+    admin:!!ctx.admin,outcomes:ctx.admin?(stored.measureOutcomes??[]).slice().reverse():[] };
+  const action=actionSchema.safeParse(input);
+  if(action.success) {
+    const req=action.data;
+    if(req.operation!=="estimate" && !ctx.admin) throw new EnergyError("请由管理员登记和审核实绩。",403);
+    if(req.operation==="outcome" && req.evidence.settlement) {
+      if(!ctx.checkSettlement)throw new EnergyError("当前无法核验结算记录。",409);
+      await ctx.checkSettlement(req.evidence.settlement,req.evidence.start,req.evidence.end);
+    }
+    if(req.operation==="estimate") {
+      const row=diagnoseMeasures(stored,{codes:[req.calc.code]},draft.file,declared).items.find(m=>m.code===req.calc.code);
+      if(!row || row.issue)throw new EnergyError("该措施已被排除，请重新诊断。",409);
+    }
+    const saved=recordMeasureAction(stored,req,declared,ctx.actor);
+    if(req.operation!=="estimate"||req.accept) await draft.commit(stored,req.revision,ctx,new Map());
+    return {...saved,revision:stored.state.revision};
+  }
   const parsed = z.discriminatedUnion("operation",[
     z.strictObject({operation:z.literal("inspect"),query:diagnosisQuery}),
     z.strictObject({operation:z.literal("confirm"),query:diagnosisQuery, fingerprint:z.string().length(64), selected:z.array(code), accept:z.literal(true)}),
@@ -173,12 +212,16 @@ export async function measureRequest(draft: OfficeDraftStore, declared: string |
   if (!parsed.success) throw new EnergyError("请检查诊断条件和确认选项。",400,"ENERGY_MEASURE_INPUT");
   const req = parsed.data;
   const result = diagnoseMeasures(stored,req.query,draft.file,declared);
-  if (req.operation==="inspect") return result;
+  if (req.operation==="inspect") return {...result,learning:await experience(stored,learning,ctx.signal,
+    new Map(result.items.map(m=>[m.code,m.reasons.map(r=>r.rule)])))};
   if (req.fingerprint!==result.fingerprint) throw new EnergyError("调研数据、任务或规则已更新，请重新诊断。",409,"ENERGY_MEASURE_STALE");
   const {selected,rows} = checkDiagnosisSelection(result,{selected:req.selected});
-  const receipt = {time:new Date().toISOString(), actor:feedbackActor(ctx.actor), version:catalog.version,
+  const plan=implementationPlan(selected);
+  const receipt = {time:new Date().toISOString(), actor:feedbackActor(ctx.actor), version:catalog.version,plan,
+    candidates:result.items.filter(m=>!m.issue).map(m=>m.code),project:projectKey(stored,declared),
+    reasons:Object.fromEntries(result.items.map(m=>[m.code,m.reasons.map(r=>r.rule)])),
     query:req.query, fingerprint:result.fingerprint,selected,revision:stored.state.revision};
   (stored.measureReviews ??= []).push(receipt);
   await draft.commit(stored,result.revision,ctx,new Map());
-  return {...result,status:"confirmed" as const,items:rows, revision:stored.state.revision, selected, receipt};
+  return {...result,status:"confirmed" as const,items:rows,plan, revision:stored.state.revision, selected, receipt};
 }

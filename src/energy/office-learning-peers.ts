@@ -15,7 +15,7 @@ export type PeerStatus = { building?: string; region?: string; message: string }
 const digest = (...parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const identityFields = new Set(["projectName", "projectAddress", "facilityUse"]);
 
-function identity(stored: StoredEnergy, declared?: string) {
+export function identity(stored: StoredEnergy, declared?: string) {
   const { values, conflicts } = stored.state;
   if (conflicts.some(row => row.resolved === undefined && identityFields.has(row.field))) {
     return { message: "项目名称、项目地址或项目功能有未解决的冲突，请先核对调研报告。" };

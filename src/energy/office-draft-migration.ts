@@ -168,6 +168,8 @@ type DraftArchive = {
 
 export type StoredEnergy = {
   measureReviews?: import("./measure-diagnosis.js").DiagnosisRecord[];
+  measureEstimates?: import("./measure-learning.js").Estimate[];
+  measureOutcomes?: import("./measure-learning.js").Outcome[];
   feedbackLog?: import("./office-feedback-log.js").FeedbackJournal;
   rsiCards?: import("./office-rsi-journal.js").RsiJournal;
   rsiAuditLinks?: Record<string, number>;
